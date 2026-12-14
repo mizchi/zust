@@ -5093,10 +5093,27 @@ fn non_defining_self_use(f: &ItemFn, me: &str) -> Option<(crate::parse::Pos, Str
             }
         }
     }
+    // (the fn's parameter the first defining use (`let a: T = foo::<T, U>()`) makes the hidden type)
+    let mut first: Option<&str> = None;
     walk_block(&f.block, &mut |t, e| {
         let Expr::Call(callee, args) = e else { return None };
         let Expr::Path(None, p) = &**callee else { return None };
-        if p.segs.len() != 1 || p.segs[0].name != me || !concrete(t) {
+        if p.segs.len() != 1 || p.segs[0].name != me {
+            return None;
+        }
+        if !concrete(t) {
+            // (`let _: T = foo::<U, T>()` after it: the hidden type is the fn's `U` by this use, which is not the
+            // first's `T` (impl-trait/multiple-defining-usages-in-body.rs))
+            let targs: Vec<String> = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(crate::parse::ty_text(t)) } else { None }).collect();
+            let written = crate::parse::ty_text(t);
+            let permutation = targs.len() == p.segs[0].args.len() && targs.len() == tps.len() && tps.iter().all(|n| targs.iter().filter(|a| a == n).count() == 1);
+            if permutation && let Some(k) = targs.iter().position(|a| *a == written) {
+                match first {
+                    None => first = Some(tps[k]),
+                    Some(d) if d != tps[k] => return Some((crate::parse::expr_pos(e), "concrete type differs from previous defining opaque type use".into())),
+                    _ => {}
+                }
+            }
             return None;
         }
         found(&p.segs[0].args, args).map(|m| (crate::parse::expr_pos(e), m))
@@ -5264,6 +5281,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                             items[ii as usize].line, prog.tn(expected), prog.tn(actual)));
                     }
                 }
+                if let Some(e) = generic_opaque_binding_error(prog, &f, &blank_comments(src.get(items[ii as usize].start..items[ii as usize].end).unwrap_or("")), &env, id) {
+                    return Err(format!("{}:1: {e}", items[ii as usize].line));
+                }
                 // (`fn opaque<T>(t: T) -> impl Sized { opaque(Some(t)) }`: each instance's type is the next one's)
                 let me = prog.names[id as usize].rsplit("::").next().unwrap_or("").to_string();
                 if let Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, _), false)) = f.block.stmts.last() {
@@ -5324,6 +5344,17 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let no_value = no_value || unit_tail;
             // (`-> Vec<impl Debug> { panic!() }`: nothing says what the type is)
             if no_value && !matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_))) {
+                // (a use of its own result that a written type takes, `let _: &[i32] = &x` for `x = hello()`)
+                if let Some(t) = f.sig.ret.as_ref().and_then(|r| self_use_hidden(&f, &f.sig.name, r))
+                    && let Ok(syn) = crate::ast_types::tysyn(&t, None)
+                    && let Ok(t) = prog.resolve_env(&syn, &env)
+                    && !prog.has_param(t) && !has_hole_ty(t)
+                {
+                    prog.sigs[id as usize].ret = t;
+                    done[k] = true;
+                    progress = true;
+                    continue;
+                }
                 return Err(format!("{}:1: type annotations needed (the return type of `{}` is not known from its body)", items[ii as usize].line, f.sig.name));
             }
             let complete = |r: Option<Ty>| r.map(|t| merge_declared(prog, sig.ret, t))
@@ -5520,6 +5551,66 @@ fn opaque_tail_not_general(prog: &Program, src: &str, items: &[SrcItem], id: u32
             if hit {
                 return Some(format!("{}:{}: implementation of `{}` is not general enough", it.line + (p.pos.line as usize).max(1) - 1, p.pos.col + 1, seg.name));
             }
+        }
+    }
+    None
+}
+
+/// A generic fn's `-> impl Tr<Assoc = X>` whose hidden type names none of the fn's parameters (`Foo(())` for `impl
+/// FooLike<Output = T>`): the hidden type's member is a type of its own, and X a type parameter of the fn, or a
+/// projection of one (`T::Assoc` of `T: Trait`), is never it when no bound of the fn binds that member (E0271
+/// "type mismatch resolving `<Foo<()> as FooLike>::Output == T`", impl-trait/bound-normalization-fail.rs); nor is
+/// another type that names no parameter (`Output = u8`), as for a non-generic fn (opaque_bound_error). Only the
+/// program's traits' bindings are asked, and a fn whose head writes another binding (`T: Trait<Assoc = ()>`) or a
+/// where clause, or whose parameters' traits bind a member through their supertraits, is left out
+fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &TyEnv, id: u32) -> Option<String> {
+    let sig = &prog.sigs[id as usize];
+    let head = text.split('{').next().unwrap_or("");
+    let at = head.find("-> impl ")?;
+    if head[..at].contains('=') || head[at..].contains(" where") {
+        return None;
+    }
+    let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
+    let names = crate::ast_summary::bound_names(bs).ok()?;
+    let user = |b: &str| {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        prog.tdb.user.contains(n.rsplit("::").next().unwrap_or(n))
+    };
+    if !names.iter().any(|b| b.contains('=') && user(b)) {
+        return None;
+    }
+    // (a parameter's trait that binds a member through its supertraits (`trait Sub: Trait<Assoc = ()>`))
+    let mut seen: Vec<String> = vec![];
+    let mut todo: Vec<String> = sig.generics.iter().flat_map(|g| g.1.iter().cloned()).collect();
+    while let Some(b) = todo.pop() {
+        if b.contains('=') {
+            return None;
+        }
+        let n = b.split('<').next().unwrap_or(&b).trim();
+        let n = n.rsplit("::").next().unwrap_or(n).to_string();
+        if seen.contains(&n) {
+            continue;
+        }
+        todo.extend(prog.trait_supers.get(&n).into_iter().flatten().cloned());
+        seen.push(n);
+    }
+    let decl = crate::program::FnSig { ret: Ty::Param(crate::program::HOLE), ..sig.clone() };
+    let written = (f.sig.recv.is_some(), f.sig.params.as_slice(), f.sig.ret.as_ref());
+    let t = crate::ast_infer::infer_opaque_return(prog, written, &f.block, &decl, env, None, id)
+        .filter(|&t| !prog.has_param(t) && !prog.names_placeholder(t, 0))?;
+    let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+    let inst: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(id, k as u32, n, bs))).collect();
+    for b in names.iter().filter(|b| b.contains('=') && user(b)) {
+        let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &gn, &inst) else { continue };
+        // (the member's value is one of the fn's parameters, a projection of one, or a type that names neither)
+        let rigid = match want {
+            Ty::Struct(s) if prog.is_placeholder(s) => true,
+            _ if prog.mentions_assoc(want) => prog.names_placeholder(want, 0),
+            _ => !prog.has_param(want) && !prog.names_placeholder(want, 0),
+        };
+        if rigid && !prog.has_param(got) && !prog.names_placeholder(got, 0) && !prog.mentions_assoc(got) {
+            let show = |t: Ty| crate::traits::display_name(&prog.tn(t));
+            return Some(format!("type mismatch resolving `{} == {}`: it is `{}` (E0271)", crate::traits::display_name(&proj), show(want), show(got)));
         }
     }
     None
@@ -28988,6 +29079,210 @@ fn enabled_features(src: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The declared result with each `impl` the type a use of the fn's own result in its body coerces it to or from:
+/// rustc's defining uses of the opaque types, `let x = hello(); let _: &[i32] = &x;` for `-> [impl Sized; 2]`
+/// (unsize_slice.rs), `let _: &'static dyn Trait<()> = x;` for `-> &'static (dyn Trait<impl Sized> + Send)` (an upcast,
+/// trait_upcasting.rs), `x = y` for `y: &'static (dyn Trait<()> + Send)`. A reference to the result unsized into a
+/// trait object (`let _: &dyn Trait<()> = &x;` with `x: &dyn Trait<impl Sized>`) only asks for an impl of the trait
+/// for the reference, which says nothing of the `impl` (trait_upcasting_reference_mismatch.rs). None when an `impl`
+/// is left without a type
+fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate::parse::Ty> {
+    use crate::parse::{Block, Bound, Expr, GArg, Pat, Stmt, Ty as P};
+    type Binds = Vec<(usize, P)>;
+    fn key(t: &P) -> usize {
+        std::ptr::from_ref(t) as usize
+    }
+    fn targs(p: &crate::parse::Path) -> Vec<&P> {
+        p.segs.last().map(|s| s.args.iter().filter_map(|a| match a {
+            GArg::Ty(t) | GArg::Bind(_, t) => Some(t),
+            _ => None,
+        }).collect()).unwrap_or_default()
+    }
+    fn trait_args<'a>(bs: &'a [Bound], name: &str) -> Option<Vec<&'a P>> {
+        bs.iter().find_map(|b| match b {
+            Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == name) => Some(targs(p)),
+            _ => None,
+        })
+    }
+    // (the same type on both sides; an `impl` of the declared result takes the other side's type)
+    fn unify(a: &P, b: &P, out: &mut Binds, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        match (a, b) {
+            (P::Impl(_), t) | (t, P::Impl(_)) => {
+                let k = key(if matches!(a, P::Impl(_)) { a } else { b });
+                if !out.iter().any(|(j, _)| *j == k) && !matches!(t, P::Impl(_) | P::Infer) {
+                    out.push((k, t.clone()));
+                }
+            }
+            (P::Ref(_, m, x), P::Ref(_, n, y)) if m == n => unify(x, y, out, depth + 1),
+            (P::Ptr(m, x), P::Ptr(n, y)) if m == n => unify(x, y, out, depth + 1),
+            (P::Slice(x), P::Slice(y)) | (P::Array(x, _), P::Array(y, _)) => unify(x, y, out, depth + 1),
+            (P::Tuple(v), P::Tuple(w)) if v.len() == w.len() => v.iter().zip(w).for_each(|(x, y)| unify(x, y, out, depth + 1)),
+            (P::Path(None, p), P::Path(None, q)) if p.segs.last().map(|s| &s.name) == q.segs.last().map(|s| &s.name) => {
+                let (v, w) = (targs(p), targs(q));
+                if v.len() == w.len() {
+                    v.iter().zip(&w).for_each(|(x, y)| unify(x, y, out, depth + 1));
+                }
+            }
+            (P::Dyn(bs), P::Dyn(cs)) => dyn_args(bs, cs, out, depth),
+            _ => {}
+        }
+    }
+    // (a trait object's traits: the target's (`dyn Trait<()>`) are the source's (`dyn Trait<impl Sized> + Send`))
+    fn dyn_args(bs: &[Bound], cs: &[Bound], out: &mut Binds, depth: u32) {
+        for c in cs {
+            let Bound::Trait(false, q) = c else { continue };
+            let Some(name) = q.segs.last().map(|s| s.name.as_str()) else { continue };
+            if let Some(v) = trait_args(bs, name) {
+                let w = targs(q);
+                if v.len() == w.len() {
+                    v.iter().zip(&w).for_each(|(x, y)| unify(x, y, out, depth + 1));
+                }
+            }
+        }
+    }
+    // (the pointee of a reference coerced to another: unsized (`[T; N]` to `[T]`, an ADT's last argument, an
+    // upcast of a trait object) or the same)
+    fn unsize(a: &P, b: &P, out: &mut Binds, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        match (a, b) {
+            (P::Array(x, _), P::Slice(y)) => unify(x, y, out, depth + 1),
+            (P::Dyn(bs), P::Dyn(cs)) => dyn_args(bs, cs, out, depth),
+            (P::Path(None, p), P::Path(None, q)) if p.segs.last().map(|s| &s.name) == q.segs.last().map(|s| &s.name) => {
+                let (v, w) = (targs(p), targs(q));
+                if v.len() == w.len() {
+                    v.iter().zip(&w).for_each(|(x, y)| unsize(x, y, out, depth + 1));
+                }
+            }
+            (_, P::Dyn(_)) => {}
+            _ => unify(a, b, out, depth + 1),
+        }
+    }
+    fn coerce(a: &P, b: &P, out: &mut Binds) {
+        match (a, b) {
+            (P::Ref(_, m, x), P::Ref(_, n, y)) if *m || !*n => unsize(x, y, out, 0),
+            _ => unify(a, b, out, 0),
+        }
+    }
+    fn stmts<'a>(b: &'a Block, out: &mut Vec<&'a Stmt>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        for st in &b.stmts {
+            out.push(st);
+            match st {
+                Stmt::Expr(Expr::If(_, t, x), _) => {
+                    stmts(t, out, depth + 1);
+                    if let Some(x) = x.as_deref()
+                        && let Expr::Block(None, false, e) = x
+                    {
+                        stmts(e, out, depth + 1);
+                    }
+                }
+                Stmt::Expr(Expr::Block(None, false, b), _) => stmts(b, out, depth + 1),
+                _ => {}
+            }
+        }
+    }
+    let mut all = vec![];
+    stmts(&f.block, &mut all, 0);
+    fn name(p: &Pat) -> Option<&str> {
+        match p {
+            Pat::Ident(_, _, n, None) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+    let is_me = |e: &Expr| matches!(e, Expr::Call(c, _) if matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me));
+    fn local(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.as_str()),
+            _ => None,
+        }
+    }
+    // (the locals holding the fn's own result, and those of a written type)
+    let mine: Vec<&str> = all.iter().filter_map(|st| match st {
+        Stmt::Let(p, None, Some(e), None, _) if is_me(e) => name(p),
+        _ => None,
+    }).collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let typed: Vec<(&str, &P)> = all.iter().filter_map(|st| match st {
+        Stmt::Let(p, Some(t), Some(_), None, _) => name(p).zip(Some(t)),
+        _ => None,
+    }).collect();
+    let mut binds: Binds = vec![];
+    for st in &all {
+        match st {
+            Stmt::Let(_, Some(t), Some(e), None, _) => match e {
+                e if local(e).is_some_and(|x| mine.contains(&x)) => coerce(ret, t, &mut binds),
+                Expr::Ref(false, x) if local(x).is_some_and(|x| mine.contains(&x)) => {
+                    if let P::Ref(_, false, b) = t {
+                        unsize(ret, b, &mut binds, 0);
+                    }
+                }
+                _ => {}
+            },
+            Stmt::Expr(Expr::Assign(l, r, _), _) if local(l).is_some_and(|x| mine.contains(&x)) => {
+                if let Some(y) = local(r)
+                    && let Some((_, t)) = typed.iter().rev().find(|(n, _)| *n == y)
+                {
+                    coerce(t, ret, &mut binds);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn fill(t: &P, binds: &Binds, depth: u32) -> Option<P> {
+        if depth > 32 {
+            return None;
+        }
+        let b = |x: &P| fill(x, binds, depth + 1).map(Box::new);
+        // (filled from the declared type's own nodes, which the bindings name by address)
+        let path = |p: &crate::parse::Path| -> Option<crate::parse::Path> {
+            let mut out = p.clone();
+            for (s, o) in p.segs.iter().zip(&mut out.segs) {
+                let mut changed = false;
+                for (a, b) in s.args.iter().zip(&mut o.args) {
+                    if let (GArg::Ty(x) | GArg::Bind(_, x), GArg::Ty(y) | GArg::Bind(_, y)) = (a, b) {
+                        *y = fill(x, binds, depth + 1)?;
+                        changed |= crate::parse::ty_text(x).contains("impl ");
+                    }
+                }
+                // (the segment's token text, which names a `dyn` type, of the filled arguments)
+                if changed {
+                    let mut one = p.clone();
+                    one.segs = vec![o.clone()];
+                    o.text = crate::parse::norm_tokens(&crate::parse::ty_text(&P::Path(None, one)))?;
+                }
+            }
+            Some(out)
+        };
+        Some(match t {
+            P::Impl(_) => binds.iter().find(|(k, _)| *k == key(t))?.1.clone(),
+            P::Ref(l, m, i) => P::Ref(l.clone(), *m, b(i)?),
+            P::Ptr(m, i) => P::Ptr(*m, b(i)?),
+            P::Slice(i) => P::Slice(b(i)?),
+            P::Array(i, n) => P::Array(b(i)?, n.clone()),
+            P::Tuple(v) => P::Tuple(v.iter().map(|x| fill(x, binds, depth + 1)).collect::<Option<_>>()?),
+            P::Path(q, p) => P::Path(q.clone(), path(p)?),
+            P::Dyn(bs) => P::Dyn(bs.iter().map(|bd| match bd {
+                Bound::Trait(m, p) => path(p).map(|p| Bound::Trait(*m, p)),
+                l => Some(l.clone()),
+            }).collect::<Option<_>>()?),
+            t => t.clone(),
+        })
+    }
+    if binds.is_empty() {
+        return None;
+    }
+    fill(ret, &binds, 0)
 }
 
 /// `-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills
