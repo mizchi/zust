@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797267737190,
+  "lastUpdate": 1797267746274,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -308872,6 +308872,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 268.793,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "187cb6d6f1f1efe95532d34acbdc5a91ad1d3d62",
+          "message": "Docs: bring TODO.md, SUPPORT.md and the zago and language docs up to date (#2045)\n\n* Docs: bring TODO.md, SUPPORT.md and the zago and language docs up to date\n\nPassages that no longer matched main, each checked again on main:\n\n- TODO.md\n  - The named crates: serde_json, regex and tokio build in today's\n    survey, and tokio with `full` checks and runs under zago.\n  - SIMD: F16C, SHA and carry-less multiplication are done.\n  - async: bodies suspend on their own stacks (#1362), and async fn\n    bodies are checked against their signatures (#1380). The limits\n    left are listed.\n  - Self-host: the bundle build_compiler.py writes no longer\n    type-checks (69 rustc errors, from modules it leaves out).\n  - cratebench: zmij builds, and two versions of one crate work\n    (#1005).\n- SUPPORT.md\n  - repr(packed) and repr(align) work, and bug-7183-generics passes.\n  - The prelude is ~31k lines.\n  - The futures row replaces the state-machine plan.\n  - Proc macros run as zustc workers in debug builds (#1519).\n- docs/zago.md and docs/language.md, with their Japanese versions\n  - Two versions of one library build, and editions are passed.\n  - [patch] is an error, not supported.\n  - The async borrow and signature checks that are now made.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n* Docs: narrow the async, pin!, [patch] and proc-macro lines to what runs\n\n- An async block without `move` that uses a local reference and is given\n  to `F: 'static` is accepted; only a direct borrow is E0597 / E0373.\n- `pin!` works on a future and on a `!Unpin` value, so it leaves the\n  not-supported lists.\n- zago does not read `[patch]`: a path it names is found only through a\n  path dependency on that directory, and is otherwise an error.\n- Proc-macro workers are the default, not the only mode; `ZUST_STORE`\n  and `--proc-macro-compiler` choose the dylib path.\n- The named crates' survey is the one on 56b0efd.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n* Docs: zustc checks borrows, moves, mutability and exhaustiveness, in part\n\ndocs/language.md (both languages) still said there is no borrow,\nmove, mutability or exhaustiveness checking; zustc reports each of\nthem, though not everything rustc does. TODO.md's zago line still\nlisted two versions of one crate and a crate's edition as left.\ndocs/zago.md (both languages): a path `[patch]` is found only when a\npath dependency on that directory was read first.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T01:50:26+09:00",
+          "tree_id": "0a386fbc6c8930ffb7c8a9ea417e7ed97147f0a2",
+          "url": "https://github.com/mizchi/zust/commit/187cb6d6f1f1efe95532d34acbdc5a91ad1d3d62"
+        },
+        "date": 1797267745436,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.866,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.416,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.912,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.255,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 16.375,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.669,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 23.089,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 472.438,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 278.438,
             "unit": "MiB"
           }
         ]
