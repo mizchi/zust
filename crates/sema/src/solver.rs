@@ -113,6 +113,8 @@ pub struct Solver<'p> {
     pub brk: Vec<(Option<String>, u32, bool, bool)>,
     /// 後で解く関連型 (基になる型の変数, 名前, 結果の変数)
     pub assoc_later: Vec<(u32, String, u32)>,
+    /// Projections being expanded by known_g for this inference context.
+    active_projections: Vec<(u32, &'static str)>,
     /// 0 でなければ式の型を記録しない (一時的に parse したノードの推論中)
     pub no_record: u32,
     /// 0 でなければ式の型をソース上の位置で記録する (マクロの引数: codegen も同じ位置のノードを parse し直す)
@@ -193,6 +195,7 @@ impl<'p> Solver<'p> {
             written: 0,
             brk: vec![],
             assoc_later: vec![],
+            active_projections: vec![],
             no_record: 0,
             pos_record: 0,
             collects: vec![],
@@ -2310,16 +2313,21 @@ impl<'p> Solver<'p> {
             }
             Ty::Assoc(a) => {
                 let b = self.known_g(a.base, pv);
-                let name = a.name.clone();
-                match self.assoc_var(b, &name) {
-                    Some(v) => v,
-                    // (`T::Err` の T がまだ分からない: 最後に解く)
-                    None => {
-                        let v = self.var();
-                        self.assoc_later.push((b, name, v));
-                        v
+                let goal = (self.find(b), a.name.as_str());
+                // An associated definition can call known_g with the same
+                // projection, or keep expanding it with fresh receiver variables.
+                if self.active_projections.len() < 16 && !self.active_projections.contains(&goal) {
+                    self.active_projections.push(goal);
+                    let resolved = self.assoc_var(b, goal.1);
+                    self.active_projections.pop();
+                    if let Some(v) = resolved {
+                        return v;
                     }
                 }
+                // Retry after more of the receiver and its bounds are known.
+                let v = self.var();
+                self.assoc_later.push((b, a.name.clone(), v));
+                v
             }
             Ty::Dyn(s) if self.prog.has_param(t) => {
                 let v = self.with(Shape::Known(t));
