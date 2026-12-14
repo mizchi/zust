@@ -4807,6 +4807,61 @@ pub fn __core_repeat<T: Clone>(v: T) -> __IterRepeat<T> {
     __IterRepeat { v: v }
 }
 pub type Repeat<T> = __IterRepeat<T>;
+#[derive(Clone, Debug)]
+pub struct RepeatN<T> {
+    count: usize,
+    element: Option<T>,
+}
+pub fn __core_repeat_n<T: Clone>(element: T, count: usize) -> RepeatN<T> {
+    let element = if count == 0 { None } else { Some(element) };
+    RepeatN { count: count, element: element }
+}
+impl<T> Default for RepeatN<T> {
+    fn default() -> Self {
+        RepeatN { count: 0, element: None }
+    }
+}
+impl<T: Clone> Iterator for RepeatN<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.count <= 1 {
+            self.count = 0;
+            return self.element.take();
+        }
+        let element = self.element.as_ref().unwrap().clone();
+        self.count -= 1;
+        Some(element)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.count, Some(self.count))
+    }
+    fn nth(&mut self, n: usize) -> Option<T> {
+        if n >= self.count {
+            self.count = 0;
+            drop(self.element.take());
+            return None;
+        }
+        self.count -= n;
+        self.next()
+    }
+    fn last(self) -> Option<T> {
+        self.element
+    }
+    fn count(self) -> usize {
+        self.count
+    }
+}
+impl<T: Clone> ExactSizeIterator for RepeatN<T> {
+    fn len(&self) -> usize {
+        self.count
+    }
+}
+impl<T: Clone> DoubleEndedIterator for RepeatN<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.next()
+    }
+}
+impl<T: Clone> FusedIterator for RepeatN<T> {}
 #[derive(Clone)]
 pub struct __IterOnce<T> {
     v: Option<T>,

@@ -2190,6 +2190,7 @@ pub struct Insts {
     /// A closure's region signature, by its fn id, from the bound it is passed to or its annotations, and the regions
     /// of the function it is in that its captures hold (typeck's regionck)
     pub closure_rg: HashMap<u32, Box<CloRg>>,
+    pub closure_param_bounds: HashMap<u32, Vec<(u8, u8)>>,
     /// The region check's implied relations of struct types, by position (typeck's Rg::imp_cache): kept between
     /// the functions of a build
     pub imp_cache: HashMap<(u32, u32, bool), Option<Vec<(u32, u32)>>>,
@@ -2233,6 +2234,7 @@ pub struct CloFact {
     pub kind_free: bool,
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
+    pub param_bounds: Vec<(u8, u8)>,
 }
 
 /// Insts::closure_rg (codes: see typeck's regionck)
@@ -2364,6 +2366,7 @@ impl Insts {
             map: HashMap::default(),
             pending: vec![],
             closure_rg: HashMap::default(),
+            closure_param_bounds: HashMap::default(),
             imp_cache: HashMap::default(),
             lenient: false,
             recheck: FxSet::default(),
@@ -2844,7 +2847,13 @@ impl Insts {
 
     /// A closure's body's facts
     pub fn facts_of(&self, b: u32) -> Vec<CloFact> {
-        vec![CloFact { body: b, kind_free: self.kind_free.contains(&b), once: self.fnonce_clo.contains(&b), rg: self.closure_rg.get(&b).cloned() }]
+        vec![CloFact {
+            body: b,
+            kind_free: self.kind_free.contains(&b),
+            once: self.fnonce_clo.contains(&b),
+            rg: self.closure_rg.get(&b).cloned(),
+            param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
+        }]
     }
 
     /// Facts of a lowering not made here (a Blob's): as it would have set them
@@ -2858,6 +2867,9 @@ impl Insts {
             }
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());
+            }
+            if !f.param_bounds.is_empty() {
+                self.closure_param_bounds.insert(f.body, f.param_bounds.clone());
             }
         }
     }
