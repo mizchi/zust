@@ -5722,6 +5722,7 @@ compile-fail	methods/ambig-method-call-in-trait-impl.rs
 compile-fail	methods/assc-func-issue-149038.rs
 compile-fail	methods/assign-to-method.rs
 compile-fail	methods/associated-fn-turbofish-issue-159813.rs
+compile-fail	methods/bad-wf-when-selecting-method.rs
 run-pass	methods/by-value-self-method-on-int.rs
 compile-fail	methods/call-ambig-trait-object-method.rs
 compile-fail	methods/call_method_unknown_pointee.rs
@@ -8860,6 +8861,7 @@ compile-fail	suggestions/derive-clone-for-eq.rs
 compile-fail	suggestions/derive-macro-missing-bounds.rs
 compile-fail	suggestions/derive-trait-for-method-call.rs
 compile-fail	suggestions/do-not-attempt-to-add-suggestions-with-no-changes.rs
+compile-fail	suggestions/dont-suggest-borrow-whole-call-issue-155088.rs
 compile-fail	suggestions/dont-suggest-borrowing-existing-borrow.rs
 compile-fail	suggestions/dont-suggest-boxing-async-closure-body.rs
 compile-fail	suggestions/dont-suggest-deref-inside-macro-issue-58298.rs
@@ -9077,6 +9079,7 @@ compile-fail	suggestions/struct-lit-placeholder-path.rs
 compile-fail	suggestions/sugg-else-for-closure.rs
 compile-fail	suggestions/suggest-add-self-issue-128042.rs
 compile-fail	suggestions/suggest-add-self.rs
+compile-fail	suggestions/suggest-adding-reference-to-trait-assoc-item.rs
 compile-fail	suggestions/suggest-assoc-fn-call-deref.rs
 compile-fail	suggestions/suggest-assoc-fn-call-for-impl-trait.rs
 compile-fail	suggestions/suggest-assoc-fn-call-with-turbofish-placeholder.rs
@@ -9667,6 +9670,7 @@ compile-fail	traits/suggest-dereferences/root-obligation.rs
 compile-fail	traits/suggest-dereferences/suggest-dereferencing-receiver-argument.rs
 compile-fail	traits/suggest-fully-qualified-path-with-adjustment.rs
 compile-fail	traits/suggest-fully-qualified-path-without-adjustment.rs
+compile-fail	traits/suggest-remove-deref-issue-140166.rs
 compile-fail	traits/suggest-where-clause.rs
 run-pass	traits/superdefault-generics.rs
 compile-fail	traits/test-2.rs

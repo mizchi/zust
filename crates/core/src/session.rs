@@ -25672,6 +25672,14 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     let declaration = text.len() - declaration.len();
                     (text, declaration)
                 });
+                // (the type itself, held by a where clause of its own that names the trait, as a parameter's is:
+                // `MyCow<'a, _Recursive<'a>>` of an `enum _Recursive<'a> where Self: ToOwned<Owned = Box<Self>>`
+                // (associated-types/issue-71113). Not of a type without generics, whose where clause rustc checks
+                // itself)
+                let decl = &text[*declaration..];
+                if decl.split(['{', '(', ';']).next().and_then(|h| h.split("where").next()).is_some_and(|h| h.contains('<')) {
+                    ns.retain(|(a, tr)| !(matches!(*a, Ty::Struct(x) if prog.base_of(x) == sid) && word(decl, tr)));
+                }
                 if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, &text[*declaration..]) {
                     let (l, c) = field_pos(text, sd.is_enum, vi, fi).unwrap_or((0, 0));
                     return Some(format!("{}:{}: {m}", it.line + l, c + 1));
