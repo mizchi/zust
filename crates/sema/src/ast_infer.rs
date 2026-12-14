@@ -1773,7 +1773,7 @@ impl Inf<'_> {
         self.receiver_args(id, recv, &mut pv);
         for (a, p) in args.into_iter().zip(params) {
             let k = self.known_g(p, &mut pv);
-            self.unify(a, k);
+            self.unify_argument(a, k);
         }
         // (a trait's default method: the impl for the receiver's type decides integer literals among its arguments)
         let prog = self.prog;
@@ -3258,7 +3258,7 @@ impl Inf<'_> {
 
     fn expr_for_param(&mut self, e: &Expr, param: Option<u32>) -> u32 {
         let v = if self.ordered_arguments { self.expr_expected_var(e, param) } else { self.expr(e) };
-        if let Some(k) = param { self.unify(v, k); }
+        if let Some(k) = param { self.unify_argument(v, k); }
         v
     }
 
@@ -6139,7 +6139,7 @@ impl Inf<'_> {
             return match self.callable(fv, avs.len()) {
                 Some((ps, r)) => {
                     for (a, p) in avs.into_iter().zip(ps) {
-                        self.unify(a, p);
+                        self.unify_argument(a, p);
                     }
                     r
                 }
@@ -8076,7 +8076,7 @@ impl Inf<'_> {
                     let p = self.prog.partial_subst(p, &sol);
                     if !self.prog.has_param(p) {
                         let k = self.known(p);
-                        self.unify(a, k);
+                        self.unify_argument(a, k);
                     }
                 }
                 let ret = self.prog.partial_subst(ret, &sol);
@@ -8109,7 +8109,7 @@ impl Inf<'_> {
                 for (a, p) in avs.into_iter().zip(ps) {
                     if !self.prog.has_param(p) {
                         let k = self.known(p);
-                        self.unify(a, k);
+                        self.unify_argument(a, k);
                     }
                 }
                 if !self.prog.has_param(ret) {
@@ -8140,7 +8140,7 @@ impl Inf<'_> {
                     for (a, p) in avs.into_iter().zip(ps) {
                         let p = self.prog.partial_subst(p, &sol);
                         let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
-                        self.unify(a, k);
+                        self.unify_argument(a, k);
                     }
                     self.unify_assoc_bounds(&sig.generics, &mut pv);
                     let ret = self.prog.partial_subst(ret, &sol);
