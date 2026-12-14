@@ -89,7 +89,7 @@
 
 <main class="wrap stack">
   <section class="hero">
-    <p class="eyebrow">Experimental · Linux x86-64</p>
+    <p class="eyebrow">Experimental</p>
     <h1>A compiler for a subset of Rust</h1>
     <p class="lede">zustc has its own lexer, parser and type inference, generates code with Cranelift or its own small x86-64
       backend, and is tuned for the edit-and-rebuild loop: rebuild time, peak memory, cache size and binary size.
@@ -121,7 +121,7 @@
       <div class="tool">
         <h3>zustc</h3>
         <p>The compiler. Only the functions that changed are recompiled; if nothing changed it does not even link.</p>
-        <ul><li>Cranelift (default) or minclif backend</li><li>multi-crate workspaces, relinks without recompiling dependents</li><li><code>--target wasm32-unknown-unknown</code> (experimental)</li></ul>
+        <ul><li>Cranelift (default) or minclif backend</li><li>multi-crate workspaces, relinks without recompiling dependents</li><li>with Cranelift, also AArch64 Linux and wasm32 (<code>--target</code>, experimental)</li></ul>
       </div>
       <div class="tool">
         <h3>zust-analyzer</h3>
@@ -164,9 +164,11 @@
       <div class="sec">
         <h2>Status</h2>
         <div class="status">
-          <p>Experimental. zustc targets Linux x86-64 and does not support all of Rust. Its checks (types, borrows, regions)
-            are partial, so it does not replace rustc for checking correctness. zust-analyzer implements part of what
-            rust-analyzer does.</p>
+          <p>Experimental. zustc does not support all of Rust. Built by Cargo, it writes x86-64 Linux executables with
+            Cranelift (the default) or minclif, and with Cranelift also AArch64 Linux executables and wasm32 modules (both
+            experimental). The zustc that zustc builds from its own sources has only minclif, so it writes x86-64 Linux.
+            Its checks (types, borrows, regions) are partial, so it does not replace rustc for checking correctness.
+            zust-analyzer implements part of what rust-analyzer does.</p>
         </div>
         <p class="note">Almost all of this repository's commits were made by coding agents, with rustc's test suite as the
           spec and the benchmarks checked on every change. <a href="dashboard/">See the retrospective.</a></p>
