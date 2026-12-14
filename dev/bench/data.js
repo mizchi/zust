@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797272166676,
+  "lastUpdate": 1797272175949,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -502836,6 +502836,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/88275c52e322f1f96cf1f764389faf70512efa01"
         },
         "date": 1797269852784,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "adc4f07c85d143c131126012cb35560d1b903b77",
+          "message": "Restore Rustls, Tokio-rustls, and Quinn-proto builds (#2049)\n\n* Serialize range literals in static initializers\n\n* End loans when enum results and loop exits no longer hold them\n\n* Protect the restored Rustls and Quinn dependency profiles",
+          "timestamp": "2026-12-15T03:03:24+09:00",
+          "tree_id": "66928887b13f5a6e92917f13071154d8661a2771",
+          "url": "https://github.com/mizchi/zust/commit/adc4f07c85d143c131126012cb35560d1b903b77"
+        },
+        "date": 1797272175073,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
