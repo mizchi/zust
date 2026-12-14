@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797257974953,
+  "lastUpdate": 1797257983912,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -307732,6 +307732,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 266.391,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d34754166f4558a6674fdf9bc8721c8585aa0ccf",
+          "message": "Restore bit-set counting and growth (#2035)\n\n* Preserve generic iterator item bounds inside closures\n\n* Support the finite repeat_n iterator\n\n* Keep iterator callback bounds during inline expansion\n\nSelect RepeatN implementations only with their owner so unrelated iterator and default calls do not increase cache size.\n\n* Preserve iterator item bounds in inferred callbacks",
+          "timestamp": "2026-12-14T23:05:06+09:00",
+          "tree_id": "9fb4882c58271bfad2800d7532589fd23050944b",
+          "url": "https://github.com/mizchi/zust/commit/d34754166f4558a6674fdf9bc8721c8585aa0ccf"
+        },
+        "date": 1797257983039,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.038,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.619,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.312,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.185,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 17.52,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.958,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 25.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 496.564,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 269.078,
             "unit": "MiB"
           }
         ]
