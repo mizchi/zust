@@ -14328,6 +14328,15 @@ fn part151_unknown_types_in_impl_bounds() {
         ("use std::rc::*;\nstruct W<T>(T);\nimpl<T> W<T> where T: Into<Rc<str>> {}\n", None, None),
         ("struct Path;\ntype Name = String;\nstruct W<T>(T);\nimpl<T: AsRef<Path>> W<T> {}\nimpl<T: Into<Name>> W<(T,)> {}\n", None, None),
         ("fn f<T: Into<extern \"C\" fn()> +\n    Into<C>>() {}\n", Some((2, "cannot find type `C` in this scope")), Some((2, "cannot find type `C` in this scope"))),
+        // (a `use` after an attribute or another item on its line, `pub(crate)`, a glob in a group: imports; a
+        // comment's "reuse" is none. A quote in a raw string or a char literal starts no string the name is in)
+        ("#[allow(unused_imports)] use std::borrow::Cow;\nstruct W<T>(T);\nimpl<T: Into<Cow<'static, str>>> W<T> {}\n", None, None),
+        ("struct A; use std::borrow::Cow;\npub(crate) use std::path::Path;\nstruct W<T>(T);\nimpl<T: Into<Cow<'static, str>> + AsRef<Path>> W<T> {}\n", None, None),
+        ("#![allow(unused_imports)]\nuse std::borrow::{self, *};\nstruct W<T>(T);\nimpl<T> W<T> where T: Into<Cow<'static, str>> {}\n", None, None),
+        ("// we reuse Cow; here\nstruct W<T>(T);\nimpl<T: Into<Cow<'static, str>>> W<T> {}\n", Some((3, "cannot find type `Cow` in this scope")), Some((3, "cannot find type `Cow` in this scope"))),
+        ("#[doc = r#\"a \" b\"#]\nfn f<T: Into<Missing>>() {}\n", Some((2, "cannot find type `Missing` in this scope")), Some((2, "cannot find type `Missing` in this scope"))),
+        ("#[doc = r##\"a \"# \" b\"##]\nconst C: char = '\"';\nfn f<T: Into<Missing>>() {}\n", Some((3, "cannot find type `Missing` in this scope")), Some((3, "cannot find type `Missing` in this scope"))),
+        ("const S: &str = \"a \\\" b\";\nfn f<T: Into<Missing>>() {}\n", Some((2, "cannot find type `Missing` in this scope")), Some((2, "cannot find type `Missing` in this scope"))),
     ]);
 }
 
@@ -14388,6 +14397,9 @@ fn part151_unused_parameters_with_where_clauses() {
         ("trait Tr<X> { type O; }\nstruct Q<T, X, Y>(T, <T as Tr<X>>::O) where T: Tr<X> + Tr<Y>;\n", Some((2, "parameter `Y` is never used")), Some((2, "parameter `Y` is never used"))),
         ("trait Tr<X> { type O; }\nstruct Q<T, X>(T) where T: Tr<X>;\n", Some((2, "parameter `X` is never used")), Some((2, "parameter `X` is never used"))),
         ("trait Tr<X> { type O; }\nstruct Q<T: Tr<X>, X>(Vec<T>);\n", Some((2, "parameter `X` is never used")), Some((2, "parameter `X` is never used"))),
+        // (a projection's member names no parameter: `Item` of `P::Item` is not the parameter `Item`)
+        ("trait Has { type Item; }\ntrait Map<X> { type Out; }\nstruct S<Item, P: Has, F: Map<P::Item, Out = Item>>(P, F);\n", None, None),
+        ("trait Has { type Item; }\ntrait Map<X> { type Out; }\nstruct S<Item, P: Has, F: Map<P, Out = P::Item>>(P, F);\n", Some((3, "parameter `Item` is never used")), Some((3, "parameter `Item` is never used"))),
     ]);
 }
 

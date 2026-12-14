@@ -17610,14 +17610,20 @@ fn std_macro_reexport(path: &[&[u8]]) -> bool {
 }
 
 /// The names the `use`s of the source as written write (the preprocessing takes std's `use`s away), and whether one
-/// is a glob: each `use ` that starts a declaration (after its line's indentation and a `pub`), to its `;`
+/// is a glob: each `use ` that starts a declaration (after its line's indentation and a `pub`, or after a `;`, a
+/// brace, an attribute's `]` or a `pub` / `pub(..)`: `#[allow(unused_imports)] use std::borrow::Cow;`), to its `;`
 fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
     let mut names: crate::fxhash::FxSet<&str> = Default::default();
     let mut globs = false;
+    let id = |c: char| c == '_' || c.is_alphanumeric();
+    // (a visibility's `pub`, as a word)
+    let public = |t: &str| t.strip_suffix("pub").is_some_and(|r| !r.ends_with(id));
     for (k, _) in src0.match_indices("use ") {
-        let ls = src0[..k].rfind('\n').map_or(0, |i| i + 1);
-        let before = src0[ls..k].trim();
-        if !(before.is_empty() || before.starts_with("pub")) {
+        let line = src0[src0[..k].rfind('\n').map_or(0, |i| i + 1)..k].trim();
+        let before = src0[..k].trim_end();
+        let starts = line.is_empty() || line.starts_with("pub") || before.ends_with([';', '{', '}', ']']) || public(before)
+            || before.strip_suffix(')').and_then(|r| r.rfind('(').map(|o| &r[..o])).is_some_and(|r| public(r.trim_end()));
+        if !starts || src0[..k].ends_with(id) {
             continue;
         }
         let r = &src0[k + 4..src0[k..].find(';').map_or(src0.len(), |e| k + e)];
@@ -17719,7 +17725,7 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], s
                 || (k >= 1 && (sym(k - 1, b':') || sym(k - 1, b'+') || sym(k - 1, b'?') || matches!(tk(k - 1), "dyn" | "impl")));
             if !skip && !(known(n) && (header.contains(&k) || !prelude_only(n) || imported(n))) {
                 // (read once: whether a `use` of the source as written is a glob)
-                if *globs.get_or_insert_with(|| src0.contains("::*") || src0.contains("::{*")) {
+                if *globs.get_or_insert_with(|| used.get_or_init(|| written_use_names(src0)).0 || src0.contains("::*") || src0.contains("::{*")) {
                     return None;
                 }
                 // (an item of the name anywhere in the source as written: a const generic argument's const
@@ -18069,18 +18075,38 @@ fn unknown_bound_argument<'b>(
 fn whole_word(text: &str, n: &str) -> Option<usize> {
     let tb = text.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
-    // (whether k is inside a string literal: an odd number of unescaped quotes before it)
+    // (whether k is inside a string literal: one that starts before k and does not end before it. A raw string ends at
+    // its `"` and as many `#` as it starts with (`r#"a " b"#`); a quote in a char literal (`'"'`) starts none)
     let in_string = |k: usize| {
-        let (mut inside, mut j) = (false, 0);
+        let mut j = 0;
         while j < k {
             match tb[j] {
-                b'\\' if inside => j += 1,
-                b'"' => inside = !inside,
+                b'\'' if tb.get(j + 1) == Some(&b'"') && tb.get(j + 2) == Some(&b'\'') => j += 2,
+                b'\'' if tb.get(j + 1) == Some(&b'\\') && tb.get(j + 2) == Some(&b'"') && tb.get(j + 3) == Some(&b'\'') => j += 3,
+                b'"' => {
+                    let hashes = tb[..j].iter().rev().take_while(|&&c| c == b'#').count();
+                    let r = j - hashes;
+                    let raw = r > 0 && tb[r - 1] == b'r'
+                        && (r == 1 || !id(tb[r - 2]) || matches!(tb[r - 2], b'b' | b'c') && (r == 2 || !id(tb[r - 3])));
+                    let mut e = j + 1;
+                    let end = loop {
+                        match tb.get(e) {
+                            None => break None,
+                            Some(b'\\') if !raw => e += 2,
+                            Some(b'"') if !raw || tb.get(e + 1..e + 1 + hashes).is_some_and(|t| t.iter().all(|&c| c == b'#')) => break Some(e + hashes),
+                            _ => e += 1,
+                        }
+                    };
+                    match end {
+                        Some(e) if e < k => j = e,
+                        _ => return true,
+                    }
+                }
                 _ => {}
             }
             j += 1;
         }
-        inside
+        false
     };
     text.match_indices(n).map(|(k, _)| k).find(|&k| {
         (k == 0 || !id(tb[k - 1]) && tb[k - 1] != b'\'') && tb.get(k + n.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + n.len()..].starts_with("::")

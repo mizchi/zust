@@ -3651,8 +3651,9 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
                 continue;
             }
             let mut input_names: Vec<String> = param.into_iter().cloned().collect();
+            // (the parameters an input names, not a member's name: `Item` of `P::Item` is no parameter `Item`)
             for t in inputs {
-                ty_names(t, &mut input_names);
+                ty_path_names(t, &mut input_names, false);
                 let (mut e, mut o) = (false, false);
                 lifetimes(t, &mut input_lts, &mut e, &mut o);
             }
@@ -3666,7 +3667,7 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
             let used = input_names.iter().all(|n| !param_named(n) || names.contains(n)) && input_lts.iter().all(|l| !param_named(l) || lts.contains(l));
             if used {
                 for t in outputs {
-                    ty_names(t, &mut names);
+                    ty_path_names(t, &mut names, false);
                     let (mut e, mut o) = (false, false);
                     lifetimes(t, &mut lts, &mut e, &mut o);
                 }
