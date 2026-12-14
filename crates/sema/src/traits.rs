@@ -757,6 +757,7 @@ pub fn not_held(t: &str, tr: &str) -> String {
         "Sync" => format!("`{t}` cannot be shared between threads safely"),
         "Unpin" => format!("`{t}` cannot be unpinned"),
         "Iterator" => format!("`{t}` is not an iterator"),
+        "Future" | "IntoFuture" => format!("`{t}` is not a future"),
         "Sized" => format!("the size for values of type `{t}` cannot be known at compilation time"),
         "Display" | "Debug" => format!("`{t}` doesn't implement `{tr}`"),
         // (std's on_unimplemented of the comparison traits: `Rhs` defaults to Self)
@@ -4796,6 +4797,15 @@ impl Cx<'_> {
         if matches!(tr, "Iterator" | "IntoIterator") && raw.trim() == tr && !self.db.user.contains(tr) {
             let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str);
             if scalar(t) || matches!(t, Ty::Ref(_, i) if scalar(*i)) {
+                return Ans::No;
+            }
+        }
+        // (`()`, a scalar, `str`, or a reference to one: never a future (std's impls of Future are for its own futures,
+        // `&mut F`, `Pin<P>` and `Box<F>`), nor IntoFuture (which only a future is of these): `-> impl Future {}`
+        // (E0277, "`()` is not a future", impl-trait/auto-trait-leakage/auto-trait-contains-err.rs)
+        if matches!(tr, "Future" | "IntoFuture") && raw.trim() == tr && !self.db.user.contains(tr) {
+            let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
+            if plain(t) || matches!(t, Ty::Ref(_, i) if plain(*i)) {
                 return Ans::No;
             }
         }
