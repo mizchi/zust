@@ -17,16 +17,16 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 15:57 UTC on `da33e84`: 267 of 273 crates build (98.1% of their downloads); 15 errors in 6 packages.
+Survey of 2026-12-14 16:33 UTC on `b411be8`: 267 of 273 crates build (98.1% of their downloads); 14 errors in 6 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
-| 2 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
-| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
+| 1 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 1.1% | 2 |
+| 2 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 0 |
+| 3 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.2% | 0 |
 | 4 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
 | 5 | expected N arguments, found N | none yet | 0.1% | 0 |
-| 6 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 6 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.1% | 0 |
 | 7 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
 | 8 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
 
@@ -37,7 +37,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.2% | 1 | mismatched types (to sort by cause) |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 
-No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.6%); cannot use `…` because it was mutably borrowed (at N:N) (0.6%); expected N arguments, found N (0.1%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%); the size for values of type `…` cannot be known at compilati… (0.1%).
+No issue yet, the next to file: cannot use `…` because it was mutably borrowed (at N:N) (1.1%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.2%); expected N arguments, found N (0.1%); `…` does not live long enough (dropped while still borrowed) (0.1%); the size for values of type `…` cannot be known at compilati… (0.1%).
 
 <!-- /crate-priorities -->
 

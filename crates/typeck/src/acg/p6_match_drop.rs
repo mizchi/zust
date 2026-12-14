@@ -668,8 +668,10 @@ impl Cx<'_> {
                     for flag in binding_flags { self.b.ins().stack_store(one, flag, 0); }
                 }
             }
-            // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
-            if let Some(id) = scrut_drop.filter(|_| self.takes_whole(pat)) {
+            // A moved scrutinee or a variant with no borrowed fields holds no loans through its drop.
+            if let Some(id) = scrut_drop
+                && (self.takes_whole(pat) || self.variant_drop_holds_no_loans(pat, place.ty()))
+            {
                 self.bk_ev(borrowck::Ev::Def(id, vec![]));
             }
             let t0 = self.temps.len();
@@ -3254,6 +3256,24 @@ impl Cx<'_> {
                 _ => return,
             }
         }
+    }
+
+    fn variant_drop_holds_no_loans(&self, pat: &Pat, t: Ty) -> bool {
+        if let Pat::Or(alternatives, _) = pat {
+            return !alternatives.is_empty() && alternatives.iter().all(|pat| self.variant_drop_holds_no_loans(pat, t));
+        }
+        // A constant pattern compares against the value, rather than binding a variant directly.
+        if const_ident_pat(self.prog, pat).is_some() {
+            return false;
+        }
+        let Ty::Struct(sid) = t else { return false };
+        let Some((owner, variant)) = self.pat_variant(pat, t) else { return false };
+        if owner != sid || self.prog.impls.contains(&(self.prog.base_of(sid), "Drop".to_string())) {
+            return false;
+        }
+        self.prog.structs[sid as usize].variants[variant].fields.iter().all(|(_, ty, _)| {
+            !self.prog.has_param(*ty) && !borrowck::has_refs(self.prog, *ty, 0)
+        })
     }
 
     /// The variant (enum, variant) a match arm's pattern names, if it names one: `None`, `E::A(..)`, `E::S { .. }`

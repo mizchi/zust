@@ -424,8 +424,8 @@ pub struct Bk {
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
-    /// The drop of a `match` scrutinee some of whose arms take the whole value (`x => drop(x)`): those arms move it,
-    /// so it holds nothing there (bk_scrutinee; the match takes it)
+    /// The temporary holding the loans of a match scrutinee until its drop.
+    /// An arm can release the loans after moving the whole value or matching a variant that holds none.
     pub scrut_drop: Option<u32>,
     /// The address of the value a `let` with no type written is initialized from (through parentheses and block
     /// tails, value_tail): no coercion site, so a `&mut` read out of a place there by value is moved, not reborrowed
@@ -3491,9 +3491,7 @@ impl Cx<'_> {
                     self.bk_ev(Ev::Def(id, held));
                     self.bk.stmt_temps.push(id);
                     self.bk.drop_temps.push(id);
-                    if pats.iter().any(|q| self.takes_whole(q)) {
-                        self.bk.scrut_drop = Some(id);
-                    }
+                    self.bk.scrut_drop = Some(id);
                 }
             }
         }
@@ -5058,7 +5056,7 @@ impl Cx<'_> {
             && self.bk_ret_skips_reference_region(id, index)
     }
 
-    fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
+    pub(crate) fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         if !matches!(sig.params.get(index), Some(Ty::Ref(..))) {
             return false;
