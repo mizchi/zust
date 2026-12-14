@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797267746274,
+  "lastUpdate": 1797267754892,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -415909,6 +415909,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.993,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "187cb6d6f1f1efe95532d34acbdc5a91ad1d3d62",
+          "message": "Docs: bring TODO.md, SUPPORT.md and the zago and language docs up to date (#2045)\n\n* Docs: bring TODO.md, SUPPORT.md and the zago and language docs up to date\n\nPassages that no longer matched main, each checked again on main:\n\n- TODO.md\n  - The named crates: serde_json, regex and tokio build in today's\n    survey, and tokio with `full` checks and runs under zago.\n  - SIMD: F16C, SHA and carry-less multiplication are done.\n  - async: bodies suspend on their own stacks (#1362), and async fn\n    bodies are checked against their signatures (#1380). The limits\n    left are listed.\n  - Self-host: the bundle build_compiler.py writes no longer\n    type-checks (69 rustc errors, from modules it leaves out).\n  - cratebench: zmij builds, and two versions of one crate work\n    (#1005).\n- SUPPORT.md\n  - repr(packed) and repr(align) work, and bug-7183-generics passes.\n  - The prelude is ~31k lines.\n  - The futures row replaces the state-machine plan.\n  - Proc macros run as zustc workers in debug builds (#1519).\n- docs/zago.md and docs/language.md, with their Japanese versions\n  - Two versions of one library build, and editions are passed.\n  - [patch] is an error, not supported.\n  - The async borrow and signature checks that are now made.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n* Docs: narrow the async, pin!, [patch] and proc-macro lines to what runs\n\n- An async block without `move` that uses a local reference and is given\n  to `F: 'static` is accepted; only a direct borrow is E0597 / E0373.\n- `pin!` works on a future and on a `!Unpin` value, so it leaves the\n  not-supported lists.\n- zago does not read `[patch]`: a path it names is found only through a\n  path dependency on that directory, and is otherwise an error.\n- Proc-macro workers are the default, not the only mode; `ZUST_STORE`\n  and `--proc-macro-compiler` choose the dylib path.\n- The named crates' survey is the one on 56b0efd.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n* Docs: zustc checks borrows, moves, mutability and exhaustiveness, in part\n\ndocs/language.md (both languages) still said there is no borrow,\nmove, mutability or exhaustiveness checking; zustc reports each of\nthem, though not everything rustc does. TODO.md's zago line still\nlisted two versions of one crate and a crate's edition as left.\ndocs/zago.md (both languages): a path `[patch]` is found only when a\npath dependency on that directory was read first.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T01:50:26+09:00",
+          "tree_id": "0a386fbc6c8930ffb7c8a9ea417e7ed97147f0a2",
+          "url": "https://github.com/mizchi/zust/commit/187cb6d6f1f1efe95532d34acbdc5a91ad1d3d62"
+        },
+        "date": 1797267754145,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.837,
             "unit": "%"
           }
         ]
