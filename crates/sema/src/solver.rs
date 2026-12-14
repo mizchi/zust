@@ -140,6 +140,8 @@ pub struct Solver<'p> {
     /// variable and where its arguments' variables start in adt_args and how many, so the object it is given decides
     /// them (dyn_args_unify)
     pub dyn_args: Vec<(u32, u32, u32)>,
+    /// The enclosing type parameters used by an object's associated type bindings.
+    dyn_object_params: Vec<(u32, &'static str, Vec<(u8, u32)>)>,
     /// the callee's type parameters a turbofish gives (index, variable), for the next apply_self (`tr::<u16>()`)
     pub pre_pv: Vec<(usize, u32)>,
     /// (a type argument of `S<..>` passed where `S<[T]>` is expected (a coercion), the `T`): the argument may be
@@ -205,6 +207,7 @@ impl<'p> Solver<'p> {
             bound_hints: vec![],
             dyn_hints: vec![],
             dyn_args: vec![],
+            dyn_object_params: vec![],
             pre_pv: vec![],
             unsize_later: vec![],
             gen_fns: vec![],
@@ -490,6 +493,7 @@ impl<'p> Solver<'p> {
             self.dyn_hints.push((source, bound, object));
         }
         let bound = crate::types::dyn_autos(bound).0;
+        self.hint_object_callable(source, bound, object);
         if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
             let tr = tr.trim();
             let tr = tr.path_tail().unwrap_or(tr);
@@ -505,6 +509,99 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+    }
+
+    /// An object binding can determine a callable's output through the only
+    /// compatible associated type impl for the concrete pointee.
+    #[cold]
+    fn hint_object_callable(&mut self, source: u32, bound: &'static str, target: u32) {
+        let prog = self.prog;
+        if prog.assoc_param_fn_bounds.is_empty() || !bound.contains('=') {
+            return;
+        }
+        let root = self.find(source);
+        let Some(Shape::Adt(_, start, len)) = self.shape[root as usize] else { return };
+        let variables = self.adt_vars_of(start, len);
+        if !variables.into_iter().any(|var| {
+            let var = self.find(var);
+            matches!(self.shape[var as usize], Some(Shape::Clo(..) | Shape::Fnp(..)))
+        }) || self.known_in_full(root, 0) {
+            return;
+        }
+        let Some(object @ Ty::Dyn(bound)) = self.resolve_object_binding_parameters(bound, target) else { return };
+        let principal = crate::traits::trait_name(bound);
+        for (member, _) in crate::ast_summary::assoc_bindings(bound) {
+            let Some(owner) = prog.object_binding_owner(principal, &member) else { continue };
+            let Ok(Some((arguments, bindings))) = prog.object_trait_reference(object, bound, owner) else { continue };
+            let Some(expected) = bindings.into_iter().find_map(|(name, value)| {
+                (name.as_deref() == Some(member.as_str()) && !prog.has_param(value)).then_some(value)
+            }) else { continue };
+            let arguments: Vec<_> = arguments.into_iter().map(|ty| self.known(ty)).collect();
+            let mut candidate = None;
+            for (index, def) in prog.assocs.iter().enumerate() {
+                if def.trait_name != owner || def.name != member || def.ngat != 0 {
+                    continue;
+                }
+                let mut fit = ImplFit::default();
+                if !self.fits_in(root, def.self_ty, 0, &mut fit) {
+                    continue;
+                }
+                let Some(patterns) = def.trait_args.as_ref() else {
+                    candidate = None;
+                    break;
+                };
+                if patterns.len() != arguments.len()
+                    || !arguments.iter().zip(patterns).all(|(&var, &ty)| self.fits_in(var, ty, 0, &mut fit))
+                {
+                    continue;
+                }
+                if candidate.is_some() {
+                    candidate = None;
+                    break;
+                }
+                candidate = Some((index as u32, def, fit.params));
+            }
+            let Some((index, def, solution)) = candidate else { continue };
+            let Ty::Param(output) = def.value else { continue };
+            if !matches!(def.self_ty, Ty::Struct(_)) || solution.get(output as usize).is_some_and(|s| !s.is_empty()) {
+                continue;
+            }
+            let Some(bounds) = prog.assoc_param_fn_bounds.get(&index) else { continue };
+            for (input, params, result) in bounds {
+                let (Some(params), Some([FitBind::Var(input)])) =
+                    (params, solution.get(*input as usize).map(Vec::as_slice)) else { continue };
+                if *result == def.value && let Some((_, output)) = self.callable(*input, params.len()) {
+                    let expected = self.known(expected);
+                    self.unify(output, expected);
+                }
+            }
+        }
+    }
+
+    fn resolve_object_binding_parameters(&mut self, bound: &'static str, target: u32) -> Option<Ty> {
+        let object = Ty::Dyn(crate::types::intern_str(bound));
+        if !self.prog.has_param(object) {
+            return Some(object);
+        }
+        let target = self.find(target);
+        let index = (0..self.dyn_object_params.len()).find(|&i| {
+            let (owner, written, _) = &self.dyn_object_params[i];
+            let (owner, written) = (*owner, *written);
+            crate::types::dyn_autos(written).0 == bound && self.find(owner) == target
+        })?;
+        let variables = self.dyn_object_params[index].2.clone();
+        let mut types = Vec::new();
+        for (index, variable) in variables {
+            if !self.known_in_full(variable, 0) {
+                return None;
+            }
+            let ty = self.resolve(variable)?;
+            let index = index as usize;
+            types.resize(types.len().max(index + 1), Ty::Param(crate::program::HOLE));
+            types[index] = ty;
+        }
+        let object = self.prog.subst(object, &types);
+        (!self.prog.has_param(object)).then_some(object)
     }
 
     pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
@@ -2374,6 +2471,14 @@ impl<'p> Solver<'p> {
     #[inline(never)]
     fn dyn_param_args(&mut self, v: u32, s: &'static str, pv: &mut Vec<Option<u32>>) {
         let principal = crate::types::dyn_autos(s).0;
+        if principal.contains('=') && !self.prog.assoc_param_fn_bounds.is_empty() {
+            let mut indices: Vec<_> = crate::program::dyn_marks(principal)
+                .filter(|&i| i < crate::program::HOLE).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let params = indices.into_iter().map(|i| (i, self.known_g(Ty::Param(i), pv))).collect();
+            self.dyn_object_params.push((v, s, params));
+        }
         let Some((_, args)) = crate::ast_summary::bound_args(principal) else { return };
         if args.is_empty() {
             return;
@@ -2810,7 +2915,11 @@ impl<'p> Solver<'p> {
         for (v, bound, object) in std::mem::take(&mut self.dyn_hints) {
             let principal = crate::types::dyn_autos(bound).0;
             let tr = principal.split('<').next().unwrap_or(principal).trim();
-            if !prog.user_traits.contains(tr) || principal.contains('=') {
+            if principal.contains('=') {
+                self.hint_object_callable(v, principal, object);
+                continue;
+            }
+            if !prog.user_traits.contains(tr) {
                 continue;
             }
             let root = self.find(v);

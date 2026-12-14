@@ -8669,11 +8669,23 @@ impl Cx<'_> {
                 a.iter().all(|&t| !self.prog.has_param(t)).then_some(a)
             })
             .collect();
-        if let [a] = fits.as_slice() {
-            for (i, &t) in a.iter().enumerate() {
-                if let Some(x @ None) = sol.get_mut(1 + i) {
-                    *x = Some(t);
-                }
+        let inferred;
+        let arguments = if let [arguments] = fits.as_slice() {
+            arguments
+        } else {
+            let Some(&count) = self.prog.trait_ngen.get(tr) else { return };
+            let Some(arguments) = sol.get(1..count) else { return };
+            if arguments.iter().all(Option::is_some) {
+                return;
+            }
+            let partial: Vec<_> = arguments.iter().map(|arg| arg.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
+            inferred = self.prog.tdb.infer_bound_args(self.prog, st, tr, &partial);
+            let Some(arguments) = inferred.as_ref() else { return };
+            arguments
+        };
+        for (slot, &ty) in sol.iter_mut().skip(1).zip(arguments) {
+            if slot.is_none() {
+                *slot = Some(ty);
             }
         }
     }
