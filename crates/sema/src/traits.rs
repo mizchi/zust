@@ -252,68 +252,73 @@ fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
     use crate::types::TySyn;
     let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
     let proj = p.assoc_placeholder_of(sid);
-    ps.iter().any(|(t, _, bs)| {
-        let may_be = match t {
-            TySyn::Assoc(base, member) => projection_may_be(p, sid, proj.as_ref(), name, base, member),
-            TySyn::Named(n) | TySyn::App(n, _) => match p.aliases.get(n) {
-                Some((params, TySyn::Assoc(base, member))) => {
-                    let args = match t {
-                        TySyn::App(_, args) => args.as_slice(),
-                        _ => &[],
-                    };
-                    // (the alias's self type with the clause's arguments for the alias's parameters: `I` of
-                    // `Item<I>`; one zustc cannot read so may be)
-                    let base = match &**base {
-                        TySyn::Tuple(parts) if !parts.is_empty() => &parts[0],
-                        b => b,
-                    };
-                    match base {
-                        TySyn::Named(x) => match params.iter().position(|q| q == x) {
-                            Some(i) if params.len() == args.len() => projection_may_be(p, sid, proj.as_ref(), name, &args[i], member),
-                            Some(_) => true,
-                            None => projection_may_be(p, sid, proj.as_ref(), name, base, member),
-                        },
-                        _ => true,
-                    }
-                }
-                // (an alias of an alias: may be; of another type: not the placeholder)
-                Some((_, TySyn::Named(m) | TySyn::App(m, _))) => p.aliases.contains_key(m),
-                _ => false,
-            },
-            _ => false,
-        };
-        may_be && bs.iter().any(|b| bound_gives(p, b, tr))
+    ps.iter().any(|(t, qual, bounds)| {
+        bounds.iter().any(|bound| bound_gives(p, bound, tr))
+            && projection_may_be(p, sid, proj.as_ref(), name, t, qual, 0)
     })
 }
 
-/// Whether the projection `base::member` of a where clause may be placeholder sid, whose parameter is named name: one of
-/// the member the projection's placeholder is of (`I::Item` for `I::Item#`), and of its parameter where the clause
-/// names one; for a parameter's placeholder, one a bound of the clause's parameter binds to it (`I: Iterator<Item =
-/// T>` for `I::Item` at T). One zustc cannot tell (a GAT's, a projection of a parameter the fn does not list) may be
-fn projection_may_be(p: &Program, sid: u32, proj: Option<&(u32, String, String)>, name: &str, base: &crate::types::TySyn, member: &str) -> bool {
+/// Whether a where predicate, including one written through an alias, could
+/// describe this placeholder's associated type or bind to the placeholder itself.
+fn projection_may_be(
+    p: &Program,
+    sid: u32,
+    proj: Option<&(u32, String, String)>,
+    name: &str,
+    syntax: &crate::types::TySyn,
+    qual: &str,
+    depth: u8,
+) -> bool {
     use crate::types::TySyn;
+    if depth >= 8 {
+        return false;
+    }
+    let TySyn::Assoc(base, member) = syntax else {
+        let (alias, args) = match syntax {
+            TySyn::Named(alias) => (alias, &[][..]),
+            TySyn::App(alias, args) => (alias, args.as_slice()),
+            _ => return false,
+        };
+        let Some((params, body)) = p.aliases.get(alias) else { return false };
+        if params.len() != args.len() {
+            return false;
+        }
+        let expanded = crate::program::subst_names_syn(body, params, args, 0);
+        return projection_may_be(p, sid, proj, name, &expanded, qual, depth + 1);
+    };
+    let (base, member, owner, trait_args) = if let Some(qualified) = member.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+        let Some((owner, member)) = qualified.split_once('#') else { return false };
+        let TySyn::Tuple(parts) = &**base else { return false };
+        let Some((base, args)) = parts.split_first() else { return false };
+        (base, member, owner, Some(args))
+    } else {
+        let (member, written_owner) = crate::ast_types::split_trait_assoc(member);
+        (&**base, member, written_owner.unwrap_or(qual), None)
+    };
     if member.starts_with(crate::ast_types::GAT_PREFIX) {
         return true;
     }
-    let member = member.rsplit([':', '#']).next().unwrap_or(member);
-    // (`<I as Add<R>>::Output`'s self type is the first of its parts)
-    let base = match base {
-        TySyn::Tuple(parts) if !parts.is_empty() => &parts[0],
-        b => b,
+    let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+    let matches_owner = |bound: &str| {
+        (owner.is_empty() || trait_name(bound) == trait_name(owner))
+            && trait_args.is_none_or(|args| crate::ast_summary::bound_args(bound).is_some_and(|(_, bound_args)| bound_args == args))
     };
     let param = match base {
         TySyn::Named(n) if !n.contains([':', '<']) => Some(n.as_str()),
         _ => None,
     };
     match proj {
-        Some((b, _, of)) => {
-            of.rsplit([':', '#']).next().unwrap_or(of) == member
+        Some((b, bound, of)) => {
+            matches_owner(bound) && of.rsplit([':', '#']).next().unwrap_or(of) == member
                 && param.is_none_or(|x| p.structs[*b as usize].name.strip_suffix('#').is_none_or(|bn| bn.contains([':', '<']) || bn == x))
         }
         None => {
             let Some((f, _)) = p.placeholder_owner(sid) else { return true };
             let gens = &p.sigs[f as usize].generics;
-            let binds = |b: &String| crate::ast_summary::assoc_bindings(b).iter().any(|(n, t)| n == member && matches!(t, TySyn::Named(x) if x == name));
+            let binds = |b: &String| {
+                matches_owner(b) && crate::ast_summary::assoc_bindings(b).iter()
+                    .any(|(n, t)| n == member && matches!(t, TySyn::Named(x) if x == name))
+            };
             // (a clause on a projection of another type, or of a parameter the fn's generics do not list: may be)
             param.and_then(|x| gens.iter().find(|(n, _)| n == x)).is_none_or(|(_, bs)| bs.iter().any(binds))
         }

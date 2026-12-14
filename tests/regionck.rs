@@ -14860,6 +14860,68 @@ fn f<T>(target: Slot, n: T) where Slot: Visit<T> { target.visit(n); }
 }
 
 #[test]
+fn where_clause_must_match_the_associated_type() {
+    const COPY_BOUND: &str = "the trait bound `T: Copy` is not satisfied";
+    const ITER_COPY_BOUND: &str = "the trait bound `<I as Iterator>::Item: Copy` is not satisfied";
+    part118_cases(&[
+        (
+            "trait Other { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<I: Iterator + Other>(value: <I as Iterator>::Item) where <I as Other>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, ITER_COPY_BOUND)),
+            Some((4, ITER_COPY_BOUND)),
+        ),
+        (
+            "trait Other { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Iterator<Item = T> + Other>(value: T) where <I as Other>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Other<u8, Item = T> + Other<u16>>(value: T) where <I as Other<u16>>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other { type Item; }
+type Wrong<I> = <I as Other>::Item;
+type Wrapped<I> = Wrong<I>;
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Iterator<Item = T> + Other>(value: T) where Wrapped<I>: Copy {
+    need(value);
+}
+",
+            Some((6, COPY_BOUND)),
+            Some((6, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Item<I, A> = <I as Other<A>>::Item;
+type Same<I> = Item<I, u8>;
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Other<u8, Item = T> + Other<u16>>(value: T) where Same<I>: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
+    ]);
+}
+
+#[test]
 fn part153_bounds_of_constructors_and_struct_literals() {
     // (`W(1u8)`, `E::A(t)` and `W { t }` of a `struct W<T: Wf>`, a where clause's bound included, in a generic body
     // or not: E0277 at the argument or the field that holds the parameter (traits/bound/on-structs-and-enums-locals.rs).
