@@ -2076,6 +2076,18 @@ impl Cx<'_> {
         match p.ty() {
             Ty::Struct(x) if self.prog.is_tuple(x) => Ok(self.prog.structs[x as usize].fields.clone()),
             Ty::Unit if matches!(pattern, [] | [Pat::Rest]) => Ok(vec![]),
+            // (`let () = x;`: rustc's words, the pattern's type `()` against the value's. In a placeholder instance a
+            // parameter's type is never `()` (`let () = y;` of `y: impl FnOnce(..)`, impl-trait/apit/
+            // arg-position-impl-trait-too-long.rs))
+            t if pattern.is_empty() => {
+                // (a placeholder, an `impl Trait` argument's too, or a reference to one: never `()` whatever the
+                // instance is, the solver's mark. A projection of one is left to its uses)
+                let placeholder = matches!(self.strip_refs(t), Ty::Struct(s) if self.prog.structs[s as usize].placeholder.is_some());
+                if placeholder {
+                    return err(span, format!("mismatched types: expected `{}`, found `()` {}", crate::traits::display_ty(self.prog, t), super::RIGID_ASSOC_MISMATCH));
+                }
+                err(span, format!("mismatched types: expected `{}`, found `()`", self.prog.tn(t)))
+            }
             t => err(span, format!("mismatched types: expected a tuple of {} elements, found `{}`", pattern.len(), self.prog.tn(t))),
         }
     }
