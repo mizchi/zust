@@ -5981,9 +5981,163 @@ pub fn selected_trait_scopes(
     resolve_trait_scopes::<true>(src, tokens, root_module, crates, selected)
 }
 
+/// A scope of resolve_trait_scopes at its tokens: its `{` (None for the root's) and its `}` (usize::MAX where none
+/// closes it: the last token's place)
+pub type TraitPlace = (Option<usize>, usize, Vec<String>);
+
+/// What resolve_trait_scopes reads of a source's tokens (its skeleton): each `{` and `}`, and each word it looks at
+/// (`mod`, `trait`, `struct`, `enum`, `union`, `type`, `use`) with what it reads around one: whether a `pub` is
+/// before it, the two tokens after it and, after a `use`, the tokens to its `;`. The other tokens it passes over.
+/// Two sources of one skeleton have the same scopes, at the same of its entries: an edit that writes none of these (a
+/// statement in a body, a field, a comment) keeps them. (the skeleton's bytes, and each entry's token)
+pub fn trait_scope_skeleton(src: &str, toks: &[(u8, usize, usize)]) -> (Vec<u8>, Vec<u32>) {
+    let s = src.as_bytes();
+    let mut out = Vec::with_capacity(toks.len() / 4);
+    let mut at = Vec::new();
+    let put = |out: &mut Vec<u8>, k: usize| {
+        let (kind, a, z) = toks[k];
+        out.push(kind);
+        out.extend_from_slice(&((z - a) as u32).to_le_bytes());
+        out.extend_from_slice(&s[a..z]);
+    };
+    for (k, &(kind, a, z)) in toks.iter().enumerate() {
+        if kind == 1 && z == a + 1 && matches!(s[a], b'{' | b'}') {
+            out.push(s[a]);
+            at.push(k as u32);
+            continue;
+        }
+        if kind != 0 || !matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use") {
+            continue;
+        }
+        out.push(b'w');
+        put(&mut out, k);
+        out.push(pub_before(toks, s, k) as u8);
+        let next = (k + 3).min(toks.len());
+        out.push((next - k - 1) as u8);
+        for j in k + 1..next {
+            put(&mut out, j);
+        }
+        if &s[a..z] == b"use" {
+            let mut end = k + 1;
+            while end < toks.len() && !(toks[end].0 == 1 && toks[end].2 == toks[end].1 + 1 && s[toks[end].1] == b';') {
+                end += 1;
+            }
+            out.extend_from_slice(&((end - k - 1) as u32).to_le_bytes());
+            for j in k + 1..end {
+                put(&mut out, j);
+            }
+            out.push((end < toks.len()) as u8);
+        }
+        at.push(k as u32);
+    }
+    (out, at)
+}
+
+/// selected_trait_scopes's scopes at their tokens (TraitPlace)
+pub fn selected_trait_places(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitPlace> {
+    if selected.is_empty() {
+        return vec![];
+    }
+    trait_scope_places::<true>(src, tokens, root_module, crates, selected)
+}
+
+/// Places as the entries of their skeleton (trait_scope_skeleton's `at`), as bytes: None where one is at a token that
+/// is no entry's
+pub fn trait_places_bytes(places: &[TraitPlace], at: &[u32]) -> Option<Vec<u8>> {
+    let entry = |k: usize| at.binary_search(&u32::try_from(k).ok()?).ok().map(|e| e as u32);
+    let mut out = Vec::new();
+    out.extend_from_slice(&(places.len() as u32).to_le_bytes());
+    for (open, close, traits) in places {
+        let open = match open {
+            None => u32::MAX,
+            Some(k) => entry(*k)?,
+        };
+        let close = if *close == usize::MAX { u32::MAX } else { entry(*close)? };
+        out.extend_from_slice(&open.to_le_bytes());
+        out.extend_from_slice(&close.to_le_bytes());
+        out.extend_from_slice(&(traits.len() as u32).to_le_bytes());
+        for t in traits {
+            out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            out.extend_from_slice(t.as_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// trait_places_bytes read back, at the tokens of a source of the same skeleton (`at` its entries' tokens)
+pub fn trait_places_of(b: &[u8], at: &[u32]) -> Option<Vec<TraitPlace>> {
+    fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+        let v = b.get(*pos..*pos + n)?;
+        *pos += n;
+        Some(v)
+    }
+    fn u32_at(b: &[u8], pos: &mut usize) -> Option<u32> {
+        Some(u32::from_le_bytes(take(b, pos, 4)?.try_into().ok()?))
+    }
+    let pos = &mut 0;
+    let token = |e: u32| at.get(e as usize).map(|&k| k as usize);
+    let n = u32_at(b, pos)? as usize;
+    let mut out = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let (open, close, count) = (u32_at(b, pos)?, u32_at(b, pos)?, u32_at(b, pos)? as usize);
+        let open = if open == u32::MAX { None } else { Some(token(open)?) };
+        let close = if close == u32::MAX { usize::MAX } else { token(close)? };
+        let mut traits = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let len = u32_at(b, pos)? as usize;
+            traits.push(std::str::from_utf8(take(b, pos, len)?).ok()?.to_owned());
+        }
+        out.push((open, close, traits));
+    }
+    (*pos == b.len()).then_some(out)
+}
+
+/// Places (TraitPlace) as the source ranges of TraitScope: (line, column in chars) of their tokens
+pub fn trait_place_positions(src: &str, toks: &[(u8, usize, usize)], places: Vec<TraitPlace>) -> Vec<TraitScope> {
+    // (the places' token offsets in order, each one's line counted from the one before it)
+    let offset = |k: usize| toks[k.min(toks.len() - 1)].1;
+    let mut offsets: Vec<usize> = places.iter().filter_map(|&(open, close, _)| Some([offset(open?), offset(close)])).flatten().collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let b = src.as_bytes();
+    let (mut at, mut line) = (0, 1u32);
+    let lines: Vec<u32> = offsets.iter().map(|&o| {
+        line += count_newlines(&b[at..o]) as u32;
+        at = o;
+        line
+    }).collect();
+    let position = |k: usize| {
+        let o = offset(k);
+        let line = lines[offsets.binary_search(&o).unwrap_or_default()];
+        let start = b[..o].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        (line, src[start..o].chars().count() as u32)
+    };
+    places.into_iter().map(|(open, close, traits)| match open {
+        None => ((1, 0), (u32::MAX, u32::MAX), traits),
+        Some(open) => (position(open), position(close), traits),
+    }).collect()
+}
+
 fn resolve_trait_scopes<const LEXICAL: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitScope> {
+    let own;
+    let toks: &[(u8, usize, usize)] = match src_toks {
+        Some(t) => t,
+        None => {
+            own = tokenize(src.as_bytes());
+            &own
+        }
+    };
+    let places = trait_scope_places::<LEXICAL>(src, Some(toks), root_module, crates, selected);
+    trait_place_positions(src, toks, places)
+}
+
+fn trait_scope_places<const LEXICAL: bool>(
+    src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitPlace> {
     let s = src.as_bytes();
     let own;
     let toks: &[(u8, usize, usize)] = match src_toks {
@@ -6170,7 +6324,7 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
                 scopes.push(module);
             } else {
                 let slot = visible.len();
-                blocks.push((k, toks.len() - 1, *scopes.last().unwrap()));
+                blocks.push((k, usize::MAX, *scopes.last().unwrap()));
                 visible.push(Vec::new());
                 scopes.push(slot);
             }
@@ -6422,19 +6576,9 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             visible[*scope].push(key.clone());
         }
     }
-    let newlines: Vec<_> = src.match_indices('\n').map(|(at, _)| at).collect();
-    let position = |k: usize| {
-        let offset = toks[k.min(toks.len() - 1)].1;
-        let before = newlines.partition_point(|&at| at < offset);
-        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
-        (1 + before as u32, src[start..offset].chars().count() as u32)
-    };
-    let ranges = std::iter::once((0, toks.len(), root_slot))
-        .chain(mods.iter().enumerate().map(|(i, m)| (m.1, m.2, i)));
-    let mut out: Vec<_> = ranges.map(|(open, close, slot)| {
-        let (start, end) = if slot == root_slot { ((1, 0), (u32::MAX, u32::MAX)) } else { (position(open), position(close)) };
-        (start, end, visible[slot].clone())
-    }).collect();
+    let ranges = std::iter::once((None, usize::MAX, root_slot))
+        .chain(mods.iter().enumerate().map(|(i, m)| (Some(m.1), m.2, i)));
+    let mut out: Vec<TraitPlace> = ranges.map(|(open, close, slot)| (open, close, visible[slot].clone())).collect();
     let mut inherited: Vec<_> = (0..visible.len()).collect();
     for (i, (open, close, parent)) in blocks.into_iter().enumerate() {
         let slot = root_slot + 1 + i;
@@ -6445,10 +6589,11 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             inherited[slot] = parent;
         } else {
             own.extend(visible[parent].iter().cloned());
-            out.push((position(open), position(close), own.clone()));
+            out.push((Some(open), close, own.clone()));
             visible[slot] = own;
         }
     }
+    // (by the opening token, the root's first: the order of their places)
     out.sort_by_key(|&(start, _, _)| start);
     if LEXICAL && out.iter().all(|(_, _, traits)| traits.is_empty()) {
         out.clear();

@@ -3557,7 +3557,7 @@ impl Session {
             imported_traits.sort_unstable();
             imported_traits.dedup();
             if disambiguate_numeric_from {
-                prog.trait_import_scopes = lexer::selected_trait_scopes(src0, src0_toks.as_deref(), self.ctx.lib.as_deref(), &crates, &imported_traits);
+                prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, src0_toks.as_deref(), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
@@ -15095,6 +15095,47 @@ impl Session {
             panic!("internal: the lint scopes by part differ from the whole source's");
         }
         out
+    }
+
+    /// lexer::selected_trait_scopes of src0, kept by its skeleton (lexer::trait_scope_skeleton): the last check's
+    /// scopes where an edit wrote none of the tokens they are read from, at those tokens' places now
+    fn trait_scopes_by_skeleton(
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, crates: &[String], selected: &[&str],
+    ) -> Vec<crate::lexer::TraitScope> {
+        if selected.is_empty() {
+            return vec![];
+        }
+        let own;
+        let toks = match toks {
+            Some(t) => t,
+            None => {
+                own = crate::lexer::tokenize(src0.as_bytes());
+                &own
+            }
+        };
+        let (skeleton, at) = crate::lexer::trait_scope_skeleton(src0, toks);
+        let key = {
+            let mut h = KeyHasher::new();
+            h.add("trait scopes by skeleton");
+            h.add(&crate::key::text_key(&skeleton));
+            h.add(&self.ctx.lib);
+            h.add(crates);
+            h.add(selected);
+            h.finish()
+        };
+        let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+        if let Some(places) = self.get(key).and_then(|b| crate::lexer::trait_places_of(&b, &at)) {
+            let scopes = crate::lexer::trait_place_positions(src0, toks, places);
+            if verify && scopes != crate::lexer::selected_trait_scopes(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected) {
+                panic!("internal: the trait scopes kept by their skeleton differ from the source's");
+            }
+            return scopes;
+        }
+        let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
+        if let Some(b) = crate::lexer::trait_places_bytes(&places, &at) {
+            self.put(key, b);
+        }
+        crate::lexer::trait_place_positions(src0, toks, places)
     }
 
     /// A trait_import_scopes scan of src0 (lexer::fmt_trait_scopes and the like), the own part's and the
