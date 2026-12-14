@@ -1703,6 +1703,8 @@ enum ModuleTarget {
 struct UseScopes<'a> {
     /// (start, end, a module's body) of each block, in the order they open
     blocks: Vec<(usize, usize, bool)>,
+    /// by block: the block it opens in (usize::MAX: none). The blocks nest, as their braces do
+    parents: Vec<usize>,
     /// (from m, from elsewhere), by block: 0 the root, k + 1 the block k
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
@@ -1721,21 +1723,30 @@ impl UseScopes<'_> {
             .then(|| self.from_module.contains(&i))
     }
 
-    /// The innermost block at byte i (0: none)
+    /// The innermost block at byte i (0: none): the last one opened before i, or the nearest one it opens in that is
+    /// still open at i (a block that holds i holds all opened inside it before i)
     fn block_at(&self, i: usize) -> usize {
-        let mut best: Option<usize> = None;
-        for (k, &(a, b, _)) in self.blocks.iter().enumerate() {
-            if a < i && i < b && best.is_none_or(|j| self.blocks[j].0 < a) {
-                best = Some(k);
+        let mut k = match self.blocks.partition_point(|t| t.0 < i) {
+            0 => return 0,
+            n => n - 1,
+        };
+        while i >= self.blocks[k].1 {
+            k = self.parents[k];
+            if k == usize::MAX {
+                return 0;
             }
         }
-        best.map_or(0, |k| k + 1)
+        k + 1
     }
 
+    /// The blocks around byte i, the innermost first
     fn enclosing_blocks(&self, i: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
-        self.blocks.iter().enumerate().rev()
-            .filter(move |(_, t)| t.0 < i && i < t.1)
-            .map(|(k, &(_, _, module))| (k + 1, module))
+        let mut slot = self.block_at(i);
+        std::iter::from_fn(move || {
+            let k = slot.checked_sub(1)?;
+            slot = self.parents[k].wrapping_add(1);
+            Some((k + 1, self.blocks[k].2))
+        })
     }
 
     fn module_at(&self, slot: usize, name: &str) -> Option<ModuleTarget> {
@@ -1996,6 +2007,7 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
     let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
     // (every brace block, with whether it is a module's body: a `use` in a fn body is that body's)
     let mut blocks: Vec<(usize, usize, bool)> = vec![];
+    let mut parents: Vec<usize> = vec![];
     // (a macro call's braces, `name! {` / `macro_rules! name {`: what they hold is the enclosing block's)
     let mut macro_blocks: Vec<bool> = vec![];
     let mut open: Vec<usize> = vec![];
@@ -2005,6 +2017,7 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
     for k in 0..toks.len() {
         if sym(k, "{") {
             let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
+            parents.push(open.last().copied().unwrap_or(usize::MAX));
             open.push(blocks.len());
             blocks.push((toks[k].1, b.len(), is_mod));
             macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
@@ -2024,6 +2037,7 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
         uses: vec![(false, false); blocks.len() + 1],
         super_globs: vec![false; blocks.len() + 1],
         blocks,
+        parents,
         imports: vec![],
         from_module: vec![],
         modules: vec![],

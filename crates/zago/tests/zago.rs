@@ -1780,7 +1780,8 @@ fn check_reports_every_error() {
     // (the check before the build found no error in them: they are fresh from it, not from the objects)
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok && err.matches(" fresh (checked)").count() == 3 && err.matches(" fresh").count() == 3, "{err}");
-    for p in files_with(&t, ".chk") {
+    // (without what the checks kept, <name>.chk and <name>.chk2: checked again)
+    for p in files_with(&t, ".chk").into_iter().chain(files_with(&t, ".chk2")) {
         std::fs::remove_file(p).unwrap();
     }
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
@@ -1849,6 +1850,44 @@ fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
     assert!(ok, "{err}");
     let (ok, out, err) = zago(&["run"], &m, &t);
     assert!(ok && out == "1\n", "{out}{err}");
+}
+
+#[test]
+fn check_takes_a_crate_whose_used_interface_is_unchanged_as_fresh() {
+    // (a library's interface changed where the app does not reach it: the app's view of it (<name>.chk2, as a build's
+    // .fp2) is what an earlier check found no error with, so it is not checked again. A change it reaches is)
+    let sc = Scratch::new("check-memo2");
+    let d = sc.0.clone();
+    sc.write(&[
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nutil = { path = \"../util\" }\n"),
+        ("app/src/main.rs", "fn main() {\n    let x: u32 = util::one();\n    println!(\"{x}\");\n}\n"),
+        ("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n"),
+    ]);
+    let m = d.join("app/Cargo.toml");
+    let t = d.join("t");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &t);
+    assert!(ok, "{err}");
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.contains("Finished checking 2 crates") && !err.contains(" fresh"), "{err}");
+    // (a new function the app does not name)
+    sc.write(&[("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\npub fn extra() -> u8 {\n    3\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.contains("app          fresh (checked, used interface unchanged)") && err.contains("Finished checking 2 crates"), "{err}");
+    // (and then nothing changed: fresh by its .chk)
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(ok && err.matches(" fresh (checked)").count() == 2, "{err}");
+    // (a change of what the app reaches: checked again, and its error found)
+    sc.write(&[("util/src/lib.rs", "pub fn one() -> u64 {\n    1\n}\npub fn extra() -> u8 {\n    3\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("error: crate `app`: src/main.rs:2:18: mismatched types") && !err.contains("app          fresh"), "{err}");
+    // (an edit of the app itself: checked)
+    sc.write(&[
+        ("util/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\npub fn extra() -> u8 {\n    3\n}\n"),
+        ("app/src/main.rs", "fn main() {\n    let x: u8 = util::one();\n    println!(\"{x}\");\n}\n"),
+    ]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("error: crate `app`: src/main.rs:2:17: mismatched types"), "{err}");
 }
 
 #[test]

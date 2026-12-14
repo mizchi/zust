@@ -3598,6 +3598,15 @@ impl Session {
                 let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, paths[i], out_s);
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
+                // (a check: one an earlier check found nothing in, with this same used interface (<name>.chk2, as
+                // the .fp2 of a build), finds nothing now. Its .chk takes the fingerprint it has now)
+                if checked_before && std::fs::read_to_string(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path()).is_ok_and(|old| old == fp2) {
+                    let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()), &fp);
+                    if self.opts.time {
+                        eprintln!("  {:<12} fresh (checked, used interface unchanged)", crates[i].name);
+                    }
+                    continue;
+                }
                 if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(p2.as_path()).is_ok_and(|old| old == fp2) {
                     let _ = std::fs::write(out_dir.join(format!("{}.fp", crates[i].name).as_str()), &fp);
                     if self.opts.time {
@@ -3658,6 +3667,9 @@ impl Session {
                     // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
                         let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
+                        if let Some((_, fp2)) = fp2s.iter().find(|(j, _)| *j == i) {
+                            let _ = std::fs::write(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path(), fp2);
+                        }
                     }
                     d.retain(|e| seen.insert(e.clone()));
                     CrateCheck { name, errors: d, blocked_by: None }

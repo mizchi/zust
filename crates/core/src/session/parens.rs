@@ -533,6 +533,11 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
     let mut head = true;
     let mut i = head_start(b);
     while i < b.len() {
+        // (past the head, only a literal's or a comment's start, a brace or an attribute's `#` acts)
+        if !head && !matches!(b[i], b'r' | b'"' | b'\'' | b'/' | b'{' | b'}' | b'#') {
+            i += 1;
+            continue;
+        }
         if let Some(e) = super::literal_or_comment_end(b, i) {
             head = head && b[i] == b'/';
             i = e.max(i + 1);
