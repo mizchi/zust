@@ -14121,7 +14121,8 @@ fn part149_into_of_type_parameters() {
     // bound `String: From<impl ToString>` is not satisfied", the `impl Trait` argument as written (a "mismatched
     // types" against `__impl0` before). A `T: Into<U>` bound gives the U in a fn nothing calls whatever `From` impls
     // the program or std has for it: `Box<str>` (not std's `From<T> for Box<T>`), `u32` beside a user's `impl
-    // From<Cp> for u32` (false E0308s before))
+    // From<Cp> for u32` (false E0308s before). Two `Into` bounds of different targets: the one the expected type
+    // names converts (`t.into()` as the `String` of a `T: Into<u32> + Into<String>`, a false E0277 before))
     part118_cases(&[
         ("struct Foo { bar: String }\nimpl Foo { pub fn new(bar: impl ToString) -> Self { Self { bar: bar.into() } } }\n", Some((2, "the trait bound `String: From<impl ToString>` is not satisfied")), Some((2, "the trait bound `String: From<impl ToString>` is not satisfied"))),
         ("fn f<T: ToString>(t: T) -> String {\n    t.into()\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
@@ -14130,5 +14131,7 @@ fn part149_into_of_type_parameters() {
         ("trait MyInto { fn into(self) -> String; }\nfn f<T: MyInto>(t: T) -> String { t.into() }\nstruct W { s: String }\nfn g<T: Into<String> + Clone>(t: &T) -> W { W { s: t.clone().into() } }\nfn h<T: ToString>(t: T) -> String { t.to_string().into() }\n", None, None),
         ("fn f<T: Into<Box<str>>>(t: T) -> Box<str> { t.into() }\nfn g<T: Into<Box<[u8]>>>(t: T) -> usize { let b: Box<[u8]> = t.into(); b.len() }\nfn h<T: Into<Box<str>>>(t: T) -> usize { let b = t.into(); let c: Box<str> = b; c.len() }\n", None, None),
         ("pub fn need<'a, T: 'a>(t: T) -> T { t }\npub struct Cp(u32);\nimpl From<Cp> for u32 { fn from(c: Cp) -> u32 { c.0 } }\npub fn deconstruct<T: Into<u32> + Copy>(b: &T) -> u32 { need((*b).into()) }\npub fn pick<T: Into<u32> + Copy>(v: &[T], i: usize) -> Cp { Cp(need(v[i].into())) }\n", None, None),
+        ("fn f<T: Into<u32> + Into<String>>(t: T) -> String { t.into() }\nfn g<T>(t: T) -> u32 where T: Into<u32> + Into<String> { t.into() }\nfn h<T: Into<u32> + Into<String> + Clone>(t: T) -> (u32, String) { let a: u32 = t.clone().into(); let b: String = t.into(); (a, b) }\nfn n(t: impl Into<u32> + Into<String>) -> String { t.into() }\nstruct W { s: String }\nfn p<T: Into<u32> + Into<String>>(t: T) -> W { W { s: t.into() } }\n", None, None),
+        ("fn f<T: Into<u32> + Into<u64>>(t: T) -> String {\n    t.into()\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
     ]);
 }

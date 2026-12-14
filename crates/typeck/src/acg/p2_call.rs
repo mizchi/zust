@@ -1664,27 +1664,39 @@ impl Cx<'_> {
     /// `T: Into<U>` bound gives: a U, by the bound, whatever impls of `From` the program or std has for U
     fn into_by_bound(&mut self, recv: &Expr, rt: Option<Ty>, target: Ty) -> Option<R<V>> {
         let r = rt.filter(|&r| self.prog.holds_placeholder(r, 0))?;
-        if self.conversion_bound_target(recv, r, "Into") != Some(target) || !self.insts.lock().unwrap().lenient {
+        if !self.converts_by_bound(recv, r, "Into", target) || !self.insts.lock().unwrap().lenient {
             return None;
         }
         Some(self.expr(recv, Some(r)).map(|(_, ty)| self.zero_of(if ty == Ty::Never { ty } else { target })))
     }
 
     fn conversion_bound_target(&self, recv: &Expr, t: Ty, trait_name: &str) -> Option<Ty> {
+        let targets = self.conversion_bound_targets(recv, t, trait_name)?;
+        let &first = targets.first()?;
+        targets.iter().all(|&u| u == first).then_some(first)
+    }
+
+    /// Whether one of the bounds `T: Into<U>` on recv's type gives target as its U: with an expected type, two
+    /// bounds of different targets do not make the conversion ambiguous (`t.into()` as the `String` a
+    /// `T: Into<u32> + Into<String>` fn returns)
+    fn converts_by_bound(&self, recv: &Expr, t: Ty, trait_name: &str, target: Ty) -> bool {
+        self.conversion_bound_targets(recv, t, trait_name).is_some_and(|targets| targets.contains(&target))
+    }
+
+    /// The U of each bound `T: Into<U>` (or of trait_name) on recv's type, in the order the bounds are written. None
+    /// outside a generic fn, or where a bound does not parse
+    fn conversion_bound_targets(&self, recv: &Expr, t: Ty, trait_name: &str) -> Option<Vec<Ty>> {
         if self.env.params.is_empty() {
             return None;
         }
         let sig = self.prog.sigs.get(self.root as usize)?;
         // A and B can instantiate to the same concrete type with different Into targets.
         let declared = match self.gen_ty(recv, 0) {
-            Some(Ty::Assoc(projection)) => match self.projected_bound_args(projection, trait_name)?.as_slice() {
-                [target] => return Some(*target),
-                _ => return None,
-            },
+            Some(Ty::Assoc(projection)) => return self.projected_bound_args(projection, trait_name),
             Some(param @ Ty::Param(_)) => param,
             _ => t,
         };
-        let mut found = None;
+        let mut found = Vec::new();
         for (i, (g, bs)) in sig.generics.iter().enumerate() {
             // (x's type as the type inference left it, the parameter (by its index alone), or as the instance makes it)
             let hit = match declared {
@@ -1704,13 +1716,12 @@ impl Cx<'_> {
                 let Some(crate::parse::Bound::Trait(_, p)) = dbs.first() else { return None };
                 let Some(crate::parse::GArg::Ty(a)) = p.segs.last()?.args.first() else { return None };
                 let u = self.parse_ty(a).ok()?;
-                if found.is_some_and(|x| x != u) {
-                    return None;
+                if !found.contains(&u) {
+                    found.push(u);
                 }
-                found = Some(u);
             }
         }
-        found
+        Some(found)
     }
 
     /// A projected Into bound can give a receiver type to the next method in a chain.
@@ -3641,7 +3652,7 @@ impl Cx<'_> {
                         if let Some(source) = rt
                             && (self.has_structured_bound("From", converted, &[source])
                                 || self.prog.holds_placeholder(source, 0)
-                                    && self.conversion_bound_target(recv, source, "Into") == Some(converted))
+                                    && self.converts_by_bound(recv, source, "Into", converted))
                             && self.insts.lock().unwrap().lenient
                         {
                             let (_, ty) = self.expr(recv, Some(source))?;
