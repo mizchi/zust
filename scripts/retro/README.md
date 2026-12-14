@@ -27,6 +27,8 @@ python3 scripts/retro/extract.py --out out/site/dashboard/data --pulls out/pulls
 cp -R site/. out/site/
 mkdir -p out/site/dev/bench
 git show origin/gh-pages:dev/bench/data.js > out/site/dev/bench/data.js   # for the numbers on /
+mkdir -p out/site/benchmarks/data
+python3 scripts/bench_site.py out/site/dev/bench/data.js --out out/site/benchmarks/data/bench.json   # for /benchmarks/
 python3 -m http.server -d out/site 8000                                     # then open /dashboard/
 ```
 

@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zust benchmarks</title>
+<meta name="description" content="zustc's and zust-analyzer's KPIs on every push to main: build times, instruction counts, memory, LSP latency, parity with rust-analyzer and rustc's tests/ui.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="zust">
+<meta property="og:url" content="https://mizchi.github.io/zust/benchmarks/">
+<meta property="og:title" content="zust benchmarks">
+<meta property="og:description" content="zustc's and zust-analyzer's KPIs on every push to main: build times, instruction counts, memory, LSP latency, parity with rust-analyzer and rustc's tests/ui.">
+<meta property="og:image" content="https://mizchi.github.io/zust/og-home.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<style>
+  .range { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+  .range button { font: 13px var(--sans); color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 5px 12px; cursor: pointer; }
+  .range button:hover { background: var(--shade); }
+  .range button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+  .range button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .mult { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .mult .mname { font-family: var(--sans); font-size: 13px; }
+  .mser { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .mser i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; align-self: center; }
+  .mser .mval { font-size: 17px; color: var(--fg); }
+  .mser .mdelta { font-size: 12px; }
+  .chart.spark { min-height: 0; cursor: crosshair; }
+  .hair { stroke: var(--muted); stroke-opacity: .6; }
+  .hdot { stroke: var(--panel); stroke-width: 2px; }
+  .lbl.halo { paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; }
+  .tiles .sub.good, .tiles .sub.bad { font-weight: 500; }
+  .table td.l, .table th.l { text-align: left; }
+  .table td.good { color: var(--good); } .table td.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="../"><span>z</span>ust</a>
+    <button class="menu" id="menu" type="button" aria-controls="side" aria-expanded="false">Menu</button>
+  </div>
+</header>
+<div class="scrim" id="scrim" hidden></div>
+<div class="shell">
+  <aside class="side" id="side" aria-label="Site">
+    <a class="brand" href="../"><span>z</span>ust</a>
+    <nav class="pages" aria-label="Pages">
+      <a href="../">About</a>
+      <a href="../dashboard/">Retrospective</a>
+      <a href="../crates/">Crate support</a>
+      <a href="../compare/">Against rustc, forge, blaze</a>
+      <a href="../playground/">Zust(Rust) Playground</a>
+      <a href="../benchmarks/" aria-current="page">Benchmarks</a>
+      <a class="ext" href="https://github.com/mizchi/zust">GitHub</a>
+    </nav>
+    <nav class="toc" aria-label="On this page">
+      <p class="label">On this page</p>
+      <a href="#tiles">Summary</a>
+      <a href="#build">zustc: rebuilds and check</a>
+      <a href="#size">zustc: memory and sizes</a>
+      <a href="#run">zustc: run time</a>
+      <a href="#lsp">zust-analyzer</a>
+      <a href="#parity">Against rust-analyzer</a>
+      <a href="#ui">rustc's tests/ui</a>
+      <a href="#latest">Every number</a>
+      <a href="#method">How it is measured</a>
+    </nav>
+  </aside>
+  <div class="content">
+
+<main class="wrap stack">
+  <section class="head">
+    <p class="eyebrow">Benchmarks</p>
+    <h1>Every push to main, measured</h1>
+    <p class="lede" id="lede">Loading the data…</p>
+    <p class="note">The Benchmark workflow runs <code>bench/ci_bench.py</code> and rustc's tests/ui on each push to main.
+      Times come from shared GitHub Actions runners and vary by about ±20% from run to run; the instruction counts
+      (valgrind) do not, and are the ones to watch for small changes. Point at a chart for the commit and its numbers;
+      click it to open the commit.</p>
+  </section>
+
+  <div class="range" id="range" role="group" aria-label="Time range"><span>Range</span></div>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="sec" id="build"></section>
+  <section class="sec" id="size"></section>
+  <section class="sec" id="run"></section>
+  <section class="sec" id="lsp"></section>
+  <section class="sec" id="parity"></section>
+  <section class="sec" id="ui"></section>
+  <section class="sec" id="other" hidden></section>
+
+  <section class="sec" id="latest">
+    <h2>Every number, as a table</h2>
+    <p class="note" id="latest-note"></p>
+    <details class="fold">
+      <summary>Latest value, change and range of each benchmark</summary>
+      <div class="tablewrap"><table class="table" id="t-latest"></table></div>
+    </details>
+  </section>
+
+  <details class="fold" id="method">
+    <summary>How it is measured</summary>
+    <ul>
+      <li><code>bench/ci_bench.py</code>: gen1000 and gen5000, generated programs of 1000 and 5000 functions (cold build,
+        no-op build, a build after editing one function, <code>check</code>, peak memory, binary and cache size, and the
+        instruction counts under valgrind); bench/rt's small programs built with <code>-O</code> and run; zust-analyzer on
+        zustc's own sources (each request's median latency, startup, memory) and its answers against rust-analyzer's.</li>
+      <li><code>bench/rust_ui.py</code>: rustc's tests/ui, the pass rate over the tests zustc can be asked to handle.</li>
+      <li>github-action-benchmark stores each run on the gh-pages branch (<a href="../dev/bench/data.js">dev/bench/data.js</a>);
+        the Pages workflow turns it into this page's <code>data/bench.json</code> (<code>scripts/bench_site.py</code>) after
+        each run.</li>
+      <li>The change shown for a range is the median of its last 5 measurements against the median of its first 5, so that
+        one noisy run does not move it. It is colored when it is above 5% (times) or 0.5% (everything else), green when the
+        number moved the right way.</li>
+    </ul>
+  </details>
+</main>
+<footer class="wrap foot">From <a href="https://github.com/mizchi/zust/blob/main/bench/ci_bench.py">bench/ci_bench.py</a>
+  · data <span id="foot-asof">—</span></footer>
+  </div>
+</div>
+
+<div class="tip" id="tip" hidden></div>
+
+<script>
+(() => {
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const el = (tag, props = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'style') e.setAttribute('style', v); else e[k] = v;
+    }
+    for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(String(k ?? '')));
+    return e;
+  };
+  const tip = document.getElementById('tip');
+  function showTip(ev, nodes) {
+    tip.replaceChildren(...nodes);
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect(), W = document.documentElement.clientWidth;
+    let x = ev.pageX + 14; if (x + r.width > window.scrollX + W - 8) x = ev.pageX - r.width - 14;
+    tip.style.left = Math.max(window.scrollX + 8, x) + 'px'; tip.style.top = (ev.pageY + 12) + 'px';
+  }
+  const hideTip = () => { tip.hidden = true; };
+
+  // ---- what is shown, and how ----
+
+  // (key, button, the range in a sentence, its length)
+  const RANGES = [['1d', 'last day', 'the last day', 864e5], ['7d', '7 days', 'the last 7 days', 7 * 864e5],
+    ['30d', '30 days', 'the last 30 days', 30 * 864e5], ['all', 'all', 'the whole history', Infinity]];
+  // (gen1000 and gen5000 of one zustc metric share a chart; its title)
+  const ZUSTC = {
+    'build edit 1 fn instructions': 'Rebuild after editing one function (instructions)',
+    'check instructions': 'check (instructions)',
+    'build noop instructions': 'No-op build (instructions)',
+    'build cold': 'Cold build',
+    'build edit 1 fn': 'Rebuild after editing one function',
+    'check': 'check',
+    'build noop': 'No-op build',
+    'build cold peak RSS': 'Cold build, peak memory',
+    'binary': 'Binary',
+    'cache': 'Build cache on disk',
+  };
+  const PROGS = ['gen1000', 'gen5000'];
+  // (the parity benches are named in Japanese by bench/lsp_parity.py)
+  const JA = [['名前・引数の数・今の引数の一致', 'name, arity and current argument match'], ['上位 20 の一致', 'top 20 match'],
+    ['書いてある名前を含む', 'includes the written names'], ['書き換えの一致', 'same edits'], ['行き先の一致', 'same target'],
+    ['名前を含む', 'includes the name'], ['名前の一致', 'names match'], ['数の一致', 'same count'], ['一致の平均', 'average of the matches'], ['(同)', '(the same)']];
+  const en = (s) => JA.reduce((a, [j, e]) => a.split(j).join(e), s);
+  // Sections: each a list of charts {title, suite, series: [{bench, label}]}; a bench in none of them goes to "Other".
+  function sections(D) {
+    const names = (suite) => Object.keys((D.suites[suite] || {}).benches || {});
+    const one = (suite, bench, title) => ({title: title || en(bench), suite, series: [{bench, label: ''}]});
+    const pair = (metric) => ({title: ZUSTC[metric], suite: 'zustc', series: PROGS.map((p) => ({bench: `${p} ${metric}`, label: p}))});
+    const S = [
+      {id: 'build', title: 'zustc: rebuilds and check', note: 'gen1000 and gen5000, generated programs of 1000 and 5000 functions. The instruction counts first: they move only when zustc does.',
+        charts: ['build edit 1 fn instructions', 'check instructions', 'build noop instructions', 'build edit 1 fn', 'check', 'build cold', 'build noop'].map(pair)},
+      {id: 'size', title: 'zustc: memory and sizes', note: 'The peak RSS of a cold build, the binary, and the cache zustc keeps next to it.',
+        charts: ['build cold peak RSS', 'binary', 'cache'].map(pair)},
+      {id: 'run', title: 'zustc: run time of its code', note: "bench/rt's small programs built with -O, then run.",
+        charts: names('zustc').filter((n) => n.startsWith('rt/')).map((n) => one('zustc', n, n.replace(/ run \(-O\)$/, '')))},
+      {id: 'lsp', title: 'zust-analyzer', note: "On zustc's own sources: the median latency of each request, the time to index, and the memory.",
+        charts: names('zust-analyzer').map((n) => one('zust-analyzer', n, n.replace(/^lsp /, '')))},
+      {id: 'parity', title: 'zust-analyzer against rust-analyzer', note: "How often zust-analyzer's answer matches rust-analyzer's on the same requests (higher is better).",
+        charts: [...names('zust-analyzer parity with rust-analyzer')].sort((a, b) => (/一致の平均/.test(b) ? 1 : 0) - (/一致の平均/.test(a) ? 1 : 0))
+          .map((n) => one('zust-analyzer parity with rust-analyzer', n, en(n).replace(/^parity /, '')))},
+      {id: 'ui', title: "rustc's tests/ui", note: 'The pass rate over the tests zustc can be asked to handle, and the passing tests, by kind (higher is better).',
+        charts: names('rustc tests/ui').map((n) => one('rustc tests/ui', n, n.replace(/^tests\/ui /, '')))},
+    ];
+    const used = new Set(S.flatMap((s) => s.charts.flatMap((c) => c.series.map((x) => `${c.suite}\t${x.bench}`))));
+    const rest = Object.entries(D.suites).flatMap(([suite, s]) => Object.keys(s.benches).filter((b) => !used.has(`${suite}\t${b}`)).map((b) => one(suite, b, `${suite}: ${en(b)}`)));
+    if (rest.length) S.push({id: 'other', title: 'Other benchmarks', note: 'Benchmarks this page does not group yet.', charts: rest});
+    // (a chart whose benches the data does not have is left out)
+    for (const s of S) s.charts = s.charts.filter((c) => c.series.some((x) => D.suites[c.suite] && D.suites[c.suite].benches[x.bench]));
+    return S.filter((s) => s.charts.length);
+  }
+  const TILES = [['zustc', 'gen5000 build edit 1 fn instructions', 'Rebuild after one edit, gen5000'], ['zustc', 'gen5000 check instructions', 'check, gen5000'],
+    ['zustc', 'gen5000 build cold', 'Cold build, gen5000'], ['zust-analyzer', 'lsp definition p50', 'LSP definition, p50'],
+    ['zust-analyzer parity with rust-analyzer', 'parity 一致の平均', 'Parity with rust-analyzer'], ['rustc tests/ui', 'tests/ui run-pass pass rate', 'tests/ui run-pass']];
+
+  const fmtV = (v, unit) => {
+    if (v == null || isNaN(v)) return '—';
+    if (unit === 'ms') return v >= 1000 ? `${(v / 1000).toFixed(2)} s` : v >= 100 ? `${Math.round(v)} ms` : v >= 10 ? `${v.toFixed(1)} ms` : `${v.toFixed(2)} ms`;
+    if (unit === 'KiB') return v >= 1024 ? `${(v / 1024).toFixed(1)} MiB` : `${Math.round(v)} KiB`;
+    if (unit === 'MiB') return `${v.toFixed(1)} MiB`;
+    if (unit === 'M instr') return v >= 1000 ? `${(v / 1000).toFixed(2)} G` : `${d3.format('.4~r')(v)} M`;
+    if (unit === '%') return `${v.toFixed(1)}%`;
+    if (unit === 'tests') return d3.format(',')(v);
+    return `${d3.format('.4~r')(v)} ${unit}`;
+  };
+  // (axis ticks, short: an instruction count is in millions already, and a value below 1 is not milli-anything)
+  const tick = (unit) => (v) => {
+    if (unit === 'ms') return v >= 1000 ? `${v / 1000}s` : `${v}`;
+    if (unit === 'KiB' && v >= 1024) return `${d3.format('.3~r')(v / 1024)}M`;
+    if (unit === 'M instr') return v >= 1000 ? `${d3.format('.3~r')(v / 1000)}G` : d3.format('.3~r')(v);
+    return Math.abs(v) < 1 ? d3.format('.2~r')(v) : d3.format('.3~s')(v);
+  };
+  const pct = (v) => (v == null || !isFinite(v) ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : '±'}${Math.abs(v).toFixed(Math.abs(v) < 10 ? 1 : 0)}%`);
+  // (the change over the range: the median of the last 5 against the median of the first 5; its class by direction)
+  const changeOf = (vals, bigger, unit) => {
+    const v = vals.filter((x) => x != null);
+    if (v.length < 2) return {d: null, cls: ''};
+    const k = Math.min(5, Math.floor(v.length / 2) || 1);
+    const a = d3.median(v.slice(0, k)), b = d3.median(v.slice(-k));
+    const d = a ? (b / a - 1) * 100 : null;
+    const th = unit === 'ms' ? 5 : 0.5;
+    return {d, cls: d == null || Math.abs(d) < th ? '' : (d > 0) === bigger ? 'good' : 'bad'};
+  };
+  const dateFmt = d3.timeFormat('%b %d %H:%M');
+
+  // ---- one chart: a card with each series' latest value and change, and its lines ----
+
+  function card(D, R, c, i0) {
+    const S = D.suites[c.suite], bigger = S.bigger;
+    const series = c.series.filter((x) => S.benches[x.bench]).map((x, j) => ({...x, unit: S.benches[x.bench].unit,
+      vals: S.benches[x.bench].v.slice(i0), color: css(c.series.length > 1 ? `--s${j + 1}` : '--s1')}));
+    const unit = series[0].unit;
+    const node = el('div', {className: 'mult'});
+    node.append(el('div', {className: 'mhead'}, el('span', {className: 'mname'}, c.title)));
+    for (const s of series) {
+      const last = [...s.vals].reverse().find((v) => v != null);
+      const ch = changeOf(s.vals, bigger, s.unit);
+      s.change = ch;
+      node.append(el('div', {className: 'mser'}, ...(s.label ? [el('i', {style: `background:${s.color}`}), s.label] : []),
+        el('span', {className: 'mval'}, fmtV(last, s.unit)), el('span', {className: `mdelta ${ch.cls}`}, ch.d == null ? '' : `${pct(ch.d)} in ${R[2]}`)));
+    }
+    const host = el('div', {className: 'chart spark'});
+    node.append(host);
+    return {node, draw: () => spark(D, host, series, unit, i0, c.title)};
+  }
+
+  // One plot per series, stacked, each with its own scale (gen1000's and gen5000's numbers differ by 5x: on one axis
+  // either one's changes would be flat), on one time axis and one crosshair.
+  function spark(D, host, series, unit, i0, title) {
+    host.replaceChildren();
+    const W = host.clientWidth || 300, m = {t: 6, r: 6, b: 20, l: 46}, gap = 10;
+    const hs = series.length > 1 ? 64 : 100;
+    const H = m.t + series.length * hs + (series.length - 1) * gap + m.b;
+    const T = D.commits.slice(i0).map((c) => c[1]);
+    if (!series.some((s) => s.vals.some((v) => v != null))) return;
+    const x = d3.scaleTime().domain(d3.extent(T)).range([m.l, W - m.r]);
+    if (T.length === 1) x.domain([T[0] - 36e5, T[0] + 36e5]);
+    const span = T[T.length - 1] - T[0];
+    const xf = span <= 2 * 864e5 ? d3.timeFormat('%H:%M') : d3.timeFormat('%b %d');
+    const svg = d3.select(host).append('svg').attr('width', W).attr('height', H).attr('role', 'img')
+      .attr('aria-label', `${title}: ` + series.map((s) => `${s.label ? s.label + ' ' : ''}${fmtV([...s.vals].reverse().find((v) => v != null), s.unit)} now`).join(', '));
+    series.forEach((s, j) => {
+      const top = m.t + j * (hs + gap), bottom = top + hs;
+      const v = s.vals.filter((x) => x != null);
+      let [lo, hi] = d3.extent(v.length ? v : [0]);
+      if (lo === hi) { lo -= Math.abs(lo) * 0.05 || 1; hi += Math.abs(hi) * 0.05 || 1; }
+      const pad = (hi - lo) * 0.08;
+      // (a percentage stays within 0–100, and a count or a time does not go below 0)
+      let a = lo - pad, b = hi + pad;
+      if (lo >= 0) a = Math.max(0, a);
+      if (s.unit === '%') b = Math.min(100, b);
+      s.y = d3.scaleLinear().domain([a, b]).nice(series.length > 1 ? 2 : 3).range([bottom, top]);
+      if (s.unit === '%' && s.y.domain()[1] > 100) s.y.domain([s.y.domain()[0], 100]);
+      if (lo >= 0 && s.y.domain()[0] < 0) s.y.domain([0, s.y.domain()[1]]);
+      svg.append('g').attr('class', 'grid').attr('transform', `translate(${m.l},0)`)
+        .call(d3.axisLeft(s.y).ticks(series.length > 1 ? 2 : 3).tickSize(-(W - m.l - m.r)).tickFormat(tick(unit))).call((g) => g.select('.domain').remove());
+      svg.append('path').datum(s.vals.map((v, i) => [T[i], v])).attr('fill', 'none').attr('stroke', s.color).attr('stroke-width', 1.5)
+        .attr('d', d3.line().defined((p) => p[1] != null).x((p) => x(p[0])).y((p) => s.y(p[1])));
+      if (s.label) svg.append('text').attr('class', 'lbl halo').attr('x', W - m.r).attr('y', top + 9).attr('text-anchor', 'end').text(s.label);
+    });
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(Math.max(2, Math.floor(W / 110))).tickFormat(xf).tickSizeOuter(0));
+    const hair = svg.append('line').attr('class', 'hair').attr('y1', m.t).attr('y2', H - m.b).style('display', 'none');
+    const dots = series.map((s) => svg.append('circle').attr('class', 'hdot').attr('r', 4).attr('fill', s.color).style('display', 'none'));
+    const bis = d3.bisector((t) => t).center;
+    const at = (ev) => Math.max(0, Math.min(T.length - 1, bis(T, x.invert(d3.pointer(ev, svg.node())[0]))));
+    svg.append('rect').attr('x', m.l).attr('y', 0).attr('width', W - m.l - m.r).attr('height', H).attr('fill', 'transparent')
+      .on('mousemove', (ev) => {
+        const i = at(ev), cm = D.commits[i0 + i];
+        hair.attr('x1', x(T[i])).attr('x2', x(T[i])).style('display', null);
+        series.forEach((s, j) => (s.vals[i] == null ? dots[j].style('display', 'none') : dots[j].attr('cx', x(T[i])).attr('cy', s.y(s.vals[i])).style('display', null)));
+        const prev = (s) => { for (let k = i - 1; k >= 0; k--) if (s.vals[k] != null) return s.vals[k]; return null; };
+        showTip(ev, [
+          ...series.map((s) => el('div', {className: 'strong'}, s.label ? `${s.label}: ` : '', fmtV(s.vals[i], s.unit),
+            s.vals[i] != null && prev(s) ? el('span', {className: 'mute'}, `  ${pct((s.vals[i] / prev(s) - 1) * 100)} on the run before`) : '')),
+          el('div', {}, `${cm[0].slice(0, 7)} · ${cm[2]}`),
+          el('div', {className: 'mute'}, dateFmt(new Date(cm[1])))]);
+      })
+      .on('mouseleave', () => { hair.style('display', 'none'); dots.forEach((d) => d.style('display', 'none')); hideTip(); })
+      .on('click', (ev) => { const cm = D.commits[i0 + at(ev)]; if (D.repo) window.open(`${D.repo}/commit/${cm[0]}`, '_blank', 'noopener'); });
+  }
+
+  // ---- the page ----
+
+  let range = new URLSearchParams(location.search).get('range') || '7d';
+  let D = null, drawers = [];
+  function render() {
+    if (!D) return;
+    const R = RANGES.find((r) => r[0] === range) || RANGES[1];
+    const last = D.commits[D.commits.length - 1][1];
+    let i0 = D.commits.findIndex((c) => c[1] >= last - R[3]);
+    if (i0 < 0) i0 = 0;
+    const n = D.commits.length - i0;
+
+    document.getElementById('range').replaceChildren(el('span', {}, 'Range'), ...RANGES.map(([k, label]) => {
+      const b = el('button', {type: 'button'}, label);
+      b.setAttribute('aria-pressed', String(k === R[0]));
+      b.addEventListener('click', () => {
+        range = k;
+        const u = new URL(location.href);
+        if (k === '7d') u.searchParams.delete('range'); else u.searchParams.set('range', k);
+        history.replaceState(null, '', u);
+        render();
+      });
+      return b;
+    }));
+    const first = new Date(D.commits[0][1]), lastD = new Date(last);
+    const lc = D.commits[D.commits.length - 1];
+    document.getElementById('lede').textContent =
+      `${d3.format(',')(D.commits.length)} pushes to main measured since ${d3.timeFormat('%B %-d')(first)}, the last ${lc[0].slice(0, 7)} on ` +
+      `${dateFmt(lastD)}. Showing ${R[0] === 'all' ? 'all of them' : `the ${d3.format(',')(n)} of ${R[2]}`}.`;
+    document.getElementById('foot-asof').textContent = `${lc[0].slice(0, 7)}, ${d3.utcFormat('%Y-%m-%d %H:%M UTC')(lastD)}`;
+
+    // tiles: the headline numbers, with their change over the range
+    document.getElementById('tiles').replaceChildren(...TILES.filter(([s, b]) => D.suites[s] && D.suites[s].benches[b]).map(([s, b, label]) => {
+      const B = D.suites[s].benches[b], vals = B.v.slice(i0);
+      const v = [...vals].reverse().find((x) => x != null), ch = changeOf(vals, D.suites[s].bigger, B.unit);
+      return el('div', {className: 'tile'}, el('span', {className: 'tl'}, label), el('span', {className: 'big'}, fmtV(v, B.unit)),
+        el('span', {className: `sub ${ch.cls}`}, ch.d == null ? '' : `${pct(ch.d)} in ${R[2]}`));
+    }));
+
+    // the sections, one card per chart (into the page's own sections, which the sidebar follows; one with no chart
+    // is hidden)
+    const S = sections(D);
+    drawers = [];
+    for (const node of document.querySelectorAll('section.sec[id]')) {
+      const s = S.find((x) => x.id === node.id);
+      if (!s) { if (['build', 'size', 'run', 'lsp', 'parity', 'ui', 'other'].includes(node.id)) node.hidden = true; continue; }
+      const cards = s.charts.map((c) => card(D, R, c, i0));
+      drawers.push(...cards.map((c) => c.draw));
+      node.hidden = false;
+      node.replaceChildren(el('h2', {}, s.title), el('p', {className: 'note'}, s.note), el('div', {className: 'cards'}, ...cards.map((c) => c.node)));
+    }
+    drawers.forEach((d) => d());
+
+    // the table view: every bench, its latest value, its change, its least and most in the range
+    document.getElementById('latest-note').textContent = `Over ${R[2]} (${d3.format(',')(n)} runs).`;
+    const rows = S.flatMap((s) => s.charts.flatMap((c) => c.series.filter((x) => D.suites[c.suite].benches[x.bench]).map((x) => {
+      const B = D.suites[c.suite].benches[x.bench], v = B.v.slice(i0).filter((y) => y != null);
+      const ch = changeOf(B.v.slice(i0), D.suites[c.suite].bigger, B.unit);
+      return [s.title, `${c.title}${x.label ? ` · ${x.label}` : ''}`, fmtV(v[v.length - 1], B.unit), {v: pct(ch.d), cls: ch.cls},
+        fmtV(d3.min(v), B.unit), fmtV(d3.max(v), B.unit)];
+    })));
+    const t = document.getElementById('t-latest');
+    t.replaceChildren(el('thead', {}, el('tr', {}, ...['section', 'benchmark', 'latest', `change in ${R[2]}`, 'least', 'most'].map((h, i) => el('th', {className: i < 2 ? 'l' : ''}, h)))),
+      el('tbody', {}, ...rows.map((r) => el('tr', {}, ...r.map((c, i) => {
+        const cell = c && typeof c === 'object' ? c : {v: c};
+        return el('td', {className: (i < 2 ? 'l ' : '') + (cell.cls || '')}, cell.v);
+      })))));
+  }
+
+  fetch('data/bench.json').then((r) => { if (!r.ok) throw new Error(`bench.json: ${r.status}`); return r.json(); })
+    .then((d) => { if (!d.commits || !d.commits.length) throw new Error('no runs in bench.json'); D = d; render(); document.body.dataset.ready = '1'; })
+    .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}).`; });
+  let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => drawers.forEach((d) => d()), 150); });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+})();
+</script>
+<script src="../nav.js"></script>
+</body>
+</html>

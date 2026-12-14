@@ -1,7 +1,7 @@
 # zust
 
 [![CI](https://github.com/mizchi/zust/actions/workflows/ci.yml/badge.svg)](https://github.com/mizchi/zust/actions/workflows/ci.yml)
-[![Benchmark](https://github.com/mizchi/zust/actions/workflows/bench.yml/badge.svg)](https://mizchi.github.io/zust/dev/bench/)
+[![Benchmark](https://github.com/mizchi/zust/actions/workflows/bench.yml/badge.svg)](https://mizchi.github.io/zust/benchmarks/)
 
 **zustc** is a compiler for a subset of Rust built for fast incremental builds. **zust-analyzer** is a lightweight LSP server.
 
@@ -318,7 +318,7 @@ What is planned and what blocks it: [CONTRIBUTING.md](CONTRIBUTING.md#roadmap) a
   (zustc in the browser), the [crate dashboard](https://mizchi.github.io/zust/crates/), the
   [development dashboard](https://mizchi.github.io/zust/dashboard/) (commits, pass rates and KPIs over time), the
   [comparison with rustc, forge and blaze](https://mizchi.github.io/zust/compare/) (build times of the edit loop) and the
-  [benchmark history](https://mizchi.github.io/zust/dev/bench/)
+  [benchmark history](https://mizchi.github.io/zust/benchmarks/)
 
 ## License
 

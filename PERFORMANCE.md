@@ -30,7 +30,7 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
 visible: [bench/kpi_log.md](bench/kpi_log.md) has one row per change with its effect (Δ) and the total since the
-reference (Σ). The [benchmark dashboard](https://mizchi.github.io/zust/dev/bench/) has the CI numbers of every commit.
+reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks/) has the CI numbers of every commit.
 
 ## Against rustc, every week (real crates and apps included)
 
