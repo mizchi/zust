@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797272145502,
+  "lastUpdate": 1797272157159,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -309328,6 +309328,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 268.906,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "adc4f07c85d143c131126012cb35560d1b903b77",
+          "message": "Restore Rustls, Tokio-rustls, and Quinn-proto builds (#2049)\n\n* Serialize range literals in static initializers\n\n* End loans when enum results and loop exits no longer hold them\n\n* Protect the restored Rustls and Quinn dependency profiles",
+          "timestamp": "2026-12-15T03:03:24+09:00",
+          "tree_id": "66928887b13f5a6e92917f13071154d8661a2771",
+          "url": "https://github.com/mizchi/zust/commit/adc4f07c85d143c131126012cb35560d1b903b77"
+        },
+        "date": 1797272156334,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.899,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.567,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 41.132,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 17.772,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.934,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 25.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 495.357,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.184,
             "unit": "MiB"
           }
         ]
