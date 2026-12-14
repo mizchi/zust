@@ -8,6 +8,7 @@ anstyle
 anstyle-parse
 anstyle-query
 anyhow
+arrayvec
 atomic-waker
 autocfg
 axum
