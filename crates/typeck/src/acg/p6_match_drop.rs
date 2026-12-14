@@ -878,12 +878,14 @@ impl Cx<'_> {
             unreachable!()
         };
         self.presplit_loop(Some(e), body);
-        self.while_let_parts(pat, e, body, "while")
+        self.while_let_parts(pat, e, body, "while", None)
     }
 
     /// `while let pat = e { body }` (for ループのイテレータ版からも使う)
     /// (kind: the loop the source wrote, `while` or `for`, for E0571)
-    pub(crate) fn while_let_parts(&mut self, pat: &Pat, e: &Expr, body: &PBlock, kind: &'static str) -> R<V> {
+    pub(crate) fn while_let_parts(
+        &mut self, pat: &Pat, e: &Expr, body: &PBlock, kind: &'static str, fields: Option<Vec<Vec<borrowck::Src>>>,
+    ) -> R<V> {
         let header = self.b.create_block();
         let exit = self.b.create_block();
         self.b.ins().jump(header, &[]);
@@ -911,6 +913,9 @@ impl Cx<'_> {
         let ob = self.owned_binds;
         let pm = self.bk.pat_moves;
         self.bk_bind_begin();
+        if fields.is_some() {
+            self.bk.bind_fields = fields;
+        }
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
         let r = self.pat_bind(pat, place, BindMode::Move);
         self.bk_bind_end();

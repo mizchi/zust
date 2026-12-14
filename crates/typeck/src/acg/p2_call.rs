@@ -5646,7 +5646,46 @@ impl Cx<'_> {
             let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
             self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
         };
+        let zip_receiver = if method == "zip"
+            && self.bk.zip_for_sources.as_ref().is_some_and(|(expr, _)| *expr == e as *const Expr as usize)
+            && self.prog.names[id as usize] == "Iterator::zip"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && args.len() == 1
+            && recv_mark.0 == self.bk.frames.len()
+        {
+            self.bk.frames.last().and_then(|frame| frame.get(recv_mark.1..)).map(<[_]>::to_vec)
+        } else {
+            None
+        };
+        let zip_receiver = zip_receiver.map(|receiver| {
+            // Evaluate and save `self` before the other operand can change its locals.
+            let left = self.bk_zip_operand(recv_ty, receiver.clone());
+            self.bk_frame();
+            (receiver, left)
+        });
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
+        if let Some((receiver, left)) = zip_receiver {
+            let right = self.bk_frame_end_quiet();
+            if let Ok((_, Ty::Struct(s))) = r
+                && self.std_struct_name(s) == "Zip"
+                && let [_, right_ty] = self.prog.structs[s as usize].args.as_slice()
+                && let Some(frame) = self.bk.frames.last_mut()
+                && frame.get(recv_mark.1..) == Some(receiver.as_slice())
+            {
+                frame.truncate(recv_mark.1);
+                let right = self.bk_zip_operand(*right_ty, right);
+                for &source in left.iter().chain(&right) {
+                    self.bk.src(source);
+                }
+                if let Some((_, sources)) = &mut self.bk.zip_for_sources {
+                    *sources = Some(vec![left, right]);
+                }
+            } else {
+                for source in right {
+                    self.bk.src(source);
+                }
+            }
+        }
         if let Some(t0) = apart {
             self.bk_call_temps_end(t0);
         }
