@@ -1993,7 +1993,7 @@ fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
 
 
 /// Substitute the associated type's type and const parameters.
-fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
+pub(crate) fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
         return t.clone();
     }
@@ -2414,7 +2414,7 @@ impl Insts {
             ));
         }
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
-        for ((pn, bounds), &t) in b.generics.iter().zip(&args) {
+        for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
             if let Ty::Dyn(object) = t && object.contains('=')
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
             {
@@ -2474,8 +2474,21 @@ impl Insts {
                 // is reported from a placeholder instance too, marked so)
                 // (std's trait of a type parameter's placeholder that none of its bounds gives (`T: Copy` of `fn
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) {
+                // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
+                // where_clause_meets_impl)
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
+                }
+                // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
+                // their supertraits) gives (`need(t)` of an unbounded `t: T` for `fn need<T: Wf>`), where the solver,
+                // with the placeholder's bounds as its whole environment, agrees: the same, whatever the caller's
+                // parameters are)
+                if own && !tr.contains(['<', '(', '=', '\''])
+                    && prog.tdb.placeholder_lacks_own(prog, t, tr.trim())
+                    && prog.tdb.excludes_rigid(prog, t, tr.trim())
+                    && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                {
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), tr.trim().replace("__u_", ""), crate::traits::SOLVED_NO));
                 }
                 if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
@@ -16439,7 +16452,8 @@ impl Program {
         let mut stack: Vec<&str> = vec![b];
         let wants_sized = want.contains(&"Sized") && !self.trait_sized_supers.is_empty();
         while let Some(b) = stack.pop() {
-            let tr = b.split('<').next().unwrap_or(b).trim();
+            // (`FnOnce() -> u8`'s trait is `FnOnce`)
+            let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
             let tr = tr.path_tail().unwrap_or(tr);
             if want.contains(&tr) {
                 return true;
@@ -16448,6 +16462,19 @@ impl Program {
                 continue;
             }
             seen.push(tr);
+            // (a lifetime bound, `F: 'static`, implies no trait; std's closure traits only each other: `Fn: FnMut`,
+            // `FnMut: FnOnce`, so `F: FnOnce()` is not `F: Send` (closures/closure-bounds-cant-promote-superkind-in-struct))
+            if tr.starts_with('\'') {
+                continue;
+            }
+            if matches!(tr, "Fn" | "FnMut" | "FnOnce") && !self.user_traits.contains(tr) {
+                stack.extend(match tr {
+                    "Fn" => &["FnMut"][..],
+                    "FnMut" => &["FnOnce"][..],
+                    _ => &[][..],
+                });
+                continue;
+            }
             if matches!(tr, "Sized" | "?Sized" | "Send" | "Sync" | "Unpin" | "Debug" | "Display" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Copy") {
                 // (std's supertraits of these: `Ord: Eq + PartialOrd`, `Eq: PartialEq`, `PartialOrd: PartialEq`,
                 // `Copy: Clone`. `Q: Ord` is `Q: Eq`, as the blanket impl of equivalent's `Comparable` needs)
@@ -16464,6 +16491,10 @@ impl Program {
                 continue;
             }
             if self.trait_marker_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()) || (m == "Copy" && want.contains(&"Clone")))) {
+                return true;
+            }
+            // (the auto traits a trait of the program's declares on Self: `trait Tr: Send`)
+            if self.tdb.auto_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()))) {
                 return true;
             }
             if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|&qualified| qualified || !self.user_traits.contains("Sized")) {
@@ -20576,6 +20607,23 @@ impl Program {
         group.iter().copied().filter(inherent).find(|&c| fits(c)).or_else(|| group.iter().copied().find(|&c| fits(c))).unwrap_or(id)
     }
 
+    /// fn_of_path_self's inherent fn of trait impl fn id's group: one of an inherent impl (not a trait's) for the same
+    /// self type, taking self as id does, whose generics' bounds and where clauses are the trait impl's or fewer, so
+    /// that it applies wherever id does
+    fn inherent_beside_impl_fn(&self, id: u32, group: &str) -> Option<u32> {
+        let sig = &self.sigs[id as usize];
+        sig.self_ty?;
+        let overloads = self.overloads.get(group)?;
+        let preds = |f: u32| self.fn_preds.get(&f).map_or(&[][..], |v| v.as_slice());
+        overloads.iter().copied().find(|&c| {
+            let cs = &self.sigs[c as usize];
+            c != id && cs.impl_trait.is_none() && cs.trait_of.is_none() && cs.self_ty == sig.self_ty && cs.has_self == sig.has_self
+                && cs.generics.len() == sig.generics.len()
+                && cs.generics.iter().zip(&sig.generics).all(|((_, a), (_, b))| a.iter().all(|x| b.contains(x)))
+                && preds(c).iter().all(|q| preds(id).contains(q))
+        })
+    }
+
     /// fn_for_self_ty of the fn id a path p names (fn_by_p), by the self type the path names in env
     pub fn fn_of_path_self(&self, id: u32, p: &crate::parse::Path, env: &TyEnv) -> u32 {
         if let Some(inherent) = self.prelude_inherent_of_path(id, p, env) {
@@ -20584,12 +20632,37 @@ impl Program {
         if self.disambiguate_numeric_from && let Some(from) = self.std_from_of_number_path(id, p, env) {
             return from;
         }
+        let name = &self.names[id as usize];
+        let group = name.split('#').next().unwrap_or(name);
+        // (a trait impl's fn indexed before an inherent one of the name for the same self type, with no bounds the
+        // trait impl's lack (petgraph's `impl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn
+        // with_capacity(..) }` in data.rs, before graph_impl's `impl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { fn
+        // with_capacity(..) }`): `Self::with_capacity(0, 0)` is the inherent one wherever the trait's applies, as
+        // rustc's path lookup takes inherent items first. Before, the trait impl's called itself, and the call in
+        // `impl Default for Graph` asked for its bounds). Only where the path's type may be the inherent one's: not
+        // `S::<u16>::f` beside `impl Tr for S<u8>` and `impl S<u8>`, whose `impl S<u16>` fn_for_self_ty finds, nor
+        // `S::<str>::f` beside `impl<T: ?Sized> Tr for S<T>` and `impl<T> S<T>`, whose implicit `T: Sized` str
+        // does not meet (the trait impl's fn, as rustc's). For `Self::f` and without the path's type, the inherent
+        // impl's parameters must be as unsized as the trait impl's too: rustc reads `Self::f` in the generic body, where
+        // `impl<T: ?Sized> Tr for S<T>`'s `Self::f` is the trait's whatever T the instance has
+        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group) {
+            let as_unsized = || self.fn_maybe_unsized.get(&id).is_none_or(|ts| ts.iter().all(|i| self.fn_maybe_unsized.get(&inherent).is_some_and(|cs| cs.contains(i))));
+            let fits = (p.segs.first().is_none_or(|s| s.name != "Self") || as_unsized()) && match self.path_self(p, env) {
+                Some(owner) => {
+                    let cs = &self.sigs[inherent as usize];
+                    let mut args = vec![None; cs.generics.len()];
+                    cs.self_ty.is_some_and(|ty| self.match_ty_exact(ty, owner, &mut args)) && self.impl_sized_args_fit(inherent, &args)
+                }
+                None => as_unsized(),
+            };
+            if fits {
+                return inherent;
+            }
+        }
         // (a fn of no group: most, where a prelude type's methods make a group, as Option's `copied` of `&T` and `&mut T`)
         if !self.self_ty_group_fns.contains(&id) {
             return id;
         }
-        let name = &self.names[id as usize];
-        let group = name.split('#').next().unwrap_or(name);
         if !self.self_ty_groups.contains(group) {
             return id;
         }

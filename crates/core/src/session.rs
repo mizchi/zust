@@ -3770,6 +3770,17 @@ impl Session {
         if src[..user_end].contains("borrow") {
             prog.borrow_imported = borrow_imported(&src, &items[..user]);
         }
+        // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
+        // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
+        if !prog.tdb.user.is_empty() {
+            for summary in sums.iter().take(user) {
+                if let Some(name) = &summary.trait_decl
+                    && let Some((_, bounds)) = summary.trait_generics.iter().find(|(kind, _)| kind == "#auto_supers")
+                {
+                    prog.tdb.auto_supers.insert(name.clone(), bounds.clone());
+                }
+            }
+        }
         // (a field or an impl's self type that names a struct of the program's whose parameter's bound does not hold:
         // `struct Hoge<K> { s: S<K> }` with `struct S<T: Tr>`)
         // (only when one of them has a bounded parameter)
@@ -4104,16 +4115,6 @@ impl Session {
             if added {
                 prog.tdb.close_lt_traits();
                 prog.tdb.close_static_traits();
-            }
-        }
-        // Auto traits on Self constrain implementors. Bounds on trait parameters do not.
-        if !prog.tdb.user.is_empty() {
-            for summary in sums.iter().take(user) {
-                if let Some(name) = &summary.trait_decl
-                    && let Some((_, bounds)) = summary.trait_generics.iter().find(|(kind, _)| kind == "#auto_supers")
-                {
-                    prog.tdb.auto_supers.insert(name.clone(), bounds.clone());
-                }
             }
         }
         // (E0277: a static is reachable from every thread, so its type must be Sync. After the auto traits of the
@@ -15144,7 +15145,9 @@ fn hoisted_err_holds(msg: &str) -> bool {
     // (a derive's field or a field's type without the bound it needs (derive_field_error, wf_error): a local
     // `#[derive(Eq)] struct S(f64);` too)
     let bounds = ["the trait bound `", "binary operation `==` cannot be applied to type `", "can't compare `"].iter().any(|n| msg.starts_with(n))
-        || (msg.starts_with('`') && (msg.contains("` doesn't implement `Debug`") || msg.contains("` is not an iterator")));
+        || (msg.starts_with('`') && (msg.contains("` doesn't implement `Debug`") || msg.contains("` is not an iterator")
+            // (std's messages of an unmet Send or Sync: `fn inner<F: Copy>(_: X<F>)` of a `struct X<T: Send>`)
+            || msg.contains("` cannot be sent between threads safely") || msg.contains("` cannot be shared between threads safely")));
     !msg.contains("__h") && !msg.contains("unsupported") && (named.iter().any(|n| msg.starts_with(n)) || msg.ends_with("is not dyn compatible (E0038)") || (msg.starts_with("cannot find constant `") && !msg.starts_with("cannot find constant `_`")) || unused || bounds || unmet)
 }
 
@@ -25614,6 +25617,10 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                             })
                     };
                     if !held {
+                        // (std's messages of the auto traits: "`F` cannot be sent between threads safely")
+                        if matches!(tr.as_str(), "Send" | "Sync") {
+                            return Some(format!("{} (E0277)", crate::traits::not_held(n, tr)));
+                        }
                         return Some(format!("the trait bound `{n}: {tr}` is not satisfied (E0277)"));
                     }
                 }

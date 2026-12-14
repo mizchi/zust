@@ -14694,3 +14694,364 @@ fn part152_missing_generics_lines() {
         ("struct W<T>(T);\nimpl W<u8> {\n    fn f(&self) -> u8 { 0 }\n    fn g(&self, x: Vec<u8>,\n         y: W) { let _ = (x, y); }\n}\n", Some((5, "missing generics for")), Some((5, "missing generics for"))),
     ]);
 }
+
+#[test]
+fn part153_bounds_of_the_programs_traits_in_generic_bodies() {
+    // (`need(t)` of a `fn need<T: Wf>` with `t: T` of a parameter that no bound of its gives `Wf`, through their
+    // supertraits, and no impl for a parameter gives: E0277, in an uncalled generic fn, an impl's or a trait's method,
+    // a closure, a loop over a `Vec<T>` or an iterator (`<I as Iterator>::Item: Wf`), and for `impl Other` and `Self`.
+    // Not a bound, a where clause, a supertrait, an associated type's bound, a blanket impl, or `T::A` of the
+    // program's traits, whose bounds through where clauses on GATs are not all read)
+    part118_cases(&[
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T>(t: T) { need(t) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Sub: Wf {}\nfn need2<T: Sub>(_: T) {}\nfn t<T: Wf>(t: T) { need2(t) }\n", Some((5, "the trait bound `T: Sub` is not satisfied")), Some((5, "the trait bound `T: Sub` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct S<T>(T);\nimpl<T> S<T> { fn g(t: T) { need(t) } }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Other { fn g(self) where Self: Sized { need(self) } }\n", Some((3, "the trait bound `Self: Wf` is not satisfied")), Some((3, "the trait bound `Self: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Other {}\nfn t(t: impl Other) { need(t) }\n", Some((4, "the trait bound `impl Other: Wf` is not satisfied")), Some((4, "the trait bound `impl Other: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Clone>(t: T) { need(t.clone()) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T>(t: Vec<T>) { for x in t { need(x) } }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nimpl Wf for u8 {}\nfn t<T: Copy>(t: T) { let f = move || need(t); f() }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct S<T>(T);\ntrait Tr { fn m(self); }\nimpl<T> Tr for S<T> { fn m(self) { need(self.0) } }\n", Some((5, "the trait bound `T: Wf` is not satisfied")), Some((5, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator>(i: I) { for x in i { need(x) } }\n", Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied")), Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied"))),
+        ("trait Wf {}\nimpl Wf for u8 {}\nfn need<T: Wf>(_: T) {}\nfn t<T>(t: T) { need(t); }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nimpl Wf for u8 {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Clone>(t: T) { need(t); }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { fn f(&self) {} }\nfn need<T: Wf>(t: T) { t.f(); }\nfn t<T>(t: T) { need(t); }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\npub fn t<T>(t: T) { need(t); }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T>(t: T) where T: Wf { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Sub: Wf {}\nfn t<T: Sub>(t: T) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nimpl<T> Wf for T {}\nfn t<T>(t: T) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nimpl<T: Clone> Wf for T {}\nfn t<T: Copy>(t: T) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Other: Wf { fn g(self) where Self: Sized { need(self) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct S<T>(T);\nimpl<T: Wf> S<T> { fn g(t: T) { need(t) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Sub where Self: Wf {}\nfn t<T: Sub>(t: T) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t(t: impl Wf) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A: Wf; }\nfn t<T: Tr>(a: T::A) { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T: Tr>(a: T::A) where T::A: Wf { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Wf>(t: T) { let f = move || need(t); f() }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct S<T>(T);\nimpl<T> S<T> where T: Wf { fn g(t: T) { need(t) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { fn m(&self); }\nstruct S<T>(T);\nimpl<T: Wf + Clone> Tr for S<T> { fn m(&self) { need(self.0.clone()) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A: Wf; fn m(a: Self::A) { need(a) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Sub: Wf {}\nfn t(t: impl Sub) { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T>(t: T) where for<'a> T: Wf { need(t) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { fn m(self) where Self: Sized + Wf { need(self) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct S<T>(T);\ntrait Tr { fn m(self); }\nimpl<T> Tr for S<T> where T: Wf { fn m(self) { need(self.0) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Wf>(t: Vec<T>) { for x in t { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Wf>(t: Option<T>) { if let Some(x) = t { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A: Sub; } trait Sub: Wf {}\nfn t<T: Tr>(a: T::A) { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Wf, U: Into<T>>(u: U) { need(u.into()) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator>(i: I) where I::Item: Wf { for x in i { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator<Item = T>, T: Wf>(i: I) { for x in i { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: IntoIterator>(i: I) where I::Item: Wf { for x in i { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr: Sized { fn m(self) { need(self) } }\nimpl<T: Tr> Wf for T {}\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T: Wf>(t: &T) where T: Clone { need(t.clone()) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<F: Fn() -> T, T: Wf>(f: F) { need(f()) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr where Self::A: Wf { type A; }\nfn t<T: Tr>(a: T::A) { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T: Tr<A: Wf>>(a: T::A) { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T>(a: T::A) where T: Tr, <T as Tr>::A: Wf { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T: Tr>(a: <T as Tr>::A) where <T as Tr>::A: Wf { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nimpl<T: Tr> Wf for Box<T> {}\nfn t<T: Tr>(a: T) { need(Box::new(a)) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; }\nfn t<T: Tr>(a: T::A) where T: Tr<A: Wf> { need(a) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A: Wf; fn m(&self) -> Self::A; }\nfn t(x: impl Tr) { need(x.m()) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntrait Tr { type A; fn m(&self) -> Self::A; }\nfn t(x: impl Tr<A: Wf>) { need(x.m()) }\n", None, None),
+        // (a where clause on a projection equal to the parameter, `I::Item: Wf` with `I: Iterator<Item = T>`, gives it
+        // the bound; a redundant bound before the one with the constraint)
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Wf { need(x) }\n", None, None),
+        ("fn need<T: Eq>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Eq { need(x) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where <I as Iterator>::Item: Wf { need(x) }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator + Iterator<Item: Wf>>(x: I::Item) { need(x) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_trait_impls() {
+    // (the crate survey's false E0277s: a where clause on a projection or an alias of one that gives the trait, for a
+    // projection's placeholder too (`<Ul as Add<Ur>>::Output: Unsigned`, typenum's `PInt::new()`); one of the trait of
+    // the impl whose fn is called, without arguments or with ones that name the parameter (`FixedBitSet: VisitMap<N>`,
+    // petgraph's `self.is_visited(&n)`; `Inner<St, St::Item>: FusedStream`, futures-util's Flatten); and
+    // `Self::with_capacity(0, 0)` with a trait impl's fn of the name indexed before the inherent one (petgraph's
+    // Graph), which is the inherent fn, whatever the trait impl's bounds. Still E0277: a clause of another trait on a
+    // type without the parameter, one of the trait with other arguments (`FixedBitSet: VisitMap<u32>`), one whose
+    // bounds do not give the trait (`u8: Copy`, `A::Item: Clone`), and one on a projection that cannot be the
+    // parameter (`I::Item: Eq` for an unbound `U`, `J::Item: Wf` beside `I: Iterator<Item = T>`). A bound's where-Self
+    // supertraits count (`trait Sub where Self: Wf`), and an alias of a projection is the projection (`Item<I>: Wf` of
+    // `type Item<I> = <I as Iterator>::Item`))
+    part118_cases(&[
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl Other for V<u8> {}\nfn t<T>(t: T) where V<u8>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl<T> Other for V<T> {}\nfn t<T, U>(t: T) where V<U>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator>(i: I) where u8: Copy { for x in i { need(x) } }\n", Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied")), Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied"))),
+        ("pub trait IndexType: Copy {}\nimpl IndexType for u32 {}\npub struct FixedBitSet;\npub trait VisitMap<N> { fn is_visited(&self, n: &N) -> bool; }\nimpl<Ix: IndexType> VisitMap<Ix> for FixedBitSet { fn is_visited(&self, _: &Ix) -> bool { true } }\npub trait FilterNode<N> { fn include_node(&self, node: N) -> bool; }\nimpl<N> FilterNode<N> for FixedBitSet where FixedBitSet: VisitMap<u32> { fn include_node(&self, n: N) -> bool { self.is_visited(&n) } }\n", Some((7, "the trait bound `N: IndexType` is not satisfied")), Some((7, "the trait bound `N: IndexType` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<A: Iterator<Item: Clone>>(a: A::Item) { need(a) }\n", Some((3, "the trait bound `<A as Iterator>::Item: Wf` is not satisfied")), Some((3, "the trait bound `<A as Iterator>::Item: Wf` is not satisfied"))),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nstruct W<T>(T);\nimpl<Ul, Ur> Add<W<Ur>> for W<Ul> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned {\n    type Output = PInt<<Ul as Add<Ur>>::Output>;\n    fn add(self, _: W<Ur>) -> Self::Output { PInt::new() }\n}\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nfn f<Ul, Ur>() -> PInt<<Ul as Add<Ur>>::Output> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned { PInt::new() }\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\ntype Sum<A, B> = <A as Add<B>>::Output;\nfn f<Ul, Ur>() -> PInt<Sum<Ul, Ur>> where Ul: Add<Ur>, Sum<Ul, Ur>: Unsigned { PInt::new() }\n", None, None),
+        ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nstruct X<A, B>(A, B);\nimpl<Ul: Add<Ur>, Ur> X<Ul, Ur> where <Ul as Add<Ur>>::Output: Unsigned { fn g() -> PInt<<Ul as Add<Ur>>::Output> { PInt::new() } }\n", None, None),
+        ("pub trait IndexType: Copy {}\nimpl IndexType for u32 {}\npub struct FixedBitSet;\npub trait VisitMap<N> { fn is_visited(&self, n: &N) -> bool; }\nimpl<Ix: IndexType> VisitMap<Ix> for FixedBitSet { fn is_visited(&self, _: &Ix) -> bool { true } }\npub trait FilterNode<N> { fn include_node(&self, node: N) -> bool; }\nimpl<N> FilterNode<N> for FixedBitSet where FixedBitSet: VisitMap<N> { fn include_node(&self, n: N) -> bool { self.is_visited(&n) } }\n", None, None),
+        ("pub trait Stream { type Item; }\npub trait FusedStream: Stream { fn is_terminated(&self) -> bool; }\npub struct Inner<St, U> { s: St, u: Option<U> }\nimpl<St: FusedStream, U> Stream for Inner<St, U> { type Item = u8; }\nimpl<St: FusedStream, U> FusedStream for Inner<St, U> { fn is_terminated(&self) -> bool { self.s.is_terminated() } }\npub struct Flatten<St: Stream> { inner: Inner<St, St::Item> }\nimpl<St: Stream> Stream for Flatten<St> { type Item = u8; }\nimpl<St> FusedStream for Flatten<St> where Inner<St, St::Item>: FusedStream, St: Stream { fn is_terminated(&self) -> bool { self.inner.is_terminated() } }\n", None, None),
+        ("trait Wf { fn w(&self) {} }\nstruct V<T>(T);\nimpl<T: Wf> Wf for V<T> {}\nfn f<T>(v: V<T>) where V<T>: Wf { v.w() }\n", None, None),
+        ("pub trait EdgeType {}\npub trait IndexType: Copy {}\npub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } }\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } }\n", None, None),
+        ("mod data { use crate::graph::*; pub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } } }\nmod graph { pub trait EdgeType {}\npub trait IndexType: Copy {}\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator, U>(u: U) where I::Item: Wf { need(u) }\n", Some((3, "the trait bound `U: Wf` is not satisfied")), Some((3, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator<Item = u8>, U>(u: U) where I::Item: Wf { need(u) }\n", Some((3, "the trait bound `U: Wf` is not satisfied")), Some((3, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>, J: Iterator>(u: T) where J::Item: Wf { need(u) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("fn need<T: Eq>(_: T) {}\nfn t<I: Iterator, U>(u: U) where I::Item: Eq { need(u) }\n", Some((2, "the trait bound `U: Eq` is not satisfied")), Some((2, "the trait bound `U: Eq` is not satisfied"))),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Sub { need(x); }\n", None, None),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\ntrait Sub2: Sub {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I>(x: T, _: I) where I: Iterator<Item = T>, I::Item: Sub2 { need(x); }\n", None, None),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: IntoIterator<Item = T>>(x: T, _: I) where <I as IntoIterator>::Item: Sub { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator, J: Iterator<Item = I::Item>>(j: J) where I::Item: Wf { for x in j { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where Item<I>: Wf { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\ntype It2<I> = Item<I>;\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where It2<I>: Wf { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<I: Iterator, U>(x: U, _: I) where Item<I>: Wf { need(x); }\n", Some((4, "the trait bound `U: Wf` is not satisfied")), Some((4, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<T, I: Iterator<Item = T>, J: Iterator>(x: T, _: I) where Item<J>: Wf { need(x); }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn where_clause_must_match_the_trait_impl_goal() {
+    const COPY_BOUND: &str = "the trait bound `T: Copy` is not satisfied";
+    part118_cases(&[
+        (
+            "trait Visit { fn visit(&self); }
+struct Slot<T>(T);
+impl<T: Copy> Visit for Slot<T> { fn visit(&self) {} }
+impl Visit for u8 { fn visit(&self) {} }
+fn f<T>(target: Slot<T>) where u8: Visit { target.visit(); }
+",
+            Some((5, COPY_BOUND)),
+            Some((5, COPY_BOUND)),
+        ),
+        (
+            "trait Visit<T> { fn visit(&self, n: T); }
+struct Slot;
+impl<T: Copy> Visit<(T,)> for Slot { fn visit(&self, _: (T,)) {} }
+impl<T> Visit<fn(T)> for Slot { fn visit(&self, _: fn(T)) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit<fn(T)> { target.visit((n,)); }
+",
+            Some((5, COPY_BOUND)),
+            Some((5, COPY_BOUND)),
+        ),
+        (
+            "trait Visit { fn visit<U: Copy>(&self, n: U); }
+struct Slot;
+impl Visit for Slot { fn visit<U: Copy>(&self, _: U) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit { target.visit(n); }
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Visit { fn visit(&self); }
+struct Slot<'a, T>(std::cell::Cell<&'a T>);
+impl<T: Copy> Visit for Slot<'_, T> { fn visit(&self) {} }
+fn f<'a, T: 'static>(target: Slot<'a, T>) where Slot<'static, T>: Visit { target.visit(); }
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Visit<T> { fn visit(&self, n: T); }
+struct Slot;
+impl<T: Copy> Visit<T> for Slot { fn visit(&self, _: T) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit<T> { target.visit(n); }
+",
+            None,
+            None,
+        ),
+        (
+            "trait Stream { type Item; }
+trait FusedStream: Stream { fn is_terminated(&self) -> bool; }
+struct Inner<St, U> { stream: St, next: Option<U> }
+impl<St: Stream> Stream for Inner<St, St::Item> { type Item = u8; }
+impl<St: FusedStream> FusedStream for Inner<St, St::Item> {
+    fn is_terminated(&self) -> bool { self.next.is_none() && self.stream.is_terminated() }
+}
+struct Outer<St: Stream> { inner: Inner<St, St::Item> }
+impl<St: Stream> Stream for Outer<St> { type Item = u8; }
+impl<St: Stream> FusedStream for Outer<St> where Inner<St, St::Item>: FusedStream {
+    fn is_terminated(&self) -> bool { self.inner.is_terminated() }
+}
+",
+            None,
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn where_clause_must_match_the_associated_type() {
+    const COPY_BOUND: &str = "the trait bound `T: Copy` is not satisfied";
+    const ITER_COPY_BOUND: &str = "the trait bound `<I as Iterator>::Item: Copy` is not satisfied";
+    part118_cases(&[
+        (
+            "trait Other { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<I: Iterator + Other>(value: <I as Iterator>::Item) where <I as Other>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, ITER_COPY_BOUND)),
+            Some((4, ITER_COPY_BOUND)),
+        ),
+        (
+            "trait Other { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Iterator<Item = T> + Other>(value: T) where <I as Other>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Other<u8, Item = T> + Other<u16>>(value: T) where <I as Other<u16>>::Item: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other { type Item; }
+type Wrong<I> = <I as Other>::Item;
+type Wrapped<I> = Wrong<I>;
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Iterator<Item = T> + Other>(value: T) where Wrapped<I>: Copy {
+    need(value);
+}
+",
+            Some((6, COPY_BOUND)),
+            Some((6, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Item<I, A> = <I as Other<A>>::Item;
+type Same<I> = Item<I, u8>;
+fn need<T: Copy>(_: T) {}
+fn f<T, I: Other<u8, Item = T> + Other<u16>>(value: T) where Same<I>: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
+        (
+            "trait Series { type Item<A>; }
+fn need<T: Copy>(_: T) {}
+fn invalid<T, I: Series>(value: T) where I::Item<u8>: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Item<I, A = u8> = <I as Other<A>>::Item;
+fn need<T: Copy>(_: T) {}
+fn valid<T, I: Other<u8, Item = T>>(value: T) where Item<I>: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Byte = u8;
+fn need<T: Copy>(_: T) {}
+fn valid<T, I: Other<u8, Item = T>>(value: T) where <I as Other<Byte>>::Item: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn part153_bounds_of_constructors_and_struct_literals() {
+    // (`W(1u8)`, `E::A(t)` and `W { t }` of a `struct W<T: Wf>`, a where clause's bound included, in a generic body
+    // or not: E0277 at the argument or the field that holds the parameter (traits/bound/on-structs-and-enums-locals.rs).
+    // Not a parameter with the bound, a supertrait's, an associated type's, a blanket impl's or a std bound it implies)
+    part118_cases(&[
+        ("struct W<T: Copy> { t: T }\nfn t() { let _ = W { t: String::new() }; }\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf> { t: T }\nfn t() { let _ = W { t: 1u8 }; }\n", Some((3, "the trait bound `u8: Wf` is not satisfied")), Some((3, "the trait bound `u8: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nfn t() { let _ = W(1u8); }\n", Some((3, "the trait bound `u8: Wf` is not satisfied")), Some((3, "the trait bound `u8: Wf` is not satisfied"))),
+        ("trait Wf {}\nenum E<T: Wf> { A(T), B }\nfn t() { let _ = E::A(1u8); }\n", Some((3, "the trait bound `u8: Wf` is not satisfied")), Some((3, "the trait bound `u8: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T>(T) where T: Wf;\nfn t() { let _ = W(1u8); }\n", Some((3, "the trait bound `u8: Wf` is not satisfied")), Some((3, "the trait bound `u8: Wf` is not satisfied"))),
+        ("struct W<T: Copy>(T);\nfn t() { let _ = W(String::new()); }\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("trait Wf {}\nimpl Wf for u8 {}\nstruct W<T: Wf>(T);\nfn t() { let _ = W(1u16); }\n", Some((4, "the trait bound `u16: Wf` is not satisfied")), Some((4, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nfn t<T>(t: T) { let _ = W(t); }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf> { t: T }\nfn t<T>(t: T) { let _ = W { t }; }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T> where T: Wf { t: T }\nfn t<T: Clone>(t: T) { let _ = W { t }; }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("enum E<T: Copy> { A(T) }\nfn t<T>(t: T) { let _ = E::A(t); }\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("struct W<T: Copy>(T);\nfn t<T>(t: T) { let _ = W(t); }\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Add {}\nstruct W<T: Add>(T);\nfn t<T>(t: T) { let _ = W(t); }\n", Some((3, "the trait bound `T: Add` is not satisfied")), Some((3, "the trait bound `T: Add` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf> { a: u8, t: T }\nfn t() {\n    let _ = W {\n        a: 1,\n        t: 2u16,\n    };\n}\n", Some((6, "the trait bound `u16: Wf` is not satisfied")), Some((6, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nfn t<T: Wf>(t: T) { let _ = W(t); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T: Wf>(t: T) -> W<T> { W(t) }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T>(t: T) -> R<T> where T: Wf { R { t } }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\ntrait Sub: Wf {}\nfn t<T: Sub>(t: T) -> E<T> { E::A(t) }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl<T> Wf for T {}\nfn t<T>(t: T) -> W<T> { W(t) }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl<T: Wf> W<T> { fn new(t: T) -> Self { W(t) } fn r(t: T) -> R<T> { R { t } } }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t(t: impl Wf) { let _ = W(t); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\ntrait Tr { type A: Wf; }\nfn t<T: Tr>(a: T::A) { let _ = W(a); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<I: Iterator>(i: I) where I::Item: Wf { for x in i { let _ = W(x); } }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\ntrait Tr: Sized + Wf { fn w(self) -> W<Self> { W(self) } }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T: Wf>() -> E<T> { E::B }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl Wf for u8 {}\nfn t() -> E<u8> { E::A(1) }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl Wf for u8 {}\nfn t() { let _ = W(1); let _ = R { t: 2u8 }; }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl<T: Wf> Wf for Vec<T> {}\nfn t<T: Wf>(v: Vec<T>) { let _ = W(v); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl<T: Wf> Wf for W<T> {}\nfn t<T: Wf>(t: T) { let _ = W(W(t)); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct S<T>(T);\nimpl<T> S<T> where T: Wf { fn g(t: T) -> W<T> { W(t) } }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T: Wf + Clone>(t: &T) { let _ = W(t.clone()); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl Wf for &u8 {}\nfn t(x: &u8) { let _ = W(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nimpl<T: ?Sized> Wf for &T {}\nfn t<T>(x: &T) { let _ = W(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Copy>(T);\nfn t<T: Copy>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Copy>(T);\nfn t<T: Eq + Copy>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Clone>(T);\nfn t<T: Copy>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Send>(T);\nfn t<T: Send>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: std::fmt::Debug>(T);\nfn t<T: std::fmt::Debug>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Iterator>(T);\nfn t<T: Iterator>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Ord>(T);\nfn t<T: Ord>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: PartialEq>(T);\nfn t<T: Ord>(x: T) { let _ = C(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Default>(T);\nfn t<T: Default>() { let _ = C(T::default()); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\ntrait Tr { fn m(&self) -> u8; }\nstruct C<T: Tr>(T);\nfn t<T: Tr>(x: T) -> u8 { let c = C(x); c.0.m() }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nfn t<T: Wf, F: Fn() -> T>(f: F) { let _ = W(f()); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nstruct R<T: Wf> { t: T }\nenum E<T: Wf> { A(T), B }\nstruct C<T: Copy>(T);\ntrait Num: Copy {}\nfn t<T: Num>(x: T) { let _ = C(x); }\n", None, None),
+        // (a where-Self supertrait, `trait Tr where Self: Eq`, as `trait Tr: Eq`, at a constructor and an annotation;
+        // a where clause on a projection equal to the parameter)
+        ("trait Tr where Self: Eq {}\nstruct W<T: Eq>(T);\nfn t<T: Tr>(x: T) { let _ = W(x); }\n", None, None),
+        ("trait Tr where Self: Eq {}\nstruct W<T: Eq>(T);\nfn t<T: Tr>() { let _: Option<W<T>> = None; }\n", None, None),
+        ("struct W<T: Eq>(T);\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Eq { let _ = W(x); }\n", None, None),
+        ("trait Wf {}\nstruct W<T: Wf>(T);\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Wf { let _ = W(x); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part153_closure_and_auto_trait_bounds_of_signatures() {
+    // (a result `X<F>` of a `struct X<F> where F: FnOnce() + 'static + Send` for an `F: FnOnce() + 'static`: std's
+    // closure traits and a lifetime bound imply no auto trait, "`F` cannot be sent between threads safely"
+    // (closures/closure-bounds-cant-promote-superkind-in-struct.rs), and Sync's message. A trait of the program's
+    // that declares `Send` on Self (`trait Tr: Send`, `where Self: Send`, through a subtrait) gives it)
+    part118_cases(&[
+        ("struct X<F> where F: FnOnce() + 'static + Send { f: F }\nfn foo<F>(blk: F) -> X<F> where F: FnOnce() + 'static { X { f: blk } }\n", Some((2, "`F` cannot be sent between threads safely")), Some((2, "`F` cannot be sent between threads safely"))),
+        ("struct X<F> where F: FnOnce() + 'static + Send { f: F }\nfn foo<F>(blk: F) -> X<F> where F: FnOnce() + 'static + Send { X { f: blk } }\n", None, None),
+        ("struct X<F: FnOnce()> { f: F }\nfn foo<F: Fn()>(f: F) -> X<F> { X { f } }\n", None, None),
+        ("struct X<F: FnMut()> { f: F }\nfn foo<F: Fn()>(f: F) -> X<F> { X { f } }\n", None, None),
+        ("struct X<F: Sync> { f: F }\nfn foo<F: Fn() + 'static>(f: F) -> X<F> { X { f } }\n", Some((2, "`F` cannot be shared between threads safely")), Some((2, "`F` cannot be shared between threads safely"))),
+        ("struct X<F: Send>(F);\nfn foo<F: Send + 'static>(f: F) -> X<F> { X(f) }\n", None, None),
+        ("trait Tr: Send {}\nstruct X<F: Send>(F);\nfn foo<F: Tr>(f: F) -> X<F> { X(f) }\n", None, None),
+        ("struct X<F: Send>(F);\nfn foo<F: 'static>(f: F) -> X<F> { X(f) }\n", Some((2, "`F` cannot be sent between threads safely")), Some((2, "`F` cannot be sent between threads safely"))),
+        ("trait Tr: Sync {}\nstruct X<F: Sync>(F);\nfn foo<F: Tr>(f: F) -> X<F> { X(f) }\n", None, None),
+        ("trait Tr where Self: Send {}\nstruct X<F: Send>(F);\nfn foo<F: Tr>(f: F) -> X<F> { X(f) }\n", None, None),
+        ("trait Tr: Send {}\ntrait Sub: Tr {}\nstruct X<F: Send>(F);\nfn foo<F: Sub>(f: F) -> X<F> { X(f) }\n", None, None),
+        ("trait Tr: Send {}\nstruct X<F: Sync>(F);\nfn foo<F: Tr>(f: F) -> X<F> { X(f) }\n", Some((3, "`F` cannot be shared between threads safely")), Some((3, "`F` cannot be shared between threads safely"))),
+        ("trait Tr<T: Send> {}\nstruct X<F: Send>(F);\nfn foo<F: Tr<u8>>(f: F) -> X<F> { X(f) }\n", Some((3, "`F` cannot be sent between threads safely")), Some((3, "`F` cannot be sent between threads safely"))),
+        // (of a fn in a fn body, at its written line)
+        ("struct X<T: Send>(T);\nfn outer() {\n    fn inner<F: Copy>(_: X<F>) {}\n}\n", Some((3, "`F` cannot be sent between threads safely")), Some((3, "`F` cannot be sent between threads safely"))),
+        ("struct X<T: Sync>(T);\nfn outer() {\n    fn inner<F: Copy>(_: X<F>) {}\n}\n", Some((3, "`F` cannot be shared between threads safely")), Some((3, "`F` cannot be shared between threads safely"))),
+    ]);
+}

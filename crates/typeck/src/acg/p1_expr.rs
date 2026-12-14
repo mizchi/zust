@@ -89,6 +89,20 @@ impl Cx<'_> {
                 let base = sd.base?;
                 for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
                     let Some(&a) = sd.args.get(*k) else { continue };
+                    // (a type parameter's placeholder, `W(t)` of an unbounded `t: T` for `struct W<T: Wf>`: by its
+                    // bounds, which are its whole environment (Insts::request's placeholder_lacks))
+                    if prog.is_placeholder_ty(a) {
+                        let tr = tr.trim();
+                        let lacks = if prog.tdb.user.contains(tr) {
+                            prog.tdb.placeholder_lacks_own(prog, a, tr) && prog.tdb.excludes_rigid(prog, a, tr)
+                        } else {
+                            prog.tdb.placeholder_lacks(prog, a, tr)
+                        };
+                        if lacks {
+                            return Some((a, tr.to_string()));
+                        }
+                        continue;
+                    }
                     if prog.has_param(a) || prog.names_placeholder(a, 0) {
                         continue;
                     }
@@ -108,6 +122,19 @@ impl Cx<'_> {
             }
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.unmet_adt_bound(*i, depth + 1),
             _ => None,
+        }
+    }
+
+    /// The error of unmet_adt_bound's (x, tr): one of a type parameter's placeholder holds whatever the caller's
+    /// parameters are, so it is reported from a placeholder instance (marked as the solver's)
+    pub(crate) fn unmet_adt_message(&self, x: Ty, tr: &str) -> String {
+        let shown = crate::traits::display_ty(self.prog, x);
+        // (a trait of the program's named as one of std's, `trait Sub`, under its own name)
+        let tr = tr.replace("__u_", "");
+        if self.prog.is_placeholder_ty(x) {
+            format!("the trait bound `{shown}: {tr}` is not satisfied {}", crate::traits::SOLVED_NO)
+        } else {
+            format!("the trait bound `{shown}: {tr}` is not satisfied (E0277)")
         }
     }
 
@@ -4643,7 +4670,7 @@ impl Cx<'_> {
         let via_alias = record_alias.is_some();
         let r = self.adt_value(sid, None, &args, expected, SP, None, record_alias)?;
         if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
-            return Err(self.at(path.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(a))));
+            return Err(self.at(path.pos, self.unmet_adt_message(a, &tr)));
         }
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
         // (`union U<T: Copy> { a: T }` with `U { a: Rc::new(0u32) }`, E0277))
@@ -4952,7 +4979,7 @@ impl Cx<'_> {
                     _ => continue,
                 };
                 if let Some((a, tr)) = self.unmet_adt_bound(t, 0) {
-                    return Err(self.at(borrowck::pos(c), format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(a))));
+                    return Err(self.at(borrowck::pos(c), self.unmet_adt_message(a, &tr)));
                 }
             }
         }

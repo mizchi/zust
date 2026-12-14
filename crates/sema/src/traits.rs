@@ -224,6 +224,240 @@ pub fn instantiate_bound(p: &Program, b: &str, gn: &[&str], inst: &[Ty]) -> Opti
     Some(out.trim_end_matches([',', ' ']).to_string())
 }
 
+/// The root of placeholder sid (a projection's, `I::Item`'s, is its parameter's), its fn's where clauses whose subject is
+/// not a parameter, and the parameter's name
+fn placeholder_env_preds(p: &Program, sid: u32) -> Option<(&[(crate::types::TySyn, String, Vec<String>)], &str)> {
+    if p.fn_preds.is_empty() {
+        return None;
+    }
+    let mut root = sid;
+    for _ in 0..8 {
+        let Some((b, _, _)) = p.assoc_placeholder_of(root) else { break };
+        root = b;
+    }
+    let ps = p.placeholder_owner(root).and_then(|(f, _)| p.fn_preds.get(&f))?;
+    Some((ps.as_slice(), p.structs[root as usize].name.trim_end_matches('#')))
+}
+
+/// Whether the fn of placeholder sid (of a projection's placeholder, `I::Item`'s, the fn of its parameter's) has a
+/// where clause on a projection or on an alias of one that may give the trait tr (`where I::Item: Wf`,
+/// `<Ul as Add<Ur>>::Output: Unsigned`, `Sum<Ul, Ur>: Unsigned`, through supertraits too, `where Self:` ones included):
+/// one equal to the placeholder (`I: Iterator<Item = T>`) gives it the clause's bounds, which its own do not show, and a
+/// projection's placeholder may be the clause's type (typenum's `PInt::new()` in `impl Add<PInt<Ur>> for PInt<Ul>`).
+/// Not one whose bounds do not give tr (`A::Item: Clone` for Copy), nor one on another type (`Slots<N, S>: Visit<u16>`:
+/// where_clause_meets_impl), nor one on a projection that cannot be the placeholder (`I::Item: Eq` for an unbound `U`).
+/// An alias of a projection is read as the projection it stands for (`Item<I>` of `type Item<I> = <I as
+/// Iterator>::Item`)
+fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
+    let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
+    let proj = p.assoc_placeholder_of(sid);
+    ps.iter().any(|(t, qual, bounds)| {
+        projection_may_be(p, sid, proj.as_ref(), name, t, qual, 0)
+            && bounds.iter().any(|bound| bound_gives(p, bound, tr))
+    })
+}
+
+/// Whether a where predicate, including one written through an alias, could
+/// describe this placeholder's associated type or bind to the placeholder itself.
+fn projection_may_be(
+    p: &Program,
+    sid: u32,
+    proj: Option<&(u32, String, String)>,
+    name: &str,
+    syntax: &crate::types::TySyn,
+    qual: &str,
+    depth: u8,
+) -> bool {
+    use crate::types::TySyn;
+    if depth >= 8 {
+        return false;
+    }
+    let TySyn::Assoc(base, member) = syntax else {
+        let (alias, args) = match syntax {
+            TySyn::Named(alias) => (alias, &[][..]),
+            TySyn::App(alias, args) => (alias, args.as_slice()),
+            _ => return false,
+        };
+        let Some((params, body)) = p.aliases.get(alias) else { return false };
+        let mut arguments = std::borrow::Cow::Borrowed(args);
+        if args.len() != params.len() {
+            let Some(defaults) = p.alias_defaults.get(alias).filter(|d| d.len() == params.len()) else { return false };
+            let Some(remaining) = defaults.get(args.len()..) else { return false };
+            let arguments = arguments.to_mut();
+            for default in remaining {
+                let Some(default) = default else { return false };
+                arguments.push(crate::program::subst_names_syn(default, params, arguments, 0));
+            }
+        }
+        let expanded = crate::program::subst_names_syn(body, params, &arguments, 0);
+        return projection_may_be(p, sid, proj, name, &expanded, qual, depth + 1);
+    };
+    let (base, member, owner, trait_args) = if let Some(qualified) = member.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+        let Some((owner, member)) = qualified.split_once('#') else { return false };
+        let TySyn::Tuple(parts) = &**base else { return false };
+        let Some((base, args)) = parts.split_first() else { return false };
+        (base, member, owner, Some(args))
+    } else {
+        let (member, written_owner) = crate::ast_types::split_trait_assoc(member);
+        (&**base, member, written_owner.unwrap_or(qual), None)
+    };
+    if member.starts_with(crate::ast_types::GAT_PREFIX) {
+        // This fallback matches ordinary associated type bindings. It has no
+        // evidence tying a specific GAT application to the requested type.
+        return false;
+    }
+    let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+    let matches_owner = |bound: &str| {
+        (owner.is_empty() || trait_name(bound) == trait_name(owner))
+            && trait_args.is_none_or(|args| crate::ast_summary::bound_args(bound).is_some_and(|(_, bound_args)| {
+                bound_args == args || projection_arguments_match(p, sid, proj, args, &bound_args)
+            }))
+    };
+    let param = match base {
+        TySyn::Named(n) if !n.contains([':', '<']) => Some(n.as_str()),
+        _ => None,
+    };
+    match proj {
+        Some((b, bound, of)) => {
+            matches_owner(bound) && of.rsplit([':', '#']).next().unwrap_or(of) == member
+                && param.is_none_or(|x| p.structs[*b as usize].name.strip_suffix('#').is_none_or(|bn| bn.contains([':', '<']) || bn == x))
+        }
+        None => {
+            let Some((f, _)) = p.placeholder_owner(sid) else { return true };
+            let gens = &p.sigs[f as usize].generics;
+            let binds = |b: &String| {
+                matches_owner(b) && crate::ast_summary::assoc_bindings(b).iter()
+                    .any(|(n, t)| n == member && matches!(t, TySyn::Named(x) if x == name))
+            };
+            // (a clause on a projection of another type, or of a parameter the fn's generics do not list: may be)
+            param.and_then(|x| gens.iter().find(|(n, _)| n == x)).is_none_or(|(_, bs)| bs.iter().any(binds))
+        }
+    }
+}
+
+/// Compare aliases in a projection's trait arguments while keeping the caller's
+/// type parameters in scope. Use written equality for shapes that can hide regions.
+fn projection_arguments_match(
+    p: &Program,
+    sid: u32,
+    projection: Option<&(u32, String, String)>,
+    args: &[crate::types::TySyn],
+    bound_args: &[crate::types::TySyn],
+) -> bool {
+    if args.len() != bound_args.len() {
+        return false;
+    }
+    let root = projection.map_or(sid, |(base, _, _)| *base);
+    let Some((owner, _)) = p.placeholder_owner(root) else { return false };
+    let names: Vec<&str> = p.sigs[owner as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
+    args.iter().zip(bound_args).all(|(arg, bound_arg)| {
+        arg == bound_arg || match (p.resolve_g(arg, &names), p.resolve_g(bound_arg, &names)) {
+            (Ok(a), Ok(b)) => a == b && p.types_without_lifetimes(a, 0),
+            _ => false,
+        }
+    })
+}
+
+/// p.bound_implies(b, [tr]) through the where-Self edges of the program's traits too: `trait Sub where Self: Wf` is
+/// `trait Sub: Wf`
+fn bound_gives(p: &Program, b: &str, tr: &str) -> bool {
+    let mut todo = vec![b];
+    let mut seen: Vec<&str> = vec![];
+    while let Some(b) = todo.pop() {
+        if p.bound_implies(b, &[tr], true, 0) {
+            return true;
+        }
+        let n = trait_name(b);
+        if seen.contains(&n) || !p.tdb.user.contains(n) {
+            continue;
+        }
+        seen.push(n);
+        todo.extend(p.tdb.assoc_supers.get(n).into_iter().flatten().filter(|s| !s.starts_with('#')).map(|s| s.trim()));
+        todo.extend(p.trait_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+    }
+    false
+}
+
+/// Type parameters keep their identity in the goal. Written regions are erased, so
+/// a lifetime-bearing pattern cannot establish equality by comparing lowered types.
+fn region_free_impl_pattern(p: &Program, ty: Ty, depth: u8) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let check = |ty| region_free_impl_pattern(p, ty, depth + 1);
+    match ty {
+        Ty::Ref(..) | Ty::Dyn(_) => false,
+        Ty::Assoc(assoc) => !assoc.name.contains(crate::ast_types::GAT_PREFIX) && check(assoc.base),
+        Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => check(*inner),
+        Ty::Fn(sig) => sig.params.iter().copied().all(check) && check(sig.ret),
+        Ty::Struct(id) => p.adt_regions.get(&p.base_of(id)).is_none_or(|r| r.lts.is_empty())
+            && p.structs[id as usize].args.iter().copied().all(check),
+        _ => true,
+    }
+}
+
+/// Whether the caller's where clauses supply the trait goal of this impl.
+#[cold]
+#[inline(never)]
+pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], param: usize) -> bool {
+    let Ty::Struct(mut root) = t else { return false };
+    let sig = &p.sigs[callee as usize];
+    let (Some(imp), Some(self_pattern)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
+    if p.fn_preds.is_empty() {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some((base, _, _)) = p.assoc_placeholder_of(root) else { break };
+        root = base;
+    }
+    let Some((caller, _)) = p.placeholder_owner(root) else { return false };
+    let Some(preds) = p.fn_preds.get(&caller) else { return false };
+    let trait_patterns = p.generic_impl_fn_targs.get(&callee)
+        .or_else(|| p.impl_fn_targs.get(&callee)).map_or(&[][..], Vec::as_slice);
+    // A caller's trait goal discharges impl bounds, but each method's own bounds still apply.
+    let Ok(param) = u8::try_from(param) else { return false };
+    if !p.names_param(self_pattern, param) && !trait_patterns.iter().any(|&ty| p.names_param(ty, param)) {
+        return false;
+    }
+    if sig.regions.as_ref().is_some_and(|r| r.outer != 0)
+        || !region_free_impl_pattern(p, self_pattern, 0)
+        || !trait_patterns.iter().all(|&ty| region_free_impl_pattern(p, ty, 0))
+    {
+        return false;
+    }
+    let wanted_trait = trait_name(imp);
+    let caller_sig = &p.sigs[caller as usize];
+    let caller_args: Vec<Ty> = caller_sig.generics.iter().enumerate()
+        .map(|(i, (name, bounds))| Ty::Struct(p.placeholder(caller, i as u32, name, bounds))).collect();
+    let caller_names: Vec<&str> = caller_sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+    let owner = p.subst(self_pattern, args);
+    let env = crate::program::TyEnv {
+        self_sid: None,
+        params: caller_names.iter().zip(&caller_args).map(|(&name, &ty)| (name.to_owned(), ty)).collect(),
+        self_ty: caller_sig.self_ty.map(|ty| p.subst(ty, &caller_args)),
+    };
+    let resolve = |syntax: &crate::types::TySyn, qual: &str| {
+        p.pred_subject(syntax, qual, caller_sig, &caller_names, &caller_args)
+            .or_else(|| qual.is_empty().then(|| p.resolve_env(syntax, &env).ok()).flatten())
+    };
+    preds.iter().any(|(subject, qual, bounds)| {
+        bounds.iter().any(|bound| {
+            if trait_name(bound) != wanted_trait || bound.contains(['\'', '=']) {
+                return false;
+            }
+            let same_args = if bound.contains('<') {
+                crate::ast_summary::bound_args(bound).is_some_and(|(_, syntax)| {
+                    syntax.len() == trait_patterns.len()
+                        && syntax.iter().zip(trait_patterns).all(|(s, &pat)| resolve(s, "") == Some(p.subst(pat, args)))
+                })
+            } else {
+                trait_patterns.is_empty()
+            };
+            same_args && resolve(subject, qual) == Some(owner)
+        })
+    })
+}
+
 /// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
 pub(crate) fn trait_name(b: &str) -> &str {
     let n = b.split(['<', '(']).next().unwrap_or(b).trim();
@@ -1289,7 +1523,8 @@ impl TraitDb {
                     return false;
                 }
             } else if self.user.contains(&n) {
-                for sup in p.trait_supers.get(&n).into_iter().flatten().chain(p.trait_marker_supers.get(&n).into_iter().flatten()) {
+                // (its where-Self edges too: `trait Tr where Self: Eq` is `trait Tr: Eq`)
+                for sup in p.trait_supers.get(&n).into_iter().flatten().chain(p.trait_marker_supers.get(&n).into_iter().flatten()).chain(self.assoc_supers.get(&n).into_iter().flatten()) {
                     if !sup.starts_with('#') {
                         todo.push(sup.trim().to_string());
                     }
@@ -1299,7 +1534,58 @@ impl TraitDb {
                 return false;
             }
         }
-        true
+        !owner_has_env_preds(p, sid, tr)
+    }
+
+    /// A type parameter's placeholder t surely lacks the program's trait tr (written without arguments): no impl of
+    /// tr is for a type parameter (`impl<T> Tr for T`), and none of t's bounds is tr nor has it among its supertraits
+    /// (its where-Self edges too), all the way up. std's traits (and another crate's) cannot have a trait of the
+    /// program's as a supertrait. Its bounds are its whole environment, so this holds whatever the parameter is
+    #[cold]
+    #[inline(never)]
+    pub fn placeholder_lacks_own(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        let Some(bs) = &p.structs[sid as usize].placeholder else { return false };
+        if tr.contains(['<', '(', '=', '\'', ':', ' ']) || !self.user.contains(tr) {
+            return false;
+        }
+        // (a projection of a trait whose arguments bound it, `<__impl0 as Tr<A : Wf>>::A` of `x: impl Tr<A: Wf>`:
+        // its placeholder may not have that bound)
+        if p.tn(t).replace("::", "").contains(':') {
+            return false;
+        }
+        // (nor one of the program's trait: its where clauses on a generic associated type, `for<'a> Self::Gat<'a>:
+        // OtherTrait`, are not read into its bounds (associated-type-bounds/nested-gat-projection.rs). std's (`<I as
+        // Iterator>::Item`) has the fn's where clauses on it)
+        if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))) {
+            return false;
+        }
+        if self.clauses.get(tr).into_iter().flatten().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_)) || p.names_placeholder(s, 0))) {
+            return false;
+        }
+        let mut todo: Vec<&str> = bs.iter().map(|b| b.trim()).collect();
+        let mut seen: Vec<&str> = vec![];
+        while let Some(b) = todo.pop() {
+            if b.starts_with(['\'', '?', '#']) {
+                continue;
+            }
+            // (a bound under a binder, `for<'a> Tr<'a>`, or of a path: its trait's name)
+            let b = b.strip_prefix("for<").and_then(|r| r.split_once('>')).map_or(b, |(_, r)| r.trim());
+            let n = trait_name(b);
+            let n = n.path_tail().unwrap_or(n);
+            if n == tr {
+                return false;
+            }
+            if seen.contains(&n) {
+                continue;
+            }
+            seen.push(n);
+            if self.user.contains(n) {
+                todo.extend(self.assoc_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+                todo.extend(p.trait_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+            }
+        }
+        !owner_has_env_preds(p, sid, tr)
     }
 
     /// Whether a bound b of a type parameter gives it the auto trait tr: b itself, or a trait of the program's with

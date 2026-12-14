@@ -258,3 +258,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-14 | [Trait checking, part 150: unknown types in bounds' arguments, uncalled fns calling bound methods, and std's reflexive `From`](2026-12-14-01-trait-check-150.md) |
 | 2026-12-14 | [Trait checking, part 151: relaxed bounds, unknown types in impl bounds, unused parameters with where clauses, and associated types as values](2026-12-14-02-trait-check-151.md) |
 | 2026-12-14 | [Trait checking, part 152: generic argument counts of calls and annotations, and missing generics in bounds](2026-12-14-03-trait-check-152.md) |
+| 2026-12-14 | [Trait checking, part 153: the program's trait bounds in generic bodies and constructors, and auto traits of closure bounds](2026-12-14-04-trait-check-153.md) |
