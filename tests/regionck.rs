@@ -14698,7 +14698,9 @@ fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_
     // `Self::with_capacity(0, 0)` with a trait impl's fn of the name indexed before the inherent one (petgraph's
     // Graph), which is the inherent fn, whatever the trait impl's bounds. Still E0277: a clause of another trait on a
     // type without the parameter, one of the trait with other arguments (`FixedBitSet: VisitMap<u32>`), one whose
-    // bounds do not give the trait (`u8: Copy`, `A::Item: Clone`))
+    // bounds do not give the trait (`u8: Copy`, `A::Item: Clone`), and one on a projection that cannot be the
+    // parameter (`I::Item: Eq` for an unbound `U`, `J::Item: Wf` beside `I: Iterator<Item = T>`). A bound's where-Self
+    // supertraits count (`trait Sub where Self: Wf`))
     part118_cases(&[
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl Other for V<u8> {}\nfn t<T>(t: T) where V<u8>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl<T> Other for V<T> {}\nfn t<T, U>(t: T) where V<U>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
@@ -14714,6 +14716,14 @@ fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_
         ("trait Wf { fn w(&self) {} }\nstruct V<T>(T);\nimpl<T: Wf> Wf for V<T> {}\nfn f<T>(v: V<T>) where V<T>: Wf { v.w() }\n", None, None),
         ("pub trait EdgeType {}\npub trait IndexType: Copy {}\npub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } }\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } }\n", None, None),
         ("mod data { use crate::graph::*; pub trait Create: Default { fn with_capacity(n: usize, e: usize) -> Self; }\nimpl<N, E, Ty: EdgeType, Ix: IndexType> Create for Graph<N, E, Ty, Ix> { fn with_capacity(n: usize, e: usize) -> Self { Self::with_capacity(n, e) } } }\nmod graph { pub trait EdgeType {}\npub trait IndexType: Copy {}\npub struct Graph<N, E, Ty, Ix> { n: Vec<(N, Ix)>, e: Vec<E>, t: std::marker::PhantomData<Ty> }\nimpl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { pub fn with_capacity(_: usize, _: usize) -> Self { Graph { n: Vec::new(), e: Vec::new(), t: std::marker::PhantomData } } }\nimpl<N, E, Ty, Ix> Default for Graph<N, E, Ty, Ix> { fn default() -> Self { Self::with_capacity(0, 0) } } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator, U>(u: U) where I::Item: Wf { need(u) }\n", Some((3, "the trait bound `U: Wf` is not satisfied")), Some((3, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator<Item = u8>, U>(u: U) where I::Item: Wf { need(u) }\n", Some((3, "the trait bound `U: Wf` is not satisfied")), Some((3, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>, J: Iterator>(u: T) where J::Item: Wf { need(u) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("fn need<T: Eq>(_: T) {}\nfn t<I: Iterator, U>(u: U) where I::Item: Eq { need(u) }\n", Some((2, "the trait bound `U: Eq` is not satisfied")), Some((2, "the trait bound `U: Eq` is not satisfied"))),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where I::Item: Sub { need(x); }\n", None, None),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\ntrait Sub2: Sub {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I>(x: T, _: I) where I: Iterator<Item = T>, I::Item: Sub2 { need(x); }\n", None, None),
+        ("trait Wf {}\ntrait Sub where Self: Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: IntoIterator<Item = T>>(x: T, _: I) where <I as IntoIterator>::Item: Sub { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator, J: Iterator<Item = I::Item>>(j: J) where I::Item: Wf { for x in j { need(x) } }\n", None, None),
     ]);
 }
 

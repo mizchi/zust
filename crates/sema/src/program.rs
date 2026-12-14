@@ -20507,8 +20507,15 @@ impl Program {
         // with_capacity(..) }` in data.rs, before graph_impl's `impl<N, E, Ty, Ix> Graph<N, E, Ty, Ix> { fn
         // with_capacity(..) }`): `Self::with_capacity(0, 0)` is the inherent one wherever the trait's applies, as
         // rustc's path lookup takes inherent items first. Before, the trait impl's called itself, and the call in
-        // `impl Default for Graph` asked for its bounds)
-        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group) {
+        // `impl Default for Graph` asked for its bounds). Only where the path's type may be the inherent one's: not
+        // `S::<u16>::f` beside `impl Tr for S<u8>` and `impl S<u8>`, whose `impl S<u16>` fn_for_self_ty finds
+        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group)
+            && self.path_self(p, env).is_none_or(|owner| {
+                let cs = &self.sigs[inherent as usize];
+                let mut args = vec![None; cs.generics.len()];
+                cs.self_ty.is_some_and(|ty| self.match_ty_exact(ty, owner, &mut args))
+            })
+        {
             return inherent;
         }
         // (a fn of no group: most, where a prelude type's methods make a group, as Option's `copied` of `&T` and `&mut T`)

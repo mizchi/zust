@@ -241,15 +241,77 @@ fn placeholder_env_preds(p: &Program, sid: u32) -> Option<(&[(crate::types::TySy
 
 /// Whether the fn of placeholder sid (of a projection's placeholder, `I::Item`'s, the fn of its parameter's) has a
 /// where clause on a projection or on an alias of one that may give the trait tr (`where I::Item: Wf`,
-/// `<Ul as Add<Ur>>::Output: Unsigned`, `Sum<Ul, Ur>: Unsigned`, through supertraits too): one equal to the placeholder
-/// (`I: Iterator<Item = T>`) gives it the clause's bounds, which its own do not show, and a projection's placeholder
-/// may be the clause's type (typenum's `PInt::new()` in `impl Add<PInt<Ur>> for PInt<Ul>`). Not one whose bounds do
-/// not give tr (`A::Item: Clone` for Copy), nor one on another type (`Slots<N, S>: Visit<u16>`: where_clause_meets_impl)
+/// `<Ul as Add<Ur>>::Output: Unsigned`, `Sum<Ul, Ur>: Unsigned`, through supertraits too, `where Self:` ones included):
+/// one equal to the placeholder (`I: Iterator<Item = T>`) gives it the clause's bounds, which its own do not show, and a
+/// projection's placeholder may be the clause's type (typenum's `PInt::new()` in `impl Add<PInt<Ur>> for PInt<Ul>`).
+/// Not one whose bounds do not give tr (`A::Item: Clone` for Copy), nor one on another type (`Slots<N, S>: Visit<u16>`:
+/// where_clause_meets_impl), nor one on a projection that cannot be the placeholder (`I::Item: Eq` for an unbound `U`)
 fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
     use crate::types::TySyn;
-    let Some((ps, _)) = placeholder_env_preds(p, sid) else { return false };
+    let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
+    let proj = p.assoc_placeholder_of(sid);
     let alias = |t: &TySyn| matches!(t, TySyn::Named(n) | TySyn::App(n, _) if p.aliases.contains_key(n));
-    ps.iter().any(|(t, _, bs)| (matches!(t, TySyn::Assoc(..)) || alias(t)) && bs.iter().any(|b| p.bound_implies(b, &[tr], true, 0)))
+    ps.iter().any(|(t, _, bs)| {
+        let may_be = match t {
+            TySyn::Assoc(base, member) => projection_may_be(p, sid, proj.as_ref(), name, base, member),
+            t => alias(t) && proj.is_some(),
+        };
+        may_be && bs.iter().any(|b| bound_gives(p, b, tr))
+    })
+}
+
+/// Whether the projection `base::member` of a where clause may be placeholder sid, whose parameter is named name: one of
+/// the member the projection's placeholder is of (`I::Item` for `I::Item#`), and of its parameter where the clause
+/// names one; for a parameter's placeholder, one a bound of the clause's parameter binds to it (`I: Iterator<Item =
+/// T>` for `I::Item` at T). One zustc cannot tell (a GAT's, a projection of a parameter the fn does not list) may be
+fn projection_may_be(p: &Program, sid: u32, proj: Option<&(u32, String, String)>, name: &str, base: &crate::types::TySyn, member: &str) -> bool {
+    use crate::types::TySyn;
+    if member.starts_with(crate::ast_types::GAT_PREFIX) {
+        return true;
+    }
+    let member = member.rsplit([':', '#']).next().unwrap_or(member);
+    // (`<I as Add<R>>::Output`'s self type is the first of its parts)
+    let base = match base {
+        TySyn::Tuple(parts) if !parts.is_empty() => &parts[0],
+        b => b,
+    };
+    let param = match base {
+        TySyn::Named(n) if !n.contains([':', '<']) => Some(n.as_str()),
+        _ => None,
+    };
+    match proj {
+        Some((b, _, of)) => {
+            of.rsplit([':', '#']).next().unwrap_or(of) == member
+                && param.is_none_or(|x| p.structs[*b as usize].name.strip_suffix('#').is_none_or(|bn| bn.contains([':', '<']) || bn == x))
+        }
+        None => {
+            let Some((f, _)) = p.placeholder_owner(sid) else { return true };
+            let gens = &p.sigs[f as usize].generics;
+            let binds = |b: &String| crate::ast_summary::assoc_bindings(b).iter().any(|(n, t)| n == member && matches!(t, TySyn::Named(x) if x == name));
+            // (a clause on a projection of another type, or of a parameter the fn's generics do not list: may be)
+            param.and_then(|x| gens.iter().find(|(n, _)| n == x)).is_none_or(|(_, bs)| bs.iter().any(binds))
+        }
+    }
+}
+
+/// p.bound_implies(b, [tr]) through the where-Self edges of the program's traits too: `trait Sub where Self: Wf` is
+/// `trait Sub: Wf`
+fn bound_gives(p: &Program, b: &str, tr: &str) -> bool {
+    let mut todo = vec![b];
+    let mut seen: Vec<&str> = vec![];
+    while let Some(b) = todo.pop() {
+        if p.bound_implies(b, &[tr], true, 0) {
+            return true;
+        }
+        let n = trait_name(b);
+        if seen.contains(&n) || !p.tdb.user.contains(n) {
+            continue;
+        }
+        seen.push(n);
+        todo.extend(p.tdb.assoc_supers.get(n).into_iter().flatten().filter(|s| !s.starts_with('#')).map(|s| s.trim()));
+        todo.extend(p.trait_supers.get(n).into_iter().flatten().map(|s| s.trim()));
+    }
+    false
 }
 
 /// Whether the fn of placeholder t has a where clause of the trait of the impl whose fn callee is, without arguments or
