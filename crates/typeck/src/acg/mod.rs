@@ -1087,16 +1087,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
     let mut gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
-        for (input, parameter) in bounds {
-            let input = input as usize + usize::from(!fnptr);
-            let parent = parameter as usize;
-            if parent < closure.n_parent
-                && sig.params.get(input).is_some_and(|&ty| env.params.get(parent).is_some_and(|bound| bound.1 == ty))
-                && let Some((Pat::Ident(false, _, name, None), _)) = f.sig.params.get(input)
-            {
-                gen_params.push((name.clone(), Ty::Param(parameter)));
-            }
-        }
+        add_inferred_closure_params(&mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
     }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
     if let Some((pos, message)) = ambiguous {
@@ -6982,6 +6973,23 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
         }
     }
     out
+}
+
+/// Give optimized and out-of-line closure bodies the callback input's original type parameter.
+fn add_inferred_closure_params(
+    params: &mut Vec<(String, Ty)>, f: &ItemFn, sig: &FnSig, env: &TyEnv, parent_count: usize, fnptr: bool,
+    bounds: &[(u8, u8)],
+) {
+    for &(input, parameter) in bounds {
+        let input = input as usize + usize::from(!fnptr);
+        let parent = parameter as usize;
+        if parent < parent_count
+            && sig.params.get(input).is_some_and(|&ty| env.params.get(parent).is_some_and(|bound| bound.1 == ty))
+            && let Some((Pat::Ident(false, _, name, None), _)) = f.sig.params.get(input)
+        {
+            params.push((name.clone(), Ty::Param(parameter)));
+        }
+    }
 }
 
 /// Whether the type parameters t names are all below n (a closure's: its parent's, which lead its own)
