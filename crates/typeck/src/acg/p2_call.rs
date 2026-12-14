@@ -5233,6 +5233,18 @@ impl Cx<'_> {
         };
         // (`Pin::new(&mut s).poll(cx)` with `fn poll(self: Pin<&mut Self>, ..)`: the Pin value, not what it points to)
         let p0t = p0.ty();
+        // A shared-reference field reached through Deref is copied before the arguments.
+        // The reference still holds its referent, while the loan used to read the field ends here.
+        if self.bk_on() && !via_deref && p0t == recv_ty && matches!(recv_ty, Ty::Ref(false, _))
+            && let Some(local) = self.deref_field_root(recv)
+            && let Some(at) = recv_mark.0.checked_sub(1)
+            && let Some(frame) = self.bk.frames.get_mut(at).filter(|frame| frame.len() >= recv_mark.1)
+        {
+            frame.truncate(recv_mark.1);
+            if self.bk.locals[local as usize].refs {
+                frame.push(borrowck::Src::Local(local));
+            }
+        }
         // (`self: Box<Self>`: the Box itself)
         if let Ty::Box(bi) = self.prog.sigs[id as usize].params[0] {
             let bv = match recv_box {
