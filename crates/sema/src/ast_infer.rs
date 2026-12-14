@@ -7223,6 +7223,25 @@ impl Inf<'_> {
             }
             prog.subst(sig.ret, &solution)
         };
+        if let Ty::Param(iterator) = Self::strip_refs_ty(written) {
+            let parameters = &prog.sigs[self.gen_root? as usize].generics;
+            let (_, bounds) = parameters.get(iterator as usize)?;
+            let mut items = bounds.iter()
+                .filter(|bound| {
+                    let name = bound.split('<').next().unwrap_or(bound).trim().trim_start_matches("::");
+                    matches!(name, "std::iter::Iterator" | "core::iter::Iterator")
+                        || (name == "Iterator" && !prog.user_traits.contains("Iterator"))
+                })
+                .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
+                .filter_map(|(name, ty)| (name == "Item").then_some(ty));
+            let item = items.next()?;
+            if items.next().is_some() {
+                return None;
+            }
+            let names = parameters.iter().map(|parameter| parameter.0.as_str()).collect::<Vec<_>>();
+            let Ty::Param(parameter) = prog.resolve_g(&item, &names).ok()? else { return None };
+            return Some(parameter);
+        }
         if !prog.has_param(written) {
             return None;
         }

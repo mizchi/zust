@@ -42,6 +42,14 @@ impl<B: BitBlock + Copy> ArrayBlocks<B> {
     }
 }
 
+struct IteratorBlocks<I>(I);
+
+impl<B: BitBlock, I: Iterator<Item = B>> IteratorBlocks<I> {
+    fn count(self) -> usize {
+        self.0.map(|n| n.count_ones()).sum::<usize>()
+    }
+}
+
 fn main() {
     let bits = 0b1010u32;
     let bound = BitSet(bits).count();
@@ -49,6 +57,7 @@ fn main() {
     assert_eq!(bound, 9);
     assert_eq!(bound, typed(bits));
     assert_eq!(ArrayBlocks([bits, bits]).count(), 18);
+    assert_eq!(IteratorBlocks(Blocks(Some(bits))).count(), 9);
     assert_eq!(inherent, 2);
     println!("{bound} {inherent}");
 }
