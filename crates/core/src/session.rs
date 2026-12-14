@@ -1784,6 +1784,12 @@ impl Session {
         }
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         let marks = crate::prep::hoist_marks(&src);
+        // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
+        // checks of an item's own code skip them, their own builds having checked them)
+        let ext_items: Vec<bool> = {
+            let ol = self.ctx.own_lines as usize;
+            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect()
+        };
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
             items.iter().map(|it| {
                 let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
@@ -2682,12 +2688,12 @@ impl Session {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
-        if let Some(e) = stricter_impl_bound(&src, &items[..user_src]) {
+        if let Some(e) = stricter_impl_bound(&src, &items[..user_src], &ext_items) {
             return Err(e);
         }
         // (E0276: an impl's method whose where clause bounds the impl's lifetimes or types by a lifetime the trait's,
         // read through the impl header's trait arguments, does not imply)
-        if let Some(e) = stricter_impl_where(&src, &items[..user_src]) {
+        if let Some(e) = stricter_impl_where(&src, &items[..user_src], &ext_items) {
             return Err(e);
         }
         // (E0119: two blanket impls of one trait for a bare parameter, `impl<T: A> Tr for T` and `impl<T: B> Tr for T`,
@@ -3150,7 +3156,7 @@ impl Session {
                 }
             }
         }
-        unsafe_impls(&src, &items[..user_src])?;
+        unsafe_impls(&src, &items[..user_src], &ext_items)?;
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
@@ -3188,7 +3194,6 @@ impl Session {
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
-        let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
         let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
@@ -4549,6 +4554,9 @@ impl Session {
         // supertraits (all the way up), or the method's own `where Self: Tr`; a trait of the program's)
         if !prog.tdb.user.is_empty() {
             for (ii, it) in items.iter().enumerate().take(user.min(items.len())) {
+                if ext_items.get(ii).copied().unwrap_or(false) {
+                    continue;
+                }
                 let ItemKind::TraitMember(h) = it.kind else { continue };
                 let Some(own) = sums.get(h as usize).and_then(|s| s.trait_decl.clone()) else { continue };
                 let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
@@ -4763,7 +4771,7 @@ impl Session {
         // (E0107: an impl giving one of the program's traits the wrong number of generic arguments; only with a trait
         // header and an impl header)
         if items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitHeader)) && items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::ImplHeader)) {
-            if let Some(e) = first_trait_arity_error(&src, src0, &items[..user]) {
+            if let Some(e) = first_trait_arity_error(&src, src0, &items[..user], &ext_items) {
                 return Err(e);
             }
         }
@@ -4773,7 +4781,7 @@ impl Session {
         }
         // (E0107 at a bound that gives one of the program's traits the wrong number of generic arguments)
         if items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitHeader)) {
-            if let Some(e) = first_bound_arity_error(&src, src0, &items[..user]) {
+            if let Some(e) = first_bound_arity_error(&src, src0, &items[..user], &ext_items) {
                 return Err(e);
             }
         }
@@ -5778,15 +5786,23 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
     }).collect();
     // (the program's item names)
     const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
-    let mut item_names: crate::fxhash::FxSet<&str> = Default::default();
-    for it in items {
-        let ids: Vec<&str> = it.idents.iter().map(|&(a, b)| src.get(a as usize..b as usize).unwrap_or("")).collect();
-        if let Some(k) = ids.iter().take(8).position(|w| KEYWORDS.contains(w)) {
-            if let Some(n) = ids.get(k + 1) {
-                item_names.insert(n);
+    // (the identifier after the first keyword among an item's first eight; made when a fn is looked at)
+    let item_names_cell: std::cell::OnceCell<crate::fxhash::FxSet<&str>> = std::cell::OnceCell::new();
+    let item_names = || item_names_cell.get_or_init(|| {
+        let mut names: crate::fxhash::FxSet<&str> = Default::default();
+        for it in items {
+            let mut after_keyword = false;
+            for &(a, b) in it.idents.iter().take(9) {
+                let w = src.get(a as usize..b as usize).unwrap_or("");
+                if after_keyword {
+                    names.insert(w);
+                    break;
+                }
+                after_keyword = KEYWORDS.contains(&w);
             }
         }
-    }
+        names
+    });
     // (a fn's own locals: its parameters, its `let`s and its `self`)
     fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, out: &mut Vec<String>) {
         if sig.recv.is_some() {
@@ -6050,7 +6066,7 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
         // (a constant's value: the first local it names, with `self` (which the walk does not give) where it is written)
         let in_const = f.is_none();
         let found_use = match &f {
-            Some(f) => capture(&f.sig, &f.block, &outer, &item_names),
+            Some(f) => capture(&f.sig, &f.block, &outer, item_names()),
             None => layout_uses.into_iter().find(|(name, _)| scoped.contains(name))
                 .map(|(name, pos)| (String::new(), name, pos))
                 .or_else(|| values.iter().find_map(|e| {
@@ -6058,7 +6074,7 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
                     if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
                         used.push(("self".to_string(), Default::default()));
                     }
-                    used.into_iter().find(|(n, _)| !item_names.contains(n.as_str()) && outer.contains(n)).map(|(n, at)| (String::new(), n, at))
+                    used.into_iter().find(|(n, _)| !item_names().contains(n.as_str()) && outer.contains(n)).map(|(n, at)| (String::new(), n, at))
                 })),
         };
         let Some((fname, name, at)) = found_use else { continue };
@@ -6331,14 +6347,15 @@ fn trait_arities<'a>(src: &'a str, items: &[SrcItem]) -> crate::fxhash::FxMap<&'
     decl
 }
 
-fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
+fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     use crate::lexer::ItemKind;
     let decl = trait_arities(src, items);
     if decl.is_empty() {
         return None;
     }
     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
-    for it in items.iter().filter(|it| matches!(it.kind, ItemKind::ImplHeader)) {
+    for (_, it) in items.iter().enumerate().filter(|(i, it)| matches!(it.kind, ItemKind::ImplHeader) && !ext.get(*i).copied().unwrap_or(false)) {
         let text = &src[it.start..it.end];
         let b = text.as_bytes();
         let t = crate::lexer::tokenize(b);
@@ -6399,7 +6416,8 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
 /// E0107 at a bound that names one of the program's traits with the wrong number of generic (type / const) arguments,
 /// after `:`, `+`, `impl` or `dyn` in any item: `fn two<T: Trait<Type: Default>>()` with `trait Trait<Type>` gives
 /// none (an associated type's bound or binding, `Type: ..` / `Type = ..`, is no argument; lifetimes are not counted)
-fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their traits are read, their bounds not checked (their own builds did)
+fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let decl = trait_arities(src, items);
     if !decl.values().any(|d| d.is_some_and(|(r, _)| r > 0)) {
         return None;
@@ -6408,7 +6426,10 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem]) -> Option<S
     // (whether an item names one of the traits: by its identifier tokens (SrcItem::idents, a raw one's `r#` too), not a
     // search of its text for each trait's name, which took items × traits over a crate's dependencies' interfaces)
     let names_one = |n: &str| decl.contains_key(n) || n.strip_prefix("r#").is_some_and(|n| decl.contains_key(n));
-    for it in items {
+    for (i, it) in items.iter().enumerate() {
+        if ext.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let text = &src[it.start..it.end];
         let named = if it.idents.is_empty() {
             decl.keys().any(|n| text.contains(n))
@@ -13830,7 +13851,8 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary]) 
 
 /// E0200: an impl of an unsafe trait (`Send`, `Sync`, or an `unsafe trait` of the program) must be an `unsafe impl`.
 /// Implementing `Send` for a type holding an `Rc` is how safe code would otherwise share it between threads
-fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
+/// ext: the dependencies' items (ext_items): their unsafe traits are read, their impls not checked (their own builds did)
+fn unsafe_impls(src: &str, items: &[SrcItem], ext: &[bool]) -> R<()> {
     // (an item's first byte past its leading whitespace: a fn's `f` is no `unsafe trait` and no `impl`, nor is any item
     // but one that starts with those, `pub`, an attribute or a comment)
     let head = |it: &SrcItem| src.get(it.start..it.end).and_then(|t| t.bytes().find(|b| !b.is_ascii_whitespace())).unwrap_or(0);
@@ -13848,8 +13870,8 @@ fn unsafe_impls(src: &str, items: &[SrcItem]) -> R<()> {
             }
         }
     }
-    for it in items {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !matches!(head(it), b'i' | b'u' | b'#' | b'/') {
+    for (i, it) in items.iter().enumerate() {
+        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplHeader) || !matches!(head(it), b'i' | b'u' | b'#' | b'/') || ext.get(i).copied().unwrap_or(false) {
             continue;
         }
         let (t, skipped) = after_attrs(src.get(it.start..it.end).unwrap_or(""));
@@ -15646,7 +15668,8 @@ fn subst_names(t: &str, map: &[(String, String)]) -> String {
 /// `trait Master<'a, T, U>`: the trait's `where T: 'a` is the impl's `U: 'a`), with the trait's and the impl's own
 /// header bounds. Not compared where a type of the signatures implies it (`x: &'a V` implies `V: 'a`), nor for the
 /// method's own parameters (stricter_impl_bound, early_mismatch). At the bound
-fn stricter_impl_where(src: &str, items: &[SrcItem]) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
+fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     // (a member's text to its body or its `;`, not one in its types: `fn f(_: [u8; 1]);`)
@@ -15722,8 +15745,11 @@ fn stricter_impl_where(src: &str, items: &[SrcItem]) -> Option<String> {
     if traits.is_empty() {
         return None;
     }
-    for m in items {
+    for (mi, m) in items.iter().enumerate() {
         let K::ImplMember(h) = m.kind else { continue };
+        if ext.get(mi).copied().unwrap_or(false) {
+            continue;
+        }
         let mt = text(m);
         let mh = &mt[..member_head(mt)];
         if !(mh.contains("where") && mh.contains('\'')) {
@@ -16069,20 +16095,22 @@ fn sig_type_pieces(t: &str) -> Vec<&str> {
 /// `fmt::Write` and a macro's `core :: fmt :: Write` are one trait, `io::Write` another), not its arguments; not
 /// lifetimes, nor the impl's own parameters. Then a parameter the impl leaves Sized where the trait's is `?Sized`.
 /// Only read for a program with a trait with a generic method
-fn stricter_impl_bound(src: &str, items: &[SrcItem]) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
+fn stricter_impl_bound(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     // (a trait member with type parameters of its own: `fn f<T` before its `(`)
     let generic_fn = |t: &str| t.find('(').is_some_and(|p| t[..p].contains('<') && t[..p].contains("fn "));
-    if !items.iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) && generic_fn(text(it))) {
+    let own_member = items.iter().enumerate().any(|(i, it)| matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !ext.get(i).copied().unwrap_or(false));
+    if !own_member || !items.iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) && generic_fn(text(it))) {
         return None;
     }
-    let (line, col, m) = stricter_impl_bound_in(src, items)?;
+    let (line, col, m) = stricter_impl_bound_in(src, items, ext)?;
     Some(format!("{line}:{col}: {m}"))
 }
 
 #[cold]
 #[inline(never)]
-fn stricter_impl_bound_in(src: &str, items: &[SrcItem]) -> Option<(usize, usize, String)> {
+fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<(usize, usize, String)> {
     use crate::lexer::ItemKind as K;
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     let generic_fn = |t: &str| t.find('(').is_some_and(|p| t[..p].contains('<') && t[..p].contains("fn "));
@@ -16261,8 +16289,11 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem]) -> Option<(usize, usize,
     let mut by_text: crate::fxhash::FxMap<&str, Option<u32>> = Default::default();
     // (a member's verdict: E0276 at a bound, or E0049 with (its own, the trait's) type parameter counts)
     let mut verdicts: crate::fxhash::FxMap<(u32, &str, bool), Option<Result<crate::parse::Pos, (usize, usize, bool)>>> = Default::default();
-    for m in items {
+    for (mi, m) in items.iter().enumerate() {
         let K::ImplMember(h) = m.kind else { continue };
+        if ext.get(mi).copied().unwrap_or(false) {
+            continue;
+        }
         // (a fn of the impl: a generic one for E0276, any for E0049 against a generic method of the trait)
         if !text(m).contains("fn ") {
             continue;
@@ -25352,7 +25383,9 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         };
         format!("the size for values of type `{n}` cannot be known at compilation time (E0277)")
     };
-    let mut sids: Vec<u32> = (0..prog.structs.len() as u32).filter(|&s| prog.structs[s as usize].base.is_none() && prog.struct_item.get(s as usize).is_some_and(|&ii| user_sm(ii as usize))).collect();
+    // (the crate's own items: a dependency's (ext_items) were checked by its own build)
+    let own = |ii: usize| user_sm(ii) && !ext_items.get(ii).copied().unwrap_or(false);
+    let mut sids: Vec<u32> = (0..prog.structs.len() as u32).filter(|&s| prog.structs[s as usize].base.is_none() && prog.struct_item.get(s as usize).is_some_and(|&ii| own(ii as usize))).collect();
     sids.sort_by_key(|&s| prog.struct_item[s as usize]);
     for sid in sids {
         let sd = &prog.structs[sid as usize];
@@ -25389,6 +25422,9 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
         implies_sized(bounds) || bounds.iter().any(|b| trait_self_implies_sized(src, items, decls, b, &implies_sized))
     };
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if !own(ii) {
+            continue;
+        }
         if sm.trait_decl.is_some() && sm.trait_generics.iter().any(|(name, _)| matches!(name.as_str(), "#supers" | crate::types::LT_SUPERS)) {
             use crate::parse::ItemKind as Parsed;
             let item = &items[ii];
