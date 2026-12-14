@@ -14691,12 +14691,20 @@ fn part153_bounds_of_the_programs_traits_in_generic_bodies() {
 
 #[test]
 fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_trait_impls() {
-    // (the crate survey's false E0277s: a where clause on a projection's placeholder, `<Ul as Add<Ur>>::Output:
-    // Unsigned` through an alias too (typenum's `PInt::new()`); one on another type that names the parameter,
-    // `FixedBitSet: VisitMap<N>` (petgraph's `self.is_visited(&n)`), `Inner<St, St::Item>: FusedStream` (futures-util's
-    // Flatten); and `Self::with_capacity(0, 0)` with a trait impl's fn of the name indexed before the inherent one
-    // (petgraph's Graph), which is the inherent fn, whatever the trait impl's bounds)
+    // (the crate survey's false E0277s: a where clause on a projection or an alias of one that gives the trait, for a
+    // projection's placeholder too (`<Ul as Add<Ur>>::Output: Unsigned`, typenum's `PInt::new()`); one of the trait of
+    // the impl whose fn is called, without arguments or with ones that name the parameter (`FixedBitSet: VisitMap<N>`,
+    // petgraph's `self.is_visited(&n)`; `Inner<St, St::Item>: FusedStream`, futures-util's Flatten); and
+    // `Self::with_capacity(0, 0)` with a trait impl's fn of the name indexed before the inherent one (petgraph's
+    // Graph), which is the inherent fn, whatever the trait impl's bounds. Still E0277: a clause of another trait on a
+    // type without the parameter, one of the trait with other arguments (`FixedBitSet: VisitMap<u32>`), one whose
+    // bounds do not give the trait (`u8: Copy`, `A::Item: Clone`))
     part118_cases(&[
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl Other for V<u8> {}\nfn t<T>(t: T) where V<u8>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl<T> Other for V<T> {}\nfn t<T, U>(t: T) where V<U>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator>(i: I) where u8: Copy { for x in i { need(x) } }\n", Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied")), Some((3, "the trait bound `<I as Iterator>::Item: Wf` is not satisfied"))),
+        ("pub trait IndexType: Copy {}\nimpl IndexType for u32 {}\npub struct FixedBitSet;\npub trait VisitMap<N> { fn is_visited(&self, n: &N) -> bool; }\nimpl<Ix: IndexType> VisitMap<Ix> for FixedBitSet { fn is_visited(&self, _: &Ix) -> bool { true } }\npub trait FilterNode<N> { fn include_node(&self, node: N) -> bool; }\nimpl<N> FilterNode<N> for FixedBitSet where FixedBitSet: VisitMap<u32> { fn include_node(&self, n: N) -> bool { self.is_visited(&n) } }\n", Some((7, "the trait bound `N: IndexType` is not satisfied")), Some((7, "the trait bound `N: IndexType` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<A: Iterator<Item: Clone>>(a: A::Item) { need(a) }\n", Some((3, "the trait bound `<A as Iterator>::Item: Wf` is not satisfied")), Some((3, "the trait bound `<A as Iterator>::Item: Wf` is not satisfied"))),
         ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nstruct W<T>(T);\nimpl<Ul, Ur> Add<W<Ur>> for W<Ul> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned {\n    type Output = PInt<<Ul as Add<Ur>>::Output>;\n    fn add(self, _: W<Ur>) -> Self::Output { PInt::new() }\n}\n", None, None),
         ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\nfn f<Ul, Ur>() -> PInt<<Ul as Add<Ur>>::Output> where Ul: Add<Ur>, <Ul as Add<Ur>>::Output: Unsigned { PInt::new() }\n", None, None),
         ("use std::ops::Add;\nuse std::marker::PhantomData;\ntrait Unsigned {}\nstruct PInt<U>(PhantomData<U>);\nimpl<U: Unsigned> PInt<U> { fn new() -> Self { PInt(PhantomData) } }\ntype Sum<A, B> = <A as Add<B>>::Output;\nfn f<Ul, Ur>() -> PInt<Sum<Ul, Ur>> where Ul: Add<Ur>, Sum<Ul, Ur>: Unsigned { PInt::new() }\n", None, None),

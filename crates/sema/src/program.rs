@@ -2437,7 +2437,9 @@ impl Insts {
                 // is reported from a placeholder instance too, marked so)
                 // (std's trait of a type parameter's placeholder that none of its bounds gives (`T: Copy` of `fn
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) {
+                // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
+                // where_clause_meets_impl)
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
                 // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
@@ -2447,6 +2449,7 @@ impl Insts {
                 if own && !tr.contains(['<', '(', '=', '\''])
                     && prog.tdb.placeholder_lacks_own(prog, t, tr.trim())
                     && prog.tdb.excludes_rigid(prog, t, tr.trim())
+                    && !crate::traits::where_clause_meets_impl(prog, t, base)
                 {
                     return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), tr.trim().replace("__u_", ""), crate::traits::SOLVED_NO));
                 }
