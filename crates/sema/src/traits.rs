@@ -245,16 +245,42 @@ fn placeholder_env_preds(p: &Program, sid: u32) -> Option<(&[(crate::types::TySy
 /// one equal to the placeholder (`I: Iterator<Item = T>`) gives it the clause's bounds, which its own do not show, and a
 /// projection's placeholder may be the clause's type (typenum's `PInt::new()` in `impl Add<PInt<Ur>> for PInt<Ul>`).
 /// Not one whose bounds do not give tr (`A::Item: Clone` for Copy), nor one on another type (`Slots<N, S>: Visit<u16>`:
-/// where_clause_meets_impl), nor one on a projection that cannot be the placeholder (`I::Item: Eq` for an unbound `U`)
+/// where_clause_meets_impl), nor one on a projection that cannot be the placeholder (`I::Item: Eq` for an unbound `U`).
+/// An alias of a projection is read as the projection it stands for (`Item<I>` of `type Item<I> = <I as
+/// Iterator>::Item`)
 fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
     use crate::types::TySyn;
     let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
     let proj = p.assoc_placeholder_of(sid);
-    let alias = |t: &TySyn| matches!(t, TySyn::Named(n) | TySyn::App(n, _) if p.aliases.contains_key(n));
     ps.iter().any(|(t, _, bs)| {
         let may_be = match t {
             TySyn::Assoc(base, member) => projection_may_be(p, sid, proj.as_ref(), name, base, member),
-            t => alias(t) && proj.is_some(),
+            TySyn::Named(n) | TySyn::App(n, _) => match p.aliases.get(n) {
+                Some((params, TySyn::Assoc(base, member))) => {
+                    let args = match t {
+                        TySyn::App(_, args) => args.as_slice(),
+                        _ => &[],
+                    };
+                    // (the alias's self type with the clause's arguments for the alias's parameters: `I` of
+                    // `Item<I>`; one zustc cannot read so may be)
+                    let base = match &**base {
+                        TySyn::Tuple(parts) if !parts.is_empty() => &parts[0],
+                        b => b,
+                    };
+                    match base {
+                        TySyn::Named(x) => match params.iter().position(|q| q == x) {
+                            Some(i) if params.len() == args.len() => projection_may_be(p, sid, proj.as_ref(), name, &args[i], member),
+                            Some(_) => true,
+                            None => projection_may_be(p, sid, proj.as_ref(), name, base, member),
+                        },
+                        _ => true,
+                    }
+                }
+                // (an alias of an alias: may be; of another type: not the placeholder)
+                Some((_, TySyn::Named(m) | TySyn::App(m, _))) => p.aliases.contains_key(m),
+                _ => false,
+            },
+            _ => false,
         };
         may_be && bs.iter().any(|b| bound_gives(p, b, tr))
     })

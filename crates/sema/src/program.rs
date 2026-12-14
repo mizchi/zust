@@ -20508,15 +20508,24 @@ impl Program {
         // with_capacity(..) }`): `Self::with_capacity(0, 0)` is the inherent one wherever the trait's applies, as
         // rustc's path lookup takes inherent items first. Before, the trait impl's called itself, and the call in
         // `impl Default for Graph` asked for its bounds). Only where the path's type may be the inherent one's: not
-        // `S::<u16>::f` beside `impl Tr for S<u8>` and `impl S<u8>`, whose `impl S<u16>` fn_for_self_ty finds
-        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group)
-            && self.path_self(p, env).is_none_or(|owner| {
-                let cs = &self.sigs[inherent as usize];
-                let mut args = vec![None; cs.generics.len()];
-                cs.self_ty.is_some_and(|ty| self.match_ty_exact(ty, owner, &mut args))
-            })
-        {
-            return inherent;
+        // `S::<u16>::f` beside `impl Tr for S<u8>` and `impl S<u8>`, whose `impl S<u16>` fn_for_self_ty finds, nor
+        // `S::<str>::f` beside `impl<T: ?Sized> Tr for S<T>` and `impl<T> S<T>`, whose implicit `T: Sized` str
+        // does not meet (the trait impl's fn, as rustc's). For `Self::f` and without the path's type, the inherent
+        // impl's parameters must be as unsized as the trait impl's too: rustc reads `Self::f` in the generic body, where
+        // `impl<T: ?Sized> Tr for S<T>`'s `Self::f` is the trait's whatever T the instance has
+        if self.sigs[id as usize].impl_trait.is_some() && let Some(inherent) = self.inherent_beside_impl_fn(id, group) {
+            let as_unsized = || self.fn_maybe_unsized.get(&id).is_none_or(|ts| ts.iter().all(|i| self.fn_maybe_unsized.get(&inherent).is_some_and(|cs| cs.contains(i))));
+            let fits = (p.segs.first().is_none_or(|s| s.name != "Self") || as_unsized()) && match self.path_self(p, env) {
+                Some(owner) => {
+                    let cs = &self.sigs[inherent as usize];
+                    let mut args = vec![None; cs.generics.len()];
+                    cs.self_ty.is_some_and(|ty| self.match_ty_exact(ty, owner, &mut args)) && self.impl_sized_args_fit(inherent, &args)
+                }
+                None => as_unsized(),
+            };
+            if fits {
+                return inherent;
+            }
         }
         // (a fn of no group: most, where a prelude type's methods make a group, as Option's `copied` of `&T` and `&mut T`)
         if !self.self_ty_group_fns.contains(&id) {

@@ -14724,7 +14724,8 @@ fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_
     // type without the parameter, one of the trait with other arguments (`FixedBitSet: VisitMap<u32>`), one whose
     // bounds do not give the trait (`u8: Copy`, `A::Item: Clone`), and one on a projection that cannot be the
     // parameter (`I::Item: Eq` for an unbound `U`, `J::Item: Wf` beside `I: Iterator<Item = T>`). A bound's where-Self
-    // supertraits count (`trait Sub where Self: Wf`))
+    // supertraits count (`trait Sub where Self: Wf`), and an alias of a projection is the projection (`Item<I>: Wf` of
+    // `type Item<I> = <I as Iterator>::Item`))
     part118_cases(&[
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl Other for V<u8> {}\nfn t<T>(t: T) where V<u8>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nstruct V<T>(T);\ntrait Other {}\nimpl<T> Other for V<T> {}\nfn t<T, U>(t: T) where V<U>: Other { need(t) }\n", Some((6, "the trait bound `T: Wf` is not satisfied")), Some((6, "the trait bound `T: Wf` is not satisfied"))),
@@ -14748,6 +14749,10 @@ fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_
         ("trait Wf {}\ntrait Sub where Self: Wf {}\ntrait Sub2: Sub {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I>(x: T, _: I) where I: Iterator<Item = T>, I::Item: Sub2 { need(x); }\n", None, None),
         ("trait Wf {}\ntrait Sub where Self: Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<T, I: IntoIterator<Item = T>>(x: T, _: I) where <I as IntoIterator>::Item: Sub { need(x); }\n", None, None),
         ("trait Wf {}\nfn need<T: Wf>(_: T) {}\nfn t<I: Iterator, J: Iterator<Item = I::Item>>(j: J) where I::Item: Wf { for x in j { need(x) } }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where Item<I>: Wf { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\ntype It2<I> = Item<I>;\nfn t<T, I: Iterator<Item = T>>(x: T, _: I) where It2<I>: Wf { need(x); }\n", None, None),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<I: Iterator, U>(x: U, _: I) where Item<I>: Wf { need(x); }\n", Some((4, "the trait bound `U: Wf` is not satisfied")), Some((4, "the trait bound `U: Wf` is not satisfied"))),
+        ("trait Wf {}\nfn need<T: Wf>(_: T) {}\ntype Item<I> = <I as Iterator>::Item;\nfn t<T, I: Iterator<Item = T>, J: Iterator>(x: T, _: I) where Item<J>: Wf { need(x); }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
     ]);
 }
 
