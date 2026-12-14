@@ -90,6 +90,7 @@ hashlink
 heapless
 heck
 hex
+hmac
 http
 http-body
 http-body-util
