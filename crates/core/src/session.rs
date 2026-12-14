@@ -564,15 +564,14 @@ pub const CONST_CHECK_FN: &str = "__zust_const_";
 /// text, the line of each initializer, the fns' prefix, and where each initializer is: ConstPlace). None without one. Not
 /// one whose initializer defines items (a fn body would hoist them again). An enum's discriminants likewise, of its
 /// `#[repr(..)]` integer type or isize
-fn const_check_item(src: &str, items: &[SrcItem]) -> Option<(String, Vec<usize>, String, Vec<Option<ConstPlace>>)> {
+fn const_check_item(src: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Option<(String, Vec<usize>, String, Vec<Option<ConstPlace>>)> {
     // (each probe's type and initializer, named at the end)
     let mut probes: Vec<(String, String)> = vec![];
     let mut lines = vec![];
     // (where a constant's or a static's initializer starts as written: its line and column, not for one hoisted)
     let mut starts: Vec<Option<(usize, usize)>> = vec![];
-    // (an item hoisted out of a fn body: the line it was written on, prep::HOIST_MARK; looked for at the first)
-    let marks: std::cell::OnceCell<Vec<(usize, usize)>> = std::cell::OnceCell::new();
-    let written = |l: usize| crate::prep::hoisted_at(marks.get_or_init(|| crate::prep::hoist_marks(src)), l).unwrap_or(l);
+    // (an item hoisted out of a fn body: the line it was written on, prep::HOIST_MARK)
+    let written = |l: usize| crate::prep::hoisted_at(marks, l).unwrap_or(l);
     // (nor one with a `return`, which would return from the fn: E0572 in a constant)
     let items_inside = ["fn ", "struct ", "enum ", "union ", "impl ", "trait ", "mod ", "use ", "static ", "const ", "macro_rules", "type "];
     // (its comments blanked; `*const T` is a type, no item)
@@ -1716,13 +1715,19 @@ impl Session {
         // (the program's own items, before the constants' fns: what the source's own scans read)
         let user_src = user;
         self.const_lines.clear();
+        // (the items hoisted out of fn bodies, by the lines they were written on: prep::HOIST_MARK)
+        let mut marks = crate::prep::hoist_marks(&src);
         if self.checking {
-            if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user]) {
+            if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user], &marks) {
                 if !src.ends_with('\n') {
                     src.push('\n');
                 }
                 let off = src.len();
                 src.push_str(&text);
+                // (the constants' fns hoist nothing: their marks are the source's, unless a mark is in their text)
+                if crate::prep::has_hoist_mark(&text) {
+                    marks = crate::prep::hoist_marks(&src);
+                }
                 if let Ok(mut its) = lexer::split(&text) {
                     for it in &mut its {
                         it.start += off;
@@ -1884,7 +1889,7 @@ impl Session {
             let _ = std::fs::write(p, &src);
         }
         let cid = self.cid;
-        let mut sums: Vec<Summary> = vec![Summary::default(); items.len()];
+        let mut sums: Vec<Summary> = std::iter::repeat_with(Summary::default).take(items.len()).collect();
         let mut n_parsed = 0;
         // (the last analysis's summaries (keep_for_edits; not without the cache, which would not give them), and each
         // item's key, to keep this one's for the next. One parsed now is kept as it is: its bytes decode to the same
@@ -1897,7 +1902,6 @@ impl Session {
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         // (the fingerprints of the summaries read from the cache, by their bytes (iface_fp))
         let mut bytes_fp: Vec<Option<u64>> = vec![None; items.len()];
-        let marks = crate::prep::hoist_marks(&src);
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
         // checks of an item's own code skip them, their own builds having checked them)
         let ext_items: Vec<bool> = {
@@ -1935,6 +1939,8 @@ impl Session {
         for pass in 0..2 {
             // (キャッシュにないもの: (番号, キー))
             let mut miss: Vec<(usize, Key)> = vec![];
+            // (the kept summaries' bytes: (number, key, bytes))
+            let mut fetched: Vec<(usize, Key, Vec<u8>)> = vec![];
             for (i, it) in items.iter().enumerate() {
                 let header = matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader);
                 if header != (pass == 0) {
@@ -1955,21 +1961,37 @@ impl Session {
                         continue;
                     }
                 }
-                if let Some(d) = self.get(k)
-                    && let Some(sm) = Summary::decode(&d)
-                {
-                    // (the hash of its bytes, what the fingerprint below hashes: a summary encodes to the bytes it
-                    // decodes from)
-                    if matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) && !sm.fns.is_empty() {
-                        let mut hh = KeyHasher::new();
-                        hh.add(&d[..]);
-                        bytes_fp[i] = Some(hh.finish() as u64);
-                    }
-                    sums[i] = sm;
+                if let Some(d) = self.get(k) {
+                    fetched.push((i, k, d));
                     continue;
                 }
                 miss.push((i, k));
             }
+            // (the kept summaries decoded, on a few threads for many: each is its own bytes')
+            let decoded = in_parallel(&fetched, 512, |&(i, _, ref d)| {
+                let sm = Summary::decode(d)?;
+                // (the hash of its bytes, what the fingerprint below hashes: a summary encodes to the bytes it
+                // decodes from)
+                let fp = (matches!(items[i].kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) && !sm.fns.is_empty()).then(|| {
+                    let mut hh = KeyHasher::new();
+                    hh.add(&d[..]);
+                    hh.finish() as u64
+                });
+                Some((sm, fp))
+            });
+            for ((i, k, _), got) in fetched.drain(..).zip(decoded) {
+                match got {
+                    Some((sm, fp)) => {
+                        if fp.is_some() {
+                            bytes_fp[i] = fp;
+                        }
+                        sums[i] = sm;
+                    }
+                    None => miss.push((i, k)),
+                }
+            }
+            // (in the items' order, the order they are made and their errors found in)
+            miss.sort_unstable_by_key(|&(i, _)| i);
             // (多ければ fork して分けて作る: 子 k は j % jobs == k のものを作り、直列化して返す)
             // (not in a process of more threads than this one: single_threaded)
             let jobs = if !cfg!(target_arch = "wasm32") && single_threaded() { self.opts.jobs.min(miss.len() / 32).max(1) } else { 1 };
@@ -2153,6 +2175,7 @@ impl Session {
                 h.add(&item_editions);
             }
             let mut new_fp: FxMap<Key, u64> = FxMap::default();
+            let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
                 if !is_fn || self.opts.opt {
@@ -2169,7 +2192,7 @@ impl Session {
                 let x = match (self.sum_fp.get(&it.hash), bytes_fp[i]) {
                     (Some(&x), _) => x,
                     (None, Some(x)) => {
-                        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && x != encoded() {
+                        if verify && x != encoded() {
                             panic!("internal: a summary's bytes from the cache differ from its encoding");
                         }
                         x
@@ -5040,8 +5063,64 @@ impl Session {
                 k.entry(sum_keys[i]).or_default().push(sm);
             }
             self.sum_keep = Some(k);
+        } else {
+            drop_in_parallel(sums, 2048);
         }
         Ok(a)
+    }
+}
+
+/// How many threads to share n pieces of work between, at least min a thread (1: this one alone). Scoped threads
+/// only, done when the work is: a process of one thread forks for its parallel work (single_threaded)
+fn work_threads(n: usize, min: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || n < 2 * min {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
+    cores.min(4).min(n / min).max(1)
+}
+
+/// f of each of xs, in their order, on a few scoped threads for many (work_threads)
+fn in_parallel<T: Sync, R: Send>(xs: &[T], min: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = work_threads(xs.len(), min);
+    if threads <= 1 {
+        return xs.iter().map(f).collect();
+    }
+    let chunk = xs.len().div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = xs.chunks(chunk).skip(1).map(|c| scope.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
+        let mut out: Vec<R> = xs[..chunk.min(xs.len())].iter().map(f).collect();
+        for part in parts {
+            out.extend(part.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        out
+    })
+}
+
+/// Drops v on a few scoped threads for many elements (an analysis's summaries, each of many allocations)
+fn drop_in_parallel<T: Send>(mut v: Vec<T>, min: usize) {
+    let threads = work_threads(v.len(), min);
+    if threads <= 1 {
+        return;
+    }
+    let n = v.len();
+    let chunk = n.div_ceil(threads);
+    // SAFETY: v forgets its elements first, keeping its buffer; each is then dropped once, by its part's thread (a
+    // panic in a drop leaves the rest of its part undropped). v frees the buffer alone after
+    unsafe {
+        v.set_len(0);
+        let base = v.as_mut_ptr();
+        let parts: Vec<&mut [T]> = (0..n).step_by(chunk).map(|lo| std::slice::from_raw_parts_mut(base.add(lo), chunk.min(n - lo))).collect();
+        // (each joined: a thread the scope alone waits for may not have exited yet, and single_threaded counts it)
+        std::thread::scope(|scope| {
+            let hs: Vec<_> = parts.into_iter().map(|part| scope.spawn(move || std::ptr::drop_in_place(part as *mut [T]))).collect();
+            for h in hs {
+                if let Err(e) = h.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
+        });
     }
 }
 
