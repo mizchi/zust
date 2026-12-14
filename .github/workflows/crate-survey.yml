@@ -1,40 +1,90 @@
 name: Crate survey
 
-# Builds the top crates of crates.io (cratebench/survey/crates.tsv) with zago, each in a probe package in a temporary
-# directory (sources from crates.io, versions from cratebench/survey/Cargo.lock), and commits what it finds to main:
-# CRATES_SUPPORT.md, TODO.md's "what to fix next", cratebench/survey/results.json and a row of
-# cratebench/survey/history.tsv. The Pages workflow then
-# rebuilds /crates/ from them. It reports; it does not fail on a crate that does not build yet.
-#
-# Two jobs: the survey runs the crates' build scripts (code from crates.io), so it has a read-only token and keeps no
-# credentials in its checkout; the publish job, which may push, runs none of that code and takes the survey's files
-# as data.
+# Pull requests must build every protected crate profile. On main, the full survey reports current support and adds
+# newly passing profiles to passing.txt. Build scripts run in jobs with a read-only token and no checkout credentials.
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     paths:
       - src/**
       - crates/**
+      - .cargo/**
+      - Cargo.toml
       - Cargo.lock
-      - cratebench/survey/survey.py
-      - cratebench/survey/crates.tsv
-      - cratebench/survey/Cargo.lock
+      - cratebench/test.py
+      - cratebench/survey/**
       - .github/workflows/crate-survey.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# (one run at a time; a push while one runs waits, and only the latest waiting one runs: every run finishes)
+# Run PRs independently. Serialize main surveys so their report and baseline updates stay in order.
 concurrency:
-  group: crate-survey
-  cancel-in-progress: false
+  group: crate-survey-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Crate support ratchet
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test the ratchet
+        run: python3 -m unittest discover -s cratebench/survey -p 'test_ratchet.py'
+      - name: Read the tested base's ratchet
+        run: |
+          if git cat-file -e HEAD^1:cratebench/survey/passing.txt 2>/dev/null; then
+            git show HEAD^1:cratebench/survey/passing.txt > "$RUNNER_TEMP/crate-passing-base.txt"
+          else
+            git show HEAD^1:cratebench/survey/results.json > "$RUNNER_TEMP/crate-results-base.json"
+            python3 cratebench/survey/ratchet.py tighten "$RUNNER_TEMP/crate-passing-base.txt" "$RUNNER_TEMP/crate-results-base.json"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Build zustc and zago
+        run: cargo build --release --locked -p zustc -p zago
+      - name: Build the protected crate profiles
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/crate-ratchet"
+          mkdir -p "$work"
+          python3 cratebench/survey/survey.py verify --base "$RUNNER_TEMP/crate-passing-base.txt" --work "$work" 2>&1 |
+            tee "$work/report.log"
+      - name: Crate support summary
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/crate-ratchet/report.log"
+          if test -f "$report"; then
+            if grep -q '^Crate support ratchet:' "$report"; then
+              sed -n '/^Crate support ratchet:/,$p' "$report" >> "$GITHUB_STEP_SUMMARY"
+            else
+              tail -5 "$report" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crate-support-ratchet
+          path: |
+            ${{ runner.temp }}/crate-ratchet/report.log
+            ${{ runner.temp }}/crate-ratchet/probes/*/check.log
+            ${{ runner.temp }}/crate-ratchet/probes/*/build.log
+
   survey:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -64,6 +114,25 @@ jobs:
             cratebench/survey/history.tsv
           if-no-files-found: error
 
+  check-main:
+    name: Crate support on main
+    needs: survey
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: crate-survey
+          path: ${{ runner.temp }}/crate-survey
+      - name: Check the full survey against the ratchet
+        shell: bash
+        run: |
+          python3 cratebench/survey/ratchet.py check cratebench/survey/passing.txt \
+            "$RUNNER_TEMP/crate-survey/cratebench/survey/results.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # (as bench.yml commits the README's numbers: on main only, retried when main moves on. No cargo, zago or crate
   #  code runs here)
   publish:
@@ -86,6 +155,8 @@ jobs:
           # (TODO.md: only its crate-priorities block differs from this commit's, so the rebase below keeps others' edits)
           files="CRATES_SUPPORT.md TODO.md cratebench/survey/results.json cratebench/survey/history.tsv"
           for f in $files; do cp "$FROM/$f" "$f"; done
+          python3 cratebench/survey/ratchet.py tighten cratebench/survey/passing.txt cratebench/survey/results.json
+          files="$files cratebench/survey/passing.txt"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add $files
