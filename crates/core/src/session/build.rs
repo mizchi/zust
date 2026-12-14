@@ -1996,6 +1996,30 @@ fn encode_paths(pairs: &[(Vec<String>, String)]) -> Option<String> {
     Some(out)
 }
 
+/// (root, name, alias) triples as lines, `root\tname\talias` (decode_triples); None if one has a tab or a line break
+fn encode_triples(triples: &[(String, String, String)]) -> Option<String> {
+    let mut out = String::new();
+    for (a, b, c) in triples {
+        if [a, b, c].iter().any(|w| w.contains(['\t', '\n', '\r'])) {
+            return None;
+        }
+        out.push_str(a);
+        out.push('\t');
+        out.push_str(b);
+        out.push('\t');
+        out.push_str(c);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn decode_triples(text: &str) -> Vec<(String, String, String)> {
+    text.split('\n').filter(|l| !l.is_empty()).filter_map(|l| {
+        let mut w = l.splitn(3, '\t');
+        Some((w.next()?.to_string(), w.next()?.to_string(), w.next()?.to_string()))
+    }).collect()
+}
+
 fn decode_paths(text: &str) -> Vec<(Vec<String>, String)> {
     text.lines().filter_map(|l| {
         let (path, name) = l.split_once('\t')?;
@@ -3341,7 +3365,14 @@ impl Session {
                     let through = |k: usize, root: &str| -> String { crates[k].aliases.iter().find(|x| x.0 == root).map_or(root, |x| x.1.as_str()).to_string() };
                     for &j in &dependencies {
                         if crates[j].proc_macro.is_none() {
-                            let uses = pub_uses[j].get_or_insert_with(|| crate::pm::pub_uses(&own_v[j].as_ref().or(loaded[j].as_ref()).unwrap().0));
+                            let uses = pub_uses[j].get_or_insert_with(|| {
+                                let source = &own_v[j].as_ref().or(loaded[j].as_ref()).unwrap().0;
+                                let make = || encode_triples(&crate::pm::pub_uses(source));
+                                match self.kept_text(out_dir, &crates[j].name, "pub-uses", &[source], make) {
+                                    Some(text) => decode_triples(&text),
+                                    None => crate::pm::pub_uses(source),
+                                }
+                            });
                             if crates[j].aliases.is_empty() {
                                 crate::pm::note_reexports(&mut pms, &crates[j].name, uses);
                             } else {
