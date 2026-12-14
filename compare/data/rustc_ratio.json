@@ -1,0 +1,277 @@
+{
+ "id": "rustc-ratio",
+ "date": "2026-12-14 19:39 UTC",
+ "commit": "ac658c49",
+ "machine": "rustc 1.100.1 (20ddd0171 2026-11-25); 4 CPUs AMD EPYC 9V45 96-Core Processor; a GitHub Actions runner; medians of 3",
+ "source": "the weekly rustc ratio workflow (bench/rustc_ratio.py)",
+ "url": "https://github.com/mizchi/zust/actions/runs/49372798626",
+ "summary": "zustc ahead on 71 of 100 paths",
+ "notes": {
+  "deps body": "an edit of a low crate's body",
+  "deps sig": "an edit of a low crate's signature",
+  "deps app": "an edit of the app's body",
+  "gen1000 body": "the body of one function (f500)"
+ },
+ "times": {
+  "gen1000": {
+   "zust": {
+    "cold": 98.4,
+    "no-op": 0.7,
+    "body": 17.6
+   },
+   "rustc": {
+    "cold": 445.3,
+    "no-op": 128.5,
+    "body": 243.3
+   }
+  },
+  "deps": {
+   "zust": {
+    "cold": 432,
+    "no-op": 2,
+    "body": 22,
+    "sig": 50,
+    "app": 30
+   },
+   "cargo": {
+    "cold": 926,
+    "no-op": 37,
+    "body": 810,
+    "sig": 800,
+    "app": 104
+   }
+  },
+  "base64": {
+   "zust": {
+    "cold": 113.0,
+    "no-op": 2.8,
+    "body": 46.8,
+    "generic": 46.6,
+    "add-fn": 47.9,
+    "comment": 65.8,
+    "sig": 47.8,
+    "field": 63.9,
+    "app": 34.2,
+    "error": 43.7,
+    "fix": 17.4,
+    "check": 48.5,
+    "test": 57.6,
+    "revert": 64.5
+   },
+   "cargo": {
+    "cold": 276.3,
+    "no-op": 13.6,
+    "body": 256.3,
+    "generic": 260.8,
+    "add-fn": 262.1,
+    "comment": 277.9,
+    "sig": 257.1,
+    "field": 270.7,
+    "app": 94.0,
+    "error": 126.2,
+    "fix": 252.0,
+    "check": 150.7,
+    "test": 261.2,
+    "revert": 257.0
+   }
+  },
+  "hashbrown": {
+   "zust": {
+    "cold": 506.9,
+    "no-op": 3.1,
+    "body": 170.6,
+    "generic": 175.4,
+    "add-fn": 175.7,
+    "comment": 162.5,
+    "sig": 174.8,
+    "field": 163.7,
+    "app": 133.9,
+    "error": 181.8,
+    "fix": 51.1,
+    "check": 258.5,
+    "test": 178.9,
+    "revert": 187.4
+   },
+   "cargo": {
+    "cold": 564.5,
+    "no-op": 15.1,
+    "body": 422.6,
+    "generic": 408.9,
+    "add-fn": 422.9,
+    "comment": 411.6,
+    "sig": 417.0,
+    "field": 422.2,
+    "app": 160.5,
+    "error": 247.9,
+    "fix": 439.0,
+    "check": 259.0,
+    "test": 355.5,
+    "revert": 428.6
+   }
+  },
+  "rand": {
+   "zust": {
+    "cold": 1487.7,
+    "no-op": 12.8,
+    "body": 222.6,
+    "generic": 232.3,
+    "add-fn": 229.7,
+    "comment": 232.5,
+    "sig": 238.9,
+    "field": 221.3,
+    "app": 159.2,
+    "error": 223.5,
+    "fix": 89.9,
+    "check": 255.5,
+    "test": 231.4,
+    "revert": 257.6
+   },
+   "cargo": {
+    "cold": 1016.8,
+    "no-op": 15.9,
+    "body": 388.4,
+    "generic": 393.9,
+    "add-fn": 392.2,
+    "comment": 389.6,
+    "sig": 400.4,
+    "field": 384.9,
+    "app": 108.5,
+    "error": 231.5,
+    "fix": 393.7,
+    "check": 251.1,
+    "test": 416.8,
+    "revert": 403.9
+   }
+  },
+  "syn": {
+   "zust": {
+    "cold": 2869.8,
+    "no-op": 5.2,
+    "body": 1225.8,
+    "generic": 1278.0,
+    "add-fn": 1292.8,
+    "comment": 1229.0,
+    "sig": 1249.1,
+    "field": 1212.1,
+    "app": 228.1,
+    "error": 1138.4,
+    "fix": 761.0,
+    "check": 1363.6,
+    "test": 1242.6,
+    "revert": 1276.7
+   },
+   "cargo": {
+    "cold": 2028.4,
+    "no-op": 16.8,
+    "body": 1582.6,
+    "generic": 1637.1,
+    "add-fn": 1674.4,
+    "comment": 1567.4,
+    "sig": 1506.3,
+    "field": 1548.3,
+    "app": 110.3,
+    "error": 794.9,
+    "fix": 1525.6,
+    "check": 764.1,
+    "test": 1558.2,
+    "revert": 1731.1
+   }
+  },
+  "async": {
+   "zust": {
+    "no-op": 8.4,
+    "app": 1161.1,
+    "type": 1123.9,
+    "field": 1146.4,
+    "error": 980.5,
+    "fix": 161.5,
+    "check": 1057.8,
+    "test": 1198.2,
+    "cold": 8221.1
+   },
+   "cargo": {
+    "no-op": 19.6,
+    "app": 344.9,
+    "type": 357.0,
+    "field": 342.3,
+    "error": 104.4,
+    "fix": 353.1,
+    "check": 99.0,
+    "test": 155.5,
+    "cold": 3985.5
+   }
+  },
+  "derive": {
+   "zust": {
+    "no-op": 8.2,
+    "app": 738.9,
+    "type": 1079.1,
+    "field": 1082.1,
+    "error": 527.5,
+    "fix": 29.0,
+    "check": 573.5,
+    "test": 702.0,
+    "cold": 6228.3
+   },
+   "cargo": {
+    "no-op": 17.7,
+    "app": 675.6,
+    "type": 682.3,
+    "field": 672.4,
+    "error": 281.6,
+    "fix": 681.4,
+    "check": 307.5,
+    "test": 362.4,
+    "cold": 3502.1
+   }
+  },
+  "errors": {
+   "zust": {
+    "no-op": 7.0,
+    "app": 64.5,
+    "type": 88.9,
+    "field": 87.9,
+    "error": 49.6,
+    "fix": 10.2,
+    "check": 54.6,
+    "test": 89.8,
+    "cold": 2664.9
+   },
+   "cargo": {
+    "no-op": 16.3,
+    "app": 219.7,
+    "type": 216.9,
+    "field": 223.8,
+    "error": 84.3,
+    "fix": 224.8,
+    "check": 76.5,
+    "test": 134.2,
+    "cold": 1900.4
+   }
+  },
+  "service": {
+   "zust": {
+    "no-op": 16.0,
+    "app": 2550.0,
+    "type": 2897.7,
+    "field": 2720.6,
+    "error": 2334.9,
+    "fix": 243.8,
+    "check": 2451.4,
+    "test": 2614.6,
+    "cold": 20636.0
+   },
+   "cargo": {
+    "no-op": 27.1,
+    "app": 540.4,
+    "type": 550.5,
+    "field": 557.5,
+    "error": 186.6,
+    "fix": 511.4,
+    "check": 177.2,
+    "test": 438.9,
+    "cold": 7348.8
+   }
+  }
+ }
+}
