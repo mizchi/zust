@@ -17,22 +17,22 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 06:00 UTC on `b3414b2`: 248 of 273 crates build (91.9% of their downloads); 40 errors in 15 packages.
+Survey of 2026-12-14 06:16 UTC on `bee38b0`: 248 of 273 crates build (91.9% of their downloads); 39 errors in 15 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.2% | 12 |
 | 2 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 3 |
-| 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.5% | 0 |
-| 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.5% | 0 |
-| 5 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 0 |
-| 6 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
-| 7 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
-| 8 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
-| 9 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.2% | 0 |
-| 10 | expected N arguments, found N | none yet | 0.2% | 0 |
-| 11 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
-| 12 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
+| 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
+| 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
+| 5 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
+| 6 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
+| 7 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
+| 8 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.2% | 0 |
+| 9 | expected N arguments, found N | none yet | 0.2% | 0 |
+| 10 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
+| 11 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
+| 12 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -40,12 +40,11 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.2% | 1 | mismatched types (to sort by cause) |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.5% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 | T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.2% | 1 | a generic type's default parameters taken where inference gives them |
 
-No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.5%); cannot use `…` because it was mutably borrowed (at N:N) (0.5%); cannot borrow `…` as mutable because it is also borrowed as … (0.4%); expected N arguments, found N (0.2%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%).
+No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.6%); cannot use `…` because it was mutably borrowed (at N:N) (0.6%); cannot borrow `…` as mutable because it is also borrowed as … (0.4%); expected N arguments, found N (0.2%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%).
 
 <!-- /crate-priorities -->
 
