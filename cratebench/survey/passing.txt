@@ -165,6 +165,7 @@ proc-macro-crate
 proc-macro2
 prost
 quick-xml
+quinn-proto
 quinn-udp
 quote
 rand
@@ -180,6 +181,7 @@ ring
 rustc-hash
 rustc_version
 rustix
+rustls
 rustls-native-certs
 rustls-pki-types
 rustls-webpki
@@ -225,6 +227,7 @@ tinystr
 tinyvec
 tinyvec_macros
 tokio
+tokio-rustls
 tokio-stream
 tokio-util
 tokio[full]
