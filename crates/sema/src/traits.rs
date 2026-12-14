@@ -4798,6 +4798,30 @@ mod tests {
     }
 
     #[test]
+    fn recursive_associated_type_stays_unresolved_during_inference() {
+        let p = program(
+            "trait Project { type Item; }
+             struct Recursive<T>(T);
+             impl<T> Project for Recursive<T> { type Item = <Recursive<T> as Project>::Item; }
+             struct Single<T>(T);
+             impl<T> Project for Single<T> { type Item = T; }",
+        );
+        let env = crate::program::TyEnv::default();
+        let mut solver = crate::solver::Solver::new(&p, &env);
+        let element = solver.var();
+        let recursive = solver.adt(p.struct_index["Recursive"], vec![element]);
+        let item = solver.assoc_var(recursive, "Item").unwrap();
+        solver.finish_assocs();
+        assert!(solver.resolve(item).is_none());
+
+        let single = solver.adt(p.struct_index["Single"], vec![element]);
+        let item = solver.assoc_var(single, "Item").unwrap();
+        let concrete = solver.known(Ty::U8);
+        solver.unify(element, concrete);
+        assert_eq!(solver.resolve(item), Some(Ty::U8));
+    }
+
+    #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
         let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
