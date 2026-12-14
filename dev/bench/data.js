@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797262164553,
+  "lastUpdate": 1797262175712,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -308188,6 +308188,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 273.531,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "56b0efd19cd37c1d65276e967774f67e8dd03fa9",
+          "message": "site: what fails, speed one target at a time, metrics with their scope (#2041)\n\nThe site and the README now show what fails, compare speed one target\nat a time, and keep to measured metrics with their scope.\n\n- /crates/ leads with the crates that do not build. The proc-macro and\n  other-platform statuses are gone.\n- /compare/ shows one heatmap of every measured pattern per target\n  (rustc, blaze, forge). The weekly rustc ratio workflow publishes to it.\n- /benchmarks/ shows the benchmark history inside the site, from a\n  compact copy of dev/bench/data.js (scripts/bench_site.py).\n- The home page, the social cards and /dashboard/ drop the headline\n  numbers: the gen5000 times, elapsed hours and agent sessions.\n- README: the platform wording says which zustc is limited to x86-64\n  Linux. The Speed section links to the benchmarks and the comparison.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-14T15:10:09Z",
+          "tree_id": "d1ae1868d14c9264797d08e5eca833e84c9a9650",
+          "url": "https://github.com/mizchi/zust/commit/56b0efd19cd37c1d65276e967774f67e8dd03fa9"
+        },
+        "date": 1797262174481,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.411,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.687,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.328,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 48.023,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 18.419,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.027,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 26.085,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 596.706,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 281.156,
             "unit": "MiB"
           }
         ]
