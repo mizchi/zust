@@ -260,3 +260,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-14 | [Trait checking, part 152: generic argument counts of calls and annotations, and missing generics in bounds](2026-12-14-03-trait-check-152.md) |
 | 2026-12-14 | [Trait checking, part 153: the program's trait bounds in generic bodies and constructors, and auto traits of closure bounds](2026-12-14-04-trait-check-153.md) |
 | 2026-12-14 | [Trait checking, part 154: bounds with associated type bindings, std's Borrow impls, Debug impls' bounds and Default of references](2026-12-14-05-trait-check-154.md) |
+| 2026-12-14 | [Trait checking, part 155: where clauses that name no parameter, unsized bindings, closure parameters and packed fields](2026-12-14-06-trait-check-155.md) |
