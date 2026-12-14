@@ -101,18 +101,18 @@ or a `BinaryHeap`), formatting, stdin/stdout/fs/env/process basics.
 | type parameters | `let v: Vec<Box<_>> = ..` (holes in an annotation) and generic fns passed as values (`.map(drop)`, `.map(Result::unwrap)`) infer; `iter::empty().collect()`, `let f = id;` and const parameters inferred from patterns do not (~35 tests) | known approach, small |
 | items inside blocks | `mod`, `trait`, `impl`, `type`, `union` and `pub` items in a fn body move out, and so do items a macro expands to in statement position; from a macro in expression position not yet (~12 tests) | known approach, small |
 | builtin macros | `module_path!`, `file!`, other forms of `include!`, `asm!` (~8 tests). `offset_of!`, `addr_of!` / `addr_of_mut!`, `try!`, `stringify!`, `concat!`, `line!`, `column!`, `env!`, `option_env!`, `assert_matches!`, `format_args!` and `include!` of a literal path work | known approach, small |
-| `Pin` | `pin!`; `Pin<&T>` / `Pin<&mut T>`, `Box::pin(fut)`, `Pin<Box<dyn Future<Output = T>>>`, `self: Pin<&mut Self>` and `self: Box<Self>` receivers work | known approach, small |
+| `Pin` | `pin!` (of a future or a `!Unpin` value), `Pin<&T>` / `Pin<&mut T>`, `Box::pin(fut)`, `Pin<Box<dyn Future<Output = T>>>`, `self: Pin<&mut Self>` and `self: Box<Self>` receivers work | known approach, small |
 | dyn compatibility (E0038), generic argument counts of traits | | known approach, small |
 | closures that capture `&mut` are not `Copy` | | known approach, small |
 | coherence and bounds of blanket impls | | `check` time, LSP |
 | field-precise closure captures in codegen | | binary size |
 | a larger prelude | the prelude, ~31k lines, is scanned on every build | no-op build and cache size |
-| futures: lifetimes and a type per async block, `Send` / `Sync` from what they capture | `.await` suspends on a stack of its own ([#1362](https://github.com/mizchi/zust/pull/1362)), except on wasm; `pin!`, `NonNull<dyn Future>` and `&mut dyn Future` are not supported ([docs/language.md](docs/language.md)) | |
+| futures: lifetimes and a type per async block, `Send` / `Sync` from what they capture | `.await` suspends on a stack of its own ([#1362](https://github.com/mizchi/zust/pull/1362)), except on wasm; `NonNull<dyn Future>` and `&mut dyn Future` are not supported ([docs/language.md](docs/language.md)) | |
 | unwinding: `catch_unwind`, panic hooks | ~22 tests | landing pads: build time and binary size |
 | FFI: structs by value, other ABIs | ~27 tests | |
 | a full trait solver: specialization, auto traits through `dyn` / `async`, higher-ranked bounds | | |
 | inline asm | | |
-| proc macros | dependencies run: in Linux x86-64 debug builds zustc builds each proc-macro crate and runs it as a worker ([#1519](https://github.com/mizchi/zust/pull/1519)); release builds and other hosts have rustc build it as a dylib for the toolchain's proc-macro server (`rust-analyzer-proc-macro-srv`) ([issue #29](https://github.com/mizchi/zust/issues/29), [docs/zago.md](docs/zago.md#proc-macro-dependencies)). tests/ui's `proc-macro` tests still fail ([below](#failing-tests-by-directory)) | |
+| proc macros | dependencies run: by default, in Linux x86-64 debug builds zustc builds each proc-macro crate and runs it as a worker ([#1519](https://github.com/mizchi/zust/pull/1519)); release builds, other hosts and builds with `ZUST_STORE` have rustc build it as a dylib for the toolchain's proc-macro server (`rust-analyzer-proc-macro-srv`), where the server is found, and `--proc-macro-compiler` picks one ([issue #29](https://github.com/mizchi/zust/issues/29), [docs/zago.md](docs/zago.md#proc-macro-dependencies)). tests/ui's `proc-macro` tests still fail ([below](#failing-tests-by-directory)) | |
 
 Region checking against signatures is measured in each of its PRs, with the KPIs before and after in
 [issue #1](https://github.com/mizchi/zust/issues/1). SIMD is done in part ([tests/simd/README.md](tests/simd/README.md),

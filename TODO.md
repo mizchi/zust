@@ -43,7 +43,7 @@ No issue yet, the next to file: `…` does not live long enough (dropped while s
 
 ### The named crates: serde, tokio, anyhow, syn, regex
 
-In the crate survey of 2026-12-14 (main `4bd786b`, [CRATES_SUPPORT.md](CRATES_SUPPORT.md)) all of them build: serde,
+In the crate survey of 2026-12-14 (main `56b0efd`, [CRATES_SUPPORT.md](CRATES_SUPPORT.md)) all of them build: serde,
 serde_core, serde_json, syn, quote, proc-macro2, regex (with regex-syntax, regex-automata, aho-corasick and memchr),
 anyhow and tokio with its default features. tokio with `full` checks clean under `zago check`, and a program that runs
 a future with `Runtime::block_on` builds and runs under `zago run` (main `9b647d6`). What the survey still fails on is
@@ -332,12 +332,13 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 - async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): a future's body runs on a stack of its own
   ([#1362](https://github.com/mizchi/zust/pull/1362)), so `.await` of a pending future suspends it and `select!` /
   `join!` interleave; on wasm, which has no `swapcontext`, the first poll still runs the body to its end. An
-  `async fn`'s body is checked against its signature, and an async block that borrows a local past its scope or
-  given to `F: 'static` is an error ([#1380](https://github.com/mizchi/zust/pull/1380)). Left: futures are all one
-  type (`__AsyncFut<T>`), so two async blocks given as one `F` are not caught, nor an async block that borrows `self`
-  returned as `impl Future + 'static`; every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its
-  captures: an async block holding an `Rc` given to `F: Send` is not caught). An `async fn`'s future dropped before
-  its first poll drops its parameters last first (rustc: first first; after the body they drop last first in both).
+  `async fn`'s body is checked against its signature, and an async block that borrows a local past its scope, or
+  borrows one and is given to `F: 'static`, is an error ([#1380](https://github.com/mizchi/zust/pull/1380)). Left:
+  futures are all one type (`__AsyncFut<T>`), so two async blocks given as one `F` are not caught, nor a block
+  without `move` that uses a local reference given to `F: 'static`, nor an async block that borrows `self` returned
+  as `impl Future + 'static`; every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its captures:
+  an async block holding an `Rc` given to `F: Send` is not caught). An `async fn`'s future dropped before its first
+  poll drops its parameters last first (rustc: first first; after the body they drop last first in both).
   rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
   self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
   spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
