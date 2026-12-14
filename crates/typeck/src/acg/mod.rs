@@ -952,6 +952,68 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     Some(item)
 }
 
+/// The methods and associated fns a bound of std's trait gives a type parameter: the trait's, its supertraits', and
+/// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`). None for
+/// another trait, or one of the program's of the name
+fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str]> {
+    let tr = bound.split('<').next().unwrap_or(bound).trim();
+    if prog.tdb.user.contains(tr) {
+        return None;
+    }
+    Some(match tr.rsplit("::").next().unwrap_or(tr) {
+        "Copy" | "Clone" => &["clone", "clone_from", "to_owned", "clone_into"],
+        "PartialEq" | "Eq" => &["eq", "ne", "assert_receiver_is_total_eq"],
+        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge", "eq", "ne"],
+        "Ord" => &["cmp", "max", "min", "clamp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "assert_receiver_is_total_eq"],
+        "Hash" => &["hash", "hash_slice"],
+        "Default" => &["default"],
+        "Debug" => &["fmt"],
+        "Display" => &["fmt", "to_string"],
+        _ => return None,
+    })
+}
+
+/// A type parameter whose bounds are markers, std's traits of std_bound_items and the program's traits without
+/// supertraits has no item named `m` but theirs and those of std's blanket impls for every type (`into`, `from`,
+/// `borrow`, `type_id`; `try_into` and `try_from` from the 2021 prelude or an import). `with_self`: a method call,
+/// `t.m()`, whose program traits' items are their methods; else a path, `T::m`. Not where a fn of the program's
+/// traits or trait impls has the name (a blanket impl of the program's may give it), nor where a fn of the program's
+/// or of std's, as the prelude has them, takes self by the name and a bound is the program's (P148's rule)
+fn param_lacks_item(prog: &Program, bounds: &[String], m: &str, with_self: bool, edition: u16) -> bool {
+    let marker = |b: &String| b.starts_with('\'') || matches!(b.as_str(), "Sized" | "?Sized" | "Send" | "Sync" | "Unpin");
+    let tried = edition >= 2021 || ["TryFrom", "TryInto", "convert", "prelude"].iter().any(|n| prog.use_names.contains(*n));
+    if matches!(m, "into" | "from" | "borrow" | "borrow_mut" | "type_id" | "fmt") || tried && matches!(m, "try_into" | "try_from") {
+        return false;
+    }
+    let mut user = false;
+    for b in bounds.iter().filter(|b| !marker(b)) {
+        if let Some(items) = std_bound_items(prog, b) {
+            if items.contains(&m) {
+                return false;
+            }
+            continue;
+        }
+        let tr = b.split('<').next().unwrap_or(b).trim();
+        if !prog.tdb.user.contains(tr) || prog.bound_has_supertraits(b) {
+            return false;
+        }
+        if prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| (!with_self || prog.sigs[d as usize].has_self) && prog.names[d as usize].rsplit("::").next() == Some(m))) {
+            return false;
+        }
+        user = true;
+    }
+    prog.fns_named(m).is_none_or(|ids| ids.iter().all(|&id| {
+        let sig = &prog.sigs[id as usize];
+        let own = prog.item_of.get(id as usize).copied().flatten().is_some_and(|ii| ii < prog.prelude_from);
+        if own {
+            // (an inherent fn of the program's own types, or a free fn, is not the parameter's)
+            sig.trait_of.is_none() && sig.impl_trait.is_none()
+        } else {
+            !user || !sig.has_self
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
@@ -1294,20 +1356,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let Ty::Struct(sid) = receiver else { return None };
         let unbounded = prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker));
         let blanket = prog.blanket.contains_key(m) || matches!(m, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id");
-        // (or one bounded by the program's traits without supertraits only (`T: Tr`, `Self` in a default method of
-        // `trait T`), calling a method that no fn of the program's or std's (as the prelude has them) takes self by:
-        // no bound gives it, nor a blanket impl. rustc's E0599, traits/issue-117794)
-        let nowhere = || {
-            prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| {
-                bs.iter().any(|b| !marker(b))
-                    && bs.iter().all(|b| marker(b) || prog.tdb.user.contains(b.split('<').next().unwrap_or(b).trim()) && !prog.bound_has_supertraits(b))
-            }) && prog.fns_named(m).is_none_or(|ids| ids.iter().all(|&id| {
-                // (an inherent method of the program's own types is not the placeholder's)
-                let sig = &prog.sigs[id as usize];
-                let own = prog.item_of.get(id as usize).copied().flatten().is_some_and(|ii| ii < prog.prelude_from);
-                !sig.has_self || own && sig.trait_of.is_none() && sig.impl_trait.is_none() && sig.self_ty.is_some()
-            }))
-        };
+        // (or one bounded by the program's traits without supertraits (`T: Tr`, `Self` in a default method of `trait
+        // T`) and std's traits whose methods are known (`T: Copy`, `T: Ord + Debug`), calling a method that none of
+        // them gives (param_lacks_item): rustc's E0599, traits/issue-117794)
+        let nowhere = || prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| param_lacks_item(prog, bs, m, true, cx.edition));
         let mut declared = false;
         let ruled_out = cx.env_rigid && prog.fns_named(m).into_iter().flatten().filter_map(|&id| {
             let sig = &prog.sigs[id as usize];
@@ -1318,8 +1370,27 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         });
         (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
     };
+    // (and `T::m`, which zustc's reading of paths leaves as "cannot find value (unsupported path)": an item no bound
+    // gives, param_lacks_item. `T::try_from()` of a `T: Copy` in edition 2015, methods/missing-method-on-type-parameter)
+    let unbounded_path = |e: &str| -> Option<String> {
+        if !f.sig.generics.preds.is_empty() || where_bound {
+            return None;
+        }
+        let i = e.find("cannot find value `")?;
+        let (n, m) = e[i + 19..].strip_suffix("` (unsupported path)")?.split_once("::")?;
+        // (a fn's name, not a constant's: a trait's constant is a value of the path too)
+        if m.contains(':') || !m.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || prog.consts.iter().any(|c| c.name.rsplit("::").next() == Some(m)) {
+            return None;
+        }
+        let bs = cx.rg.inst_args.iter().find_map(|&a| match a {
+            Ty::Struct(s) if prog.is_placeholder(s) && prog.structs[s as usize].name.strip_suffix('#') == Some(n) => prog.structs[s as usize].placeholder.as_ref(),
+            _ => None,
+        })?;
+        param_lacks_item(prog, bs, m, false, cx.edition)
+            .then(|| format!("{}no associated function or constant named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
+    };
     let r = match r {
-        Err(e) if placeholder => Err(unbounded_method(&e).unwrap_or(e)),
+        Err(e) if placeholder => Err(unbounded_method(&e).or_else(|| unbounded_path(&e)).unwrap_or(e)),
         r => r,
     };
     let held = |e: &str| e.ends_with("in the current scope (E0599)") && e.contains("found for type parameter `");

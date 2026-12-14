@@ -461,6 +461,37 @@ fn std_cmp_trait(name: &str) -> Option<&'static str> {
     })
 }
 
+/// An integer, a float, `bool` or `char`: a type whose `From` impls are std's only
+fn scalar(t: Ty) -> bool {
+    t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)
+}
+
+/// std's lossless `From` impls among the integers, floats, bool and char (`impl From<u8> for u32`, `From<i16> for
+/// i64`, `From<u32> for i64`, `From<bool> for u8`, `From<char> for u32`, `From<u8> for char`, `From<f32> for f64`,
+/// `From<u16> for f32`, `From<u32> for f64`): usize takes u8 and u16, isize i8, i16 and u8, and neither converts into
+/// another integer or a float
+fn std_int_from(from: Ty, to: Ty) -> bool {
+    let width = |t: Ty| match t {
+        Ty::I8 | Ty::U8 => 8,
+        Ty::I16 | Ty::U16 => 16,
+        Ty::I32 | Ty::U32 => 32,
+        Ty::I64 | Ty::U64 => 64,
+        Ty::I128 | Ty::U128 => 128,
+        _ => 0,
+    };
+    match (from, to) {
+        (Ty::Bool, t) => t.is_int() || t.is_float(),
+        (Ty::Char, t) => matches!(t, Ty::U32 | Ty::U64 | Ty::U128),
+        (Ty::F32, Ty::F64) => true,
+        (f, Ty::F32) => matches!(f, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16),
+        (f, Ty::F64) => matches!(f, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32),
+        (Ty::U8, Ty::Char) => true,
+        (f, Ty::Usize) => matches!(f, Ty::U8 | Ty::U16),
+        (f, Ty::Isize) => matches!(f, Ty::I8 | Ty::I16 | Ty::U8),
+        (f, t) => width(f) > 0 && width(f) < width(t) && (t.signed() || !f.signed()),
+    }
+}
+
 /// A value path no reading answers, named as written, as rustc's E0425 / E0433 name theirs: ``cannot find value
 /// `core::char::REPLACEMENT_CHARACTER` (unsupported path)`` (#265). `<T as Tr>::C` keeps its qualified self (the
 /// trait's path is the segments before the last). Made only here, on the error, so the readings above pay nothing
@@ -3233,8 +3264,26 @@ impl Cx<'_> {
                         self.call_named(&name, targs, &[(v, ety)], SP)?.0
                     }
                     None if dyn_err.is_some() => dyn_err,
+                    // (std's lossless `From` impls of the integers, bool and char, which the prelude has only where
+                    // the program names a conversion: `r?` of a `Result<_, u8>` in a fn of `Result<_, u32>`)
+                    None if std_int_from(ety, rety) => ev.map(|v| match (ety, rety.is_float()) {
+                        (_, false) => self.convert(v, ety, rety),
+                        (Ty::F32, true) => self.b.ins().fpromote(types::F64, v),
+                        // (an integer or bool to a float: widened to 32 bits, then converted)
+                        (_, true) => {
+                            let w = self.convert(v, ety, if ety.signed() { Ty::I32 } else { Ty::U32 });
+                            let ft = clif_ty(rety).unwrap();
+                            if ety.signed() { self.b.ins().fcvt_from_sint(ft, w) } else { self.b.ins().fcvt_from_uint(ft, w) }
+                        }
+                    }),
                     // Only the generic check needs a stand-in value. Concrete instances call the impl.
                     None if self.try_from_bound(rety, ety) => self.zero_of(rety).0,
+                    // (between two of std's scalar types that no `From` impl converts, `r?` of a `Result<_, u32>` in a
+                    // fn of `Result<_, u8>`: rustc's E0277, not a mismatch)
+                    None if scalar(ety) && scalar(rety) => {
+                        let (from, to) = (self.prog.tn(ety), self.prog.tn(rety));
+                        return err(SP, format!("`?` couldn't convert the error to `{to}`: the trait `From<{from}>` is not implemented for `{to}` (E0277)"));
+                    }
                     None => {
                         self.same(SP, ety, rety)?;
                         ev

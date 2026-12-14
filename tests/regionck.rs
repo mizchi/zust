@@ -14038,3 +14038,100 @@ fn part148_fn_items_decided_by_the_expected_result() {
         ("trait Foo {}\nimpl Foo for fn() {}\nfn ex() {}\nfn same<F: Foo>(f: F) -> F { f }\nfn main_() {\n    let _: _ = same(ex);\n}\n", Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied")), Some((6, "the trait bound `fn() {ex}: Foo` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn part149_methods_std_bounds_do_not_give() {
+    // (a method of a type parameter bounded only by std's traits (`T: Copy`, `T: PartialEq`, `T: Ord + Debug`, `T:
+    // Clone + Default`) that none of them gives, in a fn nothing calls: rustc 1.97's E0599 "no method named `len` found
+    // for type parameter `T` in the current scope", and `x.cloned()` of an `Option<T>`. Accepted before. A method of
+    // the bounds (`clone`, `max`, `to_string` of Display, `fmt`), of every type (`into`, `borrow`, `type_id`), of a
+    // blanket impl, or of the program's own types, stays accepted)
+    part118_cases(&[
+        ("fn f<T: Copy>(t: T) {\n    t.nothing();\n}\n", Some((2, "no method named `nothing` found for type parameter `T`")), Some((2, "no method named `nothing` found for type parameter `T`"))),
+        ("fn f<T: Copy>(t: T) -> String {\n    t.to_string()\n}\n", Some((2, "no method named `to_string` found for type parameter `T`")), Some((2, "no method named `to_string` found for type parameter `T`"))),
+        ("fn f<T: PartialEq>(t: T) -> bool {\n    t.lt(&t)\n}\n", Some((2, "no method named `lt` found for type parameter `T`")), Some((2, "no method named `lt` found for type parameter `T`"))),
+        ("fn f<T: Ord + std::fmt::Debug>(t: T) -> usize {\n    t.len()\n}\n", Some((2, "no method named `len` found for type parameter `T`")), Some((2, "no method named `len` found for type parameter `T`"))),
+        ("fn f<T: Clone + Default>(t: T) {\n    t.zap();\n}\n", Some((2, "no method named `zap` found for type parameter `T`")), Some((2, "no method named `zap` found for type parameter `T`"))),
+        ("pub fn cloned_on_param<T: Clone>(x: Option<T>) {\n    x.cloned();\n}\n", Some((2, "no method named `cloned` found for enum `Option<T>`")), Some((2, "no method named `cloned` found for enum `Option<T>`"))),
+        ("trait Ext { fn ext(&self) -> u8 { 1 } }\nimpl<T> Ext for T {}\ntrait Named { fn name(&self) -> u8; }\nimpl<T: Copy> Named for T { fn name(&self) -> u8 { 2 } }\nfn f<T: Copy>(t: T) -> u8 { t.ext() + t.name() }\n", None, None),
+        ("fn a<T: Copy>(t: T) -> T { t.clone() }\nfn b<T: Copy>(t: T) -> T { T::clone(&t) }\nfn c<T: Copy>(t: T) -> T { T::from(t) }\nfn d<T: Copy>(t: T) -> T { t.into() }\nfn i<T: Copy>(t: T) -> T { t.to_owned() }\nfn o<T: Copy>(t: T) { let mut u = t; u.clone_from(&t); }\n", None, None),
+        ("use std::any::Any;\nuse std::borrow::Borrow;\nfn e<T: Copy + 'static>(t: T) { let _ = t.type_id(); }\nfn g<T: Copy>(t: T) -> T { let x: &T = t.borrow(); *x }\n", None, None),
+        ("fn j<T: Copy + Ord>(a: T, b: T) -> T { a.max(b).min(a).clamp(a, b) }\nfn n<T: Copy + PartialOrd>(a: T, b: T) -> bool { a.lt(&b) || a.partial_cmp(&b).is_some() || a.eq(&b) }\nfn p<T: Copy + Eq>(a: T) -> bool { a.ne(&a) }\n", None, None),
+        ("fn k<T: Copy + std::fmt::Debug>(t: T) -> String { format!(\"{:?}\", t) }\nfn l<T: Copy + std::fmt::Display>(t: T) -> String { t.to_string() }\nfn m<T: Copy + std::hash::Hash>(t: T) { let mut s = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut s); }\n", None, None),
+        ("fn q<T: Clone>(x: Option<&T>) -> Option<T> { x.cloned() }\nfn r<T: Copy>(x: Option<&T>) -> Option<T> { x.copied() }\nfn s<T: Clone>(x: Option<T>) -> Option<T> { x.clone() }\n", None, None),
+        ("struct W;\nimpl W { fn zap(&self) -> u8 { 3 } }\nfn f<T: Clone>(t: T, w: W) -> u8 { let _u = t.clone(); w.zap() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part149_associated_fns_no_bound_gives() {
+    // (`T::nothing()` of an unbounded T, `T::make()` of a `T: Copy + Default`, `T::nope()` of a `T: Tr + Copy` whose
+    // trait has no `nope`: rustc 1.97's E0599 "no associated function or constant named `make` found for type parameter
+    // `T` in the current scope" ("cannot find value" before). `T::default()`, `T::mk()` of a blanket impl, `T::from`
+    // and `T::try_from` (2021) stay accepted)
+    part118_cases(&[
+        ("fn f<T>() {\n    T::nothing();\n}\n", Some((2, "no associated function or constant named `nothing` found for type parameter `T`")), Some((2, "no associated function or constant named `nothing` found for type parameter `T`"))),
+        ("fn f<T: Copy + Default>() -> T {\n    T::make()\n}\n", Some((2, "no associated function or constant named `make` found for type parameter `T`")), Some((2, "no associated function or constant named `make` found for type parameter `T`"))),
+        ("trait Tr { fn c(&self) -> u8; }\nfn f<T: Tr + Copy>() -> u8 {\n    T::nope()\n}\n", Some((3, "no associated function or constant named `nope` found for type parameter `T`")), Some((3, "no associated function or constant named `nope` found for type parameter `T`"))),
+        ("trait Mk { fn mk() -> Self; }\nimpl<T: Default> Mk for T { fn mk() -> T { T::default() } }\nfn h<T: Copy + Default>() -> T { T::mk() }\nfn s<T: Copy + Default>() -> T { T::default() }\n", None, None),
+        ("fn c<T: Copy>(t: T) -> Result<T, std::convert::Infallible> { T::try_from(t) }\nfn d<T: Copy>(t: T) -> Result<T, std::convert::Infallible> { t.try_into() }\n", None, None),
+        ("trait Tr { fn make() -> Self; fn go(&self) -> u8 { 3 } }\nfn r<T: Tr + Copy>() -> u8 { T::make().go() }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part149_try_from_before_edition_2021() {
+    // (before edition 2021, TryFrom is not in the prelude: `T::try_from()` of a `T: Copy` is rustc 1.97's E0599, and
+    // accepted where `use std::convert::TryFrom;` names it)
+    for ed in [2015, 2018] {
+        let d = check_ed(&format!("{}fn main() {{}}\n", "fn x<T: Copy>() {\n    T::try_from();\n}\n"), ed);
+        assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("no associated function or constant named `try_from` found for type parameter `T`"), "edition {ed}: {d:?}");
+        let d = check_ed(&format!("{}fn main() {{}}\n", "use std::convert::TryFrom;\nfn x<T: Copy>(t: T) -> Result<T, std::convert::Infallible> { T::try_from(t) }\n"), ed);
+        assert!(d.is_empty(), "edition {ed}: {d:?}");
+    }
+}
+
+#[test]
+fn part149_question_mark_through_std_from() {
+    // (`?` of an error that std's `From` impls convert: `u8` to `u32`, `i8` to `i64`, `bool` to `u16`, `char` to `u64`,
+    // `u8` to `char`, `u16` to `usize`, `f32` to `f64`, `u16` to `f32`, `&str` to `String`, and literals that take the
+    // fn's error type (`o.ok_or(-3)?` of `Result<_, i8>`): accepted as in rustc 1.97 (a false E0308 before). Where no
+    // `From` impl converts (a literal's `i32` to `u32`, `u32` to `u8`, `i64` to `f64`, `usize` to `u64`): rustc's E0277
+    // "`?` couldn't convert the error" (E0308 before))
+    part118_cases(&[
+        ("fn a(r: Result<u8, u8>) -> Result<u8, u32> { let x = r?; Ok(x) }\nfn b(r: Result<u8, i8>) -> Result<u8, i64> { let x = r?; Ok(x) }\nfn c(r: Result<u8, u16>) -> Result<u8, i32> { Ok(r?) }\n", None, None),
+        ("fn d(r: Result<u8, bool>) -> Result<u8, u16> { Ok(r?) }\nfn e(r: Result<u8, char>) -> Result<u8, u64> { Ok(r?) }\nfn f(r: Result<u8, u8>) -> Result<u8, char> { Ok(r?) }\n", None, None),
+        ("fn g(r: Result<u8, u16>) -> Result<u8, usize> { Ok(r?) }\nfn h(r: Result<u8, i16>) -> Result<u8, isize> { Ok(r?) }\nfn i(r: Result<u8, u64>) -> Result<u8, u128> { Ok(r?) }\nfn j(r: Result<u8, i64>) -> Result<u8, i128> { Ok(r?) }\n", None, None),
+        ("fn k(o: Option<u8>) -> Result<u8, i8> { Ok(o.ok_or(-3)?) }\nfn l(o: Option<u8>) -> Result<u8, u8> { Ok(o.ok_or(200)?) }\nfn m(o: Option<u8>) -> Result<u8, i64> { Ok(o.ok_or(-7)?) }\nfn n(o: Option<u8>) -> Result<u8, f32> { Ok(o.ok_or(1.5)?) }\n", None, None),
+        ("fn a(r: Result<u8, f32>) -> Result<u8, f64> { Ok(r?) }\nfn b(r: Result<u8, u16>) -> Result<u8, f32> { Ok(r?) }\nfn c(r: Result<u8, i32>) -> Result<u8, f64> { Ok(r?) }\nfn d(r: Result<u8, bool>) -> Result<u8, f64> { Ok(r?) }\n", None, None),
+        ("fn a(o: Option<u8>) -> Result<u8, String> { Ok(o.ok_or(\"none\")?) }\nfn b(r: Result<u8, &str>) -> Result<u8, String> { Ok(r?) }\n", None, None),
+        ("fn b(r: Result<u8, &str>) -> Result<u8, String> { Ok(r?) }\nfn c(r: Result<u8, &str>) -> Result<usize, String> { Ok(r?.into()) }\n", None, None),
+        ("fn x(o: Option<u8>) -> Result<u8, u32> {\n    Ok(o.ok_or(1)?)\n}\n", Some((2, "`?` couldn't convert the error to `u32`: the trait `From<i32>` is not implemented for `u32`")), Some((2, "`?` couldn't convert the error to `u32`: the trait `From<i32>` is not implemented for `u32`"))),
+        ("fn x(o: Option<u8>) -> Result<u8, usize> {\n    Ok(o.ok_or(1)?)\n}\n", Some((2, "`?` couldn't convert the error to `usize`: the trait `From<i32>` is not implemented for `usize`")), Some((2, "`?` couldn't convert the error to `usize`: the trait `From<i32>` is not implemented for `usize`"))),
+        ("fn c(r: Result<u8, u32>) -> Result<u8, u8> {\n    Ok(r?)\n}\n", Some((2, "`?` couldn't convert the error to `u8`: the trait `From<u32>` is not implemented for `u8`")), Some((2, "`?` couldn't convert the error to `u8`: the trait `From<u32>` is not implemented for `u8`"))),
+        ("fn a(r: Result<u8, i64>) -> Result<u8, f64> {\n    Ok(r?)\n}\n", Some((2, "`?` couldn't convert the error to `f64`: the trait `From<i64>` is not implemented for `f64`")), Some((2, "`?` couldn't convert the error to `f64`: the trait `From<i64>` is not implemented for `f64`"))),
+        ("fn a(r: Result<u8, f64>) -> Result<u8, f32> {\n    Ok(r?)\n}\n", Some((2, "`?` couldn't convert the error to `f32`: the trait `From<f64>` is not implemented for `f32`")), Some((2, "`?` couldn't convert the error to `f32`: the trait `From<f64>` is not implemented for `f32`"))),
+        ("fn a(r: Result<u8, usize>) -> Result<u8, u64> {\n    Ok(r?)\n}\n", Some((2, "`?` couldn't convert the error to `u64`: the trait `From<usize>` is not implemented for `u64`")), Some((2, "`?` couldn't convert the error to `u64`: the trait `From<usize>` is not implemented for `u64`"))),
+    ]);
+}
+
+#[test]
+fn part149_into_of_type_parameters() {
+    // (`x.into()` of a type parameter none of whose bounds converts it, into std's String: rustc's E0277 "the trait
+    // bound `String: From<impl ToString>` is not satisfied", the `impl Trait` argument as written (a "mismatched
+    // types" against `__impl0` before). A `T: Into<U>` bound gives the U in a fn nothing calls whatever `From` impls
+    // the program or std has for it: `Box<str>` (not std's `From<T> for Box<T>`), `u32` beside a user's `impl
+    // From<Cp> for u32` (false E0308s before). Two `Into` bounds of different targets: the one the expected type
+    // names converts (`t.into()` as the `String` of a `T: Into<u32> + Into<String>`, a false E0277 before))
+    part118_cases(&[
+        ("struct Foo { bar: String }\nimpl Foo { pub fn new(bar: impl ToString) -> Self { Self { bar: bar.into() } } }\n", Some((2, "the trait bound `String: From<impl ToString>` is not satisfied")), Some((2, "the trait bound `String: From<impl ToString>` is not satisfied"))),
+        ("fn f<T: ToString>(t: T) -> String {\n    t.into()\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
+        ("fn f<T: std::fmt::Display + Clone>(t: T) -> String {\n    let s: String = t.into();\n    s\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
+        ("fn a<T: Into<String>>(t: T) -> String { t.into() }\nfn b<T>(t: T) -> String where String: From<T> { t.into() }\nfn c(t: impl Into<String>) -> usize { let s: String = t.into(); s.len() }\nfn d<T: AsRef<str>>(t: T) -> String { t.as_ref().into() }\n", None, None),
+        ("trait MyInto { fn into(self) -> String; }\nfn f<T: MyInto>(t: T) -> String { t.into() }\nstruct W { s: String }\nfn g<T: Into<String> + Clone>(t: &T) -> W { W { s: t.clone().into() } }\nfn h<T: ToString>(t: T) -> String { t.to_string().into() }\n", None, None),
+        ("fn f<T: Into<Box<str>>>(t: T) -> Box<str> { t.into() }\nfn g<T: Into<Box<[u8]>>>(t: T) -> usize { let b: Box<[u8]> = t.into(); b.len() }\nfn h<T: Into<Box<str>>>(t: T) -> usize { let b = t.into(); let c: Box<str> = b; c.len() }\n", None, None),
+        ("pub fn need<'a, T: 'a>(t: T) -> T { t }\npub struct Cp(u32);\nimpl From<Cp> for u32 { fn from(c: Cp) -> u32 { c.0 } }\npub fn deconstruct<T: Into<u32> + Copy>(b: &T) -> u32 { need((*b).into()) }\npub fn pick<T: Into<u32> + Copy>(v: &[T], i: usize) -> Cp { Cp(need(v[i].into())) }\n", None, None),
+        ("fn f<T: Into<u32> + Into<String>>(t: T) -> String { t.into() }\nfn g<T>(t: T) -> u32 where T: Into<u32> + Into<String> { t.into() }\nfn h<T: Into<u32> + Into<String> + Clone>(t: T) -> (u32, String) { let a: u32 = t.clone().into(); let b: String = t.into(); (a, b) }\nfn n(t: impl Into<u32> + Into<String>) -> String { t.into() }\nstruct W { s: String }\nfn p<T: Into<u32> + Into<String>>(t: T) -> W { W { s: t.into() } }\n", None, None),
+        ("fn f<T: Into<u32> + Into<u64>>(t: T) -> String {\n    t.into()\n}\n", Some((2, "the trait bound `String: From<T>` is not satisfied")), Some((2, "the trait bound `String: From<T>` is not satisfied"))),
+    ]);
+}

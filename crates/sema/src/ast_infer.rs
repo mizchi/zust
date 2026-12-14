@@ -2265,6 +2265,15 @@ impl Inf<'_> {
                 // Preserve the default for an unconstrained error, such as serde's
                 // `missing_field("x")?` inside a function returning `Result<V, E>`.
                 None if !self.int_lit[root] && !self.float_lit[root] => self.unify(error, result_error),
+                // (a literal's error, `o.ok_or(1)?` in a fn of `Result<_, i8>`: of the one type of its kind that std's
+                // `From` impls convert into i8 or u8 (or f32), the error's own. Into another (i64, f64), more than one
+                // does, and the literal keeps its default, which `From<i32>` / `From<f64>` converts)
+                None => {
+                    let dest = self.resolve(result_error);
+                    if self.int_lit[root] && matches!(dest, Some(Ty::I8 | Ty::U8)) || self.float_lit[root] && dest == Some(Ty::F32) {
+                        self.unify(error, result_error);
+                    }
+                }
                 Some(Shape::Adt(..)) if self.resolve(error).is_none() => {
                     if let Some(dest) = self.resolve(result_error)
                         && let Some(source) = self.try_error_source(error, dest)
