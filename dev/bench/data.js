@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797249462670,
+  "lastUpdate": 1797252005563,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -214013,6 +214013,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.543,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6",
+          "message": "AdtTable::replace: publish a new allocation instead of writing in place (#2034)\n\nProgram::instantiate pushes a placeholder for a recursive instantiation and\nfills it in later with AdtTable::replace, which wrote the element in place.\nThe placeholder is visible through structs.len() and the lock-free Index, so\nanother thread walking the table could hold a reference to it while replace\nwrote it: a data race (#1992).\n\nreplace now puts the definition in an allocation of its own and publishes it\nin place of the placeholder's; the placeholder is never written, and stays\nalive in `retired` until the table drops. New reads see the filled definition,\na reference taken before reads the placeholder unchanged.\n\nA unit test reads the id on another thread while replace runs. Under Miri\n(cargo +nightly miri test -p zust-sema --lib adt_table_tests) it passes, and\nit reports a data race with the old in-place write.\n\nFixes #1992\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T12:15:06Z",
+          "tree_id": "d99872ee1903c8fb65f65eca123246abc1cc5878",
+          "url": "https://github.com/mizchi/zust/commit/efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6"
+        },
+        "date": 1797252003842,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 147.277,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.74,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.644,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 46.777,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 33.176,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.398,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 146.13,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 817.792,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 646.731,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.698,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 70.641,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 210.127,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 65.059,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.023,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.426,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4035.23,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.228,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 85.424,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.761,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.709,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 96.215,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 140.662,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.123,
             "unit": "ms"
           }
         ]
