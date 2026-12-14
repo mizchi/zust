@@ -5713,10 +5713,17 @@ impl Cx<'_> {
         } else {
             false
         };
+        let detached_enum_map = self.bk_on() && method == "map"
+            && self.prog.sigs[id as usize].impl_trait.is_none()
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && recv_mark.0 == self.bk.frames.len()
+            && self.bk.frames.last().is_some_and(|frame| frame.len() > recv_mark.1)
+            && margs.len() == 1
+            && self.bk_enum_map_detached(recv_ty, &margs[0]);
         let apart = if ref_rvalue {
             self.ref_recv_apart_begin(recv_mark)
         } else {
-            let split = detached_collect.then_some(true).or_else(|| referent.then_some(false));
+            let split = (detached_collect || detached_enum_map).then_some(true).or_else(|| referent.then_some(false));
             self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
         };
         let zip_receiver = if method == "zip"
@@ -16093,15 +16100,28 @@ impl Cx<'_> {
         }
         if inputs.len() != sig.params.len() || !matches!(param, Ty::Struct(_))
             || !input.contains(&crate::types::R_ELIDED) || sig.ret_from & crate::types::OPAQUE_FROM != 0
-            || self.prog.has_param(param) || self.prog.has_param(sig.ret)
+        {
+            return false;
+        }
+        let open_param = self.prog.has_param(param);
+        let open_result = self.prog.has_param(sig.ret);
+        if open_param && !regionck::has_dyn(self.prog, param, 0)
+            || open_result && !regionck::has_dyn(self.prog, sig.ret, 0)
         {
             return false;
         }
         let mut state = regionck::RgSt::default();
         let named: Vec<_> = regions.lts.iter().map(|_| state.var()).collect();
         let elided = state.var();
+        // Unknown type parameters in fields fail instantiation. A type
+        // argument of a trait object adds no regions to that value.
+        let type_args = if open_param || open_result {
+            vec![None; sig.generics.len()]
+        } else {
+            Vec::new()
+        };
         let instantiate = |state: &mut regionck::RgSt, ty, slots: &[u8]| {
-            state.instantiate(self.prog, ty, Some(slots), &named, &[], &mut |_| elided)
+            state.instantiate(self.prog, ty, Some(slots), &named, &type_args, &mut |_| elided)
         };
         instantiate(&mut state, param, input).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&r| r == elided))
             && instantiate(&mut state, sig.ret, output)
@@ -16137,9 +16157,14 @@ impl Cx<'_> {
                 let (name, _, _) = crate::types::dyn_autos(object);
                 // A trait's lifetime arguments or bounds can provide the
                 // default. Instantiating the owner alone cannot prove these.
-                !name.contains(['<', '('])
-                    && !self.prog.trait_lt_supers.get(name).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
-                    && !self.prog.trait_self_outlives.get(name).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
+                let argumentless = name.split('<').next().unwrap_or(name).trim();
+                let simple_type_arguments = !name.contains('<') || crate::ast_summary::bound_args(name).is_some_and(|(_, args)| {
+                    args.iter().all(|arg| matches!(arg, crate::types::TySyn::Named(name)
+                        if name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')))
+                });
+                !name.contains(['\'', '(']) && simple_type_arguments
+                    && !self.prog.trait_lt_supers.get(argumentless).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
+                    && !self.prog.trait_self_outlives.get(argumentless).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
             }
             Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
                 self.has_plain_object_defaults(*inner, depth + 1)
