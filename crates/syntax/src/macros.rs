@@ -4522,6 +4522,52 @@ fn overlap_from_back(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
 /// themselves when theirs overlap (overlap_from_back), as before. Edits that move less than the whole text in place
 /// (each moves the text after it; building the text anew copies all of it) are still made in place: the few edits
 /// near its end of most rounds of a small crate
+/// The tokens of `text` once splice_from_back has made its `edits` (from the back, none over another), from its tokens
+/// now (`toks`): each replacement's own, in its place, and the others moved by what the edits before them changed. None
+/// where an edit does not start and end at tokens' edges, or where a replacement's first or last byte and the byte
+/// beside it may be one token (`1` before `u32`, `r` before `"`, `/` before `/`): the text is tokenized again
+fn spliced_tokens(text: &[u8], toks: &[(u8, usize, usize)], edits: &[(usize, usize, String)]) -> Option<Vec<(u8, usize, usize)>> {
+    // (a byte no token goes on past: tokens are a byte's symbol, an identifier, a literal)
+    let apart = |c: u8| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';');
+    let mut out = Vec::with_capacity(toks.len() + toks.len() / 8);
+    let (mut k, mut delta) = (0usize, 0isize);
+    let moved = |t: (u8, usize, usize), d: isize| (t.0, (t.1 as isize + d) as usize, (t.2 as isize + d) as usize);
+    for (a, e, r) in edits.iter().rev() {
+        let (a, e, r) = (*a, *e, r.as_bytes());
+        if a == 0 || e <= a {
+            return None;
+        }
+        while k < toks.len() && toks[k].1 < a {
+            if toks[k].2 > a {
+                return None;
+            }
+            out.push(moved(toks[k], delta));
+            k += 1;
+        }
+        if toks.get(k).map(|t| t.1) != Some(a) {
+            return None;
+        }
+        let mut end = a;
+        while k < toks.len() && toks[k].1 < e {
+            end = toks[k].2;
+            k += 1;
+        }
+        let (left, right) = (text[a - 1], text.get(e).copied());
+        let joins = match (r.first(), r.last()) {
+            (Some(&first), Some(&last)) => !(apart(left) || apart(first)) || !(right.is_none_or(apart) || apart(last)),
+            _ => !(apart(left) || right.is_none_or(apart)),
+        };
+        if end != e || joins {
+            return None;
+        }
+        let at = (a as isize + delta) as usize;
+        out.extend(crate::lexer::tokenize(r).into_iter().map(|(kind, s, t)| (kind, s + at, t + at)));
+        delta += r.len() as isize - (e - a) as isize;
+    }
+    out.extend(toks[k..].iter().map(|&t| moved(t, delta)));
+    Some(out)
+}
+
 fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
     let moved = edits.iter().map(|(_, e, _)| text.len() - e).fold(0usize, usize::saturating_add);
     if moved <= text.len() {
@@ -4971,6 +5017,14 @@ fn expand_joined(
     let mut deep: Option<(String, usize)> = None;
     let mut recheck_local_imports = true;
     let mut may_have_local_imports = false;
+    // (whether the last round's expansions wrote `macro_rules`: a definition they gave)
+    let mut defined = false;
+    // (the tokens of the text as the last round's expansions left it, where they could be told from the tokens
+    // before (spliced_tokens): nothing else changed the text since)
+    let mut next_toks: Option<Vec<(u8, usize, usize)>> = None;
+    let verify_toks = std::env::var_os("ZUSTC_MACRO_TOKENS_VERIFY").is_some();
+    // (each round as before both: the definitions read again and the text tokenized again, to compare with)
+    let full_rounds = std::env::var_os("ZUSTC_MACRO_FULL_ROUNDS").is_some();
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
@@ -4981,12 +5035,18 @@ fn expand_joined(
             {
                 return Ok((None, may_have_std_aliases));
             }
-            origins.rename_forwarded(&mut text, src, crate_module);
-            let lint_location = |at| lint_at(&origins, at);
-            exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                track_locations.then_some(&|start, end| site_at(&origins, start, end)),
-                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
+            // (only after expansions that gave one: the text's other `macro_rules!` are where the reading and the
+            // renaming left them a round before, in the arguments of calls not expanded, in comments and in strings.
+            // syn's doc comments kept both running, over the whole text, at each of its 45 rounds)
+            if defined || full_rounds {
+                next_toks = None;
+                origins.rename_forwarded(&mut text, src, crate_module);
+                let lint_location = |at| lint_at(&origins, at);
+                exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
+                    &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
+                    track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                    usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
+            }
             recheck_local_imports = true;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
@@ -5005,7 +5065,16 @@ fn expand_joined(
                 usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
         }
         let b = text.as_bytes();
-        let toks = crate::lexer::tokenize(b);
+        // (a proc macro's items may have changed the text: tokenized again)
+        let toks = match next_toks.take().filter(|_| pms.is_empty()) {
+            Some(toks) => {
+                if verify_toks && toks != crate::lexer::tokenize(b) {
+                    panic!("internal: the tokens moved with the expansions differ from the text's");
+                }
+                toks
+            }
+            None => crate::lexer::tokenize(b),
+        };
         let (close, depth) = brackets(b, &toks);
         let local = LocalMacroSources { macros: &local_macros, edits: &origins.edits };
         if recheck_local_imports && !may_have_local_imports {
@@ -5476,6 +5545,7 @@ fn expand_joined(
             }
             return Ok((Some(text), may_have_std_aliases));
         }
+        defined = reps.iter().any(|r| r.2.contains("macro_rules"));
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
         reps.sort_by_key(|r| std::cmp::Reverse(r.0));
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい。proc macro の出力は次の周でも読む)
@@ -5566,6 +5636,7 @@ fn expand_joined(
             }
             if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        next_toks = if one_pass && !full_rounds { spliced_tokens(text.as_bytes(), &toks, &edits) } else { None };
         splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
@@ -5581,17 +5652,20 @@ fn expand_joined(
         if has_cfg {
             if let Some(t) = origins.strip_cfg(&text, cfg.unwrap()) {
                 text = t;
+                next_toks = None;
             }
         } else if has_select {
             // (`cfg_select!` an expansion produced, without a configuration given: the default one's)
             if let Some(t) = crate::cfg::expand_select_noting(&text, &crate::cfg::CfgSet { debug_assertions: true, ..Default::default() }, &mut |at, len| origins.record(at, 0, len)) {
                 text = t;
+                next_toks = None;
             }
         }
         if has_env {
             let none = crate::cfg::CfgSet::default();
             if let Some(t) = expand_env_with_origins(&text, cfg.unwrap_or(&none), Some(&mut origins)) {
                 text = t;
+                next_toks = None;
             }
             // (`env!` values can grow it too)
             if text.len() > limit {

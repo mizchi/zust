@@ -205,7 +205,7 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
             }
             out.push(inst.args.len() as u8);
             for &t in &inst.args {
-                crate::types_enc::put_ty(out, &prog.ty_syn(t));
+                crate::types_enc::put_ty(out, &prog.with_placeholder_names(|| prog.ty_syn(t)));
             }
         }
     }
@@ -264,7 +264,7 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
         let mut pos = r.pos;
         let ts = crate::types_enc::read_ty(r.d, &mut pos)?;
         r.pos = pos;
-        args.push(prog.resolve(&ts).ok()?);
+        args.push(prog.resolve_with(&ts, &|n| prog.placeholder_named(n)).ok()?);
     }
     let mut insts = insts.lock().unwrap();
     let target = insts.request(prog, id, args).ok()?;
@@ -365,7 +365,12 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
         pl = line as i64;
         put_uv(out, col as u64);
     }
-    put_uv(out, b.line_base.map_or(0, |l| l as u64 + 1));
+    // (0: neither; else the base and 1 bit: whether it is Blob::trap_base)
+    put_uv(out, match (b.line_base, b.trap_base) {
+        (Some(l), _) => (l as u64 + 1) << 1,
+        (None, Some(l)) => ((l as u64 + 1) << 1) | 1,
+        (None, None) => 0,
+    });
     // (what the lowering told the closures it makes: by the body's name)
     if b.clo_facts.is_empty() {
         return;
@@ -513,9 +518,10 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let m = (km >> 4) as u32;
         traps.push((po as u32, info, m.wrapping_sub(1)));
     }
-    let line_base = match r.uv()? {
-        0 => None,
-        l => Some(l as u32 - 1),
+    let (line_base, trap_base) = match r.uv()? {
+        0 => (None, None),
+        v if v & 1 == 0 => (Some((v >> 1) as u32 - 1), None),
+        v => (None, Some((v >> 1) as u32 - 1)),
     };
     // (the closures' facts go back to insts: their bodies are checked as the lowering, not made here, told them)
     let nf = if a0 & 1 != 0 { r.uv()? as usize } else { 0 };
@@ -527,7 +533,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let mut g = insts.lock().unwrap();
         g.give_facts(&clo_facts);
     }
-    Some(Blob { align, code, relocs, datas, data_relocs, data_syms, vtables, traps, line_base, code_ref: None, clo_facts })
+    Some(Blob { align, code, relocs, datas, data_relocs, data_syms, vtables, traps, line_base, trap_base, code_ref: None, clo_facts })
 }
 
 #[cfg(test)]

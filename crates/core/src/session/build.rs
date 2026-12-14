@@ -228,7 +228,14 @@ impl Session {
                         _ => {}
                     }
                 }
-                let hit = raw.and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb);
+                // (one whose places are only its trap table's is used where its item has moved, the table's lines
+                // moved with it)
+                let hit = raw.and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb)
+                    .and_then(|mut b| match (b.trap_base, lb) {
+                        (Some(from), Some(to)) if from != to => shift_trap_lines(&mut b, from, to).then_some(b),
+                        (Some(_), None) => None,
+                        _ => Some(b),
+                    });
                 match hit {
                     Some(b) => {
                         rep.fns_hit += 1;
@@ -515,6 +522,43 @@ fn write_archive(obj: &std::path::Path, output: &std::path::Path) -> R<()> {
     let _ = std::fs::remove_file(&temp);
     let _ = std::fs::remove_dir(&dir);
     result
+}
+
+/// A cached Blob whose places are only its trap table's (Blob::trap_base), made where its item started at `from`, for
+/// an item that now starts at `to`: each line moved by as much, as compiling it again would count it (the start plus
+/// the place in the item, the crate mark's bits off, at most 16 bits). False where a line cannot be told: one cut to 16
+/// bits for an item that moved up, a line 0 that may be a place at the item's start, another crate's mark
+fn shift_trap_lines(b: &mut Blob, from: u32, to: u32) -> bool {
+    if from >> 20 != to >> 20 {
+        return false;
+    }
+    let (f, t) = ((from & 0xFFFFF) as i64, (to & 0xFFFFF) as i64);
+    let mut traps = b.traps.clone();
+    for e in traps.iter_mut() {
+        let line = ((e.1 >> 11) & 0xFFFF) as i64;
+        // (no line: a place a `#[track_caller]` fn's caller gives; with an item at the first line, one at its start too)
+        if line == 0 {
+            if f == 0 {
+                return false;
+            }
+            continue;
+        }
+        let moved = if line < 0xFFFF {
+            let rel = line - f;
+            if rel < 0 {
+                return false;
+            }
+            ((t + rel) & 0xFFFFF).min(0xFFFF)
+        } else if t >= f {
+            0xFFFF
+        } else {
+            return false;
+        };
+        e.1 = (e.1 & !(0xFFFF << 11)) | ((moved as u32) << 11);
+    }
+    b.traps = traps;
+    b.trap_base = Some(to);
+    true
 }
 
 /// Compiles one fn (instance)
@@ -1901,6 +1945,83 @@ impl Session {
         self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
     }
 
+    /// The key of a crate's cached loading (out_dir/<name>.load): the compiler, the crate as specified and as configured
+    /// for its loading, and the state of every file and variable the loading read
+    fn load_key(&self, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
+        let mut h = KeyHasher::new();
+        h.add("crate load 1");
+        h.add(&self.cid);
+        h.add(&format!("{c:?}"));
+        h.add(&format!("{cfg:?}"));
+        inputs.hash_into(&mut h);
+        h.finish()
+    }
+
+    /// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now), when
+    /// nothing it read has changed (load_key). None otherwise, and the crate is loaded again
+    fn cached_load(
+        &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet,
+    ) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)> {
+        let bytes = std::fs::read(path).ok()?;
+        let nl = bytes.iter().position(|&b| b == b'\n')?;
+        let head = std::str::from_utf8(&bytes[..nl]).ok()?;
+        let mut words = head.split(' ');
+        let (Some("zload1"), Some(key), Some(len), None) = (words.next(), words.next(), words.next(), words.next()) else { return None };
+        let len: usize = len.parse().ok()?;
+        let listing = std::str::from_utf8(bytes.get(nl + 1..nl + 1 + len)?).ok()?;
+        let mut inputs = WorkspaceInputs::default();
+        for l in listing.lines() {
+            match l.split_once(' ') {
+                Some(("f", p)) => inputs.files.push(p.into()),
+                Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
+                _ => return None,
+            }
+        }
+        if key_hex(self.load_key(c, cfg, &inputs)) != key {
+            return None;
+        }
+        let (text, map) = crate::srcmap::SrcMap::decode(&bytes[nl + 1 + len..])?;
+        Some((text, map, inputs.env))
+    }
+
+    /// Keeps a crate's loading for the next build (cached_load): not one that depends on more than its files and
+    /// variables (SrcMap::volatile), nor one whose file changed while it was read (`loaded_at`, as the workspace stamp)
+    #[allow(clippy::too_many_arguments)]
+    fn write_load_cache(
+        &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, text: &str, map: &crate::srcmap::SrcMap,
+        env: Vec<(String, Option<String>)>, loaded_at: std::time::SystemTime,
+    ) {
+        if map.volatile {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let mut inputs = WorkspaceInputs { files: vec![], env };
+        inputs.add_source_map(map);
+        let Some(payload) = map.encode(text).filter(|_| inputs.normalize() && inputs.unchanged_since(loaded_at, &[])) else {
+            let _ = std::fs::remove_file(path);
+            return;
+        };
+        let mut listing = String::new();
+        for f in &inputs.files {
+            listing.push_str("f ");
+            listing.push_str(f.to_str().unwrap_or_default());
+            listing.push('\n');
+        }
+        for (k, _) in &inputs.env {
+            listing.push_str("e ");
+            listing.push_str(k);
+            listing.push('\n');
+        }
+        let mut out = format!("zload1 {} {}\n", key_hex(self.load_key(c, cfg, &inputs)), listing.len()).into_bytes();
+        out.extend_from_slice(listing.as_bytes());
+        out.extend_from_slice(&payload);
+        // (written whole, then put in place: another build reads either the old one or this)
+        let temp = std::path::PathBuf::from(format!("{}.{}", path.display(), std::process::id()));
+        if std::fs::write(temp.as_path(), &out).is_ok() && std::fs::rename(temp.as_path(), path).is_err() {
+            let _ = std::fs::remove_file(temp.as_path());
+        }
+    }
+
     /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
     /// since may have been read in either state, so no stamp. A time of whole seconds may be a file system's coarse
     /// one: then also none for one within 2 s before)
@@ -2630,12 +2751,23 @@ impl Session {
         // (the sources of the crates read: name → (the text made into `pub mod name { .. }`, the file map))
         let mut loaded: Vec<Option<(String, crate::srcmap::SrcMap)>> = vec![None; crates.len()];
         let loaded_at = std::time::SystemTime::now();
-        let (load, env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
+        // (the variables a crate's cached loading read, as they are now: the stamp covers them as the loading's)
+        let mut cached_env: Vec<(String, Option<String>)> = vec![];
+        let (load, mut env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
         for &i in &order {
             let c = &crates[i];
             // Older workspace files have no edition metadata and historically skipped the loader's token checks.
             let cfg = crate::cfg::CfgSet { edition: c.edition.unwrap_or(0), ..workspace_cfg(&self.opts, c) };
-            let (text, map) = match crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay) {
+            let cache = (!self.opts.no_cache && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.load", c.name).as_str()));
+            if let Some((text, map, env)) = cache.as_ref().and_then(|p| self.cached_load(p, c, &cfg)) {
+                cached_env.extend(env);
+                let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
+                let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
+                loaded[i] = Some((text, map));
+                continue;
+            }
+            let (got, env) = crate::cfg::recording_env_reads(|| crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay));
+            let (text, map) = match got {
                 Ok(v) => v,
                 Err(e) if checking => {
                     prep_err[i].get_or_insert(e);
@@ -2643,6 +2775,9 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
+            if let Some(p) = &cache {
+                self.write_load_cache(p, c, &cfg, &text, &map, env, loaded_at);
+            }
             let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
             let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
             loaded[i] = Some((text, map));
@@ -2650,6 +2785,7 @@ impl Session {
         Ok(())
         });
         load?;
+        env_reads.extend(cached_env);
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
         // (transitive dependencies: in dependency order)

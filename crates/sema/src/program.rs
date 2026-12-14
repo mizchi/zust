@@ -230,6 +230,8 @@ pub struct StructDef {
     /// A placeholder for a type parameter of a generic fn `zustc check` instantiates though nothing calls it: the
     /// traits the parameter's bounds name (Program::placeholder)
     pub placeholder: Option<Vec<String>>,
+    /// The placeholder's (fn, index of the type parameter) (Program::placeholder's key)
+    pub placeholder_of: Option<(u32, u32)>,
     /// That placeholder's parameter is declared `?Sized` (Program::fn_unsized_gens): it may be unsized
     pub maybe_unsized: bool,
     /// A definition whose layout the build has computed (size, align, fields' offsets): what a constant's `size_of`
@@ -255,6 +257,7 @@ impl StructDef {
             args: vec![],
             symbolic: false,
             placeholder: None,
+            placeholder_of: None,
             maybe_unsized: false,
             laid: false,
         }
@@ -266,6 +269,14 @@ impl StructDef {
 type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>);
 // (the third: the error of its untyped value, reported if no use evaluates it: `let _x = 1 / 0;`; the fourth: whether
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
+
+/// The start of a placeholder's name in ty_syn while with_placeholder_names runs
+const PLACEHOLDER_NAME: &str = "\u{2}placeholder\u{2}";
+
+thread_local! {
+    /// Program::with_placeholder_names is running
+    static PLACEHOLDER_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 thread_local! {
     // (the type parameters bound while a generic constant's instance is evaluated (const_int_with_params), and the
@@ -9970,14 +9981,18 @@ impl Program {
     }
 
     fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
-        let scopes = self.deferred_trait_imports.as_ref().map_or(&self.trait_import_scopes, |input| {
+        self.trait_import_scope_list().iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .map(|(_, _, visible)| visible.as_slice())
+    }
+
+    /// The scopes traits_imported_at looks in: the deferred ones made now, where they were deferred
+    pub fn trait_import_scope_list(&self) -> &[crate::lexer::TraitScope] {
+        self.deferred_trait_imports.as_ref().map_or(&self.trait_import_scopes, |input| {
             input.scopes.get_or_init(|| {
                 let traits: Vec<_> = input.traits.iter().map(String::as_str).collect();
                 crate::lexer::selected_trait_scopes(&input.source, None, input.root.as_deref(), &input.crates, &traits)
             })
-        });
-        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-            .map(|(_, _, visible)| visible.as_slice())
+        })
     }
 
     /// #360: rustc's probe for `recv.m(..)` of a receiver of type rt whose type under its references is a number's,
@@ -10853,7 +10868,7 @@ impl Program {
     }
 
     /// Asks names to resolve a name first, then looks up struct names
-    fn resolve_with(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> R<Ty> {
+    pub fn resolve_with(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> R<Ty> {
         self.resolve_with_edition(t, names, self.edition)
     }
 
@@ -15572,15 +15587,38 @@ impl Program {
         }
     }
 
+    /// ty_syn's name for placeholders while with_placeholder_names runs: the fn's name and the parameter's index after
+    /// PLACEHOLDER_NAME (what the cache writes of a placeholder instance's arguments)
+    pub fn with_placeholder_names<T>(&self, f: impl FnOnce() -> T) -> T {
+        let was = PLACEHOLDER_NAMES.with(|c| c.replace(true));
+        let r = f();
+        PLACEHOLDER_NAMES.with(|c| c.set(was));
+        r
+    }
+
+    /// The placeholder a name of with_placeholder_names stands for, if this program has made it
+    pub fn placeholder_named(&self, n: &str) -> Option<Ty> {
+        let (owner, k) = n.strip_prefix(PLACEHOLDER_NAME)?.rsplit_once('\u{1}')?;
+        let id = *self.index.get(owner)?;
+        let k: u32 = k.parse().ok()?;
+        self.structs.placeholders.lock().unwrap().get(&(id, k)).map(|&s| Ty::Struct(s))
+    }
+
     pub fn placeholder(&self, id: u32, k: u32, name: &str, bounds: &[String]) -> u32 {
         if let Some(&s) = self.structs.placeholders.lock().unwrap().get(&(id, k)) {
             return s;
         }
         let mut d = StructDef::blank(format!("{name}#"), false);
         d.placeholder = Some(bounds.to_vec());
+        d.placeholder_of = Some((id, k));
         d.maybe_unsized = self.fn_unsized_gens.get(&id).is_some_and(|v| v.contains(&(k as usize)));
+        // (by the fn's name, not its number, which another build of the program may give another fn: an instance's
+        // check is cached by the key this makes (placeholder_named reads the name back))
         let mut h = KeyHasher::new();
-        h.add(&("placeholder", id, k));
+        match self.names.get(id as usize) {
+            Some(owner) => h.add(&("placeholder", owner.as_str(), k, bounds)),
+            None => h.add(&("placeholder", id, k)),
+        }
         d.deep = h.finish();
         let mut g = self.structs.placeholders.lock().unwrap();
         if let Some(&s) = g.get(&(id, k)) {
@@ -19738,7 +19776,12 @@ impl Program {
                         self.structs[b as usize].name.clone(),
                         sd.args.iter().map(|&a| self.ty_syn(a)).collect(),
                     ),
-                    None => TySyn::Named(sd.name.clone()),
+                    None => match sd.placeholder_of {
+                        Some((owner, k)) if (owner as usize) < self.names.len() && PLACEHOLDER_NAMES.with(|c| c.get()) => {
+                            TySyn::Named(format!("{PLACEHOLDER_NAME}{}\u{1}{k}", self.names[owner as usize]))
+                        }
+                        _ => TySyn::Named(sd.name.clone()),
+                    },
                 }
             }
             t => TySyn::Prim(t),

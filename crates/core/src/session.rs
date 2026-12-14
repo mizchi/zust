@@ -84,6 +84,9 @@ pub struct Analysis {
     item_cols: Vec<u32>,
     pub prog: Program,
     trait_import_scope_key: Option<Key>,
+    /// What a fn's key takes, with the trait import scopes over its item (item_trait_scope_key), in place of
+    /// trait_import_scope_key and its line: None where the lookups read more of the source than those scopes
+    trait_scope_item_base: Option<Key>,
     cache_numeric_from_scopes: bool,
     os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
@@ -740,6 +743,34 @@ impl ConstPlace {
 const CHECK_SALT: Key = 0x5eed_c4ec_0000_0000_0000_0000_0000_0001;
 
 impl Analysis {
+    /// The trait import scopes over item `item` (Program::trait_import_scope_list), cut to its lines and counted from
+    /// its first: what the lookups at its calls read of them (a call's place is the item's line base plus its place in
+    /// the item). None where that is not all they read (trait_scope_item_base), or for an item hoisted out of a body,
+    /// whose places are mapped back (trait_import_position)
+    fn item_trait_scope_key(&self, item: usize) -> Option<Key> {
+        let base = self.trait_scope_item_base?;
+        let it = &self.items[item];
+        let first = it.line as u32;
+        if crate::prep::hoisted_at(&self.prog.trait_import_hoists, first as usize).is_some() {
+            return None;
+        }
+        let last = first + self.src.get(it.start..it.end)?.bytes().filter(|&b| b == b'\n').count() as u32;
+        // (from the line before it: a place with no span is at the line base, the item's line less one)
+        let line_base = first.saturating_sub(1);
+        let mut h = KeyHasher::new();
+        h.add(&base);
+        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+            if hi.0 < line_base || lo.0 > last {
+                continue;
+            }
+            let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
+            let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
+            h.add(&(lo, hi));
+            h.add(visible);
+        }
+        Some(h.finish())
+    }
+
     /// The fns fn id refers to (the fns of the names it refers to), ascending and once each
     pub fn ref_fns(&self, id: usize) -> Vec<u32> {
         let mut v: Vec<u32> = self.refs[id].iter().flat_map(|&g| self.prog.ref_groups[g as usize].iter().copied()).collect();
@@ -1102,7 +1133,15 @@ fn compiler_id() -> Key {
     {
         let mut buf = [0u8; 256];
         // SAFETY: the path is NUL-terminated and the buffer fits Linux's struct stat.
-        if unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) } == 0 {
+        // (ZUSTC_ID_EXE: another binary's, for a profiler that runs this one under its own (valgrind's /proc/self/exe is
+        // valgrind's), so that the caches of builds made without it are read)
+        let exe = std::env::var_os("ZUSTC_ID_EXE").map(|p| {
+            let mut v = std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec();
+            v.push(0);
+            v
+        });
+        let path = exe.as_deref().unwrap_or(b"/proc/self/exe\0");
+        if unsafe { c_stat(path.as_ptr(), buf.as_mut_ptr()) } == 0 {
             // (x86-64: st_size は 48、st_mtim は 88 / 96)
             h.add(&buf[48..56]);
             h.add(&buf[88..104]);
@@ -4771,6 +4810,16 @@ impl Session {
             hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
+        // (scalar extension methods and numeric `from` are looked up in trait_import_scopes alone: by the scopes over
+        // an item, at their places in it, a fn's key does not change when an edit above moves them. Not with io's
+        // scopes, which are of the whole own source)
+        let trait_scope_item_base = (trait_import_scope_key.is_some() && !scoped_io_methods).then(|| {
+            let mut hash = KeyHasher::new();
+            hash.add("trait scopes over an item");
+            hash.add(&has_no_implicit_prelude);
+            hash.add(&deferred_trait_import_key.is_some());
+            hash.finish()
+        });
         let os_string_ext_scope_key = (!prog.os_string_ext_scopes.is_empty()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&prog.os_string_ext_scopes);
@@ -4786,7 +4835,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -13894,7 +13943,9 @@ impl Session {
     /// closed: prelude の関数で、ユーザの関数を呼びえないもの (総称でないか、型引数が prelude の型だけ)。参照の
     /// シグネチャは prelude のものだけを入れる (名前の最後で多めに取ると、ユーザの `Acc::push` などが入って、同じ prelude の
     /// 関数がクレートごとに違うキーになり、どのクレートでもコンパイルし直していた)
-    fn fn_key_r(&self, a: &Analysis, id: usize, closed: Option<&[bool]>) -> Key {
+    /// `check`: the key of a check's result (CHECK_SALT), which a body inlined into the fn does not change by moving:
+    /// its lines are the places of the code's panics, which a check makes no code for
+    fn fn_key_r(&self, a: &Analysis, id: usize, closed: Option<&[bool]>, check: bool) -> Key {
         // (the program's non-generic type aliases: a constant's cast through one (`257u32 as Lane`) changes its
         // value, and a function that uses the constant, when the alias does. Order-independent)
         let aliases = || {
@@ -13921,8 +13972,13 @@ impl Session {
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
                 {
-                    h.add(&key);
-                    h.add(&a.items[item].line);
+                    match a.item_trait_scope_key(item) {
+                        Some(k) => h.add(&k),
+                        None => {
+                            h.add(&key);
+                            h.add(&a.items[item].line);
+                        }
+                    }
                     h.add(&a.item_cols.get(item));
                 }
             }
@@ -13942,7 +13998,35 @@ impl Session {
                 h.add(&a.items[ii].line);
                 h.add(&a.item_cols.get(ii));
             }
-            if ii < pf && !a.prog.const_transmute_lints.is_empty() {
+            // (the scopes of the lints only a call in the body can trip, where the body makes one: the scopes are the
+            // whole crate's, at their places, and an edit above moves them, which changed the key of every fn of a
+            // crate with `#![deny(warnings)]`. Always with inlining, which brings another item's calls in)
+            let inlines = !a.inl.bodies.is_empty();
+            let names_word = |item: usize, word: &str| a.src.get(a.items[item].start..a.items[item].end).is_none_or(|t| t.contains(word));
+            let item_names = |word: &str| names_word(ii, word);
+            // (a constant's initializer is compiled into the fn that uses it, and those it names in turn)
+            let consts_transmute = || {
+                let mut pending = a.crefs[id].clone();
+                let mut seen = FxSet::default();
+                while let Some(c) = pending.pop() {
+                    let item = a.prog.consts[c as usize].item as usize;
+                    if !seen.insert(c) {
+                        continue;
+                    }
+                    if names_word(item, "transmute") {
+                        return true;
+                    }
+                    for &(start, end) in &a.items[item].idents {
+                        let name = &a.src[start as usize..end as usize];
+                        pending.extend(a.prog.const_index.get(name).copied());
+                        if let Some(cs) = a.prog.const_by_last.get(name) {
+                            pending.extend_from_slice(cs);
+                        }
+                    }
+                }
+                false
+            };
+            if ii < pf && !a.prog.const_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
                 h.add(&a.prog.const_transmute_lints);
             }
             if ii < pf && let Some(key) = a.must_use_key {
@@ -13953,7 +14037,7 @@ impl Session {
                 h.add(&a.items[ii].line);
                 h.add(&a.item_cols.get(ii));
             }
-            if ii < pf && a.prog.deny_future_prelude_collision {
+            if ii < pf && a.prog.deny_future_prelude_collision && (inlines || item_names("poll") || item_names("await") || item_names("async")) {
                 h.add(&a.prog.future_collision_lints);
                 h.add(&a.prog.future_imports);
             }
@@ -14140,7 +14224,9 @@ impl Session {
             if let Some(origin) = a.inl.user_origins.get(&r) {
                 if let Some(ri) = a.prog.item_of[r as usize] {
                     h.add(&a.items[ri as usize].hash);
-                    h.add(&origin.line_base);
+                    if !check {
+                        h.add(&origin.line_base);
+                    }
                     hash_variant_imports(r as usize, h);
                     if scalar_scopes || io_scopes {
                         hash_lexical_imports(ri as usize, h);
@@ -14184,7 +14270,7 @@ impl Session {
             true
         };
         for &g in &a.refs[id] {
-            if let Some(k) = self.group_key(a, g, closed as u64, &each) {
+            if let Some(k) = self.group_key(a, g, closed as u64 + 2 * check as u64, &each) {
                 h.add(&k);
             }
         }
@@ -14243,10 +14329,15 @@ impl Session {
 
     /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
     fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
+        self.key_of_for(a, insts, id, false)
+    }
+
+    /// key_of, or (`check`) the key of the fn's check (fn_key_r)
+    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool) -> Key {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        let k = self.fn_key_r(a, body, closed.as_ref().map(|v| v.as_slice()));
+        let k = self.fn_key_r(a, body, closed.as_ref().map(|v| v.as_slice()), check);
         match g.get(id) {
             None => k,
             Some(inst) => {
@@ -18839,7 +18930,7 @@ impl Session {
                         }
                     }
                     let k = self.key_of(&a, &insts, id);
-                    let kc = k ^ CHECK_SALT;
+                    let kc = self.key_of_for(&a, &insts, id, true) ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)
                     let hit = match self.get(k).and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)) {
@@ -18945,7 +19036,7 @@ impl Session {
                             // (a closure's body: with what its parent's lowering, which the record stands for, told it)
                             let bo = g.body_of(id);
                             let clo_facts = if g.kind_free.contains(&bo) || g.fnonce_clo.contains(&bo) || g.closure_rg.contains_key(&bo) { g.facts_of(bo) } else { vec![] };
-                            let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts };
+                            let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, trap_base: None, code_ref: None, clo_facts };
                             crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut me);
                         }
                         memo.ents.insert(name, ChkEnt { body, body_hash: bh, children, me, ok });
