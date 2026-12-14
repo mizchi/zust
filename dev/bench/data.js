@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797234921398,
+  "lastUpdate": 1797234930877,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -496529,6 +496529,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fb4bab09d696be9b14d5119244c73ac21bef3e4f"
         },
         "date": 1797233743936,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "edcd8daa4ab6cdc34e9d351fc3cce498cc9760bd",
+          "message": "Ratchet crate support in CI (#2028)\n\n* Ratchet the crate profiles supported by CI\n\n* Keep versioned dependency check failures visible in the crate ratchet",
+          "timestamp": "2026-12-14T16:39:51+09:00",
+          "tree_id": "a68e0e67c6f75b579f1c12b26f1d6c5c8a752c9b",
+          "url": "https://github.com/mizchi/zust/commit/edcd8daa4ab6cdc34e9d351fc3cce498cc9760bd"
+        },
+        "date": 1797234929606,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
