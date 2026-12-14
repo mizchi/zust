@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797252014478,
+  "lastUpdate": 1797252022606,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -413398,6 +413398,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/69f70e2efb4bcf826ed631b5acdb3867ffef2cc7"
         },
         "date": 1797249453527,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.807,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6",
+          "message": "AdtTable::replace: publish a new allocation instead of writing in place (#2034)\n\nProgram::instantiate pushes a placeholder for a recursive instantiation and\nfills it in later with AdtTable::replace, which wrote the element in place.\nThe placeholder is visible through structs.len() and the lock-free Index, so\nanother thread walking the table could hold a reference to it while replace\nwrote it: a data race (#1992).\n\nreplace now puts the definition in an allocation of its own and publishes it\nin place of the placeholder's; the placeholder is never written, and stays\nalive in `retired` until the table drops. New reads see the filled definition,\na reference taken before reads the placeholder unchanged.\n\nA unit test reads the id on another thread while replace runs. Under Miri\n(cargo +nightly miri test -p zust-sema --lib adt_table_tests) it passes, and\nit reports a data race with the old in-place write.\n\nFixes #1992\n\n\nClaude-Session: https://claude.ai/code/session_01DA4GoiKBhHCqL2kcV7dwGa\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T12:15:06Z",
+          "tree_id": "d99872ee1903c8fb65f65eca123246abc1cc5878",
+          "url": "https://github.com/mizchi/zust/commit/efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6"
+        },
+        "date": 1797252021510,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
