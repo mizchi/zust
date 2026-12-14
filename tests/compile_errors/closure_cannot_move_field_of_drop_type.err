@@ -1,0 +1,1 @@
+6:28: cannot move out of type `State`, which implements the `Drop` trait (E0509)

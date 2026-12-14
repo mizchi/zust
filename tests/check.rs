@@ -4423,6 +4423,25 @@ fn field_privacy() {
         assert_eq!(check(edition, src), at(3, 13, "cannot construct `S` with struct literal syntax due to private fields"), "left_out");
         let src = "mod a {\n    pub struct Foo { x: u32 }\n    impl Foo { pub fn new() -> Foo { Foo { x: 0 } } }\n}\nfn main() {\n    let f = a::Foo::new();\n    let _ = f.x;\n}\n";
         assert_eq!(check(edition, src), at(7, 15, "field `x` of struct `Foo` is private (E0616)"), "access");
+        let src = r#"mod owner {
+    pub struct State {
+        payload: String,
+    }
+
+    impl State {
+        pub fn new() -> State {
+            State { payload: String::from("private") }
+        }
+    }
+}
+
+fn main() {
+    let state = owner::State::new();
+    let capture = move || -> String { state.payload };
+    drop(capture());
+}
+"#;
+        assert_eq!(check(edition, src), at(15, 45, "field `payload` of struct `State` is private (E0616)"), "closure capture");
         let src = "mod a {\n    pub struct Wrapper(u32);\n    pub fn make() -> Wrapper { Wrapper(2) }\n    impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } }\n}\nfn main() {\n    let f = a::make();\n    let _ = f.0;\n}\n";
         assert_eq!(check(edition, src), at(8, 15, "field `0` of struct `Wrapper` is private (E0616)"), "tuple access");
         let src = "mod m { pub union U { pub a: u8, c: u8 } }\nfn main() {\n    let _ = m::U { c: 0 };\n}\n";
