@@ -257,3 +257,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-13 | [Trait checking, part 149: items no bound of std's gives, `?` through std's `From`, and `into` of type parameters](2026-12-13-06-trait-check-149.md) |
 | 2026-12-14 | [Trait checking, part 150: unknown types in bounds' arguments, uncalled fns calling bound methods, and std's reflexive `From`](2026-12-14-01-trait-check-150.md) |
 | 2026-12-14 | [Trait checking, part 151: relaxed bounds, unknown types in impl bounds, unused parameters with where clauses, and associated types as values](2026-12-14-02-trait-check-151.md) |
+| 2026-12-14 | [Trait checking, part 152: generic argument counts of calls and annotations, and missing generics in bounds](2026-12-14-03-trait-check-152.md) |

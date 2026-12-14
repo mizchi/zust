@@ -9217,6 +9217,17 @@ impl Program {
     /// parameter through its resolved argument. Other names come from the declaration's scope.
     #[cold]
     #[inline(never)]
+    /// A struct's type arguments with the parameters left out taking their defaults (`S::<u8>(1, 2)` of a
+    /// `struct S<T, U = u8>`); false when one left out has none or does not resolve
+    pub fn fill_struct_defaults(&self, id: u32, vals: &mut Vec<Ty>) -> bool {
+        let Some(ds) = self.struct_defaults.get(&id) else { return false };
+        if vals.len() >= ds.len() || ds[vals.len()..].iter().any(Option::is_none) {
+            return false;
+        }
+        let edition = self.struct_item.get(id as usize).map_or(self.edition, |&item| self.edition_of_item(item as usize, self.edition));
+        self.fill_defaults(&self.structs[id as usize].generics, ds, vals, edition).is_ok()
+    }
+
     fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
         self.fill_defaults_with_self(params, defaults, vals, edition, None)
     }
@@ -11201,6 +11212,12 @@ impl Program {
                 }
                 // (the parameters left out take their defaults, written in the earlier ones: `LazyCell<T>` is
                 // `LazyCell<T, fn() -> T>`)
+                // (more arguments than the type's parameters, before they are read: `Cell<&str, "a">` (E0107), not std's
+                // adapters, which std_adapter_args reads)
+                let np = self.structs[id as usize].generics.len();
+                if args.len() > np && !matches!(n.as_str(), "Map" | "FilterMap" | "Scan" | "MapWhile" | "Peekable" | "Copied" | "Cloned" | "Flatten" | "FlatMap" | "Split" | "MatchIndices" | "Bytes" | "Cow") {
+                    return Err(format!("`{}` takes {np} type arguments, but {} were given", self.structs[id as usize].name, args.len()));
+                }
                 if let Some(declarations) = self.const_param_tys.get(&id) {
                     self.check_named_const_arguments(args, declarations, names)?;
                 }

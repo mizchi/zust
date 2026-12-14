@@ -1473,6 +1473,10 @@ impl Inf<'_> {
             }
         }
         let base = self.prog.base_of(sid);
+        // (`S::<u8>(1, 2)` of a `struct S<T, U = u8>`: the parameters left out take their defaults)
+        if ts.len() < self.prog.structs[base as usize].generics.len() {
+            self.prog.fill_struct_defaults(base, &mut ts);
+        }
         self.prog.instantiate(base, ts).ok().map(Ty::Struct)
     }
 

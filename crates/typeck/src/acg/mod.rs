@@ -5109,6 +5109,9 @@ impl Cx<'_> {
                         Some((t, Err(e))) if e.contains("cannot find type") && !names_std_path(t) => return Err(e),
                         // (and a Sized error, whatever the initializer: `let _: Vec<str> = loop {};`)
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
+                        // (and another number of type arguments than the type's parameters, as of a named binding:
+                        // `let _: Cell<&str, "a">` (E0107))
+                        Some((_, Err(e))) if e.contains(" type arguments, but ") || e.starts_with("missing generics for `") => return Err(e),
                         _ => None,
                     };
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
