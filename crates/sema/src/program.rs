@@ -1426,8 +1426,8 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
-    /// The same of the program's traits implemented for its structs and enums (impls), for struct_trait_hidden
-    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    /// Aggregate trait scopes in groups of 63 names, built when queried.
+    struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
     /// Original source positions of items for aggregate trait method lookup.
     pub struct_trait_item_positions: Vec<(u32, u32)>,
@@ -3262,17 +3262,22 @@ impl Program {
             if position.0 == 0 || position.0 > self.own_last_line {
                 return false;
             }
-            let (names, scopes) = self.struct_trait_scopes.get_or_init(|| {
+            const NAMES_PER_SCOPE: usize = 63;
+            let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
                 let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
                 let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
                     .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
                 names.sort_unstable();
                 names.dedup();
-                let refs: Vec<_> = names.iter().map(String::as_str).collect();
-                let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
-                (names, scopes)
+                let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
+                (names, chunks)
             });
-            let Some(bit) = names.iter().take(63).position(|name| name == short) else { return false };
+            let Ok(index) = names.binary_search_by(|name| name.as_str().cmp(short)) else { return false };
+            let bit = index % NAMES_PER_SCOPE;
+            let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
+                let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
+                crate::lexer::trait_name_position_scopes(source, &refs)
+            });
             scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
                 .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
         };

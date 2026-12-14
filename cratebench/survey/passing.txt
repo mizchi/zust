@@ -99,6 +99,7 @@ httparse
 httpdate
 hybrid-array
 hyper
+hyper-rustls
 hyper-util
 iana-time-zone
 icu_collections
