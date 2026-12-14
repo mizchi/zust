@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797284787511,
+  "lastUpdate": 1797284796339,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -504320,6 +504320,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/748409d4174732669f74306cd4676a4d3ecccf11"
         },
         "date": 1797281802919,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1683,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.86,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6489,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6dab3aa41879d8a4bc02539a10c0e38356a84c0b",
+          "message": "Infer callback outputs from generic trait object bindings (#2052)",
+          "timestamp": "2026-12-15T06:33:04+09:00",
+          "tree_id": "ca48ec8cc6ca06f703ee6ed569cea12edcf3e435",
+          "url": "https://github.com/mizchi/zust/commit/6dab3aa41879d8a4bc02539a10c0e38356a84c0b"
+        },
+        "date": 1797284795494,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
