@@ -1422,7 +1422,7 @@ pub struct Program {
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
     /// arbitrary_receiver_method
-    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub pin_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -3411,6 +3411,24 @@ impl Program {
         }
         out.sort();
         out
+    }
+
+    fn pin_trait_hidden(&self, tr: &str) -> bool {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        let Some(position) = SCOPE_ITEM.with(|item| item.get())
+            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+        if source.is_empty() || position.0 == 0 || position.0 > self.own_last_line {
+            return false;
+        }
+        let (names, scopes) = self.pin_trait_scopes.get_or_init(|| {
+            let names = self.pin_named_traits();
+            let refs: Vec<_> = names.iter().take(63).map(String::as_str).collect();
+            let scopes = if refs.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
+            (names, scopes)
+        });
+        let Ok(bit) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { return false };
+        bit < 63 && scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
     }
 
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
@@ -21430,7 +21448,6 @@ impl Program {
         };
         // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
         // position in the group)
-        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
         let mut chosen = None;
         let mut ambiguous = false;
         for &id in group {
@@ -21440,7 +21457,7 @@ impl Program {
             let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
                 return Ok(Some(id));
             };
-            if hidden(trait_name) {
+            if self.pin_trait_hidden(trait_name) {
                 continue;
             }
             let (_, first_trait) = chosen.get_or_insert((id, trait_name));
