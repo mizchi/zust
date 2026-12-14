@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797254321893,
+  "lastUpdate": 1797254332747,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -307276,6 +307276,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 280.637,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e8f7e642009982291d058d545bbf3500c3861d3e",
+          "message": "Keep copied shared receivers independent of their Deref wrapper (#2031)\n\n* Copy shared reference fields before method arguments\n\n* Record runtime output for copy deref reference receiver",
+          "timestamp": "2026-12-14T21:58:36+09:00",
+          "tree_id": "37129760748acd1a6a958a363709679df303c0d3",
+          "url": "https://github.com/mizchi/zust/commit/e8f7e642009982291d058d545bbf3500c3861d3e"
+        },
+        "date": 1797254331392,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.23,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.583,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.953,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 49.316,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 19.081,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.016,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 26.771,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 560.149,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 268.66,
             "unit": "MiB"
           }
         ]
