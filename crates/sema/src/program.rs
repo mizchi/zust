@@ -19441,7 +19441,9 @@ impl Program {
             // (`dyn A<T>`: each parameter's mark becomes its argument's text, or the parameter's name where the
             // program cannot write it, as before the marks)
             Ty::Dyn(s) if s.contains(PMARK) => {
-                let r = crate::parse::rewrite_tokens(s, &mut |k, toks| {
+                let projected = self.subst_dyn_projections(s, args);
+                let text = projected.as_deref().unwrap_or(s);
+                let r = crate::parse::rewrite_tokens(text, &mut |k, toks| {
                     let (i, n) = dyn_param_mark(&toks[k].text)?;
                     Some(match *args.get(i as usize)? {
                         Ty::Param(HOLE) => "_".to_string(),
@@ -19456,7 +19458,7 @@ impl Program {
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
                 });
-                r.map_or(t, |r| Ty::Dyn(intern_str(&r)))
+                r.or(projected).map_or(t, |r| Ty::Dyn(intern_str(&r)))
             }
             Ty::Struct(sid) if self.has_param(t) => {
                 let sd = &self.structs[sid as usize];
@@ -20011,21 +20013,64 @@ impl Program {
         }
         crate::parse::rewrite_tokens(s, &mut |k, toks| {
             let t = &toks[k];
-            // (not the trait's name, a path's segment, an associated type's binding nor a keyword)
-            if k == 0 || toks[k - 1].text == ":" || toks.get(k + 1).is_some_and(|n| n.text == ":" || n.text == "=") {
+            let following = toks.get(k + 1);
+            let projection = following.is_some_and(|n| n.text == ":" && n.joint)
+                && toks.get(k + 2).is_some_and(|n| n.text == ":");
+            if k == 0 || toks[k - 1].text == ":" || projection && t.text == "Self"
+                || following.is_some_and(|n| n.text == "=" || n.text == ":" && !projection)
+            {
                 return None;
             }
             if matches!(t.text.as_str(), "dyn" | "mut" | "const" | "fn" | "for" | "impl" | "as" | "where" | "unsafe" | "extern") {
                 return None;
             }
-            // (a name the env gives, before a mark: a generic parameter named like one is that parameter; a mark that
-            // names nothing here stays as it is)
             match names(&t.text)? {
                 Ty::Param(HOLE) => None,
+                Ty::Param(i) if projection => Some(format!("<{PMARK}{i}_{}>", t.text)),
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
+                ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
+                _ if projection => None,
                 ty => self.dyn_src(ty, &t.text),
             }
         })
+    }
+
+    /// Normalize the marked receiver of an unqualified projection before substituting the rest of the object.
+    fn subst_dyn_projections(&self, text: &str, args: &[Ty]) -> Option<String> {
+        use crate::parse::TokKind;
+        if !text.contains("> ::") && !text.contains(">::") {
+            return None;
+        }
+        let tokens = crate::parse::tokenize(text).ok()?;
+        // Leave objects containing a const expression out of this type-only rewrite.
+        if tokens.iter().any(|token| matches!(token.text.as_str(), "{" | ";")) {
+            return None;
+        }
+        let mut output = String::new();
+        let mut copied = 0;
+        for (position, window) in tokens.windows(6).enumerate() {
+            let [open, base, close, first, second, member] = window else { continue };
+            if open.text != "<" || close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
+                || member.kind != TokKind::Ident || member.is_raw()
+                || tokens.get(position + 6).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
+            {
+                continue;
+            }
+            let Some(receiver) = dyn_param_mark(&base.text).and_then(|(index, _)| args.get(index as usize)).copied() else { continue };
+            if self.has_param(receiver) {
+                continue;
+            }
+            let Some(ty) = self.assoc_of(receiver, &member.text).filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            let Some(ty) = self.dyn_src(ty, "") else { continue };
+            output.push_str(&text[copied..open.lo as usize]);
+            output.push_str(&ty);
+            copied = member.lo as usize + member.text.len();
+        }
+        if copied == 0 {
+            return None;
+        }
+        output.push_str(&text[copied..]);
+        Some(output)
     }
 
     /// A type spelling that resolves back to `t`, with internal names for placeholders and type parameters.
