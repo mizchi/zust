@@ -3781,6 +3781,69 @@ impl Session {
                 fp_of[*i] = Some(fp);
             }
             let failed: Vec<bool> = prep_err.iter().map(Option::is_some).collect();
+            // (the crates to check, each from the sources prepared above alone: forked and checked concurrently, as a
+            // build compiles them, and their errors taken in order below. Not for an editor's check, whose session
+            // keeps what each check records)
+            let todo: Vec<usize> = order.iter().copied()
+                .filter(|&i| wanted(i) && is_stale[i] && prep_err[i].is_none() && !all_deps(i).iter().any(|&j| failed[j]))
+                .collect();
+            let mut checked: Vec<Option<Vec<String>>> = vec![None; crates.len()];
+            let par = self.opts.jobs.min(todo.len()).max(1);
+            if par > 1 && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty() {
+                let inner = (self.opts.jobs / par).max(1);
+                for batch in todo.chunks(par) {
+                    let mut kids: Vec<(usize, i32, i32)> = vec![];
+                    for &i in batch {
+                        let mut fds = [0i32; 2];
+                        // SAFETY: fds is 2 ints
+                        if unsafe { c_pipe(fds.as_mut_ptr()) } != 0 {
+                            continue;
+                        }
+                        let pid = fork_counted();
+                        if pid == 0 {
+                            unsafe { c_close(fds[0]) };
+                            self.opts.jobs = inner;
+                            let d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir);
+                            let mut buf = vec![0u8];
+                            crate::build_cache::put_uv(&mut buf, d.len() as u64);
+                            for e in &d {
+                                crate::build_cache::put_uv(&mut buf, e.len() as u64);
+                                buf.extend_from_slice(e.as_bytes());
+                            }
+                            write_all(fds[1], &buf);
+                            unsafe { c_close(fds[1]) };
+                            unsafe { c_exit(0) };
+                        }
+                        unsafe { c_close(fds[1]) };
+                        if pid < 0 {
+                            unsafe { c_close(fds[0]) };
+                            continue;
+                        }
+                        kids.push((i, pid, fds[0]));
+                    }
+                    for (i, pid, fd) in kids {
+                        let d = read_all(fd);
+                        unsafe { c_close(fd) };
+                        let mut st = 0i32;
+                        unsafe { c_waitpid(pid, &mut st, 0) };
+                        // (a child that did not finish: that crate is checked here, below)
+                        let mut r = crate::build_cache::Rd { d: &d, pos: 0 };
+                        if r.u8() != Some(0) {
+                            continue;
+                        }
+                        let read = (|| {
+                            let n = r.uv()? as usize;
+                            let mut v = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                let len = r.uv()? as usize;
+                                v.push(String::from_utf8(r.take(len)?.to_vec()).ok()?);
+                            }
+                            (r.pos == d.len()).then_some(v)
+                        })();
+                        checked[i] = read;
+                    }
+                }
+            }
             for &i in &order {
                 if !wanted(i) {
                     continue;
@@ -3791,7 +3854,10 @@ impl Session {
                 } else if let Some(j) = all_deps(i).into_iter().find(|&j| failed[j]) {
                     CrateCheck { name, errors: vec![], blocked_by: Some(crates[j].name.clone()) }
                 } else if is_stale[i] {
-                    let mut d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir);
+                    let mut d = match checked[i].take() {
+                        Some(d) => d,
+                        None => self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir),
+                    };
                     // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
                         let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
