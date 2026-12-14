@@ -12,7 +12,7 @@ Which of crates.io's most used crates zustc builds today: the top 300 crates by 
 | blocked | 4 / 273 (1.5%) | 1.5% | its own code checks (or is not read), a dependency's does not |
 | errors | 8 / 273 (2.9%) | 2.3% | zustc reports errors in its own code |
 
-- Not probed: 19 proc-macro crates (rustc builds them for the host; the crates that use them test them) and 24 crates for other platforms.
+- Not counted: 19 proc-macro crates (zago builds and runs them for the crates that use them, which test them) and 24 crates for another target.
 - Errors zustc reports in the probes' graphs: **24** in 11 of 312 packages. A lower bound: zustc stops reading a crate at a syntax or macro error, and checks each function only up to its first error, so fixing one can show more.
 
 ## By category
@@ -109,23 +109,17 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 52 | pin-project-lite 0.2.18 | builds |  |  |  |
 | 61 | either 1.19.0 | builds |  |  |  |
 | 73 | semver 1.0.28 | builds |  |  |  |
-| 80 | rustversion 1.0.23 | proc-macro |  |  |  |
 | 100 | scopeguard 1.2.0 | builds |  |  |  |
 | 120 | stable_deref_trait 1.2.1 | builds |  |  |  |
 | 124 | lazy_static 1.5.1 | builds |  |  |  |
 | 129 | uuid 1.29.3 | builds |  |  |  |
-| 167 | zerocopy-derive 0.8.66 | proc-macro |  |  |  |
-| 221 | strum_macros 0.28.0 | proc-macro |  |  |  |
 | 224 | strum 0.28.0 | builds |  |  |  |
-| 225 | wasi 0.14.7+wasi-0.2.4 | other-platform |  |  |  |
 | 268 | derive_more 2.1.1 [from] | builds |  |  |  |
 | 273 | tinyvec_macros 0.1.1 | builds |  |  |  |
 | 281 | static_assertions 1.1.0 | builds |  |  |  |
 | 282 | memoffset 0.9.1 | builds |  |  |  |
-| 293 | pin-project-internal 1.2.0 | proc-macro |  |  |  |
 | 294 | pin-project 1.2.0 | builds |  |  |  |
 | 295 | ref-cast 1.0.27 | builds |  |  |  |
-| 296 | ref-cast-impl 1.0.27 | proc-macro |  |  |  |
 | 297 | bytemuck 1.25.2 | builds |  |  |  |
 | 300 | dyn-clone 1.0.20 | builds |  |  |  |
 
@@ -183,7 +177,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 20 | serde_json 1.0.154 | builds |  |  |  |
 | 21 | serde 1.0.229 | builds |  |  |  |
 | 22 | itoa 1.0.19 | builds |  |  |  |
-| 25 | serde_derive 1.0.229 | proc-macro |  |  |  |
 | 29 | serde_core 1.0.229 | builds |  |  |  |
 | 42 | zmij 1.0.23 | builds |  |  |  |
 | 45 | toml_datetime 1.1.3+spec-1.1.0 | builds |  |  |  |
@@ -199,7 +192,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 219 | toml_parser 1.1.7+spec-1.1.0 | builds |  |  |  |
 | 236 | quick-xml 0.42.0 | builds |  |  |  |
 | 245 | prost 0.14.6 | builds |  |  |  |
-| 248 | prost-derive 0.14.6 | proc-macro |  |  |  |
 | 274 | data-encoding 2.11.1 | builds |  |  |  |
 | 290 | zlib-rs 0.6.9 | builds |  |  |  |
 | 299 | base64ct 1.8.3 | builds |  |  |  |
@@ -278,8 +270,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 86 | futures-sink 0.3.34 | builds |  |  |  |
 | 88 | lock_api 0.5.0 | errors | 3 |  | src/mutex.rs:1070:55: cannot borrow `s` as mutable because it is also borrowed as immutable (at 1070… |
 | 125 | futures-io 0.3.34 | builds |  |  |  |
-| 130 | tokio-macros 2.7.2 | proc-macro |  |  |  |
-| 146 | futures-macro 0.3.34 | proc-macro |  |  |  |
 | 158 | tokio-util 0.7.20 | builds |  |  |  |
 | 173 | futures-executor 0.3.34 | builds |  |  |  |
 | 174 | sync_wrapper 1.0.2 | builds |  |  |  |
@@ -287,7 +277,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 192 | futures 0.3.34 | builds |  |  |  |
 | 194 | crossbeam-epoch 0.9.21 | builds |  |  |  |
 | 197 | want 0.3.2 | builds |  |  |  |
-| 200 | async-trait 0.1.92 | proc-macro |  |  |  |
 | 207 | try-lock 0.2.5 | builds |  |  |  |
 | 211 | thread_local 1.1.10 | builds |  |  |  |
 | 214 | spin 0.12.3 | builds |  |  |  |
@@ -336,34 +325,18 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 
 | # | crate | status | own errors | blocked by | first error |
 |---:|---|---|---:|---|---|
-| 10 | windows-sys 0.61.2 | other-platform |  |  |  |
 | 12 | libc 0.2.191 | builds |  |  |  |
 | 15 | cpufeatures 0.3.1 | builds |  |  |  |
 | 39 | rustix 1.1.6 | builds |  |  |  |
 | 44 | linux-raw-sys 0.12.1 | builds |  |  |  |
 | 65 | errno 0.3.15 | builds |  |  |  |
-| 79 | windows_x86_64_msvc 0.53.1 | other-platform |  |  |  |
-| 87 | windows-targets 0.53.5 | other-platform |  |  |  |
-| 102 | windows_x86_64_gnu 0.53.1 | other-platform |  |  |  |
-| 109 | windows_aarch64_msvc 0.53.1 | other-platform |  |  |  |
-| 112 | windows_i686_msvc 0.53.1 | other-platform |  |  |  |
-| 113 | windows_i686_gnu 0.53.1 | other-platform |  |  |  |
-| 117 | windows_aarch64_gnullvm 0.53.1 | other-platform |  |  |  |
-| 118 | windows_x86_64_gnullvm 0.53.1 | other-platform |  |  |  |
 | 132 | tempfile 3.27.0 | builds |  |  |  |
 | 139 | nix 0.32.0 | builds |  |  |  |
 | 164 | signal-hook-registry 1.4.8 | builds |  |  |  |
-| 169 | r-efi 7.2.0 | other-platform |  |  |  |
 | 204 | walkdir 2.5.1 | builds |  |  |  |
 | 209 | same-file 1.0.6 | builds |  |  |  |
-| 215 | windows-link 0.100.0 | other-platform |  |  |  |
 | 216 | openssl-probe 0.2.2 | builds |  |  |  |
-| 231 | windows_i686_gnullvm 0.53.1 | other-platform |  |  |  |
-| 256 | windows-core 0.100.0 | other-platform |  |  |  |
-| 260 | windows-result 0.100.0 | other-platform |  |  |  |
 | 261 | libloading 0.9.1 | builds |  |  |  |
-| 271 | core-foundation 0.10.1 | other-platform |  |  |  |
-| 283 | windows-strings 0.100.0 | other-platform |  |  |  |
 | 291 | object 0.41.0 | builds |  |  |  |
 
 ### build scripts and proc-macro support
@@ -382,7 +355,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 67 | synstructure 0.14.0 | builds |  |  |  |
 | 114 | darling_core 0.24.1 | builds |  |  |  |
 | 115 | darling 0.24.1 | builds |  |  |  |
-| 116 | darling_macro 0.24.1 | proc-macro |  |  |  |
 | 127 | pkg-config 0.3.34 | builds |  |  |  |
 | 153 | cfg_aliases 0.2.2 | builds |  |  |  |
 | 168 | rustc_version 0.4.1 | builds |  |  |  |
@@ -398,19 +370,15 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | # | crate | status | own errors | blocked by | first error |
 |---:|---|---|---:|---|---|
 | 8 | thiserror 2.0.21 | builds |  |  |  |
-| 9 | thiserror-impl 2.0.21 | proc-macro |  |  |  |
 | 28 | log 0.4.35 | builds |  |  |  |
 | 71 | anyhow 1.0.105 | builds |  |  |  |
 | 85 | clap 4.6.10 | builds |  |  |  |
 | 89 | strsim 0.11.1 | builds |  |  |  |
 | 97 | tracing 0.1.44 | builds |  |  |  |
 | 98 | tracing-core 0.1.36 | builds |  |  |  |
-| 106 | displaydoc 0.2.7 | proc-macro |  |  |  |
 | 135 | clap_lex 1.1.2 | builds |  |  |  |
 | 144 | clap_builder 4.6.10 | builds |  |  |  |
 | 149 | anstyle 1.0.14 | builds |  |  |  |
-| 156 | tracing-attributes 0.1.31 | proc-macro |  |  |  |
-| 178 | clap_derive 4.6.9 | proc-macro |  |  |  |
 | 181 | anstream 1.0.0 | builds |  |  |  |
 | 186 | anstyle-parse 1.0.0 | builds |  |  |  |
 | 193 | colorchoice 1.0.5 | builds |  |  |  |
@@ -430,15 +398,12 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 92 | icu_provider 2.4.0 | builds |  |  |  |
 | 93 | yoke 0.8.4 | builds |  |  |  |
 | 94 | icu_collections 2.4.0 | builds |  |  |  |
-| 95 | zerovec-derive 0.11.7 | proc-macro |  |  |  |
-| 96 | yoke-derive 0.8.4 | proc-macro |  |  |  |
 | 101 | litemap 0.8.3 | builds |  |  |  |
 | 103 | icu_properties_data 2.4.0 | builds |  |  |  |
 | 104 | writeable 0.6.4 | builds |  |  |  |
 | 105 | icu_properties 2.4.0 | builds |  |  |  |
 | 110 | icu_normalizer 2.4.0 | builds |  |  |  |
 | 111 | icu_normalizer_data 2.4.0 | builds |  |  |  |
-| 119 | zerofrom-derive 0.1.8 | proc-macro |  |  |  |
 | 126 | zerofrom 0.1.8 | builds |  |  |  |
 | 133 | idna_adapter 1.2.2 | builds |  |  |  |
 | 134 | icu_locale_core 2.4.0 | builds |  |  |  |
@@ -452,7 +417,6 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 148 | time 0.3.55 | builds |  |  |  |
 | 155 | chrono 0.4.45 | builds |  |  |  |
 | 176 | time-core 0.1.9 | builds |  |  |  |
-| 184 | time-macros 0.2.32 | proc-macro |  |  |  |
 | 185 | deranged 0.5.9 | builds |  |  |  |
 | 196 | powerfmt 0.2.1 | builds |  |  |  |
 | 201 | iana-time-zone 0.1.65 | builds |  |  |  |
@@ -474,15 +438,3 @@ By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: i
 | 314 | static_cell 2.1.1 | builds |  |  |  |
 | 315 | nb 1.1.0 | builds |  |  |  |
 | 316 | defmt 1.2.0 | builds |  |  |  |
-
-### other
-
-| # | crate | status | own errors | blocked by | first error |
-|---:|---|---|---:|---|---|
-| 227 | redox_syscall 0.10.0 | other-platform |  |  |  |
-| 237 | wasm-bindgen 0.2.130 | other-platform |  |  |  |
-| 238 | wasm-bindgen-macro-support 0.2.130 | other-platform |  |  |  |
-| 239 | wasm-bindgen-shared 0.2.130 | other-platform |  |  |  |
-| 240 | wasm-bindgen-macro 0.2.130 | other-platform |  |  |  |
-| 253 | js-sys 0.3.107 | other-platform |  |  |  |
-| 298 | wit-bindgen 0.63.0 | other-platform |  |  |  |
