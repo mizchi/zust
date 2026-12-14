@@ -1853,6 +1853,36 @@ fn main() { let _ = Buffer([]); }
 }
 
 #[test]
+fn path_and_str_trait_arguments_stay_distinct_on_const_generic_receivers() {
+    let source = r#"
+use std::path::Path;
+use std::ffi::OsStr;
+struct Text<const N: usize>;
+impl<const N: usize> AsRef<str> for Text<N> {
+    fn as_ref(&self) -> &str { "" }
+}
+impl<const CAP: usize> AsRef<Path> for Text<CAP> {
+    fn as_ref(&self) -> &Path { Path::new("") }
+}
+impl<const N: usize> AsRef<OsStr> for Text<N> {
+    fn as_ref(&self) -> &OsStr { OsStr::new("") }
+}
+fn main() {}
+"#;
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let shadowed = source.replace("use std::path::Path;", "type Path = str;").replace("Path::new(\"\")", "\"\"");
+    let errors = check(&shadowed);
+    assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{errors:?}");
+
+    let duplicate = source.replace("use std::ffi::OsStr;", "use std::path::Path as OsStr;").replace("OsStr::new(\"\")", "Path::new(\"\")");
+    let errors = check(&duplicate);
+    assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{errors:?}");
+}
+
+#[test]
 fn specialized_const_methods_cannot_compare_pointers() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let errors = session.check(r#"

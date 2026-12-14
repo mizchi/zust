@@ -1484,6 +1484,9 @@ pub struct Program {
     pub impl_fn_targs: FxMap<u32, Vec<Ty>>,
     /// Trait argument patterns that mention an impl parameter, indexed by the implementing function.
     pub generic_impl_fn_targs: FxMap<u32, Vec<Ty>>,
+    /// The written targets of AsRef impls whose Path or OsStr argument lowers to str.
+    pub as_ref_text_targets: FxMap<u32, TextTarget>,
+    text_target_aliases_shadowed: (bool, bool),
     /// trait → its type parameters and its supertraits that write type arguments, as written (`trait Bar<X>:
     /// Foo<u8, X>` gives `X` and `Foo<u8, X>`)
     pub trait_super_args: FxMap<String, (Vec<String>, Vec<String>)>,
@@ -1671,6 +1674,13 @@ pub struct Program {
 pub enum OsText {
     Owned,
     Borrowed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextTarget {
+    Str,
+    Path,
+    OsStr,
 }
 
 /// An impl of std's `From<X>` / `TryFrom<X>` for S that std's `impl<T> From<T> for T` (and the `impl<T, U: Into<T>>
@@ -3668,6 +3678,8 @@ impl Program {
             trait_super_binds: FxMap::default(),
             impl_fn_targs: FxMap::default(),
             generic_impl_fn_targs: FxMap::default(),
+            as_ref_text_targets: FxMap::default(),
+            text_target_aliases_shadowed: (false, false),
             trait_self_outlives: FxMap::default(),
             trait_object_defaults: FxMap::default(),
             any_immutable_static: false,
@@ -5758,6 +5770,15 @@ impl Program {
         };
         include_overloads(&mut p.peq);
         include_overloads(&mut p.pord);
+        if erased_text_impls {
+            for (name, _, _) in sums.iter().take(user).flat_map(|summary| &summary.aliases) {
+                match name.as_str() {
+                    "Path" => p.text_target_aliases_shadowed.0 = true,
+                    "OsStr" => p.text_target_aliases_shadowed.1 = true,
+                    _ => {}
+                }
+            }
+        }
         // Keep the trait argument patterns of each implementing function. Concrete trait arguments
         // can select an overload directly, while generic patterns also bind the impl's parameters.
         for i in 0..p.names.len() {
@@ -5765,7 +5786,13 @@ impl Program {
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
             let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
-            if let (_, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+            if let (tr, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
+                if erased_text_impls && tr == "AsRef" && args.as_slice() == [Ty::Str]
+                    && let [written] = hs.impl_trait_args.as_slice()
+                    && let Some(target @ (TextTarget::Path | TextTarget::OsStr)) = p.text_target(written)
+                {
+                    p.as_ref_text_targets.insert(i as u32, target);
+                }
                 if args.iter().any(|&a| p.has_param(a)) {
                     p.generic_impl_fn_targs.insert(i as u32, args);
                 } else {
@@ -7789,6 +7816,31 @@ impl Program {
         matches!(ty, TySyn::Named(name) if name == "std::path::Path"
             || name == "Path" && self.std_text_alias(name)
                 && self.aliases.get(name).is_none_or(|(_, ty)| matches!(ty, TySyn::Str)))
+    }
+
+    /// Recover a direct text type argument after type resolution has lowered it to str.
+    pub fn text_target<'a>(&'a self, mut ty: &'a TySyn) -> Option<TextTarget> {
+        for _ in 0..16 {
+            match ty {
+                TySyn::Str => return Some(TextTarget::Str),
+                TySyn::Named(name) => {
+                    match name.as_str() {
+                        "std::path::Path" => return Some(TextTarget::Path),
+                        "std::ffi::OsStr" => return Some(TextTarget::OsStr),
+                        "Path" if !self.text_target_aliases_shadowed.0 => return Some(TextTarget::Path),
+                        "OsStr" if !self.text_target_aliases_shadowed.1 => return Some(TextTarget::OsStr),
+                        _ => {}
+                    }
+                    let (params, target) = self.aliases.get(name)?;
+                    if !params.is_empty() {
+                        return None;
+                    }
+                    ty = target;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn std_boxed_path_pointee<'a>(&'a self, mut ty: &'a TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> bool {
@@ -21510,6 +21562,9 @@ impl Program {
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
             h.add("path_return");
+        }
+        if !self.as_ref_text_targets.is_empty() && let Some(target) = self.as_ref_text_targets.get(&id) {
+            h.add(&("as_ref_text_target", target));
         }
         if let Some(path) = self.path_wrapped_returns.get(&id) {
             h.add(&("wrapped_path_return", path));

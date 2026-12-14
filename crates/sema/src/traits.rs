@@ -2882,14 +2882,29 @@ fn ty_text(t: &crate::types::TySyn, depth: u32) -> String {
     }
 }
 
-/// Two impls whose heads are one type here only because the prelude makes a std type an alias of another: neither head
-/// names a parameter, and they are written as two types, at least one through such an alias (stable_deref_trait's `impl
-/// StableDeref for OsString` and `.. for String`, `.. for Cow<'a, Path>` and `.. for Cow<'a, OsStr>`). No conflict
-/// (E0119) between them. A generic impl is compared as any other: `impl<T: Marker> Tr for T` with `impl Marker for
-/// OsString` conflicts with `impl Tr for OsString`
+/// The prelude gives some distinct standard types the same representation. For concrete heads the written types
+/// distinguish them. A direct text trait argument can be compared on its own even if the receiver has parameters.
 fn two_written(p: &Program, a: &Clause, b: &Clause) -> bool {
     if a.alias.is_none() && b.alias.is_none() {
         return false;
+    }
+    if let (Some(a_args), Some(b_args)) = (&a.args, &b.args) {
+        let written = |head: &Option<Vec<String>>, index: usize| match head {
+            Some(types) => match types.get(index + 1).map(String::as_str) {
+                Some("Path") => Some("Path"),
+                Some("OsStr") => Some("OsStr"),
+                Some("str") => Some("str"),
+                _ => None,
+            },
+            None => Some("str"),
+        };
+        for (index, (&lhs, &rhs)) in a_args.iter().zip(b_args).enumerate() {
+            if lhs == Ty::Str && rhs == Ty::Str
+                && matches!((written(&a.alias, index), written(&b.alias, index)), (Some(x), Some(y)) if x != y)
+            {
+                return true;
+            }
+        }
     }
     let ground_head = |c: &Clause| c.self_ty.is_some_and(|t| !p.has_param(t)) && c.args.as_ref().is_some_and(|v| v.iter().all(|&t| !p.has_param(t)));
     a.alias != b.alias && ground_head(a) && ground_head(b)
