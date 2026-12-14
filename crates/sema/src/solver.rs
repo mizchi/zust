@@ -507,11 +507,23 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// Constrain an expression with a known coercion target. The concrete
-    /// reference retains its type at other uses when it unsizes to an object.
-    pub(crate) fn unify_coerced(&mut self, target: u32, source: u32) {
-        let destination = self.find(target);
-        let value = self.find(source);
+    pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
+        let (target, source) = (self.find(target), self.find(source));
+        if !self.coerce_object_reference(target, source) {
+            self.unify_roots(target, source);
+        }
+    }
+
+    pub(crate) fn unify_argument(&mut self, source: u32, target: u32) {
+        let (source, target) = (self.find(source), self.find(target));
+        if !self.coerce_object_reference(target, source) {
+            self.unify_roots(source, target);
+        }
+    }
+
+    /// Preserve the type of a concrete reference at its other uses when it
+    /// unsizes to a trait object. Both arguments are roots.
+    fn coerce_object_reference(&mut self, destination: u32, value: u32) -> bool {
         if let (Some(Shape::Ref(_, to)), Some(Shape::Ref(_, from))) =
             (self.shape[destination as usize], self.shape[value as usize])
         {
@@ -525,17 +537,21 @@ impl<'p> Solver<'p> {
                     } else {
                         self.object_bindings(from, bound, to);
                     }
-                    return;
+                    return true;
                 }
-                (Some(_), Some(Shape::Known(Ty::Dyn(_)))) => return,
+                (Some(_), Some(Shape::Known(Ty::Dyn(_)))) => return true,
                 _ => {}
             }
         }
-        self.unify(target, source);
+        false
     }
 
     pub fn unify(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
+        self.unify_roots(a, b);
+    }
+
+    fn unify_roots(&mut self, a: u32, b: u32) {
         if a == b {
             return;
         }
@@ -2507,7 +2523,7 @@ impl<'p> Solver<'p> {
                 }
                 for (a, p) in args.into_iter().zip(params) {
                     let k = self.known_g(p, &mut pv);
-                    self.unify_coerced(k, a);
+                    self.unify_argument(a, k);
                 }
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
