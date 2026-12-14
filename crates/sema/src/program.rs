@@ -11338,6 +11338,26 @@ impl Program {
         })
     }
 
+    /// The prelude layout and element type for flattening borrowed sequences.
+    pub fn flatten_ref_layout(&self, item: Ty) -> Option<(u32, Ty)> {
+        let Ty::Ref(_, referent) = item else { return None };
+        let element = match *referent {
+            Ty::Slice(element) | Ty::Array(element, _) => *element,
+            Ty::Struct(sid) => {
+                let base = self.base_of(sid);
+                if self.structs[base as usize].name != "Vec"
+                    || self.struct_item.get(base as usize).is_none_or(|&item| item < self.std_items_from)
+                {
+                    return None;
+                }
+                *self.structs[sid as usize].args.first()?
+            }
+            _ => return None,
+        };
+        let &base = self.struct_index.get("FlattenRef")?;
+        self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from).then_some((base, element))
+    }
+
     /// std's iterator adapters named with std's arguments (#266), as the prelude's struct of the name and its
     /// arguments. The prelude declares some with the item type besides, which their impls cannot solve from a bound
     /// as std's `impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` does: `Map<I, F>` is the
@@ -11401,14 +11421,15 @@ impl Program {
             ("MapWhile", &[i, p]) => (id, vec![i, p, opt(ret(p)?)?]),
             ("Peekable", &[i]) => (id, vec![i, item(i)]),
             ("Copied" | "Cloned", &[i]) => (id, vec![i, deref(item(i))?]),
-            ("Flatten", &[i]) => match item(i) {
-                Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) => (named("FlattenRef")?, vec![i, **e]),
-                Ty::Ref(_, &Ty::Struct(v)) if self.structs[self.base_of(v) as usize].name == "Vec" => (named("FlattenRef")?, vec![i, *self.structs[v as usize].args.first()?]),
-                u => {
+            ("Flatten", &[i]) => {
+                let u = item(i);
+                if let Some((base, element)) = self.flatten_ref_layout(u) {
+                    (base, vec![i, element])
+                } else {
                     let storage = self.flat_into_iter(u).unwrap_or(u);
                     (id, vec![i, u, self.flat_collection_item(u).unwrap_or_else(|| item(storage)), storage])
                 }
-            },
+            }
             ("FlatMap", &[i, u, f]) => {
                 let storage = self.flat_into_iter(u).unwrap_or(u);
                 (id, vec![i, f, u, self.flat_collection_item(u).unwrap_or_else(|| item(storage)), storage])

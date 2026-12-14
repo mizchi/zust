@@ -3280,23 +3280,12 @@ impl Cx<'_> {
         // `it.flatten()` (要素が &Vec<T> / &[T] / &[T; N]): `it.flat_map(|x| x.iter())`
         if method == "flatten" && margs.is_empty() {
             let receiver = self.peek(recv).filter(|&t| !self.prog.has_param(t));
-            let item = receiver.and_then(|t| self.prog.assoc_of(t, "Item"));
-            let by_ref = match item {
-                Some(Ty::Ref(_, Ty::Slice(_) | Ty::Array(..))) => true,
-                Some(Ty::Ref(_, Ty::Struct(sid))) => self.vec_fields(*sid).is_some(),
-                _ => false,
-            };
-            if let (true, Some(Ty::Ref(_, inner))) = (by_ref, item)
+            if let Some((_, element)) = receiver.and_then(|t| self.prog.assoc_of(t, "Item")).and_then(|item| self.prog.flatten_ref_layout(item))
                 && !receiver.is_some_and(|t| crate::ast_infer::has_inherent_flatten(self.prog, t))
             {
-                let el = match inner {
-                    Ty::Slice(e) | Ty::Array(e, _) => **e,
-                    Ty::Struct(sid) => self.prog.structs[*sid as usize].args[0],
-                    _ => unreachable!(),
-                };
                 let (v, t) = self.expr(recv, None)?;
                 let Some(v) = v else { return Ok((None, Ty::Never)) };
-                return self.call_named("__exr_flatten_ref", vec![t, el], &[(v, t)], SP);
+                return self.call_named("__exr_flatten_ref", vec![t, element], &[(v, t)], SP);
             }
         }
         // `v.get(a..b)` (Vec): スライスにしてから (`(&v[..]).get(a..b)`)
