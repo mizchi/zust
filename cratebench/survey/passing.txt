@@ -170,6 +170,7 @@ quote
 rand
 rand_chacha
 rand_core
+rayon
 rayon-core
 ref-cast
 regex
