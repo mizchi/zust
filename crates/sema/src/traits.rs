@@ -279,10 +279,17 @@ fn projection_may_be(
             _ => return false,
         };
         let Some((params, body)) = p.aliases.get(alias) else { return false };
-        if params.len() != args.len() {
-            return false;
+        let mut arguments = std::borrow::Cow::Borrowed(args);
+        if args.len() != params.len() {
+            let Some(defaults) = p.alias_defaults.get(alias).filter(|d| d.len() == params.len()) else { return false };
+            let Some(remaining) = defaults.get(args.len()..) else { return false };
+            let arguments = arguments.to_mut();
+            for default in remaining {
+                let Some(default) = default else { return false };
+                arguments.push(crate::program::subst_names_syn(default, params, arguments, 0));
+            }
         }
-        let expanded = crate::program::subst_names_syn(body, params, args, 0);
+        let expanded = crate::program::subst_names_syn(body, params, &arguments, 0);
         return projection_may_be(p, sid, proj, name, &expanded, qual, depth + 1);
     };
     let (base, member, owner, trait_args) = if let Some(qualified) = member.strip_prefix(crate::ast_types::TARGS_PREFIX) {
@@ -295,12 +302,16 @@ fn projection_may_be(
         (&**base, member, written_owner.unwrap_or(qual), None)
     };
     if member.starts_with(crate::ast_types::GAT_PREFIX) {
-        return true;
+        // This fallback matches ordinary associated type bindings. It has no
+        // evidence tying a specific GAT application to the requested type.
+        return false;
     }
     let member = member.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
     let matches_owner = |bound: &str| {
         (owner.is_empty() || trait_name(bound) == trait_name(owner))
-            && trait_args.is_none_or(|args| crate::ast_summary::bound_args(bound).is_some_and(|(_, bound_args)| bound_args == args))
+            && trait_args.is_none_or(|args| crate::ast_summary::bound_args(bound).is_some_and(|(_, bound_args)| {
+                bound_args == args || projection_arguments_match(p, sid, proj, args, &bound_args)
+            }))
     };
     let param = match base {
         TySyn::Named(n) if !n.contains([':', '<']) => Some(n.as_str()),
@@ -322,6 +333,29 @@ fn projection_may_be(
             param.and_then(|x| gens.iter().find(|(n, _)| n == x)).is_none_or(|(_, bs)| bs.iter().any(binds))
         }
     }
+}
+
+/// Compare aliases in a projection's trait arguments while keeping the caller's
+/// type parameters in scope. Use written equality for shapes that can hide regions.
+fn projection_arguments_match(
+    p: &Program,
+    sid: u32,
+    projection: Option<&(u32, String, String)>,
+    args: &[crate::types::TySyn],
+    bound_args: &[crate::types::TySyn],
+) -> bool {
+    if args.len() != bound_args.len() {
+        return false;
+    }
+    let root = projection.map_or(sid, |(base, _, _)| *base);
+    let Some((owner, _)) = p.placeholder_owner(root) else { return false };
+    let names: Vec<&str> = p.sigs[owner as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
+    args.iter().zip(bound_args).all(|(arg, bound_arg)| {
+        arg == bound_arg || match (p.resolve_g(arg, &names), p.resolve_g(bound_arg, &names)) {
+            (Ok(a), Ok(b)) => a == b && p.types_without_lifetimes(a, 0),
+            _ => false,
+        }
+    })
 }
 
 /// p.bound_implies(b, [tr]) through the where-Self edges of the program's traits too: `trait Sub where Self: Wf` is

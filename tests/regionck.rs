@@ -14935,6 +14935,38 @@ fn f<T, I: Other<u8, Item = T> + Other<u16>>(value: T) where Same<I>: Copy {
             None,
             None,
         ),
+        (
+            "trait Series { type Item<A>; }
+fn need<T: Copy>(_: T) {}
+fn invalid<T, I: Series>(value: T) where I::Item<u8>: Copy {
+    need(value);
+}
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Item<I, A = u8> = <I as Other<A>>::Item;
+fn need<T: Copy>(_: T) {}
+fn valid<T, I: Other<u8, Item = T>>(value: T) where Item<I>: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
+        (
+            "trait Other<A> { type Item; }
+type Byte = u8;
+fn need<T: Copy>(_: T) {}
+fn valid<T, I: Other<u8, Item = T>>(value: T) where <I as Other<Byte>>::Item: Copy {
+    need(value);
+}
+",
+            None,
+            None,
+        ),
     ]);
 }
 
