@@ -6226,26 +6226,87 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
     // Explicit imports of non-trait types can shadow traits from a glob.
     type TypeImport = (usize, Vec<u8>, bool);
     let mut type_imports: Vec<TypeImport> = Vec::new();
+    // (scope, name, resolved trait, by a glob, public)
+    type Imported = (usize, Vec<u8>, String, bool, bool);
+    let mut imported: Vec<Imported> = vec![];
+    // (the tables the fixed point reads, by scope (a slot: slot_of of a module) and name, each list in its table's
+    // order: the passes look an entry up where they scanned the table)
+    let mut traits_at: LMap<(usize, &[u8]), ()> = LMap::default();
+    for (name, scope, _) in &traits {
+        traits_at.insert((slot_of(*scope), name.as_slice()), ());
+    }
+    let mut types_at: LMap<(usize, &[u8]), Vec<bool>> = LMap::default();
+    for (name, scope, public) in &types {
+        types_at.entry((slot_of(*scope), name.as_slice())).or_default().push(*public);
+    }
+    let mut keys_in: LMap<usize, Vec<usize>> = LMap::default();
+    for (k, (_, scope, _, _)) in keys.iter().enumerate() {
+        keys_in.entry(slot_of(*scope)).or_default().push(k);
+    }
+    // (a module path's child modules: the modules one name longer)
+    let mut children_of: LMap<&[Vec<u8>], Vec<usize>> = LMap::default();
+    for (target, (path, ..)) in mods.iter().enumerate() {
+        if let Some((_, parent)) = path.split_last() {
+            children_of.entry(parent).or_default().push(target);
+        }
+    }
+    // (a pass's: its aliases, type imports and imported traits by scope and name)
+    #[derive(Default)]
+    struct Ix<'a> {
+        alias_at: LMap<(usize, &'a [u8]), Vec<usize>>,
+        alias_in: LMap<usize, Vec<usize>>,
+        type_import_at: LMap<(usize, &'a [u8]), Vec<bool>>,
+        imported_at: LMap<(usize, &'a [u8]), Vec<usize>>,
+        imported_in: LMap<usize, Vec<usize>>,
+    }
+    fn index<'a>(aliases: &'a [ModuleAlias], type_imports: &'a [TypeImport], imported: &'a [Imported]) -> Ix<'a> {
+        let mut ix = Ix::default();
+        for (k, alias) in aliases.iter().enumerate() {
+            ix.alias_at.entry((alias.scope, alias.name.as_slice())).or_default().push(k);
+            ix.alias_in.entry(alias.scope).or_default().push(k);
+        }
+        for (scope, name, public) in type_imports {
+            ix.type_import_at.entry((*scope, name.as_slice())).or_default().push(*public);
+        }
+        for (k, (scope, name, ..)) in imported.iter().enumerate() {
+            ix.imported_at.entry((*scope, name.as_slice())).or_default().push(k);
+            ix.imported_in.entry(*scope).or_default().push(k);
+        }
+        ix
+    }
+    // (the first of a scope's aliases of a name that is no glob's, or else the first: min_by_key(glob) of the scan)
+    let first_alias = |aliases: &[ModuleAlias], ix: &Ix, scope: usize, name: &[u8], ok: &dyn Fn(&ModuleAlias) -> bool| {
+        let mut found: Option<usize> = None;
+        for &k in ix.alias_at.get(&(scope, name)).map_or(&[][..], Vec::as_slice) {
+            let alias = &aliases[k];
+            if !ok(alias) {
+                continue;
+            }
+            if !alias.glob {
+                return Some(alias.target);
+            }
+            found.get_or_insert(k);
+        }
+        found.map(|k| aliases[k].target)
+    };
     let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
     let child_module = |module, name: &[u8]| {
         let mut path = module_path(module).to_vec();
         path.push(name.to_vec());
         mod_of_path(&path)
     };
-    let module_binding = |aliases: &[ModuleAlias], from, module, name: &[u8]| {
-        child_module(module, name).or_else(|| aliases.iter()
-            .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
-            .min_by_key(|alias| alias.glob).map(|alias| alias.target))
+    let module_binding = |aliases: &[ModuleAlias], ix: &Ix, from, module, name: &[u8]| {
+        child_module(module, name).or_else(|| first_alias(aliases, ix, slot_of(module), name, &|alias| accessible(from, module, alias.public)))
     };
-    let imported_module = |aliases: &[ModuleAlias], import: &Import| {
+    let imported_module = |aliases: &[ModuleAlias], ix: &Ix, import: &Import| {
         let walk = |module, path: &[Vec<u8>]| {
-            path.iter().try_fold(module, |module, name| module_binding(aliases, import.module, module, name))
+            path.iter().try_fold(module, |module, name| module_binding(aliases, ix, import.module, module, name))
         };
         let mut scope = import.scope;
         if let Some((first, rest)) = import.path.split_first() {
             loop {
-                if let Some(alias) = aliases.iter().filter(|alias| alias.scope == scope && &alias.name == first).min_by_key(|alias| alias.glob) {
-                    return walk(alias.target, rest);
+                if let Some(target) = first_alias(aliases, ix, scope, first, &|_| true) {
+                    return walk(target, rest);
                 }
                 if scope <= root_slot {
                     break;
@@ -6261,73 +6322,84 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             })
         })
     };
-    // (scope, name, resolved trait, by a glob, public)
-    let mut imported: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
     // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
-    let named_in = |imported: &[(usize, Vec<u8>, String, bool, bool)], aliases: &[ModuleAlias], type_imports: &[TypeImport], sc, n: &[u8]| {
+    let named_in = |imported: &[Imported], aliases: &[ModuleAlias], ix: &Ix, sc, n: &[u8]| {
         n != b"_" && (
-            traits.iter().any(|(t, tsc, _)| slot_of(*tsc) == sc && t == n)
-            || imported.iter().any(|(isc, i, _, glob, _)| *isc == sc && i == n && !glob)
-            || LEXICAL && (types.iter().any(|(name, scope, _)| slot_of(*scope) == sc && name == n)
-                || type_imports.iter().any(|(scope, name, _)| *scope == sc && name == n)
-                || aliases.iter().any(|alias| alias.scope == sc && alias.name == n && !alias.glob))
+            traits_at.contains_key(&(sc, n))
+            || ix.imported_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !imported[k].3))
+            || LEXICAL && (types_at.contains_key(&(sc, n))
+                || ix.type_import_at.contains_key(&(sc, n))
+                || ix.alias_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !aliases[k].glob)))
         )
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
     for _ in 0..max_passes {
-        let mut next: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
+        let ix = index(&aliases, &type_imports, &imported);
+        let mut next: Vec<Imported> = vec![];
+        let mut next_at: LMap<(usize, Vec<u8>, String), usize> = LMap::default();
         let mut next_aliases = Vec::new();
         let mut next_type_imports = Vec::new();
         for import in &uses {
-            let Some(m) = (if LEXICAL { imported_module(&aliases, import) } else { resolve(import.module, &import.path) }) else { continue };
+            let Some(m) = (if LEXICAL { imported_module(&aliases, &ix, import) } else { resolve(import.module, &import.path) }) else { continue };
             let glob = import.name == b"*";
             if LEXICAL && glob {
                 let parent = module_path(m);
-                next_aliases.extend(mods.iter().enumerate().filter_map(|(target, (path, _, _, public))| {
-                    let [name] = path.strip_prefix(parent)? else { return None };
+                next_aliases.extend(children_of.get(parent).map_or(&[][..], Vec::as_slice).iter().filter_map(|&target| {
+                    let (path, _, _, public) = &mods[target];
+                    let name = path.last()?;
                     accessible(import.module, m, *public).then(|| ModuleAlias {
                         scope: import.scope, name: name.clone(), target, public: import.public, glob,
                     })
                 }));
-                next_aliases.extend(aliases.iter().filter(|alias| {
-                    alias.scope == slot_of(m) && accessible(import.module, m, alias.public)
+                next_aliases.extend(ix.alias_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &aliases[k]).filter(|alias| {
+                    accessible(import.module, m, alias.public)
                 }).map(|alias| ModuleAlias {
                     scope: import.scope, name: alias.name.clone(), target: alias.target, public: import.public, glob,
                 }));
             } else if LEXICAL && import.binding != b"_" {
-                if let Some(target) = module_binding(&aliases, import.module, m, &import.name) {
+                if let Some(target) = module_binding(&aliases, &ix, import.module, m, &import.name) {
                     next_aliases.push(ModuleAlias { scope: import.scope, name: import.binding.clone(), target, public: import.public, glob });
-                } else if types.iter().any(|(name, scope, public)| *scope == m && name == &import.name && accessible(import.module, m, *public))
-                    || type_imports.iter().any(|(scope, name, public)| *scope == slot_of(m) && name == &import.name && accessible(import.module, m, *public))
+                } else if types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
+                    || ix.type_import_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
                 {
                     next_type_imports.push((import.scope, import.binding.clone(), import.public));
                 }
             }
-            let effective = || imported.iter().filter(|(scope, name, _, from_glob, public)| {
-                *scope == slot_of(m) && accessible(import.module, m, *public)
-                    && !(*from_glob && named_in(&imported, &aliases, &type_imports, *scope, name))
+            let shown = |k: &usize| {
+                let (scope, name, _, from_glob, public) = &imported[*k];
+                accessible(import.module, m, *public)
+                    && !(*from_glob && named_in(&imported, &aliases, &ix, *scope, name))
                     && (name != b"_" || LEXICAL && glob)
-            });
+            };
             let found: Vec<(Vec<u8>, String)> = if glob {
-                let mut bindings = keys.iter().filter(|(_, sc, public, _)| *sc == m && accessible(import.module, m, *public))
+                let mut bindings = keys_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &keys[k])
+                    .filter(|(_, _, public, _)| accessible(import.module, m, *public))
                     .map(|(name, _, _, key)| (name.to_vec(), key.clone())).collect::<Vec<_>>();
-                bindings.extend(effective().map(|(_, name, key, _, _)| (name.clone(), key.clone())));
+                bindings.extend(ix.imported_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().filter(|k| shown(k))
+                    .map(|&k| (imported[k].1.clone(), imported[k].2.clone())));
                 bindings
-            } else if traits.iter().any(|(name, sc, _)| *name == import.name && *sc == m) {
-                keys.iter().filter(|(name, sc, public, _)| *sc == m && *name == import.name && accessible(import.module, m, *public))
+            } else if traits_at.contains_key(&(slot_of(m), import.name.as_slice())) {
+                keys_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &keys[k])
+                    .filter(|(name, _, public, _)| *name == import.name && accessible(import.module, m, *public))
                     .map(|(_, _, _, key)| (import.binding.clone(), key.clone())).collect()
             } else {
-                effective().filter(|(_, name, _, _, _)| *name == import.name)
-                    .map(|(_, _, key, _, _)| (import.binding.clone(), key.clone())).collect()
+                ix.imported_at.get(&(slot_of(m), import.name.as_slice())).map_or(&[][..], Vec::as_slice).iter().filter(|k| shown(k))
+                    .map(|&k| (import.binding.clone(), imported[k].2.clone())).collect()
             };
             for (name, key) in found {
-                match next.iter_mut().find(|(scope, n, k, _, _)| *scope == import.scope && *n == name && *k == key) {
-                    Some(entry) => {
+                let at = (import.scope, name, key);
+                match next_at.get(&at) {
+                    Some(&k) => {
+                        let entry = &mut next[k];
                         entry.3 &= glob;
                         entry.4 |= import.public;
                     }
-                    None => next.push((import.scope, name, key, glob, import.public)),
+                    None => {
+                        next_at.insert(at.clone(), next.len());
+                        let (scope, name, key) = at;
+                        next.push((scope, name, key, glob, import.public));
+                    }
                 }
             }
         }
@@ -6339,12 +6411,14 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
         if next == imported && next_aliases == aliases && next_type_imports == type_imports {
             break;
         }
+        drop(ix);
         imported = next;
         aliases = next_aliases;
         type_imports = next_type_imports;
     }
+    let ix = index(&aliases, &type_imports, &imported);
     for (scope, name, key, glob, _) in &imported {
-        if !(*glob && named_in(&imported, &aliases, &type_imports, *scope, name)) && !visible[*scope].contains(key) {
+        if !(*glob && named_in(&imported, &aliases, &ix, *scope, name)) && !visible[*scope].contains(key) {
             visible[*scope].push(key.clone());
         }
     }

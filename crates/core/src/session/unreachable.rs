@@ -21,11 +21,20 @@ enum Call {
 pub(super) fn first_error(
     src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)], cfg: &crate::cfg::CfgSet, own_lines: usize,
 ) -> Option<String> {
-    let configured = crate::cfg::strip(original, cfg);
-    let written = configured.as_deref().unwrap_or(original);
+    // (the lint levels are read only of the crate's own text: the lines it wrote, and the prepared source up to the
+    // end of its last item (a top-level one: every block around one of its fns closes before). The dependencies'
+    // interfaces after them are as long as the whole source, and no fn of theirs is walked)
+    let own_original = if own_lines == 0 { original } else {
+        original.match_indices('\n').nth(own_lines - 1).map_or(original, |(end, _)| &original[..end + 1])
+    };
+    let configured = crate::cfg::strip(own_original, cfg);
+    let written = configured.as_deref().unwrap_or(own_original);
     let levels = parens::crate_levels_in_group(src, LINT, "unused", (1, false));
     let inherited = parens::levels_around(written, 0, LINT, false).unwrap_or_default();
-    let local = parens::levels_around(src, 0, LINT, false).unwrap_or_default();
+    let own_end = if own_lines == 0 { src.len() } else {
+        items.iter().filter(|item| own_line(marks, own_lines, item.line)).map(|item| item.end).max().unwrap_or(0).min(src.len())
+    };
+    let local = parens::levels_around(&src[..own_end], 0, LINT, false).unwrap_or_default();
     let written_lines: Vec<_> = std::iter::once(0).chain(written.match_indices('\n').map(|(at, _)| at + 1)).collect();
     // A crate can define its own `process::exit` with an ordinary return type.
     let user_process = original.match_indices("process").any(|(at, _)| {

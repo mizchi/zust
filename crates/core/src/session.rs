@@ -3874,7 +3874,7 @@ impl Session {
         if let Some(e) = sized_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user) {
+        if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if (!prog.user_traits.is_empty() || self.sel.sel.associated_trait)
@@ -3882,7 +3882,7 @@ impl Session {
         {
             return Err(e);
         }
-        if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user) {
+        if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
@@ -22453,7 +22453,8 @@ fn impl_proj_wf_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usiz
     None
 }
 
-fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// ext: the dependencies' items (ext_items), whose impls and fns are not looked at (their own build did), only used
+fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::parse::{Block, Expr, GArg, Pos, Seg, Stmt, Ty as PTy};
     // (`<X as Clone>::clone(&x)` / `<[X; 3] as Default>::default()` of a struct or an enum of the program's that has
     // no impl of the trait (nor a derive of it): E0277 at the type. Not of a type that names the fn's parameters, nor
@@ -22887,7 +22888,10 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             _ => {}
         }
     }
-    for (it, sm) in items[..user.min(items.len())].iter().zip(sums) {
+    for (ii, (it, sm)) in items[..user.min(items.len())].iter().zip(sums).enumerate() {
+        if ext.get(ii).copied().unwrap_or(false) {
+            continue;
+        }
         // (an impl's header: its trait's arguments and its self type, with the impl's parameters and their bounds,
         // and the aliases to qualified projections it names expanded: `impl<T> Overlap<for<'a> fn(&'a (), Assoc<'a,
         // T>)> for T` needs `for<'a> T: ToUnit<'a>` (higher-ranked/structually-relate-aliases.rs))
@@ -24747,7 +24751,8 @@ fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
     None
 }
 
-fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// ext: the dependencies' items (ext_items), which are not looked at (their own build did)
+fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::types::TySyn;
     fn shorthands<'a>(t: &'a TySyn, out: &mut Vec<(&'a str, &'a str)>) {
         match t {
@@ -24787,6 +24792,9 @@ fn hr_assoc_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
     }
     let user_sums = &sums[..user.min(sums.len()).min(items.len())];
     for (ii, sm) in user_sums.iter().enumerate() {
+        if ext.get(ii).copied().unwrap_or(false) {
+            continue;
+        }
         for (_, sig) in &sm.fns {
             if !sig.generics.iter().any(|g| g.1.iter().any(|b| b.contains('\''))) {
                 continue;
