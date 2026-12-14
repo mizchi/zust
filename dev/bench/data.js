@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797254342538,
+  "lastUpdate": 1797254352625,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -499497,6 +499497,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/efc9f902730ee95b5fd80bc5d09b9ef7a3db22c6"
         },
         "date": 1797252029266,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e8f7e642009982291d058d545bbf3500c3861d3e",
+          "message": "Keep copied shared receivers independent of their Deref wrapper (#2031)\n\n* Copy shared reference fields before method arguments\n\n* Record runtime output for copy deref reference receiver",
+          "timestamp": "2026-12-14T21:58:36+09:00",
+          "tree_id": "37129760748acd1a6a958a363709679df303c0d3",
+          "url": "https://github.com/mizchi/zust/commit/e8f7e642009982291d058d545bbf3500c3861d3e"
+        },
+        "date": 1797254351122,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
