@@ -18216,21 +18216,46 @@ fn bare_generic_type(
     let tb = t.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     // (whether offset at is in a value: an array type's length, after the `;` of its innermost open `[`, or a block,
-    // `Tr<{ N }>`. Not the element type, `[N; 2]`, nor a tuple's, `([u8; 2], N)`)
+    // `Tr<{ N }>`. Not the element type, `[N; 2]`, nor a tuple's, `([u8; 2], N)`, nor a turbofish's type argument in
+    // the value, `[u8; size_of::<N>()]`)
     let in_value = |at: usize| {
-        let (mut depth, mut semi) = (0u32, false);
-        for &c in tb[..at].iter().rev() {
+        let (mut depth, mut semi, mut start) = (0u32, false, None);
+        for (j, &c) in tb[..at].iter().enumerate().rev() {
             match c {
                 b')' | b']' | b'}' => depth += 1,
                 b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
-                b'{' => return true,
-                b'[' if semi => return true,
+                b'{' => {
+                    start = Some(j);
+                    break;
+                }
+                b'[' if semi => {
+                    start = Some(j);
+                    break;
+                }
                 b'[' => semi = false,
                 b';' if depth == 0 => semi = true,
                 _ => {}
             }
         }
-        false
+        // (the turbofish arguments open at at, from the value's start: `::<` opens one, and in one, `<` and `>` (not
+        // `->`) nest, `size_of::<Vec<N>>()`, `[u8; size_of::<u8>() + N]`)
+        start.is_some_and(|s| {
+            let (mut angle, mut j) = (0u32, s);
+            while j < at {
+                if tb[j..at].starts_with(b"::<") {
+                    angle += 1;
+                    j += 3;
+                    continue;
+                }
+                match tb[j] {
+                    b'<' if angle > 0 => angle += 1,
+                    b'>' if angle > 0 && tb[j - 1] != b'-' => angle -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            angle == 0
+        })
     };
     let mut k = open + 1;
     while k < tb.len() {

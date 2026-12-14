@@ -14458,7 +14458,8 @@ fn part152_missing_generics_in_bounds() {
     // (impl-trait/issues/issue-92305.rs), in a parameter's bounds, a where clause, an `impl Trait` argument or result,
     // or a `Fn` bound's arguments: E0107 "missing generics for struct `Vec`". Not a parameter, an alias, a type with
     // every parameter defaulted, a name a `use` writes, one with arguments, a comment's text or a value in an array
-    // type's length, `[u8; N]` of a `const N` beside a `struct N<T> { .. }`)
+    // type's length, `[u8; N]` of a `const N` beside a `struct N<T> { .. }`. A turbofish's type argument in that value
+    // is a type again, `[u8; size_of::<N>()]`)
     part118_cases(&[
         ("fn f(_: impl Iterator<Item = Vec>) {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
         ("fn f<T: Iterator<Item = Vec>>() {}\n", Some((1, "missing generics for struct `Vec`")), Some((1, "missing generics for struct `Vec`"))),
@@ -14482,6 +14483,11 @@ fn part152_missing_generics_in_bounds() {
         ("const N: usize = 1;\nstruct N<T> { t: T }\nfn f<I: Iterator<Item = N>>(_: I) {}\n", Some((3, "missing generics for struct `N`")), Some((3, "missing generics for struct `N`"))),
         ("struct N<T> { t: T }\n#[allow(non_snake_case)]\nfn N() {}\nfn f<I: Iterator<Item = [u8; (N, 1).1]>>(_: I) {}\n", None, None),
         ("const N: usize = 1;\nstruct N<T> { t: T }\nfn f<I: Iterator<Item = ([u8; 2], N)>>(_: I) {}\n", Some((3, "missing generics for struct `N`")), Some((3, "missing generics for struct `N`"))),
+        ("struct N<T> { t: T }\ntrait Tr<const K: usize> {}\nfn f<X: Tr<{ core::mem::size_of::<N>() }>>() {}\n", Some((3, "missing generics for struct `N`")), Some((3, "missing generics for struct `N`"))),
+        ("struct N<T> { t: T }\nfn f() -> impl Iterator<Item = [u8; core::mem::size_of::<N>()]> {\n    std::iter::empty::<[u8; 1]>()\n}\n", Some((2, "missing generics for struct `N`")), Some((2, "missing generics for struct `N`"))),
+        ("struct N<T> { t: T }\nfn f<I: Iterator<Item = [u8; core::mem::size_of::<Vec<N>>()]>>(_: I) {}\n", Some((2, "missing generics for struct `N`")), Some((2, "missing generics for struct `N`"))),
+        ("const N: usize = 1;\nstruct N<T> { t: T }\nfn f<I: Iterator<Item = [u8; core::mem::size_of::<u8>() + N]>>(_: I) {}\n", None, None),
+        ("const N: usize = 1;\nstruct N<T> { t: T }\nfn f<I: Iterator<Item = [u8; core::mem::size_of::<[u8; N]>()]>>(_: I) {}\n", None, None),
     ]);
 }
 
