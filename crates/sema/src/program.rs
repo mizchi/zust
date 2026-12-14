@@ -1426,8 +1426,8 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
-    /// The same of the program's traits implemented for its structs and enums (impls), for struct_trait_hidden
-    pub struct_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    /// Aggregate trait scopes in groups of 63 names, built when queried.
+    struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
     /// Original source positions of items for aggregate trait method lookup.
     pub struct_trait_item_positions: Vec<(u32, u32)>,
@@ -2150,6 +2150,8 @@ pub struct ClosureDef {
     pub sid: u32,
     /// The names of the captures (in the struct's field order)
     pub captures: Vec<String>,
+    /// The direct field that accounts for all uses of each candidate capture.
+    pub owning_fields: Vec<(usize, String)>,
     pub by_move: bool,
     /// For each capture, whether it is held by value (the rest are held by reference)
     pub moved: Vec<bool>,
@@ -2165,6 +2167,17 @@ pub struct ClosureDef {
     pub fake_reads: Vec<String>,
     /// ClosureSyn::param_caps
     pub param_caps: Vec<u64>,
+}
+
+impl ClosureDef {
+    /// The field used by this instance. Markers follow the argument type
+    /// parameters and precede the final return type parameter.
+    pub fn projected_field(&self, args: &[Ty], capture: usize) -> Option<&str> {
+        let first = args.len().checked_sub(1 + self.owning_fields.len())?;
+        self.owning_fields.iter().zip(&args[first..]).find_map(|((i, field), marker)| {
+            (*i == capture && *marker == Ty::Bool).then_some(field.as_str())
+        })
+    }
 }
 
 /// A monomorphized instance (the generic fn base with the type arguments args)
@@ -3275,17 +3288,22 @@ impl Program {
             if position.0 == 0 || position.0 > self.own_last_line {
                 return false;
             }
-            let (names, scopes) = self.struct_trait_scopes.get_or_init(|| {
+            const NAMES_PER_SCOPE: usize = 63;
+            let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
                 let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
                 let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
                     .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
                 names.sort_unstable();
                 names.dedup();
-                let refs: Vec<_> = names.iter().map(String::as_str).collect();
-                let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
-                (names, scopes)
+                let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
+                (names, chunks)
             });
-            let Some(bit) = names.iter().take(63).position(|name| name == short) else { return false };
+            let Ok(index) = names.binary_search_by(|name| name.as_str().cmp(short)) else { return false };
+            let bit = index % NAMES_PER_SCOPE;
+            let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
+                let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
+                crate::lexer::trait_name_position_scopes(source, &refs)
+            });
             scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
                 .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
@@ -5693,6 +5711,7 @@ impl Program {
                         k: k as u32,
                         sid,
                         captures: c.fields.iter().map(|f| f.0.clone()).collect(),
+                        owning_fields: c.owning_fields.iter().map(|(i, field)| (*i as usize, field.clone())).collect(),
                         // (from edition 2021, a shared reference used only through a deref is held by value)
                         by_move: c.by_move || (p.edition >= 2021 && !c.moved.is_empty() && c.moved.iter().zip(&c.deref).all(|(m, d)| *m || *d)),
                         moved: if p.edition >= 2021 { c.moved.iter().zip(c.deref.iter().chain(std::iter::repeat(&false))).map(|(m, d)| *m || *d).collect() } else { c.moved.clone() },
@@ -16497,6 +16516,9 @@ impl Program {
     pub fn ref_capture(&self, sid: u32, i: usize) -> Option<bool> {
         let b = self.base_of(sid);
         let cd = self.closure_of_struct.get(&b).and_then(|f| self.closures.get(f))?;
+        if cd.projected_field(&self.structs[sid as usize].args, i).is_some() {
+            return None;
+        }
         (!cd.by_move && cd.moved.get(i) == Some(&false)).then(|| cd.mutated.get(i) == Some(&true))
     }
 
@@ -16636,6 +16658,20 @@ impl Program {
         // awaiting a named mutable reference consumes that reference.
         let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));
         crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
+    }
+
+    /// Select an owned field without following any implicit dereference.
+    pub fn owning_capture_field(&self, owner: Ty, field: &str, explicit_move: bool) -> Option<Ty> {
+        let Ty::Struct(sid) = owner else { return None };
+        let base = self.base_of(sid);
+        let def = &self.structs[base as usize];
+        if def.is_enum || self.unions.contains(&def.name) || self.packed.contains_key(&def.name)
+            || self.drop_impls.contains(&base) || self.inaccessible_field(sid, field, None).is_some()
+        {
+            return None;
+        }
+        let (ty, _) = self.field(sid, field)?;
+        (!self.maybe_unsized(ty) && (explicit_move || self.moved_by_name(ty))).then_some(ty)
     }
 
     pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {

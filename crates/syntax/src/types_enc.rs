@@ -236,6 +236,7 @@ crate::enc_struct!(ClosureSyn {
     mutated,
     param_caps,
     consumed_params,
+    owning_fields,
 });
 
 

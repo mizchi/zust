@@ -7758,6 +7758,30 @@ impl Inf<'_> {
                 io_position.and_then(|position| self.prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
             }).or_else(|| self.prog.self_default_method(sid, n))
         });
+        // Tuple impls share a method table even when their element types differ.
+        // Ignore an out-of-scope trait and let the visible impl infer an integer
+        // literal in the receiver before the literal defaults to i32.
+        if self.named_trait.is_none()
+            && let Some(owner) = sid.map(|sid| self.prog.base_of(sid))
+            && self.prog.structs[owner as usize].name.starts_with("#tuple")
+            && let Some(id) = callee
+            && let Some(trait_name) = self.prog.sigs[id as usize].impl_trait.as_deref()
+            && self.prog.tdb.user.contains(trait_name)
+            && self.prog.struct_trait_hidden(trait_name)
+        {
+            let prog = self.prog;
+            let key = format!("{}::{n}", prog.structs[owner as usize].name);
+            let mut candidates = prog.overloads.get(&key).into_iter().flatten().copied().filter(|&candidate| {
+                let call = &prog.sigs[candidate as usize];
+                call.has_self
+                    && call.generics.is_empty()
+                    && !call.impl_trait.as_deref().is_some_and(|name| {
+                        prog.tdb.user.contains(name) && prog.struct_trait_hidden(name)
+                    })
+                    && call.self_ty.is_some_and(|ty| self.fits(rv, ty, 0))
+            });
+            callee = candidates.next().filter(|_| candidates.next().is_none());
+        }
         if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
@@ -8678,6 +8702,32 @@ impl Inf<'_> {
             _ => {
                 let d = self.deref_expr(r);
                 let Some(ty) = self.resolve(d) else { return self.var() };
+                // Keep the key and receiver together when choosing Index. A
+                // range passed to the built-in impl returns a borrowed slice.
+                if self.named_trait.is_none() && tf.is_empty() && matches!(n, "index" | "index_mut")
+                    && matches!(ty, Ty::Array(..) | Ty::Slice(_)) && let [key] = avs.as_slice()
+                {
+                    let mutable = n == "index_mut";
+                    let actual = self.resolve(*key);
+                    if let Some((_, _, output)) = actual.and_then(|key| self.prog.index_method(ty, key, n)) {
+                        return self.known(Ty::Ref(mutable, intern(output)));
+                    }
+                    let builtin = self.prog.prim_self_method(ty, n).is_none_or(|id| {
+                        matches!(self.prog.sigs[id as usize].impl_trait.as_deref(), Some("Index" | "IndexMut"))
+                    });
+                    if builtin {
+                        if self.is_range_value(*key) {
+                            let slice = self.with(Shape::Slc(el));
+                            return self.with(Shape::Ref(mutable, slice));
+                        }
+                        let root = self.find(*key) as usize;
+                        if actual == Some(Ty::Usize) || self.shape[root].is_none() && self.int_lit[root] {
+                            let index_type = self.known(Ty::Usize);
+                            self.unify(*key, index_type);
+                            return self.with(Shape::Ref(mutable, el));
+                        }
+                    }
+                }
                 // (a method of an impl for the reference to the slice, `impl Tr for &[u8]`'s `data.m()` with `data:
                 // &[u8]`: Self is the reference, as the lowering's `__slice::__ref_m`)
                 let outer = self.resolve(r);

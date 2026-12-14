@@ -4126,7 +4126,11 @@ impl Cx<'_> {
             let id = self.prog.prim_method(ft, method).filter(|&id| match ft {
                 Ty::Ref(..) if ref_seq(ft) => matches!(self.prog.sigs[id as usize].self_ty, Some(Ty::Ref(..))),
                 // (a by-value impl for arrays: `impl<T> Tr for [T; 3]`, whose method takes self)
-                Ty::Array(..) => matches!(self.prog.sigs[id as usize].self_ty, Some(Ty::Array(..))) && self.prog.sigs[id as usize].has_self,
+                Ty::Array(..) => {
+                    let sig = &self.prog.sigs[id as usize];
+                    matches!(sig.self_ty, Some(Ty::Array(..))) && sig.has_self
+                        && !matches!(sig.impl_trait.as_deref(), Some("Index" | "IndexMut"))
+                }
                 _ => true,
             });
             if let Some(id) = id {
@@ -4911,7 +4915,10 @@ impl Cx<'_> {
             let found = match found {
                 Some(id) if !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some())
                     && self.struct_trait_out_of_scope(id, sid, &name) => {
-                    let visible = |c: u32| c != id && fits_pin(c, sid) && !self.struct_trait_out_of_scope(c, sid, &name);
+                    let visible = |c: u32| {
+                        c != id && fits_pin(c, sid) && self.self_fits(c, receiver)
+                            && !self.struct_trait_out_of_scope(c, sid, &name)
+                    };
                     let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
                     let other = prog.overloads.get(&key).into_iter().flatten().copied()
                         .find(|&c| prog.sigs[c as usize].has_self && prog.sigs[c as usize].impl_trait.is_some() && visible(c))
@@ -7749,8 +7756,15 @@ impl Cx<'_> {
                 // beside object's `impl<T: Read + Seek> ReadCacheOps for T`, where rustc's probe goes on to the slice)
                 let prog = self.prog;
                 let applies = |id: u32, t: Ty| {
+                    let sig = &prog.sigs[id as usize];
+                    // Index already tested the exact receiver and key above. A
+                    // different array's impl cannot replace built-in indexing.
+                    if matches!(name.as_str(), "index" | "index_mut")
+                        && matches!(sig.impl_trait.as_deref(), Some("Index" | "IndexMut"))
+                    {
+                        return false;
+                    }
                     prog.blanket_method(&name) != Some(id) || {
-                        let sig = &prog.sigs[id as usize];
                         sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).and_then(|tr| prog.blanket_bounds.get(tr))
                             .is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]))
                     }
@@ -8223,6 +8237,7 @@ impl Cx<'_> {
             && matches!(recv_ty, Ty::Ref(..))
             && at.is_some()
             && self.bk_ret_names_no_region(id)
+            && !self.static_result(&self.prog.sigs[id as usize])
         {
             let at = at.unwrap();
             let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();

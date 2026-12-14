@@ -1015,6 +1015,25 @@ fn param_lacks_item(prog: &Program, bounds: &[String], m: &str, with_self: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
+fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    let closure = prog.closures.get(&body)?;
+    if closure.owning_fields.is_empty() {
+        return None;
+    }
+    let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() else { return None };
+    let args = &prog.structs[*sid as usize].args;
+    let fields: Vec<_> = closure.owning_fields.iter().filter_map(|(index, _)| {
+        let field = closure.projected_field(args, *index)?;
+        Some((closure.captures[*index].clone(), field.to_owned()))
+    }).collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut f = f.clone();
+    crate::ast_closure::rewrite_capture_fields(&mut f.block, &fields);
+    Some(f)
+}
+
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
     let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound, closure_param_bounds) = {
@@ -1047,13 +1066,16 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     };
     let flat_adapter = flat_adapter_body(prog, body_id, &sig, f);
     let f = flat_adapter.as_ref().unwrap_or(f);
+    let projected_body = projected_capture_body(prog, body_id, &sig, f);
+    let f = projected_body.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
         if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
             let sd = &prog.structs[*sid as usize];
             for (i, (n, (_, ft, off))) in cd.captures.iter().zip(&sd.fields).enumerate() {
-                match (cd.moved.get(i).copied().unwrap_or(false), ft) {
+                let moved = cd.moved.get(i).copied().unwrap_or(false) || cd.projected_field(&sd.args, i).is_some();
+                match (moved, ft) {
                     (false, Ty::Ptr(_, t)) => caps.push((n.clone(), **t, true, *off)),
                     _ => caps.push((n.clone(), *ft, false, *off)),
                 }

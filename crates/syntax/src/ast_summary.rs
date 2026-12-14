@@ -4586,6 +4586,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let ast_closure::ClosureCaptures { vars: caps, fn_params, fake_reads } = local_captures
             .remove(pos)
             .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
+        let owning_fields: Vec<_> = if ast_closure::wild_fake_reads() {
+            ast_closure::owning_field_captures(c, &caps)
+        } else {
+            Vec::new()
+        };
         let mut fields = Vec::new();
         for (i, n) in caps.iter().enumerate() {
             let g = format!("__C{i}");
@@ -4603,6 +4608,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 }
             }
         }
+        generics.extend(owning_fields.iter().map(|(i, _)| format!("__CaptureField{i}")));
         generics.push("__R".into());
         let ret_ann = match cret {
             None => None,
@@ -4668,6 +4674,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             name: name,
             generics: generics,
             fields: fields,
+            owning_fields,
             sig: csig,
             by_move: by_move,
             moved: moved,
@@ -4707,6 +4714,13 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             return Ok(());
         };
         let cl = &out[k];
+        if !cl.owning_fields.is_empty() {
+            // A projection can be chosen only after resolving the capture's
+            // type. Infer the opaque result with the rest of the program.
+            sig.ret = TySyn::Named(OPAQUE_RET.into());
+            sm.closures = out;
+            return Ok(());
+        }
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();
         for (i, (n, _)) in cl.fields.iter().enumerate() {
             if cl.by_move {

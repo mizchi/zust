@@ -5512,7 +5512,7 @@ impl Cx<'_> {
         own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
     }
 
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool) -> bool {
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool, field: Option<(&str, Ty)>) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -5529,7 +5529,7 @@ impl Cx<'_> {
         // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
         // a source of the closure's value)
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
-        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
+        if (by_move || move_kw || consumes_param) && field.map_or(self.bk.locals[l as usize].refs, |(_, ty)| self.bk_ty(ty).1) && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -5667,7 +5667,10 @@ impl Cx<'_> {
         // the variable is moved, all of it. A type with a `Drop` impl of the program's is left to the parts:
         // rustc does not let them be moved out of it)
         let mut copy_cap = false;
-        if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
+        if let Some((field, ty)) = field {
+            let at = paths.iter().map(|x| x.3).find(|pos| pos.line != 0).unwrap_or(super::SP);
+            paths = vec![(BPlace { local: l, proj: vec![Proj::Field(field.to_owned())] }, Some(ty), CapMode::Val, at)];
+        } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
             if parts && self.zeroable(t) {

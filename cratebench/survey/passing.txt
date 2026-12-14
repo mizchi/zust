@@ -99,6 +99,7 @@ httparse
 httpdate
 hybrid-array
 hyper
+hyper-rustls
 hyper-util
 iana-time-zone
 icu_collections
@@ -165,6 +166,7 @@ proc-macro-crate
 proc-macro2
 prost
 quick-xml
+quinn
 quinn-proto
 quinn-udp
 quote

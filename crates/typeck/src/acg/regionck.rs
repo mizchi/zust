@@ -7150,11 +7150,17 @@ impl Cx<'_> {
         let Some(cd) = prog.closure_of_struct.get(&prog.base_of(sid)).and_then(|cid| prog.closures.get(cid)) else { return };
         let sp = super::borrowck::pos(c);
         let mut tree = vec![];
+        let args = &prog.structs[sid as usize].args;
         for (i, n) in cd.captures.iter().enumerate() {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
             let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+            let field = cd.projected_field(args, i);
+            let p = match field {
+                Some(field) => Expr::Field(Box::new(p), field.to_owned(), Default::default()),
+                None => p,
+            };
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
-            if !cd.moved.get(i).copied().unwrap_or(false) {
+            if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) {
                 let r = self.rg.var();
                 if derefs.is_empty() {
                     // (the borrow is the closure's; it is reported where the body uses it first, as rustc does)
