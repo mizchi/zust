@@ -18215,6 +18215,23 @@ fn bare_generic_type(
     let open = t.find(['<', '('])?;
     let tb = t.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+    // (whether offset at is in a value: an array type's length, after the `;` of its innermost open `[`, or a block,
+    // `Tr<{ N }>`. Not the element type, `[N; 2]`, nor a tuple's, `([u8; 2], N)`)
+    let in_value = |at: usize| {
+        let (mut depth, mut semi) = (0u32, false);
+        for &c in tb[..at].iter().rev() {
+            match c {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+                b'{' => return true,
+                b'[' if semi => return true,
+                b'[' => semi = false,
+                b';' if depth == 0 => semi = true,
+                _ => {}
+            }
+        }
+        false
+    };
     let mut k = open + 1;
     while k < tb.len() {
         if tb[k] == b'"' {
@@ -18245,8 +18262,8 @@ fn bare_generic_type(
             || sg.generics.iter().any(|(p, _)| p == n)
             || owner.is_some_and(|o| o.impl_generics.iter().chain(&o.trait_generics).any(|(p, _)| p == n))
             || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.user_traits.contains(n) || prog.use_names.contains(n)
-            // (a constant of that name, in a value: `[u8; (N, 0).0]` with `const N: usize` beside `struct N<T>`)
-            || prog.const_index.contains_key(n)
+            // (a value, a constant's or a fn's name beside a `struct N<T> { .. }`: `[u8; N]`, `[u8; (N, 1).1]`)
+            || in_value(at)
             || imported(n)
         {
             continue;
