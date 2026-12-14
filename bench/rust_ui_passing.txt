@@ -1677,6 +1677,7 @@ check-pass	closures/issue-102089-multiple-opaque-cast.rs
 compile-fail	closures/issue-10398.rs
 run-pass	closures/issue-10682.rs
 compile-fail	closures/issue-109188.rs
+compile-fail	closures/issue-111932.rs
 compile-fail	closures/issue-113087.rs
 compile-fail	closures/issue-11873.rs
 run-pass	closures/issue-1460.rs
@@ -2080,6 +2081,7 @@ run-pass	const-generics/issues/issue-62187-encountered-polymorphic-const.rs
 check-pass	const-generics/issues/issue-64519.rs
 check-pass	const-generics/issues/issue-66906.rs
 check-pass	const-generics/issues/issue-67185-1.rs
+compile-fail	const-generics/issues/issue-67185-2.rs
 check-pass	const-generics/issues/issue-68596.rs
 run-pass	const-generics/issues/issue-70125-1.rs
 run-pass	const-generics/issues/issue-70125-2.rs
@@ -4181,6 +4183,7 @@ check-pass	impl-trait/in-trait/sized-rpits-dont-need-pointer-like.rs
 compile-fail	impl-trait/in-trait/span-bug-issue-121457.rs
 check-pass	impl-trait/in-trait/success.rs
 compile-fail	impl-trait/in-trait/suggest-missing-item.rs
+compile-fail	impl-trait/in-trait/synthetic-hir-has-parent.rs
 compile-fail	impl-trait/in-trait/trait-more-generics-than-impl.rs
 compile-fail	impl-trait/in-trait/unconstrained-lt.rs
 check-pass	impl-trait/in-trait/variances-of-gat.rs
@@ -6011,6 +6014,7 @@ compile-fail	moves/move-out-of-array-1.rs
 compile-fail	moves/move-out-of-array-ref.rs
 run-pass	moves/move-out-of-field.rs
 compile-fail	moves/move-out-of-shared-ref-deref.rs
+compile-fail	moves/move-out-of-slice-2.rs
 compile-fail	moves/move-out-of-tuple-field.rs
 compile-fail	moves/moved-value-on-as-ref-arg.rs
 compile-fail	moves/moves-based-on-type-access-to-field.rs
@@ -6485,6 +6489,7 @@ run-pass	overloaded/subtyping-both-lhs-and-rhs-in-add-impl.rs
 run-pass	packed/dyn-trait.rs
 run-pass	packed/issue-118537-field-offset-ice.rs
 run-pass	packed/issue-118537-field-offset.rs
+compile-fail	packed/issue-27060-2.rs
 compile-fail	packed/issue-27060.rs
 run-pass	packed/misaligned-reference-drop-field-99838.rs
 run-pass	packed/packed-c-style-struct.rs

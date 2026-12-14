@@ -3563,6 +3563,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             need.extend([f, "Iterator", "next"]);
         }
     }
+    // (a slice's iterator named by its type alone, `x: std::slice::ChunksMut<'_, u8>` with no `chunks_mut` call: its
+    // Iterator impl too (iterators/explicit-deref-non-deref-type-15756))
+    for name in ["Chunks", "ChunksMut", "ChunksExact", "Windows"] {
+        if need.contains(name) {
+            need.extend(["Iterator", "next"]);
+        }
+    }
     for (name, iterator, constructor) in [
         ("rchunks", "RChunks", "__exr_slice_rchunks"),
         ("rchunks_exact", "RChunksExact", "__exr_slice_rchunks_exact"),

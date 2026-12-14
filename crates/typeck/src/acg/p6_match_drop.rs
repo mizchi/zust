@@ -2412,6 +2412,11 @@ impl Cx<'_> {
                         top.push((kind, name.clone()));
                     }
                 }
+                // (a binding by value of an unsized place: `let &y = x;` with x: `&[u8]`, `for &mut s in v.chunks_mut(2)`
+                // (E0277, iterators/explicit-deref-non-deref-type-15756), not the move out of the reference)
+                if matches!(mode, BindMode::Move) && self.user_code && matches!(p.ty(), Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) {
+                    return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
+                }
                 match mode {
                     BindMode::Move => {
                         let (v, t) = self.read(p);
@@ -2482,6 +2487,11 @@ impl Cx<'_> {
                     return err(SP, m);
                 }
                 let (q, _) = self.pat_deref_once(p);
+                // (E0033: a reference's pattern on a reference to a trait object, `let &y = x` or `let &ref y = x` with
+                // x: `&dyn Debug`; `&_` reads nothing)
+                if self.user_code && matches!(q.ty(), Ty::Dyn(_)) && !matches!(**inner, Pat::Wild) {
+                    return Err(self.at(self.at_pat_pos(), format!("type `{}` cannot be dereferenced (E0033)", crate::traits::display_ty(self.prog, t))));
+                }
                 let saved = self.bk_pat_proj(borrowck::ref_deref(*pm));
                 let rs = (self.rg.pat.clone(), self.rg.pat_ref);
                 self.rg_pat_align(q.ty());
@@ -2627,6 +2637,11 @@ impl Cx<'_> {
                 if let Some(Pat::Ident(by_ref, mutable, rname, _)) = rest {
                     if *by_ref && *mutable && matches!(mode, BindMode::Ref(false)) {
                         return Err(self.ref_mut_through_shared());
+                    }
+                    // (`rest @ ..` by value of a slice, not an array: the elements between are a `[T]` (E0277,
+                    // moves/move-out-of-slice-2), where through a reference they are a `&[T]`)
+                    if !*by_ref && matches!(mode, BindMode::Move) && rmode.is_none() && self.user_code && matches!(p.ty(), Ty::Slice(_)) {
+                        return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
                     }
                     let (es, _) = self.prog.size_align(elem);
                     // (`mut rest @ ..` of an array where the default binding mode is by reference: by value again before
@@ -5110,4 +5125,10 @@ fn e0023(m: String, variant: bool) -> String {
     let (Ok(a), Ok(b)) = (n.parse::<usize>(), r.parse::<usize>()) else { return m };
     let f = |k: usize| if k == 1 { "field" } else { "fields" };
     format!("this pattern has {a} {}, but the corresponding tuple {} has {b} {} (E0023)", f(a), if variant { "variant" } else { "struct" }, f(b))
+}
+
+/// rustc's E0277 of a value whose type has no size known at compilation time (a binding by value of a `str`, a slice
+/// or a trait object): unsized whatever the fn's type parameters are, so a placeholder instance reports it too
+pub(crate) fn unsized_value(prog: &crate::program::Program, t: Ty) -> String {
+    format!("the size for values of type `{}` cannot be known at compilation time {}", crate::traits::display_ty(prog, t), crate::traits::SOLVED_NO)
 }

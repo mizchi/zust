@@ -3819,6 +3819,9 @@ impl Session {
         if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
             return Err(e);
         }
+        if let Some(e) = false_global_bound_error(&prog, &sums, &src, &items, user) {
+            return Err(e);
+        }
         if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
@@ -23245,6 +23248,219 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
     None
 }
 
+/// E0277 of a where clause that names none of its item's parameters (nor `Self`, nor a lifetime other than
+/// 'static) and does not hold: `fn f() where String: Copy`, `struct S where u8: Wf`, `impl T for S where i32:
+/// Iterator` (rustc's check_false_global_bounds, at the clause; a type alias's clauses are not checked, nor any
+/// under `#![feature(trivial_bounds)]`). Of the program's traits and of std's traits the solver judges exactly
+/// (Copy, Clone, Debug, ...) or Iterator, when the type is made of std's scalars, `str`, String, Vec, Option, Box,
+/// shared references, tuples, arrays and the program's types, and the solver answers No; and of Sized, for `str`,
+/// slices and trait objects
+fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::lexer::ItemKind as LK;
+    use crate::parse::{Bound, GParam, Generics, ItemKind as PK};
+    const STD: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Iterator"];
+    const SIMPLE: &[&str] = &[
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Box", "static",
+    ];
+    let user_items = &items[..user.min(items.len()).min(sums.len())];
+    let user_end = user_items.last().map_or(0, |it| it.end).min(src.len());
+    let bytes = &src.as_bytes()[..user_end];
+    let word_at = |i: usize, n: usize| !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) && !bytes.get(i + n).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let wheres: Vec<usize> = memchr::memmem::find_iter(bytes, b"where").filter(|&i| word_at(i, 5)).collect();
+    if wheres.is_empty() || memchr::memmem::find(src.as_bytes(), b"trivial_bounds").is_some() {
+        return None;
+    }
+    let adts: Vec<&str> = sums[..user_items.len()].iter().flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str()))).collect();
+    let text_of = |i: usize| src.get(user_items[i].start..user_items[i].end).unwrap_or("");
+    let words = |s: &str| -> Vec<String> { s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect() };
+    // (a predicate's type that may name no parameter: one with a qualified path, or only std's scalars and types, the program's
+    // types, traits (`dyn Tr`) and aliases. A parameter, `Self`, a lifetime but 'static or a binder rules it out; the
+    // parse below decides, of the items with such a clause only)
+    let maybe_global = |t: &str| -> bool {
+        // (without its comments, `//~ ERROR ..` of a test's clause)
+        let owned;
+        let t = if t.contains('/') {
+            let (mut out, mut rest) = (String::new(), t);
+            while let Some(i) = rest.find('/') {
+                out.push_str(&rest[..i]);
+                rest = &rest[i..];
+                if rest.starts_with("//") {
+                    rest = rest.find('\n').map_or("", |e| &rest[e..]);
+                } else if rest.starts_with("/*") {
+                    rest = rest.find("*/").map_or("", |e| &rest[e + 2..]);
+                } else {
+                    out.push('/');
+                    rest = &rest[1..];
+                }
+            }
+            out.push_str(rest);
+            owned = out;
+            owned.trim()
+        } else {
+            t.trim()
+        };
+        if t.starts_with('<') {
+            return true;
+        }
+        if t.starts_with("for") && t[3..].trim_start().starts_with('<') {
+            return false;
+        }
+        // (a path's qualifiers, `m::` of `m::S`, are passed over: its last segment decides)
+        let mut rest = t;
+        while let Some(i) = rest.find(|c: char| c.is_alphanumeric() || c == '_') {
+            rest = &rest[i..];
+            let n = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let (w, after) = rest.split_at(n);
+            rest = after;
+            if after.trim_start().starts_with("::") {
+                continue;
+            }
+            if w == "as" {
+                return true;
+            }
+            if !(w.bytes().all(|c| c.is_ascii_digit()) || SIMPLE.contains(&w) || w == "dyn" || adts.contains(&w) || prog.user_traits.contains(w) || prog.aliases.contains_key(w)) {
+                return false;
+            }
+        }
+        true
+    };
+    // (the clauses after a `where`, to the `{`, `;` or `=` that ends them: whether one's type may name no parameter)
+    let clause_may_be_global = |from: usize| -> bool {
+        let (mut depth, mut start, mut colon) = (0i32, from, None::<usize>);
+        let mut k = from;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'/' if bytes.get(k + 1) == Some(&b'/') => k = memchr::memchr(b'\n', &bytes[k..]).map_or(bytes.len(), |e| k + e),
+                b'/' if bytes.get(k + 1) == Some(&b'*') => k = memchr::memmem::find(&bytes[k..], b"*/").map_or(bytes.len(), |e| k + e + 1),
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' if bytes[k - 1] == b'-' => {}
+                b'>' | b')' | b']' => depth -= 1,
+                b':' if depth == 0 && colon.is_none() => {
+                    if bytes.get(k + 1) == Some(&b':') {
+                        k += 1;
+                    } else {
+                        colon = Some(k);
+                    }
+                }
+                c @ (b',' | b'{' | b';' | b'=') if depth == 0 => {
+                    if colon.is_some_and(|e| maybe_global(&src[start..e])) {
+                        return true;
+                    }
+                    if c != b',' {
+                        return false;
+                    }
+                    start = k + 1;
+                    colon = None;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    };
+    let mut cands: Vec<usize> = vec![];
+    for &w in &wheres {
+        if clause_may_be_global(w + 5) && let Some(ii) = user_items.iter().position(|it| it.start <= w && w < it.end) && cands.last() != Some(&ii) {
+            cands.push(ii);
+        }
+    }
+    let names = |g: &Generics| -> Vec<String> {
+        g.params.iter().map(|p| match p {
+            GParam::Lifetime(l) => l.trim_start_matches('\'').to_string(),
+            GParam::Ty(n, ..) | GParam::Const(n, ..) => n.clone(),
+        }).collect()
+    };
+    // (an impl's or a trait's header, `impl<T> X<T> where .. {`, by its index: its generics)
+    let header = |h: usize| -> Option<Generics> {
+        let head = text_of(h).trim_end().trim_end_matches('{');
+        let file = crate::parse::parse_file(&format!("{head} {{}}")).ok()?;
+        match file.items.into_iter().next()?.kind {
+            PK::Impl(g, ..) | PK::Trait(_, g, ..) => Some(g),
+            _ => None,
+        }
+    };
+    // (a lifetime other than 'static in the text: a parameter's or a binder's, not a global clause)
+    let other_lifetime = |s: &str| s.match_indices('\'').any(|(i, _)| !s[i + 1..].starts_with("static"));
+    // (a binder, `for<'a> Inherent: Clone`, even of a lifetime the clause does not use: rustc leaves such a clause
+    // to its uses (late-bound-lifetimes/predicate-is-global.rs))
+    let binder = |s: &str| s.contains("for<") || s.contains("for <");
+    for ii in cands {
+        let it = &user_items[ii];
+        let text = text_of(ii);
+        if binder(text) {
+            continue;
+        }
+        // (the item's generics, the names beside its own its clauses may use (its impl's or trait's), and the line
+        // the parsed text's first line is at)
+        let (g, free, line0): (Generics, Vec<String>, usize) = match it.kind {
+            LK::Normal => {
+                let Ok(file) = crate::parse::parse_file(text) else { continue };
+                match file.items.into_iter().next().map(|i| i.kind) {
+                    Some(PK::Fn(fs, _)) => (fs.generics, vec![], it.line),
+                    Some(PK::Struct(_, g, _) | PK::Enum(_, g, _) | PK::Union(_, g, _)) => (g, vec![], it.line),
+                    _ => continue,
+                }
+            }
+            LK::ImplHeader | LK::TraitHeader => {
+                let Some(g) = header(ii) else { continue };
+                (g, vec!["Self".to_string()], it.line)
+            }
+            LK::ImplMember(h) | LK::TraitMember(h) => {
+                let Some(hg) = header(h as usize) else { continue };
+                let wrap = if matches!(it.kind, LK::ImplMember(_)) { "impl __Z" } else { "trait __Z" };
+                let Ok(file) = crate::parse::parse_file(&format!("{wrap} {{\n{text}\n}}")) else { continue };
+                let members = match file.items.into_iter().next().map(|i| i.kind) {
+                    Some(PK::Impl(_, _, _, m) | PK::Trait(_, _, _, m)) => m,
+                    _ => continue,
+                };
+                let Some(PK::Fn(fs, _)) = members.into_iter().next().map(|i| i.kind) else { continue };
+                let mut free = names(&hg);
+                free.push("Self".to_string());
+                (fs.generics, free, it.line.saturating_sub(1))
+            }
+            _ => continue,
+        };
+        let mut free = free;
+        free.extend(names(&g));
+        for (t, bs) in &g.preds {
+            let subject = crate::parse::ty_text(t);
+            if other_lifetime(&subject) || words(&subject).iter().any(|w| w == "Self" || free.contains(w)) {
+                continue;
+            }
+            let Ok(syn) = crate::ast_types::tysyn(t, None) else { continue };
+            // (a projection, `<u8 as Baz>::Quaks: Bar`, is of its normalized type, `[u16; 3]: Bar`)
+            let Ok(ty) = prog.resolve_g(&syn, &[]) else { continue };
+            if matches!(ty, Ty::Assoc(_) | Ty::Param(_)) {
+                continue;
+            }
+            let shown = crate::traits::display_ty(prog, ty);
+            let simple = words(&shown).iter().all(|w| w.chars().all(|c| c.is_ascii_digit()) || SIMPLE.contains(&w.as_str()) || adts.contains(&w.as_str()));
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let [last] = bp.segs.as_slice() else { continue };
+                let bound = crate::parse::path_text(bp);
+                if bound.contains('\'') || words(&bound).iter().any(|w| w == "Self" || free.contains(w)) {
+                    continue;
+                }
+                let tn = last.name.as_str();
+                let user_trait = prog.user_traits.contains(tn);
+                let violated = if tn == "Sized" && !user_trait {
+                    last.args.is_empty() && matches!(ty, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))
+                } else if user_trait || STD.contains(&tn) && (tn != "Iterator" || last.args.is_empty()) {
+                    simple && prog.tdb.holds(prog, ty, &bound) == crate::traits::Ans::No
+                } else {
+                    false
+                };
+                if violated {
+                    let line = line0 + (bp.pos.line as usize).max(1) - 1;
+                    return Some(format!("{line}:{}: {} (E0277)", bp.pos.col + 1, crate::traits::not_held(&shown, &bound)));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// E0277 of a free fn's where clause on a type of the program's (no type parameter of its own) whose trait has no impl
 /// for the type at all: `fn f() where for<'a> Foo: From<&'a String>` with no `impl From<..> for Foo`
 /// (traits/explicit-reference-cast-hrtb.rs). rustc proves a higher-ranked one at each call (at the first call's
@@ -24956,6 +25172,12 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
         .filter(|&ii| {
             let sm = &user_sums[ii];
             any_may(sm) || fields_unsized(sm, false) || (fields_unsized(sm, true) && text_of(ii).contains("?Sized"))
+                // (a packed struct's last field that may need dropping)
+                || sm.structs.iter().any(|(_, fs)| fs.last().is_some_and(|f| match &f.1 {
+                    TySyn::Named(n) => sm.adt_unsized.iter().any(|u| u == n),
+                    TySyn::Dyn(_) | TySyn::Slice(_) => true,
+                    _ => false,
+                })) && text_of(ii).contains("packed")
         })
         .collect();
     if cands.is_empty() {
@@ -25038,6 +25260,29 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> O
             }
         }
         for (_, fs) in &sm.structs {
+            // (a packed struct's last field too, where its type may need dropping: a `T: ?Sized` not bounded by Copy, a
+            // slice of one or of a std type that owns memory, a trait object; not `str` or `[u8]`
+            // (packed/issue-27060-2))
+            let attrs = leading_attrs(text);
+            if sm.unions.is_empty() && attrs.contains("packed") && attrs.contains("repr") && let Some(f) = fs.last() {
+                let copy_param = |n: &str| sm.adt_bounds.iter().any(|(p, bs)| p == n && bs.iter().any(|b| last(b) == "Copy"));
+                let param = |t: &TySyn| matches!(t, TySyn::Named(n) if sm.adt_generics.iter().any(|g| g == n) && !copy_param(n));
+                let needs_drop = match &f.1 {
+                    TySyn::Named(n) => param(&f.1) && sm.adt_unsized.iter().any(|u| u == n),
+                    TySyn::Dyn(_) => true,
+                    TySyn::Slice(e) => param(e) || matches!(&**e, TySyn::Named(n) | TySyn::App(n, _) if matches!(last(n), "String" | "Vec" | "Box" | "Rc" | "Arc")),
+                    _ => false,
+                };
+                if needs_drop {
+                    let (l, mut c) = field_pos(text, false, 0, fs.len() - 1).unwrap_or((0, 0));
+                    if let Some(line) = text.lines().nth(l).filter(|_| !f.0.chars().all(|ch| ch.is_ascii_digit())) {
+                        if let Some(k) = line.get(c..).and_then(|r| r.find(':')) {
+                            c += k + 1 + line[c + k + 1..].len() - line[c + k + 1..].trim_start().len();
+                        }
+                    }
+                    return Some(format!("{}:{}: {}", it.line + l, c + 1, msg(&f.1)));
+                }
+            }
             if sm.unions.is_empty() && fs.len() > 1 {
                 if let Some((fi, f)) = fs[..fs.len() - 1].iter().enumerate().find(|(_, f)| unsized_field(&f.1)) {
                     let (l, mut c) = field_pos(text, false, 0, fi).unwrap_or((0, 0));
