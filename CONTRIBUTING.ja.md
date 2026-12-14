@@ -327,8 +327,8 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   下回った上限を下げる。新しい push でも、走っている回は取り消さない。
 - `.github/workflows/bench.yml`: main への push ごとに `bench/ci_bench.py` を走らせ、
   [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark) で gh-pages ブランチの `dev/bench/` に
-  結果を積む。ダッシュボードは https://mizchi.github.io/zust/dev/bench/ (リポジトリの Settings → Pages で gh-pages ブランチを
-  公開しておく)。
+  結果を積む。サイトの https://mizchi.github.io/zust/benchmarks/ で見られる (Pages ワークフローが `dev/bench/data.js` を
+  `scripts/bench_site.py` でそのデータにする。リポジトリの Settings → Pages で gh-pages ブランチを公開しておく)。
   - zustc: 1000 / 5000 関数のプログラムのビルド (cold / no-op / 1 関数編集)・check の時間と命令数、ピーク RSS、出力と
     キャッシュの大きさ、`bench/rt` の実行時間
   - zust-analyzer: `bench/lsp_parity.py` (zustc 自身のソース) の各問い合わせの p50、起動から索引ができるまで、RSS

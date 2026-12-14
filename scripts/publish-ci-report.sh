@@ -1,7 +1,7 @@
 # Sourced by the jobs that publish generated data to main.
 ci_report_files=(
   README.md PERFORMANCE.md SUPPORT.md CRATES_SUPPORT.md TODO.md
-  bench/kpi_ratchet.txt bench/rustc_ratio.txt
+  bench/kpi_ratchet.txt bench/rustc_ratio.txt site/compare/data/rustc_ratio.json
   cratebench/survey/history.tsv cratebench/survey/passing.txt cratebench/survey/results.json
 )
 
