@@ -2721,6 +2721,7 @@ impl Session {
         let mut deny_mismatched_lts = false;
         let mut deny_late_bound_args = false;
         let mut deny_coherence_leak = false;
+        let mut deny_refining = false;
         let mut deny_drop_bounds = (false, false);
         let mut deny_deprecated = false;
         // (improper_ctypes (an `extern` block's fns), improper_ctypes_definitions (an `extern "C" fn`))
@@ -2842,6 +2843,13 @@ impl Session {
             deny_late_bound_args = ffi("late_bound_lifetime_arguments");
             // (coherence_leak_check, a future-compatibility warning: likewise)
             deny_coherence_leak = ffi("coherence_leak_check");
+            // (refining_impl_trait warns by default: both its parts denied, by the group's name, their own or `warnings`)
+            let denied = |names: &[&str]| match last_level(names) {
+                Some("forbid" | "deny") => true,
+                Some("warn") | None => matches!(last_level(&["warnings"]), Some("forbid" | "deny")),
+                _ => false,
+            };
+            deny_refining = denied(&["refining_impl_trait", "refining_impl_trait_reachable"]) && denied(&["refining_impl_trait", "refining_impl_trait_internal"]);
             // (drop_bounds and dyn_drop warn by default too)
             if levels.iter().any(|l| matches!(*l, "drop_bounds" | "dyn_drop" | "warnings")) {
                 deny_drop_bounds = (ffi("drop_bounds"), ffi("dyn_drop"));
@@ -3808,6 +3816,9 @@ impl Session {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user) {
                 return Err(e);
             }
+            if let Some(e) = opaque_argument_wf_error(&prog, &sums, &src, &items, user) {
+                return Err(e);
+            }
         }
         if let Some(e) = sized_error(&sums, &src, &items, user) {
             return Err(e);
@@ -3857,6 +3868,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
+            return Err(e);
+        }
+        if deny_refining && let Some(e) = refining_impl_trait_error(&sums, &src, &items, user) {
             return Err(e);
         }
         // (a `Drop` bound or `dyn Drop` where drop_bounds or dyn_drop is denied: the first of the program's items)
@@ -25245,6 +25259,85 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &c
     any.then(|| format!("implementation of `{}` is not general enough", tr.name))
 }
 
+/// rustc's refining_impl_trait lint (warn by default), where the crate denies it (both its parts, or `warnings`): a
+/// method of an impl of the program's trait whose result is more specific than the trait's `-> impl Trait`: a written
+/// type, no result (`()`), or an `impl` with a trait that the declaration's bounds do not name ("impl trait in impl
+/// method signature does not match trait method signature"). The bounds are told apart by their traits' names, so an
+/// argument (`Iterator<Item = ()>` for `Iterator<Item = Self::Item>`) is not compared; an `async fn` on either side, a
+/// trait two items declare, and an impl or a method that names the lint (`#[expect(refining_impl_trait)]`) are left
+/// out
+fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{Bound, Ty as PTy};
+    let user = user.min(sums.len()).min(items.len());
+    // (a fn item's text with comments blanked, its signature parsed from its head, and whether it is async)
+    let parsed = |it: &SrcItem| -> Option<(String, crate::parse::FnSig)> {
+        let text = blank_comments(src.get(it.start..it.end)?);
+        let head = text.split('{').next().unwrap_or("");
+        let file = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))).ok()?;
+        let crate::parse::ItemKind::Fn(fs, _) = file.items.into_iter().next()?.kind else { return None };
+        (!fs.quals.iter().any(|q| q == "async" || q == crate::parse::OPAQUE_FUTURE)).then_some((text, fs))
+    };
+    let tail = |n: &str| -> String {
+        let n = n.split('<').next().unwrap_or(n).trim();
+        n.rsplit("::").next().unwrap_or(n).to_string()
+    };
+    let traits: Vec<&str> = sums[..user].iter().filter_map(|s| s.trait_decl.as_deref()).collect();
+    let once = |tr: &str| traits.iter().filter(|t| tail(t) == tr).count() == 1;
+    // (the trait names of an `impl`'s bounds, `?Sized` and lifetimes left out)
+    let names = |bs: &[Bound]| -> Vec<(String, crate::parse::Pos)> {
+        bs.iter().filter_map(|b| match b {
+            Bound::Trait(false, p) => p.segs.last().map(|s| (s.name.clone(), p.pos)),
+            _ => None,
+        }).collect()
+    };
+    // (the trait's declarations of `-> impl Trait` methods: (trait, method) and their bounds' traits)
+    let mut decls: Vec<(String, String, Vec<String>)> = vec![];
+    for (ii, it) in items.iter().enumerate().take(user) {
+        let ItemKind::TraitMember(owner) = it.kind else { continue };
+        let Some(tr) = sums.get(owner as usize).and_then(|s| s.trait_decl.as_deref()) else { continue };
+        if sums[ii].fns.is_empty() || !src.get(it.start..it.end).is_some_and(|t| t.contains("impl")) {
+            continue;
+        }
+        let Some((_, fs)) = parsed(it) else { continue };
+        let Some(PTy::Impl(bs)) = &fs.ret else { continue };
+        decls.push((tail(tr), fs.name.clone(), names(bs).into_iter().map(|(n, _)| n).collect()));
+    }
+    if decls.is_empty() {
+        return None;
+    }
+    for (ii, it) in items.iter().enumerate().take(user) {
+        let ItemKind::ImplMember(h) = it.kind else { continue };
+        let Some(hd) = sums.get(h as usize) else { continue };
+        let Some(tr) = hd.impl_trait.as_deref().map(tail) else { continue };
+        if sums[ii].fns.is_empty() || !decls.iter().any(|d| d.0 == tr) || !once(&tr) {
+            continue;
+        }
+        let Some((text, fs)) = parsed(it) else { continue };
+        let Some((_, _, want)) = decls.iter().find(|d| d.0 == tr && d.1 == fs.name) else { continue };
+        // (an impl or a method that sets the lint's level for itself)
+        let header = items.get(h as usize).and_then(|hi| src.get(hi.start..hi.end)).unwrap_or("");
+        if text.contains("refining_impl_trait") || header.contains("refining_impl_trait") {
+            continue;
+        }
+        // (where: the first trait the declaration lacks, else the written result, else the fn)
+        let head = text.split('{').next().unwrap_or("");
+        let at_ret = || -> (usize, usize) {
+            let k = head.find("->").map(|k| k + 2 + (head[k + 2..].len() - head[k + 2..].trim_start().len())).unwrap_or(0);
+            (head[..k].matches('\n').count() + 1, k - head[..k].rfind('\n').map_or(0, |n| n + 1))
+        };
+        let pos = match &fs.ret {
+            None => Some((1, 0)),
+            Some(PTy::Impl(bs)) => names(bs).into_iter().find(|(n, _)| !want.contains(n)).map(|(_, p)| (p.line as usize, p.col as usize)),
+            Some(_) => Some(at_ret()),
+        };
+        let Some((l, c)) = pos else { continue };
+        let line = it.line + l.max(1) - 1;
+        let col = if l <= 1 { it.start - src[..it.start].rfind('\n').map_or(0, |n| n + 1) } else { 0 } + c + 1;
+        return Some(format!("{line}:{col}: impl trait in impl method signature does not match trait method signature"));
+    }
+    None
+}
+
 /// coherence_leak_check, where it is denied: two impls of one trait for fn pointer types that are one type but for
 /// their lifetimes, where one binds a lifetime (`fn(&u8)`, `for<'a> fn(&'a u8)`) that the other takes as a parameter
 /// of the impl (`impl<'a> Tr for fn(&'a u8)`): rustc's "conflicting implementations of trait" at the later
@@ -26275,6 +26368,110 @@ fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize>
         .min()
 }
 
+/// An `impl Trait` given to a bounded parameter of a struct or enum of the program's in a fn's result (`-> Wrapper<impl
+/// Sized>` of `struct Wrapper<G: Send>`): the `impl` is an opaque type, which has its own bounds and their supertraits
+/// and nothing more, so a bound of the parameter they do not imply is E0277 at the struct's path, as rustc's
+/// well-formedness check of the signature (impl-trait/in-trait/check-wf-on-non-defaulted-rpitit). An auto trait (Send,
+/// Sync, Unpin) leaks from a body's hidden type: it is asked only of a trait method without a body. Only std's traits
+/// that bound_implies judges and the program's traits with no blanket impl are asked; the walk goes through paths'
+/// arguments, references, pointers, slices, arrays, tuples and an `impl`'s bounds' arguments
+fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+    use crate::parse::{GArg, Ty as PTy};
+    let user = user.min(sums.len()).min(items.len());
+    // (the bounded structs and enums of the program's by name: None for a name two of them have)
+    let mut adts: std::collections::HashMap<&str, Option<&Summary>> = std::collections::HashMap::new();
+    for sm in &sums[..user] {
+        if sm.adt_bounds.is_empty() {
+            continue;
+        }
+        let Some(name) = sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str())) else { continue };
+        let name = name.rsplit("::").next().unwrap_or(name);
+        adts.entry(name).and_modify(|e| *e = None).or_insert(Some(sm));
+    }
+    if adts.is_empty() {
+        return None;
+    }
+    const STD: [&str; 15] = ["Send", "Sync", "Unpin", "Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Sized", "Error"];
+    let own_traits: Vec<&str> = sums[..user].iter().filter_map(|s| s.trait_decl.as_deref()).collect();
+    // (a trait of the program's that an impl for a parameter has: `impl<T: Clone> Tr for T`)
+    let blanket = |tr: &str| sums[..user].iter().any(|s| {
+        s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+            && s.impl_self.as_deref().is_some_and(|n| s.impl_generics.iter().any(|g| g.0 == n))
+    });
+    // (the first `S<.., impl B, ..>` whose parameter's bound B does not imply: the path, the `impl`'s text, the bound)
+    fn walk<'t>(t: &'t PTy, hit: &mut dyn FnMut(&'t crate::parse::Path) -> Option<String>, depth: u32) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        match t {
+            PTy::Path(q, p) => {
+                if let Some(m) = hit(p) {
+                    return Some(m);
+                }
+                q.as_deref().and_then(|q| walk(q, hit, depth + 1)).or_else(|| p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
+                    GArg::Ty(t) | GArg::Bind(_, t) => walk(t, hit, depth + 1),
+                    _ => None,
+                }))
+            }
+            PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => walk(i, hit, depth + 1),
+            PTy::Tuple(ts) => ts.iter().find_map(|t| walk(t, hit, depth + 1)),
+            PTy::Impl(bs) => bs.iter().find_map(|b| match b {
+                crate::parse::Bound::Trait(_, p) => p.segs.iter().flat_map(|s| s.args.iter()).find_map(|a| match a {
+                    GArg::Ty(t) | GArg::Bind(_, t) => walk(t, hit, depth + 1),
+                    _ => None,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    for (ii, item) in items.iter().enumerate().take(user) {
+        if sums[ii].fns.is_empty() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_) | ItemKind::ImplMember(_)) {
+            continue;
+        }
+        let Some(raw) = src.get(item.start..item.end) else { continue };
+        if !raw.contains("impl") || !raw.contains("->") {
+            continue;
+        }
+        let text = blank_comments(raw);
+        let head = text.split('{').next().unwrap_or("");
+        let has_body = text.len() > head.len();
+        let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))) else { continue };
+        let Some(crate::parse::ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) else { continue };
+        let Some(ret) = &fs.ret else { continue };
+        let found = walk(ret, &mut |p| {
+            let sg = p.segs.last()?;
+            let sm = (*adts.get(sg.name.as_str())?)?;
+            let written: Vec<&GArg> = sg.args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..))).collect();
+            for (k, a) in written.iter().enumerate() {
+                let GArg::Ty(it @ PTy::Impl(bs)) = a else { continue };
+                let Some(pn) = sm.adt_generics.get(k) else { continue };
+                let Some((_, needs)) = sm.adt_bounds.iter().find(|(n, _)| n == pn) else { continue };
+                let has: Vec<String> = crate::ast_summary::bound_names(bs).ok()?;
+                for tr in needs {
+                    // (`std::fmt::Debug` as `Debug`)
+                    let tr = tr.rsplit("::").next().unwrap_or(tr);
+                    let judged = if own_traits.contains(&tr) { !blanket(tr) } else { STD.contains(&tr) };
+                    if !judged || tr == "Sized" || (has_body && matches!(tr, "Send" | "Sync" | "Unpin")) {
+                        continue;
+                    }
+                    if has.iter().any(|b| prog.bound_implies(b, &[tr], false, 0)) {
+                        continue;
+                    }
+                    let line = item.line + (p.pos.line as usize).max(1) - 1;
+                    let col = if p.pos.line <= 1 { item.start - src[..item.start].rfind('\n').map_or(0, |n| n + 1) } else { 0 } + p.pos.col as usize + 1;
+                    return Some(format!("{line}:{col}: {} (E0277)", crate::traits::not_held(&crate::parse::ty_text(it), tr)));
+                }
+            }
+            None
+        }, 0);
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// Well-formedness of the program's struct fields and impl headers: a type that names a struct of the program's whose
 /// parameter is bounded (`struct S<T: Tr>`) needs the bound of what it gives the parameter (E0277). A parameter of
 /// the enclosing item holds it when its own bounds give it, or when the item names the trait anywhere (a where clause
@@ -26441,9 +26638,16 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                             })
                     };
                     if !held {
+                        // (an `impl Trait` argument's parameter as rustc writes it, `impl Sized`)
+                        let n = if n.strip_prefix("__impl").is_some_and(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit())) {
+                            let written: Vec<&String> = bs.iter().filter(|b| !b.starts_with('\'') && !b.starts_with('?')).collect();
+                            if written.is_empty() { "impl Sized".to_string() } else { format!("impl {}", written.iter().map(|b| b.as_str()).collect::<Vec<_>>().join(" + ")) }
+                        } else {
+                            n.clone()
+                        };
                         // (std's messages of the auto traits: "`F` cannot be sent between threads safely")
                         if matches!(tr.as_str(), "Send" | "Sync") {
-                            return Some(format!("{} (E0277)", crate::traits::not_held(n, tr)));
+                            return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
                         }
                         return Some(format!("the trait bound `{n}: {tr}` is not satisfied (E0277)"));
                     }

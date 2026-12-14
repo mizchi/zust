@@ -15887,3 +15887,76 @@ fn part159_closures_in_the_enclosing_fns_placeholder_environment() {
         ("fn func<T>(a: &[T]) -> Vec<String> {\n    a.iter().map(|x| x.to_string()).collect()\n}\n", Some((2, "no method named `to_string` found for type parameter `T` in the current scope")), Some((2, "no method named `to_string` found for type parameter `T` in the current scope"))),
     ]);
 }
+
+#[test]
+fn part160_impl_trait_arguments_of_bounded_structs_in_fn_results() {
+    // (E0277 for an `impl Trait` given to a bounded parameter of the program's struct or enum in a fn's result, when its
+    // bounds do not imply the parameter's: `-> W<impl Clone>` of `struct W<G: Copy>` in a free fn, a trait method with
+    // or without a body and an inherent method; `-> W<impl Sized>` of `struct W<G: Send>` in a trait method without a
+    // body, through Option, Box, tuples, a reference's struct and an `impl`'s binding. Accepted: an auto trait's bound
+    // where a body gives the hidden type, bounds that imply the parameter's (Copy for Clone, Eq for PartialEq, a
+    // subtrait, `+ Send`), a trait with a blanket impl, and `impl Trait` arguments. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized> { W(1) }\n}\n", None, None),
+        ("struct W<G: Send>(G);\nfn bar() -> W<impl Sized> { W(1) }\n", None, None),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Clone>;\n}\n", Some((3, "the trait bound `impl Clone: Copy` is not satisfied")), Some((3, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Clone> { W(1) }\n}\n", Some((3, "the trait bound `impl Clone: Copy` is not satisfied")), Some((3, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nfn bar() -> W<impl Clone> { W(1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nstruct S;\nimpl S {\n    fn bar() -> W<impl Clone> { W(1) }\n}\n", Some((4, "the trait bound `impl Clone: Copy` is not satisfied")), Some((4, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Copy>;\n}\n", None, None),
+        ("struct W<G: Clone>(G);\ntrait Foo {\n    fn bar() -> W<impl Copy>;\n}\n", None, None),
+        ("trait Tr {}\nstruct W<G: Tr>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized>;\n}\n", Some((4, "the trait bound `impl Sized: Tr` is not satisfied")), Some((4, "the trait bound `impl Sized: Tr` is not satisfied"))),
+        ("trait Tr {}\ntrait Sub: Tr {}\nstruct W<G: Tr>(G);\ntrait Foo {\n    fn bar() -> W<impl Sub>;\n}\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> Option<W<impl Sized>>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> Box<W<impl Sized>>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> (W<impl Sized>, u8);\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\nstruct S;\nimpl S {\n    fn bar() -> W<impl Sized> { W(1) }\n}\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> W<impl Sized + Send>;\n}\n", None, None),
+        ("struct W<'a, G: Send + 'a>(&'a G);\ntrait Foo {\n    fn bar<'a>(&'a self) -> W<'a, impl Sized>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Sync>(G);\ntrait Foo {\n    fn bar() -> W<impl Send>;\n}\n", Some((3, "`impl Send` cannot be shared between threads safely")), Some((3, "`impl Send` cannot be shared between threads safely"))),
+        ("struct W<G: Sync>(G);\ntrait Foo {\n    fn bar() -> W<impl Send + Sync>;\n}\n", None, None),
+        ("struct W<G: std::fmt::Debug>(G);\nfn bar() -> W<impl Clone + std::fmt::Debug> { W(1) }\n", None, None),
+        ("struct W<G: PartialEq>(G);\nfn bar() -> W<impl Eq> { W(1) }\n", None, None),
+        ("struct W<G: Ord>(G);\nfn bar() -> W<impl PartialOrd> { W(1) }\n", Some((2, "the trait bound `impl PartialOrd: Ord` is not satisfied")), Some((2, "the trait bound `impl PartialOrd: Ord` is not satisfied"))),
+        ("struct W<G: Default>(G);\nfn bar() -> &'static W<impl Default> { loop {} }\n", Some((2, "cannot infer the `impl Trait` return type of `bar`")), Some((2, "cannot infer the `impl Trait` return type of `bar`"))),
+        ("struct W<G: Clone>(G);\nfn bar() -> W<impl Fn()> { W(|| ()) }\n", Some((2, "the trait bound `impl Fn(): Clone` is not satisfied")), Some((2, "the trait bound `impl Fn(): Clone` is not satisfied"))),
+        ("trait Tr {}\nimpl<T: Clone> Tr for T {}\nstruct W<G: Tr>(G);\nfn bar() -> W<impl Clone> { W(1) }\n", None, None),
+        ("struct W<T, G: Copy>(T, G);\nfn bar() -> W<String, impl Clone> { W(String::new(), 1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nfn bar() -> Vec<W<impl Clone>> { vec![W(1)] }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Send>(G);\nfn bar(x: W<impl Sized>) {}\n", Some((2, "`impl Sized` cannot be sent between threads safely")), Some((2, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Copy>(G);\nfn bar(x: W<impl Clone>) {}\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("enum E<G: Copy> { A(G) }\nfn bar() -> E<impl Clone> { E::A(1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Send>(G);\ntrait Foo { fn bar() -> W<impl Send>; }\nimpl Foo for () { fn bar() -> W<impl Send> { W(1) } }\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo { fn bar() -> impl Iterator<Item = W<impl Sized>>; }\n", Some((2, "`impl Sized` cannot be sent between threads safely")), Some((2, "`impl Sized` cannot be sent between threads safely"))),
+    ]);
+}
+
+#[test]
+fn part160_refining_impl_trait_where_the_crate_denies_it() {
+    // (the refining_impl_trait lint under `#![deny(refining_impl_trait)]` or `deny(warnings)`: an impl method whose
+    // result is a written type, no result, or an `impl` with a trait the declaration's `impl` lacks. Accepted: the same
+    // bounds (an argument of them not compared), `#[allow]` / `#[expect]` on the impl or the method, the crate's
+    // allow after the deny, no deny, a method the trait's `-> impl` is not, and a nested `impl`. Each as rustc 1.97,
+    // by line)
+    part118_cases(&[
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> impl Copy {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> () {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> impl Sized {}\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\nimpl Foo for u8 {\n    fn bar(&self) -> String { String::new() }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\nimpl Foo for u8 {\n    #[allow(refining_impl_trait)]\n    fn bar(&self) -> String { String::new() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\n#[expect(refining_impl_trait)]\nimpl Foo for u8 {\n    fn bar(&self) -> String { String::new() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl Sized;\n}\nimpl Foo for u8 {\n    fn bar(&self) -> impl Sized + Send {}\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    type Item;\n    fn hello() -> impl Iterator<Item = Self::Item>;\n}\nimpl Foo for () {\n    type Item = ();\n    fn hello() -> impl Iterator<Item = ()> { [()].into_iter() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Late {\n    fn bar<'a>(&'a self) -> impl Sized + 'a;\n}\npub struct D;\nimpl Late for D {\n    fn bar(&self) -> impl Copy + '_ {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\ntrait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() {}\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(warnings)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("pub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\n#![allow(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n    fn baz() -> u8;\n}\nimpl Foo for () {\n    fn bar() -> impl Sized {}\n    fn baz() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized { 1 }\n}\nimpl Foo for () {}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> Option<impl Sized>;\n}\nimpl Foo for () {\n    fn bar() -> Option<impl Sized> { Some(1) }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo<T> {\n    fn bar() -> impl Sized;\n}\nimpl Foo<u8> for () {\n    fn bar() -> u8 { 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+    ]);
+}
