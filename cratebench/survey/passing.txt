@@ -15,6 +15,7 @@ axum
 axum-core
 base64
 base64ct
+bit-set
 bit-vec
 bitflags
 block-buffer
