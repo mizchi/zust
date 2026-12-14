@@ -2414,7 +2414,7 @@ impl Insts {
             ));
         }
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
-        for ((pn, bounds), &t) in b.generics.iter().zip(&args) {
+        for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
             if let Ty::Dyn(object) = t && object.contains('=')
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
             {
@@ -2476,7 +2476,7 @@ impl Insts {
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
                 // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
                 // where_clause_meets_impl)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base) {
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param) {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
                 // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
@@ -2486,7 +2486,7 @@ impl Insts {
                 if own && !tr.contains(['<', '(', '=', '\''])
                     && prog.tdb.placeholder_lacks_own(prog, t, tr.trim())
                     && prog.tdb.excludes_rigid(prog, t, tr.trim())
-                    && !crate::traits::where_clause_meets_impl(prog, t, base)
+                    && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
                 {
                     return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), tr.trim().replace("__u_", ""), crate::traits::SOLVED_NO));
                 }

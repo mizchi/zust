@@ -340,21 +340,82 @@ fn bound_gives(p: &Program, b: &str, tr: &str) -> bool {
     false
 }
 
-/// Whether the fn of placeholder t has a where clause of the trait of the impl whose fn callee is, without arguments or
-/// with ones that name t's parameter: `FixedBitSet: VisitMap<N>` for `impl<Ix: IndexType> VisitMap<Ix> for
-/// FixedBitSet`'s `is_visited` (petgraph's `self.is_visited(&n)`), `Inner<St, St::Item>: FusedStream` for `impl<St:
-/// FusedStream, U> FusedStream for Inner<St, U>`'s `is_terminated` (futures-util's Flatten). rustc meets the call's goal
-/// by that clause, and does not ask the impl's bounds of t. Not one with other arguments (`Slots<N, S>: Visit<u16>` for
-/// `impl<N: Eq, S> Visit<N> for Slots<N, S>`'s)
+/// Type parameters keep their identity in the goal. Written regions are erased, so
+/// a lifetime-bearing pattern cannot establish equality by comparing lowered types.
+fn region_free_impl_pattern(p: &Program, ty: Ty, depth: u8) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let check = |ty| region_free_impl_pattern(p, ty, depth + 1);
+    match ty {
+        Ty::Ref(..) | Ty::Dyn(_) | Ty::Assoc(_) => false,
+        Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => check(*inner),
+        Ty::Fn(sig) => sig.params.iter().copied().all(check) && check(sig.ret),
+        Ty::Struct(id) => p.adt_regions.get(&p.base_of(id)).is_none_or(|r| r.lts.is_empty())
+            && p.structs[id as usize].args.iter().copied().all(check),
+        _ => true,
+    }
+}
+
+/// Whether the caller's where clauses supply the trait goal of this impl.
 #[cold]
 #[inline(never)]
-pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32) -> bool {
-    let Ty::Struct(sid) = t else { return false };
-    let Some(imp) = p.sigs[callee as usize].impl_trait.as_deref() else { return false };
-    let Some((ps, name)) = placeholder_env_preds(p, sid) else { return false };
-    let want = trait_name(imp);
-    ps.iter().any(|(_, _, bs)| {
-        bs.iter().any(|b| trait_name(b) == want && b.split_once('<').is_none_or(|(_, args)| !name.is_empty() && crate::program::names_word(args, name)))
+pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], param: usize) -> bool {
+    let Ty::Struct(mut root) = t else { return false };
+    let sig = &p.sigs[callee as usize];
+    let (Some(imp), Some(self_pattern)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
+    if p.fn_preds.is_empty() {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some((base, _, _)) = p.assoc_placeholder_of(root) else { break };
+        root = base;
+    }
+    let Some((caller, _)) = p.placeholder_owner(root) else { return false };
+    let Some(preds) = p.fn_preds.get(&caller) else { return false };
+    let trait_patterns = p.generic_impl_fn_targs.get(&callee)
+        .or_else(|| p.impl_fn_targs.get(&callee)).map_or(&[][..], Vec::as_slice);
+    // A caller's trait goal discharges impl bounds, but each method's own bounds still apply.
+    let Ok(param) = u8::try_from(param) else { return false };
+    if !p.names_param(self_pattern, param) && !trait_patterns.iter().any(|&ty| p.names_param(ty, param)) {
+        return false;
+    }
+    if sig.regions.as_ref().is_some_and(|r| r.outer != 0)
+        || !region_free_impl_pattern(p, self_pattern, 0)
+        || !trait_patterns.iter().all(|&ty| region_free_impl_pattern(p, ty, 0))
+    {
+        return false;
+    }
+    let wanted_trait = trait_name(imp);
+    let caller_sig = &p.sigs[caller as usize];
+    let caller_args: Vec<Ty> = caller_sig.generics.iter().enumerate()
+        .map(|(i, (name, bounds))| Ty::Struct(p.placeholder(caller, i as u32, name, bounds))).collect();
+    let caller_names: Vec<&str> = caller_sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+    let owner = p.subst(self_pattern, args);
+    let env = crate::program::TyEnv {
+        self_sid: None,
+        params: caller_names.iter().zip(&caller_args).map(|(&name, &ty)| (name.to_owned(), ty)).collect(),
+        self_ty: caller_sig.self_ty.map(|ty| p.subst(ty, &caller_args)),
+    };
+    let resolve = |syntax: &crate::types::TySyn, qual: &str| {
+        p.pred_subject(syntax, qual, caller_sig, &caller_names, &caller_args)
+            .or_else(|| qual.is_empty().then(|| p.resolve_env(syntax, &env).ok()).flatten())
+    };
+    preds.iter().any(|(subject, qual, bounds)| {
+        bounds.iter().any(|bound| {
+            if trait_name(bound) != wanted_trait || bound.contains(['\'', '=']) {
+                return false;
+            }
+            let same_args = if bound.contains('<') {
+                crate::ast_summary::bound_args(bound).is_some_and(|(_, syntax)| {
+                    syntax.len() == trait_patterns.len()
+                        && syntax.iter().zip(trait_patterns).all(|(s, &pat)| resolve(s, "") == Some(p.subst(pat, args)))
+                })
+            } else {
+                trait_patterns.is_empty()
+            };
+            same_args && resolve(subject, qual) == Some(owner)
+        })
     })
 }
 

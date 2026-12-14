@@ -14806,6 +14806,60 @@ fn part153_where_clauses_that_give_a_placeholder_bounds_and_inherent_fns_before_
 }
 
 #[test]
+fn where_clause_must_match_the_trait_impl_goal() {
+    const COPY_BOUND: &str = "the trait bound `T: Copy` is not satisfied";
+    part118_cases(&[
+        (
+            "trait Visit { fn visit(&self); }
+struct Slot<T>(T);
+impl<T: Copy> Visit for Slot<T> { fn visit(&self) {} }
+impl Visit for u8 { fn visit(&self) {} }
+fn f<T>(target: Slot<T>) where u8: Visit { target.visit(); }
+",
+            Some((5, COPY_BOUND)),
+            Some((5, COPY_BOUND)),
+        ),
+        (
+            "trait Visit<T> { fn visit(&self, n: T); }
+struct Slot;
+impl<T: Copy> Visit<(T,)> for Slot { fn visit(&self, _: (T,)) {} }
+impl<T> Visit<fn(T)> for Slot { fn visit(&self, _: fn(T)) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit<fn(T)> { target.visit((n,)); }
+",
+            Some((5, COPY_BOUND)),
+            Some((5, COPY_BOUND)),
+        ),
+        (
+            "trait Visit { fn visit<U: Copy>(&self, n: U); }
+struct Slot;
+impl Visit for Slot { fn visit<U: Copy>(&self, _: U) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit { target.visit(n); }
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Visit { fn visit(&self); }
+struct Slot<'a, T>(std::cell::Cell<&'a T>);
+impl<T: Copy> Visit for Slot<'_, T> { fn visit(&self) {} }
+fn f<'a, T: 'static>(target: Slot<'a, T>) where Slot<'static, T>: Visit { target.visit(); }
+",
+            Some((4, COPY_BOUND)),
+            Some((4, COPY_BOUND)),
+        ),
+        (
+            "trait Visit<T> { fn visit(&self, n: T); }
+struct Slot;
+impl<T: Copy> Visit<T> for Slot { fn visit(&self, _: T) {} }
+fn f<T>(target: Slot, n: T) where Slot: Visit<T> { target.visit(n); }
+",
+            None,
+            None,
+        ),
+    ]);
+}
+
+#[test]
 fn part153_bounds_of_constructors_and_struct_literals() {
     // (`W(1u8)`, `E::A(t)` and `W { t }` of a `struct W<T: Wf>`, a where clause's bound included, in a generic body
     // or not: E0277 at the argument or the field that holds the parameter (traits/bound/on-structs-and-enums-locals.rs).
