@@ -4782,6 +4782,7 @@ impl Cx<'_> {
         let Some(&cid) = prog.closure_by.get(&(self.root, k)) else {
             return err(SP, "internal: unregistered closure");
         };
+        let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
         let sig0 = &prog.sigs[cid as usize];
         let ng = sig0.generics.len();
@@ -5060,6 +5061,10 @@ impl Cx<'_> {
             }
             let (iid, sig) = {
                 let mut g = self.insts.lock().unwrap();
+                if let Some(bounds) = param_bounds {
+                    g.closure_param_bounds.insert(cid, bounds);
+                    g.fx_log.push(cid);
+                }
                 let iid = g.request_fnptr(prog, cid, args).or_else(|e| err(SP, e))?;
                 (iid, g.sig(prog, iid).clone())
             };
@@ -5070,6 +5075,11 @@ impl Cx<'_> {
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
+        if let Some(bounds) = param_bounds {
+            let mut insts = self.insts.lock().unwrap();
+            insts.closure_param_bounds.insert(cid, bounds);
+            insts.fx_log.push(cid);
+        }
         // (a result that holds no reference, or only those of literals: what it borrows is the closure's alone
         // (Bk::confined))
         if self.bk_on() && self.user_code {

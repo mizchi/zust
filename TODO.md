@@ -17,13 +17,13 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 13:50 UTC on `3e2543f`: 265 of 273 crates build (97.6% of their downloads); 19 errors in 8 packages.
+Survey of 2026-12-14 14:24 UTC on `d347541`: 266 of 273 crates build (97.9% of their downloads); 17 errors in 7 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 2 |
-| 2 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
-| 3 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
+| 1 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
+| 2 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
+| 3 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.4% | 1 |
 | 4 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 0 |
 | 5 | expected N arguments, found N | none yet | 0.1% | 0 |
 | 6 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
@@ -34,7 +34,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.7% | 1 | mismatched types (to sort by cause) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.4% | 1 | mismatched types (to sort by cause) |
 | T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.1% | 1 | a generic type's default parameters taken where inference gives them |
 
 No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.6%); cannot use `…` because it was mutably borrowed (at N:N) (0.6%); expected N arguments, found N (0.1%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%); the size for values of type `…` cannot be known at compilati… (0.1%).

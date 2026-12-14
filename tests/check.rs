@@ -2,6 +2,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn iterator_callback_parameter_requires_the_method_bound() {
+    let source = r#"
+trait BitBlock { fn count_ones(self) -> u32; }
+impl BitBlock for u32 {
+    fn count_ones(self) -> u32 { self.count_ones() }
+}
+struct Blocks<B>(Option<B>);
+impl<B> Iterator for Blocks<B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> { self.0.take() }
+}
+fn count<B: Copy>(blocks: Blocks<B>) -> u32 {
+    blocks.fold(0, |acc, block| acc + block.count_ones())
+}
+fn main() { let _ = count(Blocks(Some(1u32))); }
+"#;
+    let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("no method named `count_ones` found for type parameter `B`")), "{diagnostics:?}");
+}
+
+#[test]
 fn let_chains_require_edition_2024() {
     let source = r#"
 fn main() {

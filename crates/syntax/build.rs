@@ -255,7 +255,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
-            "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" => Some(w),
+            "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -351,6 +351,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
         ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),
+        ["impl", "T", "Default", "for", "RepeatN", "T"] => Some("__repeat_n_default"),
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),
