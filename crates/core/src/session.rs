@@ -4951,6 +4951,144 @@ fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
     }
 }
 
+/// A call of the fn `me` in its own body, a `let` whose written type does not name the fn's type parameters takes the
+/// result of, with arguments for the fn's parameters other than the parameters themselves: rustc's non-defining use of
+/// the `impl Trait` result in its defining scope (E0792). The arguments are a turbofish's types, the types of literal
+/// arguments at parameters of a parameter's type (`bar(0u8)`, `bar(0)` is `i32`), and `'static` / `'_` (or one lifetime
+/// for two parameters) at a parameter's lifetime (`Lt<'a>` given `Lt::<'static>::None`). (A permutation of the
+/// parameters, `foo::<U, T>()`, is accepted as rustc does; a type of another use is not read.) Its position and message
+fn non_defining_self_use(f: &ItemFn, me: &str) -> Option<(crate::parse::Pos, String)> {
+    use crate::parse::{Block, Expr, GArg, GParam, Stmt, Ty};
+    let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+        GParam::Ty(n, ..) => Some(n.as_str()),
+        _ => None,
+    }).collect();
+    let lps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+        GParam::Lifetime(n) => Some(n.as_str()),
+        _ => None,
+    }).collect();
+    if tps.is_empty() && lps.is_empty() {
+        return None;
+    }
+    let words = |s: &str| -> Vec<String> { s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect() };
+    // (a literal's type: a suffix, else `i32` / `f64`; `&str`, `char`, `bool`)
+    fn lit_ty(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Unary(op, x, _) if op == "-" => lit_ty(x).filter(|t| t.starts_with(['i', 'f'])),
+            Expr::Paren(x) => lit_ty(x),
+            Expr::Lit(s, _) => {
+                if s == "true" || s == "false" {
+                    return Some("bool".into());
+                }
+                if s.starts_with('"') || s.starts_with("r\"") || s.starts_with("r#") {
+                    return Some("&str".into());
+                }
+                if s.starts_with('\'') {
+                    return Some("char".into());
+                }
+                if !s.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                let s = s.replace('_', "");
+                let hex = s.starts_with("0x") || s.starts_with("0o") || s.starts_with("0b");
+                const INTS: [&str; 12] = ["i128", "u128", "isize", "usize", "i16", "u16", "i32", "u32", "i64", "u64", "i8", "u8"];
+                if let Some(t) = INTS.iter().find(|t| s.ends_with(**t)) {
+                    return Some(t.to_string());
+                }
+                if !hex && let Some(t) = ["f32", "f64"].iter().find(|t| s.ends_with(**t)) {
+                    return Some(t.to_string());
+                }
+                Some(if !hex && (s.contains('.') || s.contains(['e', 'E'])) { "f64" } else { "i32" }.into())
+            }
+            _ => None,
+        }
+    }
+    let found = |args: &[GArg], call_args: &[Expr]| -> Option<String> {
+        let targs: Vec<&Ty> = args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }).collect();
+        // (a type that is not one of the fn's parameters; the parameters in another order are a defining use)
+        if let Some(t) = targs.iter().find(|t| !matches!(t, Ty::Infer) && !tps.contains(&crate::parse::ty_text(t).as_str())) {
+            return Some(format!("expected generic type parameter, found `{}` (E0792)", crate::parse::ty_text(t)));
+        }
+        // (the lifetimes the arguments give the fn's: `'static` / `'_`, or one for two of them)
+        let mut given: Vec<(&str, String)> = vec![];
+        for (j, (_, pt)) in f.sig.params.iter().enumerate() {
+            let Some(a) = call_args.get(j) else { break };
+            if let Ty::Path(None, pp) = pt && pp.segs.len() == 1 && pp.segs[0].args.is_empty() && tps.contains(&pp.segs[0].name.as_str())
+                && targs.get(tps.iter().position(|p| *p == pp.segs[0].name).unwrap_or(usize::MAX)).is_none_or(|t| matches!(t, Ty::Infer))
+                && let Some(t) = lit_ty(a)
+            {
+                return Some(format!("expected generic type parameter, found `{t}` (E0792)"));
+            }
+            let Ty::Path(None, pp) = pt else { continue };
+            let Expr::Path(None, ap) = a else { continue };
+            let declared: Vec<&str> = pp.segs.last().map(|s| s.args.iter().filter_map(|g| if let GArg::Lifetime(l) = g { Some(l.as_str()) } else { None }).collect()).unwrap_or_default();
+            let written: Vec<&str> = ap.segs.iter().find(|s| s.args.iter().any(|g| matches!(g, GArg::Lifetime(_)))).map(|s| s.args.iter().filter_map(|g| if let GArg::Lifetime(l) = g { Some(l.as_str()) } else { None }).collect()).unwrap_or_default();
+            if ap.segs.first().map(|s| s.name.as_str()) != pp.segs.last().map(|s| s.name.as_str()) || declared.len() != written.len() {
+                continue;
+            }
+            for (d, w) in declared.iter().zip(&written) {
+                if !lps.contains(d) {
+                    continue;
+                }
+                if matches!(*w, "'static" | "'_") {
+                    return Some(format!("expected generic lifetime parameter, found `{w}` (E0792)"));
+                }
+                if given.iter().any(|(d2, w2)| d2 != d && w2 == w) {
+                    return Some("non-defining opaque type use in defining scope".into());
+                }
+                given.push((d, w.to_string()));
+            }
+        }
+        None
+    };
+    let concrete = |t: &Ty| {
+        let text = crate::parse::ty_text(t);
+        !matches!(t, Ty::Infer | Ty::Impl(_)) && !words(&text).iter().any(|w| tps.contains(&w.as_str()) || w == "impl" || w == "Self") && !text.contains('_')
+    };
+    fn walk_block(b: &Block, hit: &mut dyn FnMut(&Ty, &Expr) -> Option<(crate::parse::Pos, String)>, depth: u32) -> Option<(crate::parse::Pos, String)> {
+        for st in &b.stmts {
+            let r = match st {
+                Stmt::Let(_, ty, init, els, _) => ty.as_ref().zip(init.as_ref()).and_then(|(t, e)| hit(t, e))
+                    .or_else(|| init.as_ref().and_then(|e| walk(e, hit, depth + 1)))
+                    .or_else(|| els.as_ref().and_then(|b| walk_block(b, hit, depth + 1))),
+                Stmt::Expr(e, _) => walk(e, hit, depth + 1),
+                Stmt::Item(_) => None,
+            };
+            if r.is_some() {
+                return r;
+            }
+        }
+        None
+    }
+    fn walk(e: &Expr, hit: &mut dyn FnMut(&Ty, &Expr) -> Option<(crate::parse::Pos, String)>, depth: u32) -> Option<(crate::parse::Pos, String)> {
+        if depth > 64 {
+            return None;
+        }
+        match e {
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => walk_block(b, hit, depth),
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => walk(c, hit, depth + 1).or_else(|| walk_block(b, hit, depth)),
+            Expr::If(c, t, x) => walk(c, hit, depth + 1).or_else(|| walk_block(t, hit, depth)).or_else(|| x.as_ref().and_then(|x| walk(x, hit, depth + 1))),
+            _ => {
+                let mut r = None;
+                crate::ast_closure::each_child_pub(e, &mut |x| {
+                    if r.is_none() {
+                        r = walk(x, hit, depth + 1);
+                    }
+                });
+                r
+            }
+        }
+    }
+    walk_block(&f.block, &mut |t, e| {
+        let Expr::Call(callee, args) = e else { return None };
+        let Expr::Path(None, p) = &**callee else { return None };
+        if p.segs.len() != 1 || p.segs[0].name != me || !concrete(t) {
+            return None;
+        }
+        found(&p.segs[0].args, args).map(|m| (crate::parse::expr_pos(e), m))
+    }, 0)
+}
+
 /// Where a fn body's first returned value is: the first `return`'s value, outside closures, in the order of the source,
 /// else the block's tail
 fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
@@ -5085,6 +5223,14 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let sig = prog.sigs[id as usize].clone();
             let Some(ii) = prog.item_of[id as usize] else { continue };
             let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
+            if sig.impl_of.is_none() && sig.self_ty.is_none()
+                && f.sig.ret.as_ref().is_some_and(|r| crate::parse::ty_text(r).contains("impl "))
+                && let Some((p, message)) = non_defining_self_use(&f, prog.names[id as usize].rsplit("::").next().unwrap_or(""))
+                && p.line != 0
+            {
+                let it = &items[ii as usize];
+                return Err(format!("{}:{}: {message}", it.line + p.line as usize - 1, p.col + 1));
+            }
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
             record_opaque_bounds(prog, id, &f.sig.ret);
             let deref_bound = opaque_deref_bound(prog, f.sig.ret.as_ref());

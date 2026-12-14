@@ -15816,3 +15816,74 @@ fn part158_nested_impl_trait_bounds_display_and_iterators_of_scalars() {
         ("fn g() { let n = 3usize; for _i in 0..n {} }\n", None, None),
     ]);
 }
+
+#[test]
+fn part159_non_defining_uses_of_impl_trait_results_in_their_own_fn() {
+    // (E0792 for a call of the fn in its own body whose result a `let` with a written type that does not name the
+    // fn's parameters takes, with other arguments than the fn's own parameters: a turbofish's type, a literal at a
+    // parameter of a parameter's type (`0` is `i32`, `"a"` is `&str`), `'static` / `'_` at a parameter's lifetime, one
+    // lifetime for two; also in a closure and a nested block. Accepted: the fn's own parameters, in another order too,
+    // a `let` without a type or with one naming a parameter, a fn without an `impl` result, another fn's call and a
+    // method's free namesake. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<u8>();\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _: u8 = bar(0u8);\n    v\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _: u8 = bar(0);\n    v\n}\n", Some((2, "expected generic type parameter, found `i32`")), Some((2, "expected generic type parameter, found `i32`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _ = bar(0u8);\n    v\n}\n", None, None),
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<T>();\n}\n", None, None),
+        ("fn foo<T>() -> Option<impl Sized> {\n    let _: Option<()> = foo::<u8>();\n    None::<()>\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T, U>() -> impl Sized {\n    let _: () = foo::<U, T>();\n}\n", None, None),
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<Vec<T>>();\n}\n", Some((2, "expected generic type parameter, found `Vec<T>`")), Some((2, "expected generic type parameter, found `Vec<T>`"))),
+        ("fn foo<T>() -> impl Sized {\n    let f = || {\n        let _: () = foo::<u8>();\n    };\n    f();\n}\n", Some((3, "expected generic type parameter, found `u8`")), Some((3, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo(\"a\");\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `&str`")), Some((3, "expected generic type parameter, found `&str`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo(1.5f32);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `f32`")), Some((3, "expected generic type parameter, found `f32`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo::<_>(1u8);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `u8`")), Some((3, "expected generic type parameter, found `u8`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'static>::None);\n}\n", Some((3, "expected generic lifetime parameter, found `'static`")), Some((3, "expected generic lifetime parameter, found `'static`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'_>::None);\n}\n", Some((3, "expected generic lifetime parameter, found `'_`")), Some((3, "expected generic lifetime parameter, found `'_`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a, 'b>(_: Lt<'a>, _: Lt<'b>) -> impl Sized + 'a + 'b {\n    let _: () = foo(Lt::<'a>::None, Lt::<'a>::None);\n}\n", Some((3, "non-defining opaque type use in defining scope")), Some((3, "non-defining opaque type use in defining scope"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'a>::None);\n}\n", None, None),
+        ("fn foo<T: Default>() -> impl Sized {\n    let _: () = foo::<u8>();\n    T::default()\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: (u8, u8) = foo(true);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `bool`")), Some((3, "expected generic type parameter, found `bool`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u8 = foo('c');\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `char`")), Some((3, "expected generic type parameter, found `char`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u8 = foo(-1i64);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `i64`")), Some((3, "expected generic type parameter, found `i64`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: T = foo(1u8);\n    }\n    x\n}\n", Some((3, "mismatched types: expected `T`, found `u8`")), Some((3, "mismatched types: expected `T`, found `u8`"))),
+        ("fn foo<T>(x: T) -> T {\n    let _: u8 = foo(1u8);\n    x\n}\n", None, None),
+        ("fn foo<T>(x: T) -> impl Sized {\n    let _: u8 = bar(1u8);\n    x\n}\nfn bar<T>(x: T) -> T { x }\n", None, None),
+        ("struct S;\nimpl S {\n    fn foo<T>(x: T) -> impl Sized {\n        let _: u8 = foo(1u8);\n        x\n    }\n}\nfn foo<T>(x: T) -> T { x }\n", None, None),
+        ("fn foo<T>(x: T) -> impl Sized {\n    for _ in 0..1 {\n        let _: i8 = foo(2i8);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `i8`")), Some((3, "expected generic type parameter, found `i8`"))),
+        ("fn foo<T: Copy>(x: T) -> impl Sized {\n    match 1 {\n        _ => { let _: u16 = foo(3u16); }\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `u16`")), Some((3, "expected generic type parameter, found `u16`"))),
+    ]);
+}
+
+#[test]
+fn part159_closures_in_the_enclosing_fns_placeholder_environment() {
+    // (a closure's body is checked in its fn's environment: `|a| a * a` of `&T` items is E0369 as the fn's own
+    // body's would be, with no bound of the fn's giving `&T: Mul`; accepted with such a bound (`for<'x> &'x T: Mul`),
+    // by value with `T: Mul`, and the closures of the fn's bounds' methods, std's methods of `&T` and the fn's `Fn`
+    // parameter. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn func<'a, T>(a: &'a [T]) -> impl Iterator<Item = &'a T> {\n    a.iter().map(|a| a * a)\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &[T]) -> Vec<T> {\n    a.iter().map(|a| a * a).collect()\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &T) {\n    let f = |a: &T| a * a;\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &[T]) {\n    a.iter().for_each(|x| { let _ = x + x; });\n}\n", Some((2, "cannot add `&T` to `&T`")), Some((2, "cannot add `&T` to `&T`"))),
+        ("fn func<T: std::ops::Mul<Output = T> + Copy>(a: &[T]) -> Vec<T> {\n    a.iter().map(|&a| a * a).collect()\n}\n", None, None),
+        ("fn func<T>(a: &[T]) -> Vec<T> where for<'x> &'x T: std::ops::Mul<Output = T> {\n    a.iter().map(|a| a * a).collect()\n}\n", None, None),
+        ("fn func<T: Copy + std::ops::Add<Output = T>>(a: &[T]) -> T {\n    a.iter().fold(a[0], |acc, &x| acc + x)\n}\n", None, None),
+        ("fn func<T: Clone>(a: &[T]) -> Vec<T> {\n    a.iter().map(|x| x.clone()).collect()\n}\n", None, None),
+        ("fn func<T: std::fmt::Debug>(a: &[T]) {\n    a.iter().for_each(|x| println!(\"{:?}\", x));\n}\n", None, None),
+        ("fn func<T>(a: &[T]) {\n    a.iter().for_each(|x| { let _ = x.len(); });\n}\n", Some((2, "no method named `len` found for type parameter `T` in the current scope")), Some((2, "no method named `len` found for type parameter `T` in the current scope"))),
+        ("fn func<T: AsRef<str>>(a: &[T]) -> usize {\n    a.iter().map(|x| x.as_ref().len()).sum()\n}\n", None, None),
+        ("fn func<T: PartialOrd>(a: &[T]) -> bool {\n    a.windows(2).all(|w| w[0] <= w[1])\n}\n", None, None),
+        ("fn func<T: Default>() -> T {\n    let f = || T::default();\n    f()\n}\n", None, None),
+        ("fn func<T: Into<u64> + Copy>(a: &[T]) -> u64 {\n    a.iter().map(|&x| x.into()).sum()\n}\n", None, None),
+        ("fn func<F: Fn(u8) -> u8>(f: F) -> u8 {\n    let g = |x: u8| f(x) + 1;\n    g(2)\n}\n", None, None),
+        ("fn func<T: Iterator<Item = u8>>(t: T) -> Vec<u8> {\n    t.map(|x| x * 2).collect()\n}\n", None, None),
+        ("fn func<T: std::ops::Neg<Output = T> + Copy>(a: &[T]) -> Vec<T> {\n    a.iter().map(|&x| -x).collect()\n}\n", None, None),
+        ("fn func<T>(a: Vec<T>) {\n    let _ = a.into_iter().map(|x| x * x);\n}\n", Some((2, "cannot multiply `T` by `T`")), Some((2, "cannot multiply `T` by `T`"))),
+        ("fn func<T: Ord>(mut a: Vec<T>) -> Vec<T> {\n    a.sort_by(|x, y| x.cmp(y));\n    a\n}\n", None, None),
+        ("fn func<K: std::hash::Hash + Eq, V>(m: std::collections::HashMap<K, V>) -> usize {\n    m.iter().filter(|(_, _)| true).count()\n}\n", None, None),
+        ("trait Tr { fn go(&self) -> u8; }\nfn func<T: Tr>(a: &[T]) -> Vec<u8> {\n    a.iter().map(|x| x.go()).collect()\n}\n", None, None),
+        ("trait Tr { fn go(&self) -> u8; }\nfn func<T>(a: &[T]) -> Vec<u8> {\n    a.iter().map(|x| x.go()).collect()\n}\n", Some((3, "no method named `go` found for type parameter `T` in the current scope")), Some((3, "no method named `go` found for type parameter `T` in the current scope"))),
+        ("fn func<T>(a: &[T]) -> Vec<String> {\n    a.iter().map(|x| x.to_string()).collect()\n}\n", Some((2, "no method named `to_string` found for type parameter `T` in the current scope")), Some((2, "no method named `to_string` found for type parameter `T` in the current scope"))),
+    ]);
+}

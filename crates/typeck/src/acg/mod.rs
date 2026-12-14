@@ -1163,7 +1163,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.origin = origin;
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
     cx.self_sid = env.self_sid;
-    cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    // (a closure's body is in its enclosing fn's environment: rigid when the fn's is)
+    let top = std::iter::successors(Some(root), |r| prog.closures.get(r).map(|cd| cd.parent)).take(64).last().unwrap_or(root);
+    cx.env_rigid = prog.fn_preds.get(&(top as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
     cx.self_where_traits = f
         .sig
         .generics
