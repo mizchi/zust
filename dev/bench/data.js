@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797260043903,
+  "lastUpdate": 1797262164553,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -214808,6 +214808,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.38,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "56b0efd19cd37c1d65276e967774f67e8dd03fa9",
+          "message": "site: what fails, speed one target at a time, metrics with their scope (#2041)\n\nThe site and the README now show what fails, compare speed one target\nat a time, and keep to measured metrics with their scope.\n\n- /crates/ leads with the crates that do not build. The proc-macro and\n  other-platform statuses are gone.\n- /compare/ shows one heatmap of every measured pattern per target\n  (rustc, blaze, forge). The weekly rustc ratio workflow publishes to it.\n- /benchmarks/ shows the benchmark history inside the site, from a\n  compact copy of dev/bench/data.js (scripts/bench_site.py).\n- The home page, the social cards and /dashboard/ drop the headline\n  numbers: the gen5000 times, elapsed hours and agent sessions.\n- README: the platform wording says which zustc is limited to x86-64\n  Linux. The Speed section links to the benchmarks and the comparison.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-14T15:10:09Z",
+          "tree_id": "d1ae1868d14c9264797d08e5eca833e84c9a9650",
+          "url": "https://github.com/mizchi/zust/commit/56b0efd19cd37c1d65276e967774f67e8dd03fa9"
+        },
+        "date": 1797262162502,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 171.13,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.952,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 25.604,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 76.881,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 32.801,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.398,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 146.145,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 818.281,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 766.437,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.912,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 89.062,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 362.391,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 64.578,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.023,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 631.503,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4034.728,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 73.062,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 115.615,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.891,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 84.151,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 87.533,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 235.281,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 74.554,
             "unit": "ms"
           }
         ]
