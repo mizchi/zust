@@ -5,7 +5,8 @@
 <title>zust social card</title>
 <!-- Rendered to og-home.png / og-dashboard.png (1200x630) by .github/workflows/pages.yml:
      npx playwright screenshot --viewport-size "1200, 630" --wait-for-selector "body[data-ready]" og/card.html?page=home
-     Every number comes from dashboard/data/ (the retrospective data) or dev/bench/data.js (CI benchmark history). -->
+     Every number comes from dashboard/data/ (the retrospective data) or benchmarks/data/bench.json (the CI benchmark
+     history, made compact from dev/bench/data.js by scripts/bench_site.py). -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
   :root { --bg: #0f1416; --panel: #162024; --fg: #eef2f3; --muted: #93a3a8; --line: #263236; --accent: #4fc0ad; --accent2: #7c9cf0;
@@ -59,7 +60,6 @@
   <div class="foot"><span>Commits, pass rates and KPIs from git history</span><b>mizchi.github.io/zust/dashboard</b></div>
 </div>
 
-<script src="../dev/bench/data.js"></script>
 <script>
 (async () => {
   const page = new URLSearchParams(location.search).get('page') === 'dashboard' ? 'dashboard' : 'home';
@@ -72,8 +72,12 @@
   const u0 = runs[0], u1 = runs[runs.length - 1];
   const rate = (u, d) => (u ? u.run_pass_rate.toFixed(d) : '—');
   if (page === 'home') {
-    const e = (window.BENCHMARK_DATA?.entries?.zustc || []).slice(-1)[0];
-    const b = Object.fromEntries((e?.benches || []).map((x) => [x.name, x.value]));
+    // (zustc's numbers from the last commit it measured)
+    const B = await fetch('../benchmarks/data/bench.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const benches = Object.entries(B?.suites?.zustc?.benches || {});
+    let i = (B?.commits.length ?? 0) - 1;
+    while (i >= 0 && !benches.some(([, s]) => s.v[i] != null)) i--;
+    const b = i < 0 ? {} : Object.fromEntries(benches.map(([name, s]) => [name, s.v[i]]));
     const ms = (v) => (v == null ? '—' : v < 10 ? v.toFixed(2) : String(Math.round(v)));
     document.querySelector('#home [data-k="edit"]').innerHTML = `${ms(b['gen5000 build edit 1 fn'])}<small>ms</small>`;
     document.querySelector('#home [data-k="noop"]').innerHTML = `${ms(b['gen5000 build noop'])}<small>ms</small>`;

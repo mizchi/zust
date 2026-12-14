@@ -61,15 +61,12 @@ jobs:
           python3 scripts/bench_site.py out/bench-data.js --out out/site/benchmarks/data/bench.json
       - name: Render the social cards (og:image) from the same data
         run: |
-          mkdir -p out/site/dev/bench
-          cp out/bench-data.js out/site/dev/bench/data.js
           python3 -m http.server 8790 -d out/site >/dev/null 2>&1 &
           npx -y playwright@1.48.2 install --with-deps chromium
           for page in home dashboard; do
             npx -y playwright@1.48.2 screenshot --viewport-size "1200, 630" --wait-for-selector "body[data-ready]" \
               "http://localhost:8790/og/card.html?page=$page" "out/site/og-$page.png"
           done
-          rm -rf out/site/dev
       - name: Publish to gh-pages (keeping dev/bench)
         id: publish
         run: |

@@ -25,10 +25,9 @@ gh api --paginate "repos/mizchi/zust/pulls?state=open&per_page=100" \
   --jq '.[] | {number, title, head: .head.ref, base: .base.ref, draft} | tojson' > out/pulls.jsonl   # optional
 python3 scripts/retro/extract.py --out out/site/dashboard/data --pulls out/pulls.jsonl
 cp -R site/. out/site/
-mkdir -p out/site/dev/bench
-git show origin/gh-pages:dev/bench/data.js > out/site/dev/bench/data.js   # the whole history, tens of MB
+git show origin/gh-pages:dev/bench/data.js > out/bench-data.js   # the benchmark history, tens of MB
 mkdir -p out/site/benchmarks/data
-python3 scripts/bench_site.py out/site/dev/bench/data.js --out out/site/benchmarks/data/bench.json   # for the numbers on / and /benchmarks/
+python3 scripts/bench_site.py out/bench-data.js --out out/site/benchmarks/data/bench.json   # for the numbers on / and /benchmarks/
 python3 -m http.server -d out/site 8000                                     # then open /dashboard/
 ```
 
