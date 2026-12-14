@@ -8237,6 +8237,7 @@ impl Cx<'_> {
             && matches!(recv_ty, Ty::Ref(..))
             && at.is_some()
             && self.bk_ret_names_no_region(id)
+            && !self.static_result(&self.prog.sigs[id as usize])
         {
             let at = at.unwrap();
             let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
