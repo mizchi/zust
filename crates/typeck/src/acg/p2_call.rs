@@ -5897,7 +5897,12 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
-        self.method_in_bounds(bounds, name)
+        self.method_in_bounds(bounds, name).or_else(|| {
+            self.prog.blanket_method(name)?;
+            let mut candidates = super::bound_method_candidates(self.prog, bounds, name);
+            let (id, _) = candidates.next()?;
+            candidates.all(|(other, _)| other == id).then_some(id)
+        })
     }
 
     /// Whether a bound of placeholder `receiver`, or a supertrait of one, may give a method `name`: rustc's probe takes

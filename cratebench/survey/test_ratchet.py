@@ -12,7 +12,7 @@ import survey
 
 
 def row(name, status="builds", features="", first_error=""):
-    return dict(name=name, version="1.0.0", features=features, status=status, first_error=first_error)
+    return dict(id=name, name=name, version="1.0.0", features=features, status=status, first_error=first_error)
 
 
 class RatchetTests(unittest.TestCase):
@@ -40,22 +40,38 @@ class RatchetTests(unittest.TestCase):
             with patch.object(survey, "PASSING", after), self.assertRaisesRegex(SystemExit, "removed.*second"):
                 survey.cmd_verify(args)
 
-    def test_failed_check_with_no_crate_diagnostic_does_not_build(self):
+    def test_verify_rejects_duplicate_protected_profiles(self):
         with TemporaryDirectory() as work:
-            package = dict(id="sample", name="sample", version="1.0.0", source="registry",
-                           targets=[dict(name="sample", kind=["lib"])], manifest_path=f"{work}/Cargo.toml")
-            dependencies = [{"pkg": "sample", "dep_kinds": [{"kind": None}]}]
-            metadata = dict(packages=[package], resolve=dict(root="probe", nodes=[
-                dict(id="probe", deps=dependencies), dict(id="sample", deps=[]),
-            ]))
-            output = {}
-            with patch.object(survey, "sh", side_effect=[
-                (0, json.dumps(metadata), "", 0), (1, "", "unrecognized failure", 0),
-            ]) as run:
-                survey.probe_in(row("sample"), work, work, 1, False, output, {})
-            self.assertEqual(run.call_count, 2)
-            self.assertEqual(output["status"], "graph-fail")
-            self.assertEqual(output["first_error"], "unrecognized failure")
+            baseline = Path(work) / "passing.txt"
+            baseline.write_text("name[alloc,std]\n")
+            rows = [row("name", features="alloc,std"), row("name", features="std,alloc")]
+            with (patch.object(survey, "PASSING", baseline),
+                  patch.object(survey, "read_list", return_value=rows),
+                  self.assertRaisesRegex(SystemExit, "Duplicate protected profile.*name")):
+                survey.cmd_verify(SimpleNamespace(base=None))
+
+    def test_failed_check_with_unattributed_diagnostics_does_not_build(self):
+        cases = [
+            ("unrecognized failure", "unrecognized failure"),
+            ("error: crate `sample_v0_9_0`: mismatched types\nerror: 1 error in 1 crate",
+             "sample_v0_9_0: mismatched types"),
+        ]
+        for diagnostic, first_error in cases:
+            with self.subTest(diagnostic=diagnostic), TemporaryDirectory() as work:
+                package = dict(id="sample", name="sample", version="1.0.0", source="registry",
+                               targets=[dict(name="sample", kind=["lib"])], manifest_path=f"{work}/Cargo.toml")
+                dependencies = [{"pkg": "sample", "dep_kinds": [{"kind": None}]}]
+                metadata = dict(packages=[package], resolve=dict(root="probe", nodes=[
+                    dict(id="probe", deps=dependencies), dict(id="sample", deps=[]),
+                ]))
+                output = {}
+                with patch.object(survey, "sh", side_effect=[
+                    (0, json.dumps(metadata), "", 0), (1, "", diagnostic, 0),
+                ]) as run:
+                    survey.probe_in(row("sample"), work, work, 1, False, output, {})
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(output["status"], "graph-fail")
+                self.assertEqual(output["first_error"], first_error)
 
     def test_verify_checks_the_fresh_results_and_ignores_unprotected_profiles(self):
         with TemporaryDirectory() as work:

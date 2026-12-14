@@ -471,7 +471,9 @@ def probe_in(r, d, work, jobs, tests, out, packages):
                  f'not checked: its dependency `{unchecked[top["id"]]}` could not be read or expanded')
         out.update(status="blocked", first_error=first[:300])
     elif code != 0:
-        first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
+        first = next((f"{lib}: {messages[0]}" for lib, messages in errs.items() if messages), None)
+        if first is None:
+            first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
         out.update(status="graph-fail", first_error=first[:300])
     else:
         code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
@@ -568,6 +570,10 @@ def cmd_verify(a):
     missing = required - {ratchet.profile(r) for r in rows}
     if missing:
         sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
+    for key, label in [(ratchet.profile, "profile"), (dir_of, "probe directory")]:
+        duplicates = sorted(value for value, count in collections.Counter(map(key, rows)).items() if count > 1)
+        if duplicates:
+            sys.exit(f"Duplicate protected {label} in crates.tsv: " + ", ".join(duplicates))
     crates, _, _ = run_probes(rows, survey_work(a.work), a.parallel, False)
     if not ratchet.report(required, crates):
         raise SystemExit(1)

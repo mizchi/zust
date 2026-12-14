@@ -35,7 +35,8 @@ The **Crate support ratchet** PR check runs fresh check and build probes for eve
 `passing.txt`. A profile is a crate name and its requested features, including whether default
 features are disabled. The current survey list and lockfile supply the crate versions. Any protected
 profile that fails or disappears fails the job. Removing entries from the base branch's baseline
-also fails it.
+also fails it. Wait for the **Crate support ratchet** check on the PR's tested merge commit
+to pass before merging.
 
 The full survey on main fails its **Crate support on main** check on regressions and still publishes
 the current results. Publication adds every newly passing profile to `passing.txt` and retains the
