@@ -17,18 +17,29 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 21:44 UTC on `6dab3aa`: 272 of 273 crates build (99.6% of their downloads); 1 errors in 1 packages.
+Survey of 2026-12-14 22:25 UTC on `5722665`: 272 of 273 crates build (99.6% of their downloads); 25 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.4% | 1 |
+| 1 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 0 |
+| 2 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.1% | 0 |
+| 3 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.1% | 0 |
+| 4 | cannot return a reference to a value owned by the function: `…` is dropped when … | none yet | 0.1% | 0 |
+| 5 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
+| 6 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 0 |
+| 7 | the `…` operator cannot be applied to type `…` | none yet | 0.1% | 0 |
+| 8 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
+| T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
+| T2 | [#259](https://github.com/mizchi/zust/issues/259) | 0.1% | 1 | mismatched types (to sort by cause) |
+| T2 | [#659](https://github.com/mizchi/zust/issues/659) | 0.1% | 1 | type parameters left unsolved (const generics, `_` in turbofish, later… |
 
-No issue yet, the next to file: the size for values of type `…` cannot be known at compilati… (0.4%).
+No issue yet, the next to file: cannot infer the return type of this closure; annotate it (`… (0.1%); cannot infer the type of this closure parameter; add a type … (0.1%); cannot return a reference to a value owned by the function: … (0.1%); the `…` operator cannot be applied to type `…` (0.1%).
 
 <!-- /crate-priorities -->
 
