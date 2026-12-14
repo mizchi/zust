@@ -1599,7 +1599,12 @@ impl Session {
         memo.spec_keep = true;
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
         let mut r = self.analyze_once(src0);
-        if self.sel.prep.finish_speculation() == Some(false) {
+        let waited = now_ns();
+        let finished = self.sel.prep.finish_speculation();
+        if std::env::var_os("ZUSTC_PROF").is_some() {
+            eprintln!("  {:<10} {:>8.2} ms  waiting for the full preparation", "(prep)", (now_ns() - waited) as f64 / 1e6);
+        }
+        if finished == Some(false) {
             if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
                 eprintln!("prep: the prediction missed; analyzed again");
             }

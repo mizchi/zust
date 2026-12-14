@@ -2460,7 +2460,8 @@ impl Session {
         let (own, own_map) = loaded[i].as_ref().unwrap();
         let mut src = own.clone();
         let mut map = own_map.clone();
-        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(self.opts.edition);
+        let default_edition = self.opts.edition;
+        let effective_edition = |c: &CrateSpec| c.edition.unwrap_or(default_edition);
         let edition = effective_edition(c);
         if map.macro_spans.is_none() && deps.iter().any(|&j| dep_loaded[j].as_ref().unwrap().1.macro_spans.is_some()) {
             map.macro_spans = Some(crate::macro_spans::MacroSpans::new(edition));
@@ -2476,7 +2477,9 @@ impl Session {
         // (qualify_glob_variants: `Override::Inherit` where an enum pruning blanks shares the variant), the same
         // items written out. Not with ZUSTC_RMETA_VERIFY, which compares those results with the full preparation of
         // the same text: of the whole interface)
-        let whole = |j: usize| self.ws_rmeta.get(j).is_some_and(Option::is_some) && std::env::var_os("ZUSTC_RMETA_VERIFY").is_some();
+        let rmeta_verify = std::env::var_os("ZUSTC_RMETA_VERIFY").is_some();
+        let with_rmeta: Vec<bool> = self.ws_rmeta.iter().map(Option::is_some).collect();
+        let whole = |j: usize| with_rmeta.get(j).copied().unwrap_or(false) && rmeta_verify;
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
         let mut dep_fps: Vec<Option<Key>> = vec![];
         let mut bodies_dropped = 0;
@@ -2504,7 +2507,25 @@ impl Session {
             let t: &str = match (fp, drop) {
                 (Some(fp), Some(rec)) => match rec.places(&crates[j].name, fp) {
                     Some(set) => {
-                        let (out, n) = crate::stub::drop_bodies_with_spans(t, &|l, o| set.contains(&bodies::place(l, o)), spans.as_mut());
+                        // (the text's fn bodies, kept by its hash: a dependency's text is the last build's)
+                        let key = {
+                            let mut h = KeyHasher::new();
+                            h.add("stub: fn bodies");
+                            h.add(t);
+                            h.finish()
+                        };
+                        let fns = match self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
+                            Some(fns) => fns,
+                            None => {
+                                let fns = crate::stub::fn_bodies(t);
+                                self.put(key, crate::stub::fn_bodies_bytes(&fns));
+                                fns
+                            }
+                        };
+                        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && fns != crate::stub::fn_bodies(t) {
+                            panic!("internal: the kept fn bodies of crate `{}` differ from its text's", crates[j].name);
+                        }
+                        let (out, n) = crate::stub::drop_bodies_at(t, &fns, &|l, o| set.contains(&bodies::place(l, o)), spans.as_mut());
                         bodies_dropped += n;
                         dropped = out;
                         dropped.as_str()

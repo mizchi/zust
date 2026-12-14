@@ -787,10 +787,47 @@ fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<((u32, u32), (usi
 /// newlines kept (the lines of what follows do not move). Kept whatever `drop` says: the bodies of `const fn`s, of fns
 /// returning `impl Trait`, and of the fns of forwarding impls (body_places). (text, number of bodies dropped)
 pub fn drop_bodies_with_spans(src: &str, drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
+    drop_bodies_at(src, &fn_bodies(src), drop, spans)
+}
+
+/// The fns' bodies of an interface text, as drop_bodies_with_spans reads them: each one's place (line, ordinal), byte
+/// range and whether it may be left out
+pub type FnBodies = Vec<((u32, u32), (usize, usize), bool)>;
+
+pub fn fn_bodies(src: &str) -> FnBodies {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let close = matching(s, &toks);
-    let cut: Vec<(usize, usize)> = body_places(s, &toks, &close).into_iter().filter(|&((l, o), _, may)| may && drop(l, o)).map(|(_, r, _)| r).collect();
+    body_places(s, &toks, &close)
+}
+
+/// FnBodies as bytes (a dependency's text is the same from one build to the next: what it reads is kept)
+pub fn fn_bodies_bytes(b: &FnBodies) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + b.len() * 17);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    for &((l, o), (a, z), may) in b {
+        for x in [l, o, a as u32, z as u32] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.push(may as u8);
+    }
+    out
+}
+
+pub fn fn_bodies_of(b: &[u8]) -> Option<FnBodies> {
+    let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+    let rows = b.get(4..)?;
+    if rows.len() != n * 17 {
+        return None;
+    }
+    let word = |r: &[u8], k: usize| u32::from_le_bytes(r[k * 4..k * 4 + 4].try_into().unwrap());
+    Some(rows.chunks_exact(17).map(|r| ((word(r, 0), word(r, 1)), (word(r, 2) as usize, word(r, 3) as usize), r[16] != 0)).collect())
+}
+
+/// drop_bodies_with_spans, with the text's bodies read (fn_bodies)
+pub fn drop_bodies_at(src: &str, bodies: &[((u32, u32), (usize, usize), bool)], drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
+    let s = src.as_bytes();
+    let cut: Vec<(usize, usize)> = bodies.iter().filter(|&&((l, o), _, may)| may && drop(l, o)).map(|&(_, r, _)| r).collect();
     if cut.is_empty() {
         return (src.to_string(), 0);
     }
