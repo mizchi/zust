@@ -17,11 +17,11 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 08:33 UTC on `dded2ff`: 257 of 273 crates build (94.9% of their downloads); 30 errors in 14 packages.
+Survey of 2026-12-14 10:07 UTC on `9a5ba71`: 258 of 273 crates build (95.3% of their downloads); 28 errors in 13 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.4% | 4 |
+| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 3 |
 | 2 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 3 |
 | 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
 | 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
@@ -38,7 +38,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.4% | 1 | mismatched types (to sort by cause) |
+| T1 | [#259](https://github.com/mizchi/zust/issues/259) | 1.0% | 1 | mismatched types (to sort by cause) |
 | T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
 | T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
 | T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
