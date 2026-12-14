@@ -13856,6 +13856,41 @@ fn part147_lookups_of_string_keys_written_spaced_or_by_path() {
 }
 
 #[test]
+fn vtable_outer_borrows_end_before_ref_free_match_arms() {
+    let source = include_str!("acg/vtable_context_match.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let tied = source
+        .replace("context: &mut Context", "context: &'m mut Context")
+        .replace("_: &mut Context", "_: &'m mut Context")
+        .replace("match state.handle(&mut cx, msg) {",
+            "let transition = state.handle(&mut cx, msg);\n        drop(cx);\n        match transition {");
+    let diagnostics = check(&tied);
+    assert!(diagnostics.iter().any(|(_, msg)| msg.contains("`cx` because it was mutably borrowed")), "{diagnostics:?}");
+}
+
+#[test]
+fn matching_a_borrowed_variant_keeps_its_drop_loans() {
+    let source = r#"
+use std::fmt::Display;
+enum Selected<'a> { Empty, Borrowed(Box<dyn Display + 'a>) }
+fn selected(x: &str, take: bool) -> Selected<'_> {
+    if take { Selected::Borrowed(Box::new(x)) } else { Selected::Empty }
+}
+fn example(mut input: String, take: bool) {
+    match selected(&input, take) {
+        Selected::Borrowed(_) => input.push_str("!"),
+        Selected::Empty => {}
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|(_, msg)| msg.contains("cannot borrow `input` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
 fn vtable_argument_loans_follow_the_declared_regions() {
     let cases = [
         (r#"
