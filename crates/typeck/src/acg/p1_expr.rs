@@ -9708,6 +9708,24 @@ impl Cx<'_> {
                 }
             }
         }
+        // Qualified TryFrom uses the written source type. Lower reflexive
+        // conversions whose identity can be established without regions.
+        if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [prefix @ .., trait_seg, method] = path.segs.as_slice()
+            && trait_seg.name == "TryFrom" && method.name == "try_from" && method.args.is_empty()
+            && (prefix.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryFrom"))
+                || matches!(prefix, [root, module]
+                    if matches!(root.name.as_str(), "core" | "std") && module.name == "convert"
+                        && root.args.is_empty() && module.args.is_empty()))
+            && let [GArg::Ty(source)] = trait_seg.args.as_slice()
+            && let (Ok(target), Ok(source)) = (self.parse_ty(owner), self.parse_ty(source))
+            && self.prog.std_reflexive_try_error(target, "TryFrom", &[source]).is_some()
+            && super::regionck::count(self.prog, target, 0) == Some(0)
+            && let Some(result) = self.result_of(target, "Infallible")
+        {
+            let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![arg.clone()]));
+            return self.expr(ok, Some(result));
+        }
         // The standard reflexive conversion accepts a reference of the exact target type.
         if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
             && let [method] = path.segs.as_slice()
