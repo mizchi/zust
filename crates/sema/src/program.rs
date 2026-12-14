@@ -1688,7 +1688,20 @@ fn reflexive_overlap(sm: &Summary, from: bool) -> Option<String> {
         }
         _ => false,
     };
-    if !free {
+    // (nor one a header predicate on another type names, `where E: Allowed<T>`: whether the substitution of S for X
+    // meets it is no question answered here)
+    let mentions = |text: &str, x: &str| text.match_indices(x).any(|(k, _)| {
+        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+        (k == 0 || !id(text.as_bytes()[k - 1])) && text.as_bytes().get(k + x.len()).is_none_or(|&c| !id(c))
+    });
+    let source = match &sm.impl_trait_args[0] {
+        TySyn::Named(x) => Some(x.as_str()),
+        TySyn::Assoc(base, _) => match &**base { TySyn::Named(x) => Some(x.as_str()), _ => None },
+        _ => None,
+    };
+    if !free || source.is_some_and(|x| sm.assoc_bounds.iter().any(|(subject, _, bs)| bs.first().is_some_and(|h| h == "#hdr")
+        && (mentions(subject, x) || bs[1..].iter().any(|b| mentions(b, x)))))
+    {
         return None;
     }
     fn names(t: &TySyn, n: &str) -> bool {

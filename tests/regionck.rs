@@ -14141,7 +14141,8 @@ fn part150_unknown_types_in_bound_arguments() {
     // (a bound's trait resolves but a type its arguments name does not: `impl AsRef<Path>` with no `Path` in scope,
     // rustc's "cannot find type" at the argument (traits/error-reporting/apit-with-bad-path.rs, where-clause-with-bad-
     // path.rs). Not a name the program declares, imports (`use`, a glob, a module's items), a parameter of the fn's,
-    // its impl's or its trait's, an associated type binding (`Item = ..`), a const argument, or one of std's prelude)
+    // its impl's or its trait's, an associated type binding (`Item = ..`), a const argument, one of std's prelude, a
+    // literal's text (`extern "C" fn()`) or the tail of a non-ASCII name (`ΩType`); at the argument, not a lifetime)
     part118_cases(&[
         ("fn foo(filename: impl AsRef<Path>) { let _ = filename; }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
         ("fn foo<T: AsRef<Path>>(filename: T) { let _ = filename; }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
@@ -14179,6 +14180,8 @@ fn part150_unknown_types_in_bound_arguments() {
         ("struct S;\nfn f<T: Into<S>>(t: T) -> S { t.into() }\nfn g<U: From<Sx>>(u: U) { let _ = u; }\n", Some((3, "cannot find type `Sx`")), Some((3, "cannot find type `Sx`"))),
         ("fn f<T: Into<Path>>(t: T) { let _ = t; }\nfn g(p: &std::path::Path) -> &std::path::Path { p }\n", Some((1, "cannot find type `Path`")), Some((1, "cannot find type `Path`"))),
         ("use std::fmt::Debug;\nfn f<T: Debug + Into<Vec<Box<dyn Debug>>>>(t: T) { let _ = t; }\n", None, None),
+        ("fn f<'Missing,\n    T: Into<Missing>>(t: T) { let _ = t; }\n", Some((2, "cannot find type `Missing` in this scope")), Some((2, "cannot find type `Missing` in this scope"))),
+        ("fn f<ΩType, T: Into<ΩType>>(t: T) { let _ = t; }\nfn g<T: Into<extern \"C\" fn()>>(t: T) { let _ = t; }\nfn h<T: AsRef<str>>(t: T) -> usize { let s = \"Path\"; t.as_ref().len() + s.len() }\n", None, None),
     ]);
 }
 
@@ -14186,7 +14189,8 @@ fn part150_unknown_types_in_bound_arguments() {
 fn part150_uncalled_fns_calling_bound_methods() {
     // (a generic fn nothing calls whose body calls a method of a bound of the program's trait is checked with
     // placeholders: rustc checks its body whatever calls it (`let x: u8 = "s"` beside `t.n()`, accepted before). Not
-    // a trait's default method or a trait impl's, which the KPIs' cost keeps to their instances)
+    // a trait's default method or a trait impl's, which the KPIs' cost keeps to their instances. A bound's `into`
+    // precedes std's only taking self by value)
     part118_cases(&[
         ("trait Tr { type Out; fn get(&self) -> Self::Out; }\nfn f<T: Tr>(t: &T) -> T::Out { t.get() }\n", None, None),
         ("trait Tr { type Out: Clone; fn get(&self) -> Self::Out; }\nfn f<T: Tr>(t: &T) -> (T::Out, T::Out) { let a = t.get(); (a.clone(), a) }\n", None, None),
@@ -14227,6 +14231,7 @@ fn part150_uncalled_fns_calling_bound_methods() {
         ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(t: &T) -> u8 { t.n() }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
         ("trait Tr { fn n(&self) -> usize; }\nfn f<T: Tr>(t: &T) -> usize { t.m() }\n", Some((2, "no method named `m`")), Some((2, "no method named `m`"))),
         ("trait MyInto { fn into(self) -> String; }\nfn f<T: MyInto>(t: T) -> String { t.into() }\ntrait MyInto2 { fn into(self) -> u8; }\nfn g<T: MyInto2 + Clone>(t: T) -> u8 { t.clone().into() + 1 }\ntrait Sup: MyInto {}\nfn k<T: Sup>(t: T) -> String { t.into() }\n", None, None),
+        ("trait Factory { fn into() -> u32; }\nfn f<T: Factory>(t: T) -> T { t.into() }\ntrait BorrowInto { fn into(&self) -> u32; }\nfn g<T: BorrowInto>(t: T) -> T { t.into() }\nfn h<T: BorrowInto>(t: &T) -> u32 { t.into() }\n", None, None),
     ]);
 }
 
@@ -14249,6 +14254,8 @@ fn part150_question_mark_into_placeholder_errors() {
         ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Result<(), Box<dyn std::error::Error>> where T::Error: 'static { t.run()?; Ok(()) }\n", None, None),
         ("trait Trait {\n    type Error: std::error::Error;\n    fn run(&self) -> Result<(), Self::Error>;\n}\n#[derive(Debug)]\nenum AppError { Quit }\nfn thing<T: Trait>(t: T) -> Option<u8> { t.run().ok()?; Some(1) }\n", None, None),
         ("#[derive(Debug)]\nstruct AppError;\nimpl From<std::num::ParseIntError> for AppError { fn from(_: std::num::ParseIntError) -> Self { AppError } }\nfn p<T: std::str::FromStr<Err = std::num::ParseIntError>>(s: &str) -> Result<T, AppError> { Ok(s.parse::<T>()?) }\n", None, None),
+        ("trait Run<A> {\n    type Error;\n    fn run(self) -> Result<(), Self::Error>;\n}\nstruct E;\nfn f<T: Run<u8>>(t: T) -> Result<(), E> {\n    t.run()?;\n    Ok(())\n}\n", Some((7, "the trait `From<<T as Run<u8>>::Error>` is not implemented for `E`")), Some((7, "the trait `From<<T as Run<u8>>::Error>` is not implemented for `E`"))),
+        ("trait Run {\n    type Error;\n    fn run(self) -> Result<(), Self::Error>;\n}\ntrait Converts<S>: From<S> {}\nstruct E;\nfn f<T: Run>(t: T) -> Result<(), E>\nwhere\n    E: Converts<T::Error>,\n{\n    t.run()?;\n    Ok(())\n}\n", None, None),
     ]);
 }
 
@@ -14257,7 +14264,8 @@ fn part150_from_impls_std_reflexive_impl_covers() {
     // (`impl<X> From<X> for S`, X a parameter no bound constrains that S does not name, or a projection of the
     // impl's parameter (`From<S::Error> for MyError<S>`): std's `impl<T> From<T> for T` covers X = S, E0119
     // (error-codes/e0119/so-37347311.rs). TryFrom too, by the impl From gives. Not one whose bounds S may not meet
-    // (`X: std::error::Error` of a type that is no Error), `From<T> for W<T>`, or a binding `S: Storage<Error = u8>`)
+    // (`X: std::error::Error` of a type that is no Error), one a where clause on another type names (`where E:
+    // Allowed<T>`), `From<T> for W<T>`, or a binding `S: Storage<Error = u8>`)
     part118_cases(&[
         ("#[derive(Debug)] struct AppErr;\nimpl<X> From<X> for AppErr { fn from(_: X) -> Self { AppErr } }\n", Some((2, "conflicting implementations")), Some((2, "conflicting implementations"))),
         ("struct AppErr;\nimpl<X: std::error::Error> From<X> for AppErr { fn from(_: X) -> Self { AppErr } }\n", None, None),
@@ -14273,5 +14281,6 @@ fn part150_from_impls_std_reflexive_impl_covers() {
         ("trait Storage { type Error; }\nstruct E2;\nimpl<S: Storage<Error = u8>> From<S> for E2 { fn from(_: S) -> Self { E2 } }\n", None, None),
         ("struct AppErr;\nimpl<X> TryFrom<X> for AppErr { type Error = (); fn try_from(_: X) -> Result<Self, ()> { Err(()) } }\n", Some((2, "conflicting implementations")), Some((2, "conflicting implementations"))),
         ("struct AppErr;\nimpl<'a, X: 'a> From<&'a X> for AppErr { fn from(_: &'a X) -> Self { AppErr } }\n", None, None),
+        ("trait Allowed<T> {}\nstruct E;\nimpl Allowed<u8> for E {}\nimpl<T> From<T> for E where E: Allowed<T> {\n    fn from(_: T) -> Self { E }\n}\n", None, None),
     ]);
 }

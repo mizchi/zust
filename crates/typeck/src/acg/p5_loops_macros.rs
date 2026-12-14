@@ -3109,7 +3109,9 @@ impl Cx<'_> {
         }
         Some(match prog.assoc_placeholder_of(sid) {
             Some((receiver, owner, member)) => {
-                let owner = owner.split('<').next().unwrap_or(&owner).trim().rsplit("::").next().unwrap_or("").to_string();
+                // (the trait's last segment with its arguments, `Run<u8>`)
+                let (path, args) = owner.split_at(owner.find('<').unwrap_or(owner.len()));
+                let owner = format!("{}{}", path.trim().rsplit("::").next().unwrap_or(""), args.trim().replace("< ", "<").replace(" >", ">"));
                 format!("<{} as {owner}>::{member}", super::p2_call::placeholder_shown(prog, receiver))
             }
             None => super::p2_call::placeholder_shown(prog, sid),

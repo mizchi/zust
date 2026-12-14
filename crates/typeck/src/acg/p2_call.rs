@@ -1946,11 +1946,13 @@ impl Cx<'_> {
         match r {
             // (a placeholder bounded by a trait of the program's that declares `into`: a bound's method is a candidate
             // of the parameter's own, ahead of std's blanket Into (`t.into()` of a `T: MyInto`))
-            // (or by one of its supertraits, `T: Sup` of a `trait Sup: MyInto`)
+            // (or by one of its supertraits, `T: Sup` of a `trait Sup: MyInto`). A method taking self by value only: an
+            // associated fn or a `&self` one is no candidate of the by-value step, which std's Into meets first
             Ty::Struct(sid) if self.prog.is_placeholder(sid) => {
                 let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
                 let declaring: Vec<&str> = self.prog.user_traits.iter().map(String::as_str).filter(|tr| {
-                    self.prog.traits.get(*tr).is_some_and(|ms| ms.iter().any(|&m| self.prog.names[m as usize].rsplit("::").next() == Some("into")))
+                    self.prog.traits.get(*tr).is_some_and(|ms| ms.iter().any(|&m| self.prog.names[m as usize].rsplit("::").next() == Some("into")
+                        && self.prog.sigs[m as usize].has_self && !matches!(self.prog.sigs[m as usize].params.first(), Some(Ty::Ref(..)))))
                 }).collect();
                 !declaring.is_empty() && bounds.iter().any(|b| self.prog.bound_implies(b, &declaring, false, 0))
             }

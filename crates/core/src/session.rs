@@ -17992,13 +17992,19 @@ fn unknown_bound_argument<'b>(
 ) -> Option<&'b str> {
     let open = b.find('<')?;
     let bb = b.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    // (a non-ASCII byte is an identifier's too, `ΩType`, as the lexer reads it)
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     let owner = match items.get(ii as usize).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => sums.get(h as usize),
         _ => None,
     };
     let mut k = open + 1;
     while k < bb.len() {
+        // (a literal's text is no type: `extern "C" fn()`)
+        if bb[k] == b'"' {
+            k = (k + 1..bb.len()).find(|&j| bb[j] == b'"' && bb[j - 1] != b'\\').map_or(bb.len(), |j| j + 1);
+            continue;
+        }
         if !(bb[k].is_ascii_uppercase() && (k == 0 || !id(bb[k - 1]))) {
             k += 1;
             continue;
@@ -18041,12 +18047,13 @@ fn unknown_bound_argument<'b>(
     None
 }
 
-/// The offset of the first n in text as a whole word, not a path's segment
+/// The offset of the first n in text as a whole word (of the lexer's identifier bytes), not a path's segment nor a
+/// lifetime's name (`'Missing` before `Into<Missing>`)
 fn whole_word(text: &str, n: &str) -> Option<usize> {
     let tb = text.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     text.match_indices(n).map(|(k, _)| k).find(|&k| {
-        (k == 0 || !id(tb[k - 1])) && tb.get(k + n.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + n.len()..].starts_with("::")
+        (k == 0 || !id(tb[k - 1]) && tb[k - 1] != b'\'') && tb.get(k + n.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + n.len()..].starts_with("::")
     })
 }
 
