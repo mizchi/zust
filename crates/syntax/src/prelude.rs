@@ -3055,6 +3055,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             "SplitStr", "Iterator", "next", "trim_end_matches", "rfind", "truncate", "starts_with", "ends_with", "push_str",
             "IntoIterator", "__extend_copy", "file_stem", "set_extension", "__exr_c_path", "__exr_cstr",
         ]);
+        if sc.has("to_owned") {
+            need.insert("to_path_buf");
+        }
         if into_boxed_path || names_boxed_path {
             need.extend(["__BoxPath", "AsRef"]);
             for (name, helper) in [
@@ -4637,6 +4640,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
                 }
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
+                    && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
                     && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || need.contains("__range_default")))
                 {
