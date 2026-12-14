@@ -56,7 +56,7 @@ impl DepMemo {
 
     /// The byte range of the dependencies' part in a text whose lines are the source's: from the start of the line
     /// after the crate's own to the end of the source's last newline
-    fn range(&self, t: &str) -> Option<(usize, usize)> {
+    pub(crate) fn range(&self, t: &str) -> Option<(usize, usize)> {
         if !self.active() {
             return None;
         }
@@ -78,7 +78,7 @@ impl DepMemo {
     }
 
     /// The kept bytes for key, or make's (kept for the next build)
-    fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
         self.used.insert(key);
         if let Some(v) = self.kept.get(&key) {
             return Some(v.clone());
@@ -419,8 +419,8 @@ pub fn with_prelude_with_spans(
     };
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
-    let defined = crate::prelude::shadowed_defs(&pre, &items);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed_with_spans(&pre, &defined, orig, crates, spans.as_deref_mut());
+    let defined = crate::prelude::shadowed_defs_by_part(&pre, &items, &mut cache.deps);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed_in(&pre, &defined, orig, crates, spans.as_deref_mut(), &mut cache.deps);
     if let (Some(spans), Some(scope)) = (spans, &mut cache.prep.module_scope_source) {
         scope.offsets = spans.scope_offsets.take().unwrap_or_default();
     }

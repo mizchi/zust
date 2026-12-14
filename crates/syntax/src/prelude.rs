@@ -1094,6 +1094,17 @@ pub(crate) fn rename_user_collisions_with_spans(
 /// (own_modules of orig and crates: prep has blanked the `mod`s of src).
 /// Every lowercase name a std `use` ends in is taken (`use std::mem::swap;` gives `swap`): no path starts from a function
 pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)], orig: &str, crates: &[String]) -> Vec<&'a str> {
+    let mut out = std_module_uses(src, toks);
+    if !out.is_empty() {
+        // (not a module of the program's: `mod error;` beside a `use std::error;`)
+        let own = own_modules(orig, crates);
+        out.retain(|w| !own.iter().any(|m| m == w));
+    }
+    out
+}
+
+/// The names of std's modules src's `use`s give (std_module_aliases, before the program's own modules are taken out)
+fn std_module_uses<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str> {
     let tx = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
     let punct = |i: usize, c: &str| toks.get(i).is_some_and(|t| t.0 == 1) && tx(i) == c;
     let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
@@ -1165,11 +1176,6 @@ pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)], orig: &
         if ident(i) && matches!(tx(i), "std" | "core" | "alloc") {
             tree(i + 1, tx(i), &tx, &punct, &ident, &module, &mut out, 0);
         }
-    }
-    if !out.is_empty() {
-        // (not a module of the program's: `mod error;` beside a `use std::error;`)
-        let own = own_modules(orig, crates);
-        out.retain(|w| !own.iter().any(|m| m == w));
     }
     out
 }
@@ -1407,6 +1413,58 @@ fn lex_to(b: &[u8], k: &mut usize, st: &mut LexAt, i: usize) -> LexAt {
 /// into items; an impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's `RawMutexTimed`
 /// impls), defines no type of the program
 pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
+    let (mut defined, constants) = shadowed_defs_in(user_src, items, 0, user_src.len());
+    for w in constants {
+        if !defined.contains(&w) {
+            defined.push(w);
+        }
+    }
+    defined
+}
+
+/// shadowed_defs of a text whose lines are a workspace crate's source (front::DepMemo), by part: the names its scan
+/// finds in each part, the dependencies' kept by their text, put together as the scan of the whole finds them
+pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], deps: &mut crate::front::DepMemo) -> Vec<&'a str> {
+    let Some((a, z)) = deps.range(user_src) else { return shadowed_defs(user_src, items) };
+    let key = {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: shadowed definitions");
+        h.add(&user_src[a..z]);
+        h.finish()
+    };
+    let kept = deps.get_or(key, || {
+        let (names, constants) = shadowed_defs_in(user_src, items, a, z);
+        Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+    });
+    let part = kept.as_deref().and_then(|b| {
+        let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+        Some((read(names)?, read(constants)?))
+    });
+    let Some((names_b, constants_b)) = part else { return shadowed_defs(user_src, items) };
+    let (names_a, constants_a) = shadowed_defs_in(user_src, items, 0, a);
+    let (names_c, constants_c) = shadowed_defs_in(user_src, items, z, user_src.len());
+    let mut defined: Vec<&str> = vec![];
+    for w in names_a.into_iter().chain(names_b).chain(names_c).chain(constants_a).chain(constants_b).chain(constants_c) {
+        if !defined.contains(&w) {
+            defined.push(w);
+        }
+    }
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && defined != shadowed_defs(user_src, items) {
+        panic!("internal: the shadowed definitions by part differ from the whole text's");
+    }
+    defined
+}
+
+/// A shadowable name as the prelude's own string
+fn shadowable_static(w: &str) -> Option<&'static str> {
+    static S: OnceLock<crate::fxhash::FxSet<&'static str>> = OnceLock::new();
+    S.get_or_init(|| SHADOWABLE.iter().copied().collect()).get(w).copied()
+}
+
+/// shadowed_defs of the bytes lo..hi and the items that start there: the names the keywords' scan finds, and the
+/// constants', each in order without repeats
+fn shadowed_defs_in<'a>(user_src: &'a str, items: &[SrcItem], lo: usize, hi: usize) -> (Vec<&'a str>, Vec<&'a str>) {
     let mut defined: Vec<&str> = vec![];
     // (whether byte i is in an impl's or a trait's member: the items are in order)
     let in_member = |i: usize| {
@@ -1416,9 +1474,9 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let b = user_src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // (the scan that tells comments and strings, moved forward only to a candidate: lex_to)
-    let (mut lk, mut ls) = (0usize, LexAt::Code);
-    let mut i = 0;
-    while i < b.len() {
+    let (mut lk, mut ls) = (lo, LexAt::Code);
+    let mut i = lo;
+    while i < hi {
         let c = b[i];
         if matches!(c, b's' | b'e' | b't' | b'u') && (i == 0 || !is_id(b[i - 1])) {
             let rest = &b[i..];
@@ -1454,7 +1512,8 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     }
     // (the program's constants, `const UNIX_EPOCH` / `static OS` (`static mut`): read off its items' heads, not the
     // bytes, where `*const c_void` and `<const N: usize>` would be found too)
-    for it in items {
+    let mut constants: Vec<&str> = vec![];
+    for it in items.iter().filter(|it| lo <= it.start && it.start < hi) {
         if it.kind != ItemKind::Normal {
             continue;
         }
@@ -1475,12 +1534,12 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
             continue;
         }
         if let Some(w) = item_constant(&user_src[it.start..it.end]) {
-            if is_shadowable(w) && !defined.contains(&w) {
-                defined.push(w);
+            if is_shadowable(w) && !constants.contains(&w) {
+                constants.push(w);
             }
         }
     }
-    defined
+    (defined, constants)
 }
 
 /// The name a `const` / `static` item defines, from its text: past attributes, comments and a visibility.
@@ -1619,9 +1678,50 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
 pub(crate) fn std_paths_to_shadowed_with_spans(
     user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
 ) -> Option<String> {
+    std_paths_to_shadowed_in(user_src, defined, orig, crates, spans, &mut crate::front::DepMemo::default())
+}
+
+/// std_paths_to_shadowed_with_spans, of a text whose lines are a workspace crate's source (front::DepMemo) by part:
+/// the module names the `use`s give, and the replacements, of each part (the dependencies' kept by their text)
+pub(crate) fn std_paths_to_shadowed_in(
+    user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+    deps: &mut crate::front::DepMemo,
+) -> Option<String> {
     if defined.is_empty() || !(user_src.contains("std::") || user_src.contains("core::") || user_src.contains("alloc::")) {
         return None;
     }
+    let whole = || {
+        let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(user_src.as_bytes()), orig, crates) } else { vec![] };
+        shadow_reps(user_src, defined, &aliases)
+    };
+    let reps = match deps.range(user_src).and_then(|r| shadow_reps_by_part(user_src, defined, orig, crates, deps, r)) {
+        Some(reps) => {
+            if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && reps != whole() {
+                panic!("internal: the std paths to shadowed names by part differ from the whole text's");
+            }
+            reps
+        }
+        None => whole(),
+    };
+    if reps.is_empty() {
+        return None;
+    }
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
+    }
+    let mut out = String::with_capacity(user_src.len() + 16);
+    let mut last = 0;
+    for (a, e, t) in reps {
+        out.push_str(&user_src[last..a]);
+        out.push_str(&t);
+        last = e;
+    }
+    out.push_str(&user_src[last..]);
+    Some(out)
+}
+
+/// std_paths_to_shadowed's replacements in user_src: (start, end, text), in order
+fn shadow_reps(user_src: &str, defined: &[&str], aliases: &[&str]) -> Vec<(usize, usize, String)> {
     let b = user_src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // (an identifier at i: its end)
@@ -1635,7 +1735,6 @@ pub(crate) fn std_paths_to_shadowed_with_spans(
     let (mut lk, mut ls) = (0usize, LexAt::Code);
     // (the std modules a `use` names, `use std::time;`: `time::Duration` is a std path too. Not after `::`, where the
     // name is a module of another path's, `crate::time::Duration`)
-    let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(b), orig, crates) } else { vec![] };
     let alias_at = |i: usize| -> Option<usize> {
         if aliases.is_empty() || !b[i].is_ascii_lowercase() || (i >= 2 && &b[i - 2..i] == b"::") {
             return None;
@@ -1707,21 +1806,77 @@ pub(crate) fn std_paths_to_shadowed_with_spans(
         }
         i = e.max(k).max(i + 1);
     }
-    if reps.is_empty() {
-        return None;
+    reps
+}
+
+/// A list of names as bytes (names_of)
+fn names_bytes<S: AsRef<str>>(names: &[S]) -> Vec<u8> {
+    names.iter().map(|n| n.as_ref()).collect::<Vec<_>>().join("\n").into_bytes()
+}
+
+fn names_of(b: &[u8]) -> Option<Vec<String>> {
+    Some(std::str::from_utf8(b).ok()?.split('\n').filter(|w| !w.is_empty()).map(str::to_string).collect())
+}
+
+fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
+    let mut h = crate::key::KeyHasher::new();
+    h.add(what);
+    for p in parts {
+        h.add(p);
     }
-    if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
+    h.finish()
+}
+
+/// shadow_reps of user_src by part (r: the dependencies' part, front::DepMemo::range): the module names the `use`s
+/// of each part give (std_module_aliases), and each part's replacements, the dependencies' kept by their text
+fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize)) -> Option<Vec<(usize, usize, String)>> {
+    let (oa, oz) = deps.range(orig)?;
+    let mut aliases: Vec<String> = vec![];
+    if user_src.contains("use") {
+        let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let part = &user_src[a..z];
+        let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
+        for w in uses(&user_src[..a]).into_iter().chain(uses_b).chain(uses(&user_src[z..])) {
+            if !aliases.contains(&w) {
+                aliases.push(w);
+            }
+        }
+        if !aliases.is_empty() {
+            let opart = &orig[oa..oz];
+            let crates_key = crates.join("\n");
+            let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+            let own: Vec<String> = own_modules(&orig[..oa], crates).into_iter().chain(own_b).chain(own_modules(&orig[oz..], crates)).collect();
+            aliases.retain(|w| !own.contains(w));
+        }
     }
-    let mut out = String::with_capacity(user_src.len() + 16);
-    let mut last = 0;
-    for (a, e, t) in reps {
-        out.push_str(&user_src[last..a]);
-        out.push_str(&t);
-        last = e;
+    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let part = &user_src[a..z];
+    let key = part_key("front: std paths to shadowed names", &[part, &defined.join("\n"), &aliases.join("\n")]);
+    let kept = deps.get_or(key, || {
+        let mut b = vec![];
+        for (x, y, t) in shadow_reps(part, defined, &alias_refs) {
+            b.extend_from_slice(&u32::try_from(x).ok()?.to_le_bytes());
+            b.extend_from_slice(&u32::try_from(y).ok()?.to_le_bytes());
+            b.extend_from_slice(&u32::try_from(t.len()).ok()?.to_le_bytes());
+            b.extend_from_slice(t.as_bytes());
+        }
+        Some(b)
+    })?;
+    let mut reps = shadow_reps(&user_src[..a], defined, &alias_refs);
+    let mut r = &kept[..];
+    while !r.is_empty() {
+        let n = |r: &mut &[u8]| -> Option<usize> {
+            let (x, rest) = r.split_at_checked(4)?;
+            *r = rest;
+            Some(u32::from_le_bytes(x.try_into().ok()?) as usize)
+        };
+        let (x, y, len) = (n(&mut r)?, n(&mut r)?, n(&mut r)?);
+        let (t, rest) = r.split_at_checked(len)?;
+        r = rest;
+        reps.push((x + a, y + a, String::from_utf8(t.to_vec()).ok()?));
     }
-    out.push_str(&user_src[last..]);
-    Some(out)
+    reps.extend(shadow_reps(&user_src[z..], defined, &alias_refs).into_iter().map(|(x, y, t)| (x + z, y + z, t)));
+    Some(reps)
 }
 
 /// The source calls `.get(..)` with a range, `s.get(2..)`: a `..` before the call's `)`
