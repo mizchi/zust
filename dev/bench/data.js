@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797274555803,
+  "lastUpdate": 1797274565575,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -503207,6 +503207,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/adc4f07c85d143c131126012cb35560d1b903b77"
         },
         "date": 1797272175073,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9fa0632fc570b38248c0249e24e3ab49883ed81b",
+          "message": "Restore the locked Hyper-rustls build (#2050)\n\n* Resolve tuple methods using the visible trait and receiver\n\n* Protect the restored Hyper-rustls profile",
+          "timestamp": "2026-12-15T03:40:19+09:00",
+          "tree_id": "ec310878d96f127ac90eef59a4271d0b9c09bb9a",
+          "url": "https://github.com/mizchi/zust/commit/9fa0632fc570b38248c0249e24e3ab49883ed81b"
+        },
+        "date": 1797274564091,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
