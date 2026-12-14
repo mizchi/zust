@@ -7880,6 +7880,18 @@ impl Inf<'_> {
             }
             return rv;
         }
+        // Use the same layout as lowering when a match or another constructor
+        // embeds the borrowed-sequence adapter in its inferred result.
+        if n == "flatten" && tf.is_empty() && args.is_empty()
+            && let Some(id) = callee
+            && self.prog.names[id as usize] == "Iterator::flatten"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && let Some(item) = self.assoc_var(r, "Item").and_then(|item| self.resolve(item))
+            && let Some((base, element)) = self.prog.flatten_ref_layout(item)
+        {
+            let element = self.known(element);
+            return self.adt(base, vec![r, element]);
+        }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
         if self.gen_root.is_some() && !self.prog.num_trait_methods.is_empty()
             && !args.is_empty()
