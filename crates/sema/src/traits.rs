@@ -3499,6 +3499,41 @@ impl Cx<'_> {
         Ans::Yes
     }
 
+    fn placeholder_trait_arguments(&self, id: u32, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let (owner, _) = self.p.placeholder_owner(id)?;
+        let generics = &self.p.sigs[owner as usize].generics;
+        let names: Vec<_> = generics.iter().map(|(name, _)| name.as_str()).collect();
+        let values: Vec<_> = generics.iter().enumerate().map(|(i, (name, bounds))| {
+            Ty::Struct(self.p.placeholder(owner, i as u32, name, bounds))
+        }).collect();
+        let mut answer = None;
+        for bound in self.p.structs[id as usize].placeholder.as_ref()? {
+            if !self.p.bound_implies(bound, &[name], false, 0) {
+                continue;
+            }
+            if trait_name(bound) != name || bound.contains('\'') {
+                return None;
+            }
+            let (_, written) = crate::ast_summary::bound_args(bound)?;
+            let mut given: Vec<_> = written.iter().map(|arg| {
+                let ty = self.p.resolve_g(arg, &names).ok()?;
+                Some(self.p.subst(ty, &values))
+            }).collect::<Option<_>>()?;
+            self.p.fill_trait_type_defaults(name, subject, &mut given).ok()?;
+            if given.len() != args.len() || given.iter().any(|&ty| !ground(self.p, ty, 0)) {
+                return None;
+            }
+            if !args.iter().zip(&given).all(|(&wanted, &ty)| wanted == ty || self.p.fits_holes(wanted, ty, 0)) {
+                continue;
+            }
+            if answer.as_ref().is_some_and(|other| *other != given) {
+                return None;
+            }
+            answer = Some(given);
+        }
+        answer
+    }
+
     fn infer_bound_args(
         &mut self, subject: Ty, name: &str, args: &[Ty], depth: u32, assumed_trait: Option<(Ty, &str, &[Ty])>,
         async_no_suspend: bool,
@@ -3511,9 +3546,9 @@ impl Cx<'_> {
             && let Some(bounds) = &self.p.structs[id as usize].placeholder
             && bounds.iter().any(|bound| self.p.bound_implies(bound, &[name], false, 0))
         {
-            // An open goal may be satisfied by the caller's environment even
-            // when no impl clause can provide an argument for it.
-            return Err(());
+            // A rigid receiver gets its written arguments from the caller.
+            // Without a unique compatible bound, do not guess from impls.
+            return self.placeholder_trait_arguments(id, subject, name, args).map(Some).ok_or(());
         }
         let mut found = if let Ty::Dyn(text) = subject
             // The object text can retain a lifetime after losing its binder. Only
@@ -3620,6 +3655,9 @@ impl Cx<'_> {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
+                    }
+                    if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
+                        discharged.push(index);
                     }
                 } else {
                     excluded = true;

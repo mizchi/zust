@@ -2891,15 +2891,19 @@ impl Cx<'_> {
                         }
                     }
                 }
-                // (`Box::new(s) as Box<dyn Tr>` / `as Rc<dyn Tr>`: the unsizing coercion too; `Box::new(()) as _` where a
-                // `Box<dyn Send>` is expected)
+                // A cast to an owning trait object uses the normal unsizing coercion.
+                let pinned_object = |ty| matches!(ty, Ty::Struct(sid)
+                    if self.prog.is_prelude_pin(sid)
+                        && matches!(self.prog.structs[sid as usize].args.as_slice(), [Ty::Box(Ty::Dyn(_))]));
                 let to = match (to, expected) {
-                    (Ty::Param(h), Some(e @ Ty::Box(Ty::Dyn(_)))) if h == crate::program::HOLE => e,
+                    (Ty::Param(crate::program::HOLE), Some(e))
+                        if matches!(e, Ty::Box(Ty::Dyn(_))) || pinned_object(e) => e,
                     _ => to,
                 };
                 let unsizing = match to {
                     Ty::Box(Ty::Dyn(_) | Ty::Slice(_)) => true,
-                    Ty::Struct(sid) => self.prog.structs[sid as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_))),
+                    Ty::Struct(sid) => pinned_object(to)
+                        || self.prog.structs[sid as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_))),
                     _ => false,
                 };
                 if unsizing {

@@ -11350,3 +11350,92 @@ fn generic_try_into_requires_the_try_from_impls_bounds() {
         assert!(diagnostics.iter().any(|d| d.msg.contains("TryInto<Decoded") && d.msg.contains("not satisfied")), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn generic_trait_object_bindings_infer_a_pinned_future() {
+    let source = r#"
+use std::future::Future;
+use std::task::{Context, Poll};
+struct Immediate(u32);
+impl Future for Immediate {
+    type Output = Result<u32, BoxError>;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> { Poll::Ready(Ok(self.0)) }
+}
+use std::pin::Pin;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+trait Service<Request> {
+    type Response;
+    type Error;
+    type Future: Future<Output = Result<Self::Response, Self::Error>>;
+    fn call(&mut self, request: Request) -> Self::Future;
+}
+trait CloneService<Request>: Service<Request> {}
+impl<S, Request> CloneService<Request> for S where S: Service<Request> {}
+struct Handler;
+impl Service<u32> for Handler {
+    type Response = u32;
+    type Error = BoxError;
+    type Future = Immediate;
+    fn call(&mut self, request: u32) -> Self::Future { Immediate(request + 1) }
+}
+struct Mapped<S, F>(S, F);
+impl<S, F, Output, Request, Error> Service<Request> for Mapped<S, F>
+where
+    S: Service<Request>,
+    F: FnMut(S::Future) -> Output,
+    Output: Future<Output = Result<S::Response, Error>>,
+    Error: From<S::Error>,
+{
+    type Response = S::Response;
+    type Error = Error;
+    type Future = Output;
+    fn call(&mut self, request: Request) -> Output { (self.1)(self.0.call(request)) }
+}
+trait ServiceExt<Request>: Service<Request> {
+    fn map_future<F, Output, Error>(self, f: F) -> Mapped<Self, F>
+    where Self: Sized,
+        F: FnMut(Self::Future) -> Output,
+        Error: From<Self::Error>,
+        Output: Future<Output = Result<Self::Response, Error>>
+    { Mapped(self, f) }
+}
+impl<S, Request> ServiceExt<Request> for S where S: Service<Request> {}
+struct Erased<Request, Response, Error>(
+    Box<dyn CloneService<Request, Response = Response, Error = Error, Future = BoxFuture<'static, Result<Response, Error>>>>,
+);
+fn erase<S, Request, Response, Error>(service: S) -> Erased<Request, Response, Error>
+where
+    S: Service<Request, Response = Response, Error = Error> + 'static,
+    S::Future: Send + 'static,
+{
+    let mapped = service.map_future(|job| Box::pin(job) as _);
+    Erased(Box::new(mapped))
+}
+fn main() { let _ = erase(Handler).0.call(41); }
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for owner in ["Service", "CloneService"] {
+        let source = source.replace("Box<dyn CloneService<", &format!("Box<dyn {owner}<"));
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    let competing = "impl Service<u16> for Handler {
+    type Response = u32;
+    type Error = BoxError;
+    type Future = Immediate;
+    fn call(&mut self, request: u16) -> Self::Future { Immediate(u32::from(request)) }
+}
+";
+    let ambiguous = source.replace("struct Mapped", &format!("{competing}struct Mapped"));
+    let (declarations, _) = ambiguous.split_once("fn main()").unwrap();
+    let ambiguous = format!("{declarations}
+fn main() {{
+    let mapped = Handler.map_future(|job| Box::pin(job) as _);
+    let _: Erased<u32, u32, BoxError> = Erased(Box::new(mapped));
+}}
+");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `Request`")), "{diagnostics:?}");
+}
