@@ -7126,10 +7126,16 @@ impl Cx<'_> {
             return err(SP, format!("`{name}` cannot be called through `dyn {tr}` (it uses `Self` or generics)"));
         }
         let slot = super_slot.unwrap_or_else(|| decls[..idx].iter().filter(|&&d| self.prog.dyn_method_has_slot(d)).count());
-        let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on() && self.static_result(ds)) {
-            // Receiver evaluation may have borrowed an owner to reach this
-            // object. Keep those loans alive through dispatch only.
-            self.recv_apart_begin(decl, ds.params[0], mark, true, None)
+        let receiver_temps = if let Some(mark) = recv_mark.filter(|_| self.bk_on()) {
+            let pinned = recv_ty.filter(|_| pin.is_some() && self.object_result_uses_type_arguments(ds.ret, 0))
+                .and_then(|ty| self.recv_apart(decl, ty).map(|split| (ty, split)));
+            if let Some((ty, split)) = pinned {
+                self.recv_apart_begin(decl, ty, mark, true, Some(split))
+            } else if self.static_result(ds) {
+                self.recv_apart_begin(decl, ds.params[0], mark, true, None)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -7208,7 +7214,40 @@ impl Cx<'_> {
         if let Some(first) = receiver_temps {
             self.bk_call_temps_end(first);
         }
+        if r.is_ok() && pin.is_some() && receiver_temps.is_some()
+            && let Some(mark) = recv_mark
+            && let Some(&loan) = self.bk.recv_loans.get(&(strip_paren(recv) as *const Expr as usize))
+        {
+            // The result can hold the object's contents. The reborrow of the
+            // pin itself serves only the call.
+            self.bk_exclude_call_result_loans(mc, mark, vec![loan]);
+        }
         r
+    }
+
+    /// An object method can return values supplied by its type arguments or
+    /// ordinary associated types without borrowing through its receiver.
+    fn object_result_uses_type_arguments(&self, ty: Ty, depth: u8) -> bool {
+        if depth == 12 {
+            return false;
+        }
+        let valid = |ty| self.object_result_uses_type_arguments(ty, depth + 1);
+        match ty {
+            Ty::Param(_) | Ty::Unit | Ty::Never | Ty::Bool | Ty::Char => true,
+            Ty::Assoc(projection) => projection.base == Ty::Param(0)
+                && projection.name.chars().all(|ch| ch.is_alphanumeric() || ch == '_'),
+            Ty::Box(inner) | Ty::Array(inner, _) => valid(*inner),
+            Ty::Struct(sid) => {
+                let base = self.prog.base_of(sid);
+                let definition = &self.prog.structs[sid as usize];
+                let nominal = self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
+                    || self.prog.is_tuple(sid) || matches!(self.std_struct_name(sid), "Poll" | "Option" | "Result");
+                nominal && !self.prog.is_async_fut(sid) && !self.prog.is_closure(base) && !self.prog.is_placeholder(sid)
+                    && self.prog.adt_regions.get(&base).is_none_or(|regions| regions.lts.is_empty())
+                    && definition.args.iter().all(|&arg| valid(arg))
+            }
+            ty => ty.is_int() || ty.is_float(),
+        }
     }
 
     /// If the callee's parameter type pt is `F` / `&F` / `&mut F` with a bound `Fn(A) -> B` on F: (A, B) and

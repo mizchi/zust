@@ -3,6 +3,29 @@
 use zustc::{Options, Session};
 
 #[test]
+fn pinned_trait_method_cannot_return_the_receivers_borrow() {
+    let errors = check(r#"
+use std::pin::Pin;
+
+trait View {
+    fn get(self: Pin<&mut Self>) -> &u8;
+}
+
+fn borrow(value: Pin<&mut dyn View>) -> &u8 {
+    value.get()
+}
+
+fn escape(mut value: Pin<Box<dyn View>>) -> &'static u8 {
+    value.as_mut().get()
+}
+
+fn main() {}
+"#);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("E0515"), "{errors:?}");
+}
+
+#[test]
 fn str_bytes_borrow_through_box_deref() {
     let base = r#"
 use std::ops::Deref;
