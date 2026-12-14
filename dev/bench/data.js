@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797257992320,
+  "lastUpdate": 1797258000600,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -500239,6 +500239,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3e2543fcb5af30bcf89d65475c1f7ea04d786b69"
         },
         "date": 1797255881972,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1682,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.83,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6487,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d34754166f4558a6674fdf9bc8721c8585aa0ccf",
+          "message": "Restore bit-set counting and growth (#2035)\n\n* Preserve generic iterator item bounds inside closures\n\n* Support the finite repeat_n iterator\n\n* Keep iterator callback bounds during inline expansion\n\nSelect RepeatN implementations only with their owner so unrelated iterator and default calls do not increase cache size.\n\n* Preserve iterator item bounds in inferred callbacks",
+          "timestamp": "2026-12-14T23:05:06+09:00",
+          "tree_id": "9fb4882c58271bfad2800d7532589fd23050944b",
+          "url": "https://github.com/mizchi/zust/commit/d34754166f4558a6674fdf9bc8721c8585aa0ccf"
+        },
+        "date": 1797257999723,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
