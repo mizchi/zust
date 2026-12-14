@@ -1338,6 +1338,19 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             || prog.use_names.contains(n);
         !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') && !e.contains("(unsupported path)") && !item
     };
+    // (a type nothing of the program's declares, `let _: A = x.boo()` (an associated type named without `Self::`, rustc's
+    // "cannot find type `A` in this scope"): holds whatever the parameters are. Not a parameter's name, nor a name an
+    // item has in a module or a block)
+    let undeclared_type = |e: &str| {
+        let Some(r) = e.split("cannot find type `").nth(1) else { return false };
+        let n = r.split('`').next().unwrap_or("");
+        let named = |k: &String| k == n || k.rsplit("::").next() == Some(n);
+        !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') && &r[n.len()..] == "`"
+            && !prog.struct_index.keys().any(named) && !prog.aliases.keys().any(named) && !prog.traits.contains_key(n)
+            && !prog.user_traits.contains(n) && !prog.use_names.contains(n)
+            && !f.sig.generics.params.iter().any(|p| matches!(p, crate::parse::GParam::Ty(x, ..) | crate::parse::GParam::Const(x, ..) if x == n))
+            && !cx.rg.inst_args.iter().any(|&t| matches!(t, Ty::Struct(s) if prog.structs[s as usize].name.trim_end_matches('#') == n))
+    };
     // (E0599: a method of a parameter with no bounds but markers (`fn f<T>(t: T) { t.clone() }`), and no where clause:
     // no trait gives it one, unless a blanket impl does (`impl<T> Tr for T`, std's `Into`), whatever the parameter is)
     let unbounded_method = |e: &str| -> Option<String> {
@@ -1373,11 +1386,21 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (and `T::m`, which zustc's reading of paths leaves as "cannot find value (unsupported path)": an item no bound
     // gives, param_lacks_item. `T::try_from()` of a `T: Copy` in edition 2015, methods/missing-method-on-type-parameter)
     let unbounded_path = |e: &str| -> Option<String> {
+        let i = e.find("cannot find value `")?;
+        let (n, m) = e[i + 19..].strip_suffix("` (unsupported path)")?.split_once("::")?;
+        // (`T::Item`, an associated type or nothing as a value: a CamelCase name that no item of the program's has, a
+        // constant or a fn, of a parameter bounded by std's traits only (which declare no such constant; a program
+        // trait's constant with no impl is no constant of the program's yet). associated-types/associated-type-as-value)
+        if m.starts_with(|c: char| c.is_ascii_uppercase()) && m.contains(|c: char| c.is_ascii_lowercase()) && !m.contains(':')
+            && !prog.consts.iter().any(|c| c.name.rsplit("::").next() == Some(m)) && prog.fns_named(m).is_none_or(|ids| ids.is_empty())
+            && cx.rg.inst_args.iter().any(|&a| matches!(a, Ty::Struct(s) if prog.is_placeholder(s) && prog.structs[s as usize].name.strip_suffix('#') == Some(n)
+                && prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(|b| !prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())))))
+        {
+            return Some(format!("{}no associated function or constant named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]));
+        }
         if !f.sig.generics.preds.is_empty() || where_bound {
             return None;
         }
-        let i = e.find("cannot find value `")?;
-        let (n, m) = e[i + 19..].strip_suffix("` (unsupported path)")?.split_once("::")?;
         // (a fn's name, not a constant's: a trait's constant is a value of the path too)
         if m.contains(':') || !m.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || prog.consts.iter().any(|c| c.name.rsplit("::").next() == Some(m)) {
             return None;
@@ -1417,7 +1440,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
-    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }

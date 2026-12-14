@@ -3210,7 +3210,7 @@ impl Session {
             if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition()) {
                 return Err(e);
             }
-            if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, user) {
+            if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, &sums, user) {
                 return Err(e);
             }
         }
@@ -17609,14 +17609,39 @@ fn std_macro_reexport(path: &[&[u8]]) -> bool {
     }
 }
 
+/// The names the `use`s of the source as written write (the preprocessing takes std's `use`s away), and whether one
+/// is a glob: each `use ` that starts a declaration (after its line's indentation and a `pub`, or after a `;`, a
+/// brace, an attribute's `]` or a `pub` / `pub(..)`: `#[allow(unused_imports)] use std::borrow::Cow;`), to its `;`
+fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
+    let mut names: crate::fxhash::FxSet<&str> = Default::default();
+    let mut globs = false;
+    let id = |c: char| c == '_' || c.is_alphanumeric();
+    // (a visibility's `pub`, as a word)
+    let public = |t: &str| t.strip_suffix("pub").is_some_and(|r| !r.ends_with(id));
+    for (k, _) in src0.match_indices("use ") {
+        let line = src0[src0[..k].rfind('\n').map_or(0, |i| i + 1)..k].trim();
+        let before = src0[..k].trim_end();
+        let starts = line.is_empty() || line.starts_with("pub") || before.ends_with([';', '{', '}', ']']) || public(before)
+            || before.strip_suffix(')').and_then(|r| r.rfind('(').map(|o| &r[..o])).is_some_and(|r| public(r.trim_end()));
+        if !starts || src0[..k].ends_with(id) {
+            continue;
+        }
+        let r = &src0[k + 4..src0[k..].find(';').map_or(src0.len(), |e| k + e)];
+        globs |= r.contains('*');
+        names.extend(r.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()));
+    }
+    (globs, names)
+}
+
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc
-/// 1.100's E0412), at the name. Read from the header's tokens: a capitalized name in the self type or in the trait's
-/// arguments, not the trait itself, not a path's segment (`T::A`, `E::V`), an associated type's name (`Item = ..`), a
-/// bound (after `dyn`, `impl`, `:`, `+`), a macro, `Self` or one of the impl's parameters. A single file's, with no
+/// 1.100's E0412), at the name. Read from the header's tokens: a capitalized name in the self type, in the trait's
+/// arguments, in the parameters' bounds' arguments or in the where clause (`where T: Into<Cow<'static, str>>`), not the
+/// trait itself, not a path's segment (`T::A`, `E::V`), an associated type's name (`Item = ..`), a bound (after `dyn`,
+/// `impl`, `:`, `+`, `?`), a macro, `Self` or one of the impl's parameters. A single file's, with no
 /// glob `use` (a glob may bring any name); a name the program, its prelude or a `use` gives is no error
 #[cold]
 #[inline(never)]
-fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], user: usize) -> Option<String> {
+fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
     let mut globs: Option<bool> = None;
     let known = |n: &str| {
         prog.struct_index.contains_key(n) || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.user_traits.contains(n) || prog.use_names.contains(n)
@@ -17625,9 +17650,19 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
             || STD_TRAITS.contains(&n)
             || prog.consts.iter().any(|c| c.name == n)
     };
+    // (in the parameters' bounds and the where clause, a type or alias the prelude's selection brings for std's types
+    // the text names (`Cow`, `Path`) is known only by a `use`, as unknown_bound_argument reads a fn's)
+    let prelude_only = |n: &str| {
+        !matches!(n, "Box" | "Vec" | "String" | "Option" | "Result")
+            && (prog.struct_index.get(n).is_some_and(|&sid| prog.struct_item.get(sid as usize).is_none_or(|&it| (it as usize) >= user))
+                || prog.aliases.contains_key(n) && !sums[..user.min(sums.len())].iter().any(|s| s.aliases.iter().any(|a| a.0 == n)))
+            && !prog.use_names.contains(n)
+    };
+    let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
+    let imported = |n: &str| used.get_or_init(|| written_use_names(src0)).1.contains(n);
     for it in items[..user.min(items.len())].iter().filter(|it| matches!(it.kind, crate::lexer::ItemKind::ImplHeader)) {
         // (the header's identifiers first: one whose capitalized names are all known is not tokenized)
-        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()) && !known(n))) {
+        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()) && (!known(n) || prelude_only(n)))) {
             continue;
         }
         let text = src.get(it.start..it.end)?;
@@ -17670,7 +17705,10 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
             d == 0 && toks[j].0 == 0 && tk(j) == "for" && !sym(j + 1, b'<')
         });
         let trait_at = if has_for { Some(k) } else { None };
-        while k < toks.len() && !sym(k, b'{') && tk(k) != "where" {
+        // (the parameters' bounds and the where clause too: `impl<T: Into<Cow<'static, str>>>`, `where T: AsRef<Path>`)
+        let header = k..(k..toks.len()).find(|&j| toks[j].0 == 0 && tk(j) == "where").unwrap_or(toks.len());
+        k = imp + 1;
+        while k < toks.len() && !sym(k, b'{') {
             let n = tk(k);
             let named = toks[k].0 == 0 && n.starts_with(|c: char| c.is_ascii_uppercase());
             // (a name after `'` is a lifetime (`for<'A> fn(&'A ())`); one before `:` is a path segment (`Foo::`), a
@@ -17684,10 +17722,10 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], u
                 || (k >= 2 && sym(k - 1, b':') && sym(k - 2, b':'))
                 || sym(k + 1, b'!')
                 || sym(k + 1, b'=')
-                || (k >= 1 && (sym(k - 1, b':') || sym(k - 1, b'+') || matches!(tk(k - 1), "dyn" | "impl")));
-            if !skip && !known(n) {
+                || (k >= 1 && (sym(k - 1, b':') || sym(k - 1, b'+') || sym(k - 1, b'?') || matches!(tk(k - 1), "dyn" | "impl")));
+            if !skip && !(known(n) && (header.contains(&k) || !prelude_only(n) || imported(n))) {
                 // (read once: whether a `use` of the source as written is a glob)
-                if *globs.get_or_insert_with(|| src0.contains("::*") || src0.contains("::{*")) {
+                if *globs.get_or_insert_with(|| used.get_or_init(|| written_use_names(src0)).0 || src0.contains("::*") || src0.contains("::{*")) {
                     return None;
                 }
                 // (an item of the name anywhere in the source as written: a const generic argument's const
@@ -17796,22 +17834,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
     // the preprocessing takes std's `use`s away; and whether one is a glob)
     let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
     let imported = |n: &str| {
-        let (globs, names) = used.get_or_init(|| {
-            let mut names: crate::fxhash::FxSet<&str> = Default::default();
-            let mut globs = false;
-            // (each `use ` that starts a declaration (after its line's indentation and a `pub`), to its `;`)
-            for (k, _) in src0.match_indices("use ") {
-                let ls = src0[..k].rfind('\n').map_or(0, |i| i + 1);
-                let before = src0[ls..k].trim();
-                if !(before.is_empty() || before.starts_with("pub")) {
-                    continue;
-                }
-                let r = &src0[k + 4..src0[k..].find(';').map_or(src0.len(), |e| k + e)];
-                globs |= r.contains('*');
-                names.extend(r.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()));
-            }
-            (globs, names)
-        });
+        let (globs, names) = used.get_or_init(|| written_use_names(src0));
         *globs || names.contains(n)
     };
     let classify = |name: &str, shadows: bool| {
@@ -18047,13 +18070,47 @@ fn unknown_bound_argument<'b>(
     None
 }
 
-/// The offset of the first n in text as a whole word (of the lexer's identifier bytes), not a path's segment nor a
-/// lifetime's name (`'Missing` before `Into<Missing>`)
+/// The offset of the first n in text as a whole word (of the lexer's identifier bytes), not a path's segment, a
+/// lifetime's name (`'Missing` before `Into<Missing>`) nor a string literal's text (`extern "C" fn()` before `Into<C>`)
 fn whole_word(text: &str, n: &str) -> Option<usize> {
     let tb = text.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+    // (whether k is inside a string literal: one that starts before k and does not end before it. A raw string ends at
+    // its `"` and as many `#` as it starts with (`r#"a " b"#`); a quote in a char literal (`'"'`) starts none)
+    let in_string = |k: usize| {
+        let mut j = 0;
+        while j < k {
+            match tb[j] {
+                b'\'' if tb.get(j + 1) == Some(&b'"') && tb.get(j + 2) == Some(&b'\'') => j += 2,
+                b'\'' if tb.get(j + 1) == Some(&b'\\') && tb.get(j + 2) == Some(&b'"') && tb.get(j + 3) == Some(&b'\'') => j += 3,
+                b'"' => {
+                    let hashes = tb[..j].iter().rev().take_while(|&&c| c == b'#').count();
+                    let r = j - hashes;
+                    let raw = r > 0 && tb[r - 1] == b'r'
+                        && (r == 1 || !id(tb[r - 2]) || matches!(tb[r - 2], b'b' | b'c') && (r == 2 || !id(tb[r - 3])));
+                    let mut e = j + 1;
+                    let end = loop {
+                        match tb.get(e) {
+                            None => break None,
+                            Some(b'\\') if !raw => e += 2,
+                            Some(b'"') if !raw || tb.get(e + 1..e + 1 + hashes).is_some_and(|t| t.iter().all(|&c| c == b'#')) => break Some(e + hashes),
+                            _ => e += 1,
+                        }
+                    };
+                    match end {
+                        Some(e) if e < k => j = e,
+                        _ => return true,
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    };
     text.match_indices(n).map(|(k, _)| k).find(|&k| {
         (k == 0 || !id(tb[k - 1]) && tb[k - 1] != b'\'') && tb.get(k + n.len()).is_none_or(|&c| !id(c)) && !text[..k].ends_with("::") && !text[k + n.len()..].starts_with("::")
+            && !in_string(k)
     })
 }
 
