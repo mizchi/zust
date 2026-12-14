@@ -15894,6 +15894,51 @@ impl Program {
         self.resolve_env(&syn, &env).ok().filter(|&t| !self.has_param(t))
     }
 
+    /// Whether a written bound or qualifier names the standard fallible conversion trait.
+    pub fn is_std_try_into(&self, name: &str) -> bool {
+        let head = name.split('<').next().unwrap_or(name).trim().trim_start_matches("::");
+        matches!(head, "std::convert::TryInto" | "core::convert::TryInto")
+            || head == "TryInto" && !self.user_traits.contains("TryInto")
+    }
+
+    /// The success and error types of a placeholder's single standard `TryInto` bound.
+    pub fn placeholder_try_into(&self, sid: u32) -> Option<(Ty, Ty)> {
+        let bounds = self.structs[sid as usize].placeholder.as_ref()?;
+        let mut bounds = bounds.iter().filter(|bound| self.is_std_try_into(bound));
+        let bound = bounds.next()?;
+        if bounds.next().is_some() {
+            return None;
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let [target] = args.as_slice() else { return None };
+        let (owner, _) = self.placeholder_owner(sid)?;
+        let signature = &self.sigs[owner as usize];
+        let params: Vec<_> = signature.generics.iter().enumerate().map(|(i, (name, bounds))| {
+            (name.clone(), Ty::Struct(self.placeholder(owner, i as u32, name, bounds)))
+        }).collect();
+        let self_ty = signature.self_ty.map(|ty| {
+            if self.has_param(ty) {
+                self.subst(ty, &params.iter().map(|&(_, ty)| ty).collect::<Vec<_>>())
+            } else {
+                ty
+            }
+        }).or_else(|| params.iter().find(|(name, _)| name == "Self").map(|&(_, ty)| ty));
+        let env = TyEnv { self_sid: signature.impl_of, params, self_ty };
+        let target = self.resolve_env(target, &env).ok()?;
+        let bindings = crate::ast_summary::assoc_bindings(bound);
+        let error = if let Some((_, written)) = bindings.iter().find(|(name, _)| matches!(name.as_str(), "Error" | "__u_Error")) {
+            self.resolve_env(written, &env).ok()?
+        } else {
+            let error = self.assoc_placeholder(sid, "Error")?;
+            let (_, origin, _) = self.assoc_placeholder_of(error)?;
+            if &origin != bound {
+                return None;
+            }
+            Ty::Struct(error)
+        };
+        Some((target, error))
+    }
+
     /// A placeholder's associated type (`<T# as MyTrait>::Output` with `T: MyTrait` and `trait MyTrait { type Output;
     /// }`): a placeholder of its own, made once, bounded as the trait declares it. None where no bound's trait
     /// declares it, or the bound binds it (`T: Iterator<Item = u32>`)
@@ -17654,6 +17699,15 @@ impl Program {
                 let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
                 let base = self.pred_subject(base, "", sig, names, args)?;
                 let trait_arguments = trait_arguments.iter().map(|arg| self.pred_subject(arg, "", sig, names, args)).collect::<Option<Vec<_>>>()?;
+                if self.is_std_try_into(trait_name)
+                    && matches!(member, "Error" | "__u_Error")
+                    && let Ty::Struct(sid) = base
+                    && self.is_placeholder(sid)
+                    && let Some((target, error)) = self.placeholder_try_into(sid)
+                    && trait_arguments == [target]
+                {
+                    return Some(error);
+                }
                 return self.assoc_of_targs(base, trait_name, &trait_arguments, member);
             }
             // (a qualified path's trait is marked in the name, `#tr:Tr:A` of `<X as Tr>::A` (tysyn): the name without
