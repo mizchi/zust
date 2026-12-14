@@ -342,6 +342,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      statuses: write
     defaults:
       run:
         shell: bash
@@ -353,9 +354,12 @@ jobs:
           path: ${{ runner.temp }}/parts
           merge-multiple: true
       - name: Lower the ceilings to main's KPIs
+        if: github.ref == 'refs/heads/main'
         env:
+          GH_TOKEN: ${{ github.token }}
           PLANNED: ${{ needs.plan.outputs.env }}
         run: |
+          source scripts/publish-ci-report.sh
           cat "$RUNNER_TEMP"/parts/head-*.txt > "$RUNNER_TEMP/head.txt"
           python3 bench/kpi_ratchet.py check bench/kpi_ratchet.txt --head "$RUNNER_TEMP/head.txt" --env "$PLANNED" --warn
           git config user.name "github-actions[bot]"
@@ -370,7 +374,7 @@ jobs:
               | tee -a "$GITHUB_STEP_SUMMARY"
             if git diff --quiet -- bench/kpi_ratchet.txt; then exit 0; fi
             git commit -q -m "KPI ratchet: ceilings measured on ${GITHUB_SHA::7} [skip ci]" bench/kpi_ratchet.txt
-            if git push -q origin HEAD:main; then exit 0; fi
+            if publish_ci_report; then exit 0; fi
             sleep $((i * 5))
           done
           echo "::warning::could not push bench/kpi_ratchet.txt (main moved on); the next push to main lowers the ceilings"
