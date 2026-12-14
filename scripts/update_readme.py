@@ -9,7 +9,6 @@ usage: python3 scripts/update_readme.py [--ci-dir out/ci] [--ui-json out/ci/rust
 What it rewrites, in each of the files (anything else is left as written):
 - blocks between `<!-- auto:NAME -->` and `<!-- /auto:NAME -->`:
   - `kpi`: the KPI table, from ci-dir/zustc.json and ci-dir/analyzer.json (bench/ci_bench.py)
-  - `kpi-summary`: the times of builds and `check` only (the README's summary of `kpi`)
   - `ui`: the tests/ui table, from the rust_ui.py summary (--json)
   - `failures`: for each tests/ui directory with failing tests, the most common reasons they fail, with links to
     some of the tests, from rust_ui.py --reasons
@@ -69,20 +68,6 @@ def kpi_table(z, a):
               "| p50: " + ", ".join(q.split()[0] for q in lsp) + " | " + " / ".join(q.split(" ", 1)[1] for q in lsp) + " |",
               f"| startup until indexed | {v(a, 'lsp ready (startup to indexed)', '{:.0f} ms')} |",
               f"| peak RSS | {v(a, 'lsp peak RSS', '{:.1f} MiB')} |"]
-    return "\n".join(lines)
-
-
-def kpi_summary(z):
-    def v(k, fmt):
-        return fmt.format(z[k]) if k in z else "-"
-    lines = ["| | gen1000 | gen5000 |", "|---|---:|---:|"]
-    for label, key, fmt in (
-        ("cold build", "build cold", "{:.0f} ms"),
-        ("no-op build", "build noop", "{:.1f} ms"),
-        ("build after editing one function", "build edit 1 fn", "{:.1f} ms"),
-        ("`check`", "check", "{:.0f} ms"),
-    ):
-        lines.append(f"| {label} | {v(f'gen1000 {key}', fmt)} | {v(f'gen5000 {key}', fmt)} |")
     return "\n".join(lines)
 
 
@@ -195,8 +180,6 @@ def main():
 
         if z or an:
             block("kpi", kpi_table(z, an))
-        if z:
-            block("kpi-summary", kpi_summary(z))
         if ui:
             block("ui", ui_table(ui["kinds"]))
         if c is not None:

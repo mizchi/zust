@@ -20,8 +20,9 @@ does not use). cargo fetches the sources from crates.io. Then, for x86_64 Linux:
   3. with --tests, for the crates that build: the crate's own tests (lib, bins, tests/; not doc tests), copied from
      its crates.io package into the work directory, under `cargo test` and `zago test`, compared test by test.
 A crate's status is the first of: graph-fail (zago cannot plan the graph), errors (its own code has errors),
-blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates run on the host,
-where rustc builds them, and crates for other platforms are listed but not probed.
+blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates are not probed on
+their own: zago builds and runs them for the crates that use them, which test them. Crates for another target are
+listed but not probed on x86_64 Linux; neither kind is counted.
 """
 import argparse
 import collections
@@ -852,8 +853,8 @@ def write_report(res, history):
         if v or st in ("builds", "errors", "blocked"):
             o.append(f"| {st} | {len(v)} / {len(C)} ({pct(len(v), len(C))}) | {pct(sum(c['downloads'] for c in v), dl)} | {meaning[st]} |")
     o += ["",
-          f"- Not probed: {n_pm} proc-macro crates (rustc builds them for the host; the crates that use them test them) "
-          f"and {n_os} crates for other platforms.",
+          f"- Not counted: {n_pm} proc-macro crates (zago builds and runs them for the crates that use them, which test "
+          f"them) and {n_os} crates for another target.",
           f"- Errors zustc reports in the probes' graphs: **{s['n_err']}** in {len(s['with_err'])} of "
           f"{len(s['P'])} packages. A lower bound: zustc stops reading a crate at a syntax or macro error, and checks "
           "each function only up to its first error, so fixing one can show more."]
@@ -932,12 +933,12 @@ def write_report(res, history):
     o += ["", "## All crates", "", "By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: in the "
           "crate's own code; *blocked by*: the packages of its graph with errors."]
     for cat, label in res.get("categories", CATEGORIES).items():
-        cs = sorted((c for c in allc if c.get("category", "other") == cat), key=lambda c: c["rank"])
+        cs = sorted((c for c in C if c.get("category", "other") == cat), key=lambda c: c["rank"])
         if not cs:
             continue
         o += ["", f"### {label}", "", "| # | crate | status | own errors | blocked by | first error |", "|---:|---|---|---:|---|---|"]
         for c in cs:
-            st = c["status"] if c["kind"] == "lib" else c["kind"]
+            st = c["status"]
             if c.get("tests"):
                 st += f" (tests: {c['tests']})"
             bb = ", ".join(c.get("blocked_by", [])[:3]) + (" …" if len(c.get("blocked_by", [])) > 3 else "")

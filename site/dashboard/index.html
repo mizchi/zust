@@ -38,7 +38,8 @@
       <a href="../dashboard/" aria-current="page">Retrospective</a>
       <a href="../crates/">Crate support</a>
       <a href="../compare/">Against rustc, forge, blaze</a>
-      <a class="ext" href="../dev/bench/">Benchmarks</a>
+      <a href="../playground/">Zust(Rust) Playground</a>
+      <a href="../benchmarks/">Benchmarks</a>
       <a class="ext" href="https://github.com/mizchi/zust">GitHub</a>
     </nav>
     <nav class="toc" aria-label="On this page">
@@ -49,7 +50,6 @@
       <a href="#progress">Open PRs and 90%</a>
       <a href="#kpi">Speed KPIs</a>
       <a href="#code">Code size</a>
-      <a href="#sessions">Agent sessions</a>
       <a href="#daily">By day</a>
       <a href="#method">How the numbers are made</a>
     </nav>
@@ -135,13 +135,6 @@
     </div>
   </section>
 
-  <section class="sec" id="sessions">
-    <h2>Agent sessions</h2>
-    <p class="note">Commits grouped by their Claude-Session trailer, sessions with 5 or more commits. A bar spans the
-      first to the last commit, which does not mean the agent worked all of that time.</p>
-    <div class="chart short" id="c-sess"></div>
-  </section>
-
   <section class="sec" id="daily">
     <h2>By day (UTC)</h2>
     <div class="tablewrap"><table class="table" id="t-daily">
@@ -173,7 +166,7 @@
 
 <script>
 (() => {
-  const NAMES = ['hourly', 'ui', 'kpi', 'loc', 'daily', 'sessions', 'milestones', 'pending', 'forecast'];
+  const NAMES = ['hourly', 'ui', 'kpi', 'loc', 'daily', 'milestones', 'pending', 'forecast'];
   const KINDS = [['run_pass', 'run-pass', 'builds, runs, same output'], ['check_pass', 'check-pass', 'accepted by zustc check'],
                  ['build_pass', 'build-pass', 'builds'], ['compile_fail', 'compile-fail', 'rejected at an annotated line']];
   const KPIS = [['edit_build_M', 'gen5000 edit one fn'], ['check_M', 'gen5000 check'], ['traits_check_M', 'traits check'],
@@ -225,18 +218,16 @@
 
   // ---- summary ----
   function summarize(D) {
-    const H = 36e5, t = (s) => +new Date(s), last = (a) => a[a.length - 1];
+    const last = (a) => a[a.length - 1];
     const kpiFL = (k) => { const v = D.kpi.map((r) => r[k]).filter((x) => x != null); return [v[0], last(v)]; };
     const drift = (k) => { const [a, b] = kpiFL(k); return (b / a - 1) * 100; };
     const ms = D.milestones.find((m) => m.commit === 'c155863e');
     const u0 = D.ui[0], u1 = last(D.ui), l0 = D.loc[0], l1 = last(D.loc);
     return {
-      hours: Math.round((t(last(D.hourly).hour) - t(D.hourly[0].hour)) / H) + 1,
-      active: D.hourly.filter((h) => h.commits > 0).length,
       commits: d3.sum(D.hourly, (h) => h.commits),
       commitsCompat: d3.sum(D.hourly.filter((h) => h.phase === 'compat'), (h) => h.commits),
-      compatHours: Math.round((t(u1.time) - t(ms ? ms.time : u0.time)) / H),
-      u0, u1, l0, l1, kpiChanges: D.kpi.length, drift, kpiFL,
+      specSince: new Date(ms ? ms.time : u0.time),
+      u0, u1, l0, l1, drift, kpiFL,
     };
   }
 
@@ -247,10 +238,9 @@
     const since = (k) => (ends(k)[0] ? dayFmt(new Date(ends(k)[0].time)) : '—');
     const dlt = (k) => (r(k) == null || r0(k) == null ? null : r(k) - r0(k));
     document.getElementById('lede').textContent =
-      `In the ${S.compatHours} hours after rustc's tests/ui became the spec, the run-pass rate went from ${f1(r0('run_pass'))}% to ` +
-      `${f1(r('run_pass'))}% and the compile-fail rate from ${f1(r0('compile_fail'))}% to ${f1(r('compile_fail'))}%. ` +
-      `Across the ${S.kpiChanges} changes measured meanwhile, a rebuild after editing one function took ${pct(S.drift('edit_build_M'))} instructions ` +
-      `and check ${pct(S.drift('check_M'))}.`;
+      `Since rustc's tests/ui became the spec on ${dayFmt(S.specSince)}, the run-pass rate went from ${f1(r0('run_pass'))}% to ` +
+      `${f1(r('run_pass'))}% and the compile-fail rate from ${f1(r0('compile_fail'))}% to ${f1(r('compile_fail'))}%, ` +
+      `over the tests zustc can be asked to handle.`;
     const asof = `${S.u1.commit}, ${d3.utcFormat('%Y-%m-%d')(new Date(S.u1.time))}`;
     document.getElementById('asof').textContent = asof; document.getElementById('foot-asof').textContent = asof;
     const [na, nb] = S.kpiFL('noop_build_M');
@@ -258,13 +248,12 @@
     document.getElementById('zs').textContent = fmt(S.l1.zustscript_lines);
 
     const good = (v) => (Math.abs(v) < 0.05 ? '' : v < 0 ? 'good' : 'bad');
-    const e = S.drift('edit_build_M');
+    // (a pass rate's change, colored by its direction)
+    const dir = (v) => (v == null || Math.abs(v) < 0.05 ? '' : v > 0 ? 'good' : 'bad');
     document.getElementById('tiles').replaceChildren(
-      tile('Elapsed, first to last commit', `${S.hours} h`, `commits in ${S.active} of those hours`),
       tile('Commits', fmt(S.commits), `${fmt(S.commitsCompat)} after tests/ui became the spec`),
-      tile('run-pass rate', `${f1(r('run_pass'))}%`, `${pt(dlt('run_pass'))} since ${since('run_pass')}`, 'good'),
-      tile('compile-fail rate', `${f1(r('compile_fail'))}%`, `${pt(dlt('compile_fail'))} since ${since('compile_fail')}`, 'good'),
-      tile('Rebuild after one edit', pct(e), `instructions, over ${S.kpiChanges} changes`, good(e)),
+      tile('run-pass rate', `${f1(r('run_pass'))}%`, `${pt(dlt('run_pass'))} since ${since('run_pass')}`, dir(dlt('run_pass'))),
+      tile('compile-fail rate', `${f1(r('compile_fail'))}%`, `${pt(dlt('compile_fail'))} since ${since('compile_fail')}`, dir(dlt('compile_fail'))),
       tile('Implementation / tests', `${si(S.l1.impl_lines)} / ${si(S.l1.test_lines)}`,
         `lines; ×${(S.l1.impl_lines / S.l0.impl_lines).toFixed(1)} / ×${(S.l1.test_lines / S.l0.test_lines).toFixed(1)} since the start`),
     );
@@ -457,24 +446,6 @@
     lines(document.getElementById('c-ecode'), rows, [['error_codes', 'Distinct error codes']], 'Distinct rustc error codes in the source over time', fmt);
   }
 
-  // ---- sessions ----
-  function renderSessions(D) {
-    const rows = D.sessions.map((s) => ({...s, a: new Date(s.first), b: new Date(s.last)}));
-    const node = document.getElementById('c-sess'), C = series();
-    const {svg, W, h} = frame(node, rows.length * 32 + 34, 'Agent sessions: first to last commit');
-    const labels = rows.map((r) => `${r.session} · ${fmt(r.commits)} commits`);
-    const m = {t: 6, r: 12, b: 24, l: measure(svg, labels) + 14};
-    const x = d3.scaleTime().domain(d3.extent(D.hourly, (r) => new Date(r.hour))).range([m.l, W - m.r]);
-    const y = d3.scaleBand().domain(rows.map((r) => r.session)).range([m.t, h - m.b]).padding(0.3);
-    svg.append('g').attr('class', 'grid').attr('transform', `translate(0,${h - m.b})`).call(d3.axisBottom(x).ticks(ticksFor(W - m.l)).tickFormat(dfmt).tickSize(-(h - m.b - m.t)));
-    rows.forEach((r, i) => {
-      svg.append('text').attr('class', 'lbl').attr('x', m.l - 8).attr('y', y(r.session) + y.bandwidth() / 2 + 4).attr('text-anchor', 'end').text(labels[i]);
-      svg.append('rect').attr('x', x(r.a)).attr('y', y(r.session)).attr('width', Math.max(2, x(r.b) - x(r.a))).attr('height', y.bandwidth()).attr('rx', 3).attr('fill', C[i % C.length])
-        .on('pointermove', (ev) => showTip(ev, [[`${r.session} (…${r.session_id})`, 'mute'], [`${tfmt(r.a)} → ${tfmt(r.b)}`], [`${fmt(r.commits)} commits`]]))
-        .on('pointerleave', hideTip);
-    });
-  }
-
   // ---- open pull requests and the forecast ----
   function renderProgress(D, man) {
     const all = D.forecast.find((r) => r.kind === 'all');
@@ -529,7 +500,7 @@
   function render() {
     if (!D) return;
     const S = summarize(D);
-    renderText(D, S); renderCommits(D); renderUI(D); renderProgress(D, M); renderKPI(D); renderCode(D); renderSessions(D); renderDaily(D);
+    renderText(D, S); renderCommits(D); renderUI(D); renderProgress(D, M); renderKPI(D); renderCode(D); renderDaily(D);
   }
   // The data directory follows the repo-retrospective/v1 contract: read the manifest, then the files it names.
   const getJSON = (f) => fetch(`data/${f}`).then((r) => { if (!r.ok) throw new Error(`${f}: ${r.status}`); return r.json(); });

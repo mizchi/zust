@@ -91,8 +91,9 @@ The first that applies:
 | builds | zago builds the crate and every dependency |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
-Proc-macro crates are not probed: they run on the host, where rustc builds them, and the crates that use them test
-them. Crates for other platforms (windows-*, wasm-bindgen, …) are listed and not probed.
+Proc-macro crates are not probed on their own: zago builds and runs them for the crates that use them, which test
+them. Crates for another target (windows-*, core-foundation, …) are listed and not probed on x86_64 Linux. Neither
+kind is counted.
 
 ## Categories
 

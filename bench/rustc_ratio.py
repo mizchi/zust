@@ -5,6 +5,7 @@ above (bench/rustc_ratio.txt).
 usage: python3 bench/rustc_ratio.py measure [--out PATH] [--reps N] [--quick]
        python3 bench/rustc_ratio.py check FLOORS --head PATH [--env ENV]
        python3 bench/rustc_ratio.py raise FLOORS --head PATH [--env ENV] [--sha SHA]
+       python3 bench/rustc_ratio.py site --head PATH --out PATH [--sha SHA] [--url URL]
        (from the repository root, after `cargo build --release -p zustc -p zago`; the scenarios need the network)
 
 The KPI ratchet (bench/kpi_ratchet.py) holds zustc to its own past: instruction counts, which do not move with the
@@ -26,6 +27,10 @@ higher (the 20% is room for the noise of wall-clock times on a shared runner); a
 1 has a floor too: it is a place where zustc is behind, and the floor keeps it from falling further while it is fixed.
 The floors hold in the `env` they were measured in (rustc's version and the machine's CPUs): in another one, `check`
 passes and `raise` sets every floor anew.
+
+`site` writes a measurement as one run of the /compare/ page (site/compare/data/rustc_ratio.json): each program's
+times by tool and scenario, under the names the page uses. The workflow commits it on main after each measurement,
+the floors met or not, and the Pages workflow publishes it.
 """
 import argparse
 import json
@@ -180,7 +185,9 @@ def measure(a):
         raw["deps"] = deps(a.reps)
         raw["scenarios"] = scenarios(a.reps, SCENARIO_PROJECTS)
         raw["realworld"] = realworld(a.reps, REALWORLD_APPS)
-    res = {"env": environment(), "ratios": ratios_of(raw), "raw": raw}
+    commit = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    res = {"env": environment(), "date": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "commit": commit,
+           "reps": a.reps, "ratios": ratios_of(raw), "raw": raw}
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
     print(f"env: {res['env']}")
@@ -273,6 +280,64 @@ def raise_floors(a):
     return 0
 
 
+# The page's scenario names (site/compare/data/compare.json) for the measured ones that differ: deps_bench.py's steps,
+# realworld.py's edits, gen1000's edit (the body of one function)
+SITE_DEPS = {"noop": "no-op", "low-body": "body", "low-sig": "sig", "app-body": "app"}
+SITE_RW = {"edit-app": "app", "edit-type": "type", "edit-field": "field"}
+SITE_GEN = {"edit": "body"}
+SITE_NOTES = {"deps body": "an edit of a low crate's body", "deps sig": "an edit of a low crate's signature",
+              "deps app": "an edit of the app's body", "gen1000 body": "the body of one function (f500)"}
+
+
+def site_run(head, sha=None, url=None):
+    """one run of the /compare/ page from a measurement: {row: {tool: {scenario: ms}}}, zust's side as `zust`, rustc
+    through cargo as `cargo` and rustc on one file as `rustc` (sizes and memory left out)"""
+    raw = head.get("raw", {})
+    times = {}
+
+    def put(row, tool, values, names=None):
+        names = names or {}
+        times.setdefault(row, {})[tool] = {names.get(k, k): round(v, 1) for k, v in values.items()
+                                           if k not in ("disk", "peak RSS") and isinstance(v, (int, float))}
+
+    if "gen1000" in raw:
+        put("gen1000", "zust", raw["gen1000"]["zustc"], SITE_GEN)
+        put("gen1000", "rustc", raw["gen1000"]["rustc"], SITE_GEN)
+    if raw.get("deps"):
+        put("deps", "zust", {k: v["zustc"] for k, v in raw["deps"].items()}, SITE_DEPS)
+        put("deps", "cargo", {k: v["cargo"] for k, v in raw["deps"].items()}, SITE_DEPS)
+    for project, r in raw.get("scenarios", {}).items():
+        put(project, "zust", r["times"]["zago"])
+        put(project, "cargo", r["times"]["cargo"])
+    for app, r in raw.get("realworld", {}).items():
+        put(app, "zust", r["zago"], SITE_RW)
+        put(app, "cargo", r["cargo"], SITE_RW)
+    env = head.get("env", "")
+    reps = head.get("reps")
+    return {
+        "id": "rustc-ratio",
+        "date": head.get("date") or time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+        "commit": sha or head.get("commit", ""),
+        "machine": "; ".join(x for x in [env.replace(" | ", "; "), "a GitHub Actions runner",
+                                         f"medians of {reps}" if reps else ""] if x),
+        "source": "the weekly rustc ratio workflow (bench/rustc_ratio.py)",
+        "url": url or "https://github.com/mizchi/zust/actions/workflows/rustc-ratio.yml",
+        "summary": summary(head.get("ratios", {})).split(";")[0],
+        "notes": {k: v for k, v in SITE_NOTES.items() if k.split()[0] in times},
+        "times": times,
+    }
+
+
+def site(a):
+    run = site_run(json.load(open(a.head)), a.sha, a.url)
+    with open(a.out, "w") as f:
+        json.dump(run, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    n = sum(len(v) for row in run["times"].values() for t, v in row.items() if t == "zust")
+    print(f"{a.out}: {len(run['times'])} programs, {n} of zust's times, {run['date']}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -286,10 +351,17 @@ def main():
         c.add_argument("--head", required=True)
         c.add_argument("--env")
         c.add_argument("--sha")
+    s = sub.add_parser("site")
+    s.add_argument("--head", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--sha")
+    s.add_argument("--url")
     a = ap.parse_args()
     if a.cmd == "measure":
         measure(a)
         return 0
+    if a.cmd == "site":
+        return site(a)
     return check(a) if a.cmd == "check" else raise_floors(a)
 
 
