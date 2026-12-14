@@ -4317,7 +4317,12 @@ fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     let mut found = None;
     for st in &b.stmts {
         let Stmt::Let(pat, ann, init, _, ..) = st else { continue };
-        let Pat::Ident(_, _, name, None) = pat else { continue };
+        let Pat::Ident(_, _, name, None) = pat else {
+            if ast_closure::pat_binds_name_pub(pat, n) {
+                found = None;
+            }
+            continue;
+        };
         if name != n {
             continue;
         }
@@ -4703,12 +4708,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         };
         let cl = &out[k];
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();
-        let skip = sig.has_self as usize;
-        for (n, _) in &cl.fields {
+        for (i, (n, _)) in cl.fields.iter().enumerate() {
             if cl.by_move {
-                let ty = sig_ast.params.iter().zip(sig.params.iter().skip(skip)).find_map(|((p, _), t)| {
-                    if pat_name(p) == Some(n.as_str()) { Some(t.clone()) } else { None }
-                });
+                let ty = cl.param_caps.get(i).and_then(|position| position.checked_sub(1))
+                    .filter(|&position| position >= u64::from(sig.has_self))
+                    .and_then(|position| sig.params.get(position as usize)).cloned();
                 let int_hint = match &bret {
                     TySyn::Prim(t) if t.is_int() => Some(*t),
                     _ => None,
@@ -4780,6 +4784,22 @@ mod closure_capture_tests {
             }
         "#;
         assert_eq!(captures(src), [vec!["from_match"], vec!["before"], vec!["before"], vec!["local", "before"], vec!["one"], vec!["two"]]);
+    }
+
+    #[test]
+    fn returned_closure_types_follow_the_capture_binding() {
+        use super::{OPAQUE_RET, Ty, TySyn};
+        let hidden_type = |body| {
+            let source = format!("fn make<T>(value: T) -> impl Fn() {{ {body} move || drop(value) }}");
+            let file = super::parse_file(&source).unwrap();
+            super::summarize(&file.items[0], None).unwrap().fns.into_iter().next().unwrap().1.ret
+        };
+        let TySyn::App(_, parameter) = hidden_type("") else { panic!("expected a closure type") };
+        assert_eq!(parameter[1], TySyn::Named("T".into()));
+        let TySyn::App(_, shadow) = hidden_type("let value = 1usize;") else { panic!("expected a closure type") };
+        assert_eq!(shadow[1], TySyn::Prim(Ty::Usize));
+        assert_eq!(hidden_type("let value = get();"), TySyn::Named(OPAQUE_RET.into()));
+        assert_eq!(hidden_type("let value = 1usize; let (value, _) = get();"), TySyn::Named(OPAQUE_RET.into()));
     }
 
     #[test]
