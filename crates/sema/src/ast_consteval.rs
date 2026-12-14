@@ -1353,6 +1353,33 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     }
                     Ok(())
                 }
+                Expr::Range(start, end, inclusive)
+                    if prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from) =>
+                {
+                    let name = match (start.is_some(), end.is_some(), inclusive) {
+                        (true, true, false) => "Range",
+                        (true, true, true) => "RangeInclusive",
+                        (true, false, false) => "RangeFrom",
+                        (false, true, false) => "RangeTo",
+                        (false, true, true) => "RangeToInclusive",
+                        (false, false, false) if prog.range_full_ty() == Some(ty) => return Ok(()),
+                        _ => return Err(UNSUPPORTED_RECORD_VALUE.into()),
+                    };
+                    if prog.structs[prog.base_of(sid) as usize].name != name {
+                        return Err(UNSUPPORTED_RECORD_VALUE.into());
+                    }
+                    for (field, endpoint) in [("start", start), ("end", end)] {
+                        if let Some(endpoint) = endpoint {
+                            let (field_ty, offset) = prog.field(sid, field).ok_or("missing constant range bound")?;
+                            write(prog, endpoint, field_ty, v, off + offset, depth + 1)?;
+                        }
+                    }
+                    if name == "RangeInclusive" {
+                        let (_, offset) = prog.field(sid, "done").ok_or("missing constant range state")?;
+                        put_int(v, off + offset, 1, 0);
+                    }
+                    Ok(())
+                }
                 Expr::Tuple(xs) if !sd.is_enum => {
                     for ((_, ft, fo), x) in sd.fields.iter().zip(xs) {
                         write(prog, x, *ft, v, off + fo, depth + 1)?;
