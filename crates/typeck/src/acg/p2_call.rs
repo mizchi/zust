@@ -2650,6 +2650,21 @@ impl Cx<'_> {
             let ne: &Expr = self.keep_expr(ne);
             return self.expr(ne, expected);
         }
+        // An inferred callback input can still be a type parameter. Its
+        // concrete instance's inherent numeric method is not a candidate.
+        if self.closure_body && self.explicit_trait.is_none() && self.prog.num_trait_methods.contains(method)
+            && let Some(Ty::Param(parameter)) = self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty))
+            && self.peek(recv).map(|ty| self.strip_refs(ty)).is_some_and(|ty| ty.is_int() || ty.is_float())
+            && let Some((name, bounds)) = self.prog.sigs[self.root as usize].generics.get(parameter as usize)
+            && super::bound_method_candidates(self.prog, bounds, method).next().is_none()
+            && !self.prog.fns_named(method).is_some_and(|candidates| candidates.iter().any(|&id| {
+                let signature = &self.prog.sigs[id as usize];
+                signature.trait_of.as_ref().is_some_and(|owner| self.prog.blanket_traits.contains(owner))
+                    || signature.impl_trait.is_some() && signature.self_ty.is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Param(_)))
+            }))
+        {
+            return err(msp.at, format!("no method named `{method}` found for type parameter `{name}` (E0599)"));
+        }
         // (unused_allocation: `Box::new([1]).len()`, a `&self` method of the array / slice the box holds)
         if self.prog.deny_unused_alloc && self.user_code && is_box_new(recv) {
             if let Some(Ty::Box(Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = self.peek(recv) {

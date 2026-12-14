@@ -464,6 +464,7 @@ struct Inf<'p> {
     /// writes them (a parameter `b: B`, `let r: &mut B`, a closure's capture of the fn's parameter): the code
     /// generator's gen_ty
     gen_vars: Vec<(u32, Ty)>,
+    closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// closures whose bodies are being inferred within the fn's: their calls are taken as on types of their own (the
     /// closure's body, inferred on its own with its gen_params_of, is what the code generator runs)
     clo_depth: u32,
@@ -522,6 +523,8 @@ pub struct TextTypes {
     pub path_to_owned: Vec<u64>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
+    /// At a closure literal, pairs of callback input and enclosing type-parameter indices.
+    pub closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
@@ -728,6 +731,7 @@ fn infer_block(
         ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
+        closure_param_bounds: Default::default(),
         clo_depth: 0,
         pre_recv: None,
         prim_own: false,
@@ -993,6 +997,7 @@ fn infer_block(
         as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
+        closure_param_bounds: s.closure_param_bounds,
         ambiguity: s.ambiguous_sum,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
@@ -2060,8 +2065,18 @@ impl Inf<'_> {
     fn closure_body(&mut self, c: &Expr, vs: &[u32], rv: u32) {
         let Expr::Closure(_, ps, _, body, _) = c else { return };
         self.scopes.push(vec![]);
-        for ((p, _), &v) in ps.iter().zip(vs) {
+        for (i, ((p, annotation), &v)) in ps.iter().zip(vs).enumerate() {
+            let start = self.scopes.last().unwrap().len();
             self.pat(p, v, None);
+            let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
+                .iter().find(|&&(argument, _)| argument as usize == i).map(|&(_, parameter)| Ty::Param(parameter));
+            let written = match annotation {
+                Some(ty) => self.gen_ann(ty),
+                None => inferred(),
+            };
+            if let Some(written) = written {
+                self.written_pattern_bindings(p, written, start);
+            }
         }
         let saved = self.ret;
         self.ret = rv;
@@ -6866,7 +6881,7 @@ impl Inf<'_> {
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
-            let mut g = if this.clo_depth == 0 { this.gen_ty(recv, 0) } else { None };
+            let mut g = this.gen_ty(recv, 0);
             while let Some(Ty::Ref(_, i)) = g {
                 g = Some(*i);
             }
@@ -7163,6 +7178,122 @@ impl Inf<'_> {
             PTy::Ref(_, m, i) => Some(Ty::Ref(*m, intern(self.gen_ann(i)?))),
             PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => gens.iter().position(|g| g.0 == p.segs[0].name).map(|i| Ty::Param(i as u8)),
             _ => None,
+        }
+    }
+
+    /// Recover an iterator's item in the caller's generic environment when the
+    /// receiver is a written binding or the result of an inherent method.
+    #[cold]
+    fn written_iterator_item(&self, iterator: &Expr) -> Option<u8> {
+        let prog = self.prog;
+        let written = if let Some(written) = self.gen_ty(iterator, 0) {
+            written
+        } else {
+            let Expr::MethodCall(receiver, name, generics, args, _) = crate::program::strip_parens(iterator) else { return None };
+            if !generics.is_empty() {
+                return None;
+            }
+            if matches!(name.as_str(), "copied" | "cloned") && args.is_empty()
+                && let Expr::MethodCall(sequence, iter, generics, arguments, _) = crate::program::strip_parens(receiver)
+                && iter == "iter" && generics.is_empty() && arguments.is_empty()
+                && prog.user_trait_methods(iter).is_empty() && prog.user_trait_methods(name).is_empty()
+                && let Ty::Array(element, _) | Ty::Slice(element) = Self::strip_refs_ty(self.written_iterator_receiver(sequence, 0)?)
+                && let Ty::Param(parameter) = *element
+            {
+                return Some(parameter);
+            }
+            let receiver = Self::strip_refs_ty(self.written_iterator_receiver(receiver, 0)?);
+            let Ty::Struct(sid) = receiver else { return None };
+            let id = prog.self_method(sid, name)?;
+            let sig = &prog.sigs[id as usize];
+            if sig.trait_of.is_some() || sig.impl_trait.is_some()
+                || prog.overloads.contains_key(prog.names[id as usize].split('#').next()?)
+            {
+                return None;
+            }
+            let solution = self.written_receiver_arguments(sig.self_ty?, receiver, sig.generics.len())?;
+            if let Some(bounds) = prog.opaque_return_bounds.get(&id) {
+                let names = sig.generics.iter().map(|parameter| parameter.0.as_str()).collect::<Vec<_>>();
+                let item = bounds.iter()
+                    .filter(|bound| crate::traits::trait_name(bound) == "Iterator")
+                    .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
+                    .find_map(|(name, ty)| (name == "Item").then_some(ty))?;
+                let Ty::Param(parameter) = prog.subst(prog.resolve_g(&item, &names).ok()?, &solution) else { return None };
+                return Some(parameter);
+            }
+            prog.subst(sig.ret, &solution)
+        };
+        if !prog.has_param(written) {
+            return None;
+        }
+        let mut items = prog.assocs.iter()
+            .filter(|definition| definition.trait_name == "Iterator" && definition.name == "Item" && definition.ngat == 0)
+            .filter_map(|definition| {
+                let args = self.written_receiver_arguments(definition.self_ty, written, definition.ngen)?;
+                Some(prog.subst(definition.value, &args))
+            });
+        let Ty::Param(parameter) = items.next()? else { return None };
+        items.next().is_none().then_some(parameter)
+    }
+
+    fn written_iterator_receiver(&self, expr: &Expr, depth: u8) -> Option<Ty> {
+        if depth >= 8 {
+            return None;
+        }
+        self.gen_ty(expr, 0).or_else(|| {
+            // Symbolic instances do not always have their fields laid out.
+            let Expr::Field(owner, field, _) = crate::program::strip_parens(expr) else { return None };
+            let Ty::Struct(owner) = Self::strip_refs_ty(self.written_iterator_receiver(owner, depth + 1)?) else { return None };
+            let prog = self.prog;
+            let owner = &prog.structs[owner as usize];
+            let base = &prog.structs[owner.base? as usize];
+            let ty = base.fields.iter().find(|(name, _, _)| name == field)?.1;
+            (owner.args.len() == base.generics.len()).then(|| prog.subst(ty, &owner.args))
+        })
+    }
+
+    fn written_receiver_arguments(&self, template: Ty, receiver: Ty, count: usize) -> Option<Vec<Ty>> {
+        let prog = self.prog;
+        // Matching two identical types does not bind the type parameters inside
+        // them. Each receiver parameter then maps to itself.
+        if template == receiver {
+            return (0..count).map(|index| {
+                let parameter = u8::try_from(index).ok()?;
+                prog.names_param(template, parameter).then_some(Ty::Param(parameter))
+            }).collect();
+        }
+        let mut solution = vec![None; count];
+        if !prog.match_ty_exact(template, receiver, &mut solution) {
+            return None;
+        }
+        solution.into_iter().collect()
+    }
+
+    /// An inferred callback parameter of type Self::Item retains the same
+    /// generic origin as the iterator's declared item type.
+    #[cold]
+    fn note_iterator_callback_bounds(&mut self, receiver: &Expr, sig: &FnSig, args: &[Expr]) {
+        use crate::types::TySyn;
+
+        let mut item = None;
+        for (&formal, argument) in sig.params.iter().skip(1).zip(args) {
+            let Ty::Param(index) = formal else { continue };
+            let callback = crate::program::strip_parens(argument);
+            let Expr::Closure(_, inputs, _, _, _) = callback else { continue };
+            let Some((_, bounds)) = sig.generics.get(index as usize) else { continue };
+            let Some((_, parameters, _)) = bounds.iter().find_map(|bound| crate::ast_summary::parse_fn_bound(bound)) else { continue };
+            let origins = inputs.iter().zip(&parameters).enumerate().filter_map(|(i, ((_, annotation), formal))| {
+                if annotation.is_some()
+                    || !matches!(formal, TySyn::Assoc(base, name) if matches!(base.as_ref(), TySyn::Named(owner) if owner == "Self") && name == "Item")
+                {
+                    return None;
+                }
+                let item = (*item.get_or_insert_with(|| self.written_iterator_item(receiver)))?;
+                Some((u8::try_from(i).ok()?, item))
+            }).collect::<Vec<_>>();
+            if !origins.is_empty() {
+                self.closure_param_bounds.insert(callback as *const Expr as usize, origins);
+            }
         }
     }
 
@@ -7489,6 +7620,9 @@ impl Inf<'_> {
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
         // method the program implements for it, `true.saturating_mul(3)`, as any other method)
         let not_scalar = match self.shape[root as usize] {
+            // A rigid parameter gets its methods from its bounds, even when
+            // the receiver entered a closure through an inferred parameter.
+            Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_placeholder(sid) => true,
             Some(Shape::Known(t)) if n == "is_multiple_of" => !t.is_int() || t.signed(),
             Some(Shape::Known(Ty::Bool | Ty::Unit)) => true,
             Some(Shape::Known(Ty::Char)) => !n.contains("ascii"),
@@ -7497,7 +7631,7 @@ impl Inf<'_> {
         // (a value of a type parameter whose bound's trait has the method (`r.checked_mul(radix)` of `T: Helper`, #306):
         // the trait's, as the code generator's bound_method_call, not the number's own)
         let bound_trait = || {
-            if !self.prog.num_trait_methods.contains(n) || self.clo_depth != 0 {
+            if !self.prog.num_trait_methods.contains(n) {
                 return false;
             }
             let mut g = self.gen_ty(recv, 0);
@@ -7728,6 +7862,15 @@ impl Inf<'_> {
             return rv;
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        if self.gen_root.is_some() && !self.prog.num_trait_methods.is_empty()
+            && !args.is_empty()
+            && let Some(id) = callee
+            && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+        {
+            let prog = self.prog;
+            self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
+        }
         if self.prog.path_option_map.is_some_and(|map| callee == Some(map))
             && let ([argument], [callback]) = (args, avs.as_slice())
             && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
