@@ -1167,6 +1167,9 @@ pub struct Program {
     /// E0277 when unsized) and those declared `?Sized` (its placeholder may be unsized). The program's fns only
     pub fn_sized_gens: FxMap<u32, Vec<usize>>,
     pub fn_unsized_gens: FxMap<u32, Vec<usize>>,
+    /// A method of the program's impls: the impl's type parameters not declared `?Sized`, by their index in its
+    /// generics, which a call's types must make sized as the impl's own (`impl<T> VT for V<T>` takes no `V<str>`)
+    pub impl_sized_gens: FxMap<u32, Vec<usize>>,
     /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
     /// generics: a call's expected result may bind only those to an unsized type
     pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
@@ -3918,6 +3921,7 @@ impl Program {
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
+            impl_sized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
             nongeneric_struct_ids: Vec::new(),
@@ -5823,6 +5827,17 @@ impl Program {
             let sz: Vec<usize> = (owner.min(generics.len())..generics.len()).filter(|k| !un.contains(k) && !generics[*k].1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))).collect();
             if !sz.is_empty() {
                 p.fn_sized_gens.insert(fid, sz);
+            }
+            // (the impl's: those its header does not declare `?Sized`)
+            if let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind
+                && let Some(h) = sums.get(h as usize)
+            {
+                let sz: Vec<usize> = (0..owner.min(generics.len()))
+                    .filter(|&k| !h.adt_unsized.contains(&generics[k].0) && !generics[k].0.starts_with('\'') && !generics[k].1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)))
+                    .collect();
+                if !sz.is_empty() {
+                    p.impl_sized_gens.insert(fid, sz);
+                }
             }
             if !un.is_empty() {
                 p.fn_unsized_gens.insert(fid, un);
@@ -21871,6 +21886,9 @@ impl Program {
         }
         if let Some(v) = self.fn_unsized_gens.get(&id) {
             h.add(&("unsized", v));
+        }
+        if let Some(v) = self.impl_sized_gens.get(&id) {
+            h.add(&("impl_sized", v));
         }
         if let Some(v) = self.fn_maybe_unsized.get(&id) {
             h.add(&("maybe_unsized", v));

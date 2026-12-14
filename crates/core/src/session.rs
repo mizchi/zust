@@ -26177,6 +26177,88 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
         }
     }
+    // (the defaults of the type parameters of the program's structs, enums and traits, and its traits' supertraits'
+    // arguments, as rustc's well-formedness check of the declaration (type/type-check-defaults.rs): a default that
+    // names no parameter meets its parameter's own bounds (`struct Bounds<T: Copy = String>`, `where T: Copy`, `trait
+    // TraitBound<T: Copy = String>`) and is well-formed itself; a supertrait's arguments meet the bounds its
+    // declaration puts on its parameters (`trait Base<T>: Super<T>` of `trait Super<T: Copy>`). Only the program's
+    // traits and the marker traits are judged: a default of std's types (`S: BuildHasher = RandomState`) has impls
+    // the prelude may leave out)
+    let own_trait = |tr: &str| sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr));
+    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| own_trait(tr) || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
+    let plain = |b: &&String| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains(['<', '(', '\'', '?', '=']);
+    for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        let is_trait = sm.trait_decl.is_some();
+        if !is_trait && sm.structs.is_empty() && sm.enums.is_empty() || !matches!(items[ii].kind, ItemKind::Normal | ItemKind::TraitHeader) {
+            continue;
+        }
+        let supers = sm.trait_generics.iter().find(|(n, _)| n == "#supers_args").and_then(|(_, a)| a.split_first()).filter(|_| is_trait);
+        if sm.adt_defaults.is_empty() && supers.is_none() {
+            continue;
+        }
+        let params: Vec<&str> = if is_trait {
+            sm.trait_generics.iter().map(|g| g.0.as_str()).filter(|n| !n.starts_with('#')).collect()
+        } else {
+            sm.adt_generics.iter().map(String::as_str).collect()
+        };
+        let bounds = |n: &str| -> Vec<String> {
+            let bs = if is_trait { sm.trait_generics.iter().find(|g| g.0 == n).map(|g| &g.1) } else { sm.adt_bounds.iter().find(|g| g.0 == n).map(|g| &g.1) };
+            bs.cloned().unwrap_or_default()
+        };
+        let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+        let (decl, _) = after_attrs(&text);
+        let decl_at = text.len() - decl.len();
+        // (the line of the parameter n in the declaration's parameter list)
+        let line_of = |n: &str| -> usize {
+            let Some(lt) = text[decl_at..].find('<').map(|k| decl_at + k) else { return 0 };
+            let b = text.as_bytes();
+            let w = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            text[lt..].match_indices(n).map(|(k, _)| lt + k).find(|&k| !w(b[k - 1]) && b.get(k + n.len()).is_none_or(|&c| !w(c)))
+                .map_or(0, |k| text[..k].matches('\n').count())
+        };
+        for (k, d) in sm.adt_defaults.iter().enumerate() {
+            let (Some(d), Some(&n)) = (d, params.get(k)) else { continue };
+            let bs = bounds(n);
+            if n.starts_with('\'') || bs.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)) {
+                continue;
+            }
+            // (a default that names a parameter, `Self` included, is left to the uses that take it)
+            let Ok(dt) = prog.resolve_g(d, &params) else { continue };
+            if prog.has_param(dt) || matches!(d, crate::types::TySyn::Named(s) if s == "Self") {
+                continue;
+            }
+            let mut ns = vec![];
+            needs(prog, sums, user, dt, &mut ns, 0);
+            ns.extend(bs.iter().filter(plain).map(|b| (dt, b.clone())));
+            judged(&mut ns);
+            let gens: Vec<String> = params.iter().map(|s| s.to_string()).collect();
+            if let Some(m) = failing(&ns, &gens, &bounds, &text[decl_at..]) {
+                return Some(format!("{}:1: {m}", items[ii].line + line_of(n)));
+            }
+        }
+        let Some((tps, supers)) = supers else { continue };
+        let tps: Vec<&str> = tps.split(',').filter(|n| !n.is_empty()).collect();
+        let gens: Vec<String> = tps.iter().map(|s| s.to_string()).collect();
+        for s in supers {
+            let Some((tr, args)) = crate::ast_summary::bound_args(s) else { continue };
+            let Some(decl) = sums[..user.min(sums.len())].iter().find(|x| x.trait_decl.as_deref() == Some(tr.as_str())) else { continue };
+            let tparams: Vec<&(String, Vec<String>)> = decl.trait_generics.iter().filter(|g| !g.0.starts_with(['#', '\'']) && g.0 != "Self").collect();
+            if tparams.len() != args.len() || tparams.iter().any(|g| g.1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))) {
+                continue;
+            }
+            let mut ns = vec![];
+            for (a, (_, required)) in args.iter().zip(&tparams) {
+                let Ok(a) = prog.resolve_g(a, &tps) else { continue };
+                needs(prog, sums, user, a, &mut ns, 0);
+                ns.extend(required.iter().filter(plain).map(|b| (a, b.clone())));
+            }
+            judged(&mut ns);
+            if let Some(m) = failing(&ns, &gens, &bounds, &text[decl_at..]) {
+                let at = text[decl_at..].find(tr.as_str()).map_or(0, |k| text[..decl_at + k].matches('\n').count());
+                return Some(format!("{}:1: {m}", items[ii].line + at));
+            }
+        }
+    }
     None
 }
 

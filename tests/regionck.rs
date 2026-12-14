@@ -15469,3 +15469,105 @@ fn part156_inherent_self_projections_and_associated_fns_of_bounds() {
         ("trait Pack { const LEN: usize; type Prev: Pack; const SHIFT: usize = Self::Prev::SHIFT + Self::Prev::LEN; }\nimpl Pack for () { const LEN: usize = 0; const SHIFT: usize = 0; type Prev = (); }\nstruct G;\nimpl Pack for G { const LEN: usize = 4; type Prev = (); }\nimpl G { const M: usize = Self::SHIFT + 1; fn m() -> usize { Self::M } }\n", None, None),
     ]);
 }
+
+#[test]
+fn part157_parameter_defaults_and_supertrait_arguments_meet_bounds() {
+    // (E0277 for a default of a struct's, an enum's or a trait's type parameter that does not meet the parameter's
+    // bounds (`struct Bounds<T: Copy = String>`, `where T: Copy`, `trait TraitBound<T: Tr = u8>`), and for a
+    // supertrait's arguments that do not meet the bounds its declaration puts on its parameters (`trait Base<T>:
+    // Super<T>` of `trait Super<T: Copy>`, `trait Base: Super<String>`), at the parameter's or the supertrait's line. A
+    // default that meets them, one that names another parameter or `Self`, a bound of std's other than the marker
+    // traits, and supertrait arguments that the trait's bounds, where clauses or blanket impls give are not errors.
+    // Each as rustc 1.97)
+    part118_cases(&[
+        ("struct S<T: Copy = u8>(T);\n", None, None),
+        ("struct S<T: Clone = String>(T);\n", None, None),
+        ("trait MyAdd<Rhs: Copy = Self> {}\n", None, None),
+        ("struct S<T, U: From<T> = T>(T, U);\n", None, None),
+        ("trait Tr {}\nimpl Tr for String {}\nstruct S<T: Tr = String>(T);\n", None, None),
+        ("trait Tr {}\nimpl<T: std::fmt::Display> Tr for T {}\nstruct S<T: Tr = String>(T);\n", None, None),
+        ("trait Super<T: Copy> {}\ntrait Base<T: Copy>: Super<T> {}\n", None, None),
+        ("trait Super<T: Copy> {}\ntrait Base<T>: Super<T> where T: Copy {}\n", None, None),
+        ("trait Super<T: Clone> {}\ntrait Base<T: Copy>: Super<T> {}\n", None, None),
+        ("trait Tr2 {}\ntrait Tr3: Tr2 {}\ntrait Super<T: Tr2> {}\ntrait Base<T: Tr3>: Super<T> {}\n", None, None),
+        ("trait Super<T: Copy> {}\ntrait Base: Super<u8> {}\n", None, None),
+        ("trait Super<T: Copy> {}\ntrait Base: Super<String> {}\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("struct S<T: Send = std::rc::Rc<u8>>(T);\n", Some((1, "`Rc<u8>` cannot be sent between threads safely")), Some((1, "`Rc<u8>` cannot be sent between threads safely"))),
+        ("struct S<T: Send = Box<u8>>(T);\n", None, None),
+        ("struct S<T: Copy = [u8; 4]>(T);\n", None, None),
+        ("struct S<T: Copy = (u8, String)>(T);\n", Some((1, "the trait bound `(u8, String): Copy` is not satisfied")), Some((1, "the trait bound `(u8, String): Copy` is not satisfied"))),
+        ("struct S<T: Copy = &'static str>(T);\n", None, None),
+        ("struct S<T: Copy = &'static mut u8>(T);\n", Some((1, "the trait bound `&mut u8: Copy` is not satisfied")), Some((1, "the trait bound `&mut u8: Copy` is not satisfied"))),
+        ("enum E<T: Copy = String> { A(T) }\n", Some((1, "the trait bound `String: Copy` is not satisfied")), Some((1, "the trait bound `String: Copy` is not satisfied"))),
+        ("trait Tr {}\nstruct Local;\nimpl Tr for Local {}\nstruct S<T: Tr = Local>(T);\n", None, None),
+        ("trait Tr {}\nimpl<T> Tr for Vec<T> {}\nstruct S<T: Tr = Vec<u8>>(T);\n", None, None),
+        ("trait Super<T: ?Sized> {}\ntrait Base: Super<str> {}\n", None, None),
+        ("trait Foo<T: Copy = Self> {}\n", None, None),
+        ("struct S<T: Default = String>(T);\n", None, None),
+        ("struct S<'a, T: Copy = &'a u8>(&'a T);\n", None, None),
+        ("trait Tr {}\nimpl<T> Tr for T {}\ntrait Super<T: Tr> {}\ntrait Base<T>: Super<T> {}\n", None, None),
+        ("trait Tr {}\nimpl<T: Copy> Tr for T {}\ntrait Super<T: Tr> {}\ntrait Base<T: Copy>: Super<T> {}\n", None, None),
+        ("trait Tr {}\nimpl<T: Copy> Tr for T {}\ntrait Super<T: Tr> {}\ntrait Base<T>: Super<T> {}\n", Some((4, "the trait bound `T: Tr` is not satisfied")), Some((4, "the trait bound `T: Tr` is not satisfied"))),
+        ("struct S<T = String>(T) where T: Copy;\n", Some((1, "the trait bound `String: Copy` is not satisfied")), Some((1, "the trait bound `String: Copy` is not satisfied"))),
+        ("struct S<T = u8>(T) where T: Copy;\n", None, None),
+        ("trait Tr {}\nstruct S<\n    T: Tr = String,\n>(T);\n", Some((3, "the trait bound `String: Tr` is not satisfied")), Some((3, "the trait bound `String: Tr` is not satisfied"))),
+        ("trait Tr {}\ntrait Super<T: Tr> {}\ntrait Base<T>:\n    Super<T>\n{}\n", Some((4, "the trait bound `T: Tr` is not satisfied")), Some((4, "the trait bound `T: Tr` is not satisfied"))),
+        ("use std::collections::hash_map::RandomState;\nuse std::hash::BuildHasher;\nstruct M<K, S: BuildHasher = RandomState>(K, S);\n", None, None),
+        ("struct S<T: Send + Sync = std::cell::Cell<u8>>(T);\n", Some((1, "`Cell<u8>` cannot be shared between threads safely")), Some((1, "`Cell<u8>` cannot be shared between threads safely"))),
+        ("struct S<T: Sync = std::cell::Cell<u8>>(T);\n", Some((1, "`Cell<u8>` cannot be shared between threads safely")), Some((1, "`Cell<u8>` cannot be shared between threads safely"))),
+        ("struct S<T: Unpin = std::marker::PhantomPinned>(T);\n", Some((1, "`PhantomPinned` cannot be unpinned")), Some((1, "`PhantomPinned` cannot be unpinned"))),
+        ("trait Tr {}\nstruct S<T: Tr = u8>(T);\nimpl Tr for u8 {}\n", None, None),
+        ("trait Tr {}\ntrait Base<T: Tr = u8> {}\n", Some((2, "the trait bound `u8: Tr` is not satisfied")), Some((2, "the trait bound `u8: Tr` is not satisfied"))),
+        ("trait Super<T: Copy, U> {}\ntrait Base<T, U>: Super<U, T> {}\n", Some((2, "the trait bound `U: Copy` is not satisfied")), Some((2, "the trait bound `U: Copy` is not satisfied"))),
+        ("trait Super<T: Copy, U> {}\ntrait Base<T: Copy, U>: Super<T, U> {}\n", None, None),
+        ("trait Super<T: Copy> {}\ntrait Base<T>: Super<&'static T> {}\n", Some((2, "the parameter type `T` may not live long enough")), Some((2, "the parameter type `T` may not live long enough"))),
+        ("trait Super<'a, T: Copy> {}\ntrait Base<'a, T>: Super<'a, T> {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Super<'a, T: Copy> {}\ntrait Base<'a, T: Copy>: Super<'a, T> {}\n", None, None),
+        ("mod m { pub trait Super<T: Copy> {} }\ntrait Base<T>: m::Super<T> {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Super<T: Copy> {}\ntrait Base<T>: Super<T> + Send {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Super<T: Copy> {}\ntrait Base<T: Clone>: Super<T> {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+        ("trait Super<T: Copy> {}\ntrait Base<T>: Super<T> where Self: Sized {}\n", Some((2, "the trait bound `T: Copy` is not satisfied")), Some((2, "the trait bound `T: Copy` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part157_impl_parameters_are_sized_at_method_calls() {
+    // (E0599 for a method of an impl whose type parameter is not declared `?Sized`, called on a type that gives it an
+    // unsized one (`V(x).get()` of `impl<'a, T> VT for V<'a, T>` with `x: &str`, `&dyn Tr`, a `?Sized` parameter's, or a
+    // trait's `Self` in its default method), and E0277 for such an impl's associated function called by its path. An
+    // impl that declares `?Sized` (in its parameters or a where clause), a trait whose supertraits or the method's
+    // `where Self: Sized` make Self sized, a sized parameter's, a `Box<dyn Tr>`, and an impl for the parameter itself
+    // (`impl<T> Modify for T`, which rustc's probe takes for the receiver's reference) are not errors. Each as rustc 1.97)
+    part118_cases(&[
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T: ?Sized> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> where T: ?Sized { fn get(self) -> u8 { 0 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P: Sized { fn t(&self) -> u8 { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P { fn t(&self) -> u8 where Self: Sized { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P: Clone { fn t(&self) -> u8 { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t<X>(x: &X) -> u8 { V(x).get() }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\nimpl<'a, T> V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &[u8]) -> u8 { V(x).get() }\n", Some((3, "the method `get` exists for struct `V<[u8]>`, but its trait bounds were not satisfied")), Some((3, "the method `get` exists for struct `V<[u8]>`, but its trait bounds were not satisfied"))),
+        ("struct V<'a, T: ?Sized>(&'a T);\nimpl<'a> V<'a, str> { fn get(self) -> u8 { 0 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", None, None),
+        ("trait Tr {}\nstruct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T: ?Sized + Tr> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &dyn Tr) -> u8 { V(x).get() }\n", None, None),
+        ("trait Tr {}\nstruct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &dyn Tr) -> u8 { V(x).get() }\n", Some((5, "the method `get` exists for struct `V<dyn Tr>`, but its trait bounds were not satisfied")), Some((5, "the method `get` exists for struct `V<dyn Tr>`, but its trait bounds were not satisfied"))),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T> V<T> { fn new(x: Box<T>) -> V<T> { V(x) } }\nfn t(x: Box<[u8]>) { V::new(x); }\n", Some((3, "the size for values of type `[u8]` cannot be known at compilation time")), Some((3, "the size for values of type `[u8]` cannot be known at compilation time"))),
+        ("trait Tr {}\nstruct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &Box<dyn Tr>) -> u8 { V(x).get() }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P where Self: Sized { fn t(&self) -> u8 { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P: Copy { fn t(&self) -> u8 { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait Q: Sized {}\ntrait P: Q { fn t(&self) -> u8 { V(self).get() } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P { fn t(&self) -> u8 { V(self).get() } }\nimpl P for u8 {}\nfn main2() { 1u8.t(); }\n", Some((4, "the method `get` exists for struct `V<Self>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `V<Self>`, but its trait bounds were not satisfied"))),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P { fn t(&self) -> u8 { V(self).get() } }\nimpl P for str {}\n", Some((4, "the method `get` exists for struct `V<Self>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `V<Self>`, but its trait bounds were not satisfied"))),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T> V<T> { fn len(&self) -> usize { 0 } }\nfn t(x: &V<str>) -> usize { x.len() }\n", Some((3, "the method `len` exists for reference `&V<str>`, but its trait bounds were not satisfied")), Some((3, "the method `len` exists for reference `&V<str>`, but its trait bounds were not satisfied"))),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T: ?Sized> V<T> { fn len(&self) -> usize { 0 } }\nfn t(x: &V<str>) -> usize { x.len() }\n", None, None),
+        ("use std::fmt::Debug;\nstruct V<T: ?Sized>(Box<T>);\nimpl<T: Debug> V<T> { fn show(&self) {} }\nfn t(x: &V<dyn Debug>) { x.show() }\n", Some((4, "the method `show` exists for reference `&V<dyn Debug>`, but its trait bounds were not satisfied")), Some((4, "the method `show` exists for reference `&V<dyn Debug>`, but its trait bounds were not satisfied"))),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T> V<T> { fn len(&self) -> usize { 0 } }\nfn t<X: ?Sized>(x: &V<X>) -> usize { x.len() }\n", Some((3, "the method `len` exists for reference `&V<X>`, but its trait bounds were not satisfied")), Some((3, "the method `len` exists for reference `&V<X>`, but its trait bounds were not satisfied"))),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T> V<T> { fn len(&self) -> usize { 0 } }\nfn t<X>(x: &V<X>) -> usize { x.len() }\n", None, None),
+        ("struct V<T: ?Sized>(Box<T>);\nimpl<T> V<T> { fn len(&self) -> usize { 0 } }\nimpl<T: ?Sized> V<T> { fn len2(&self) -> usize { 0 } }\nfn t(x: &V<str>) -> usize { x.len2() }\n", None, None),
+        ("trait Modify { fn modify(&mut self); }\nimpl<T> Modify for T { fn modify(&mut self) {} }\ntrait Foo { fn mute(mut self: &mut Self) { self.modify(); } }\n", None, None),
+        ("trait Modify { fn modify(&self) -> u8; }\nimpl<T> Modify for T { fn modify(&self) -> u8 { 0 } }\ntrait Foo { fn mute(&self) -> u8 { self.modify() } }\n", None, None),
+        ("trait Modify { fn modify(&self) -> u8; }\nimpl<T> Modify for T { fn modify(&self) -> u8 { 0 } }\nfn f(x: &str) -> u8 { x.modify() }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(&self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(&self) -> u8 { 0 } }\nimpl<'a, T: ?Sized> VT for &V<'a, T> { fn get(&self) -> u8 { 1 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", Some((5, "the method `get` exists for reference `&V<str>`, but its trait bounds were not satisfied")), Some((5, "the method `get` exists for reference `&V<str>`, but its trait bounds were not satisfied"))),
+        ("trait Modify { fn modify(self) -> u8; }\nimpl<T> Modify for T { fn modify(self) -> u8 { 0 } }\nfn f(x: &str) -> u8 { x.modify() }\n", None, None),
+        ("trait M { fn m(&self) -> u8; }\nimpl<T> M for T { fn m(&self) -> u8 { 0 } }\nfn f<X: ?Sized>(x: &X) -> u8 { x.m() }\n", None, None),
+        ("trait M { fn m(&self) -> u8; }\nimpl<T> M for &T { fn m(&self) -> u8 { 0 } }\nfn f(x: &u8) -> u8 { x.m() }\n", None, None),
+    ]);
+}
