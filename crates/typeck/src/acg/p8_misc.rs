@@ -981,6 +981,18 @@ impl Cx<'_> {
                 }
             }
         }
+        // (std's Default of a reference is `&str`'s, `&[T]`'s (and of `&mut` of them) and the prelude types' above
+        // only: `foo(Default::default())` with `foo(_: &mut usize)` is E0277 at the path
+        // (suggestions/suggest-adding-reference-to-trait-assoc-item))
+        if self.user_code && let Ty::Ref(_, inner) = t
+            && !matches!(inner, Ty::Str | Ty::Slice(_) | Ty::Dyn(..))
+            && !self.prog.tdb.user.contains("Default")
+            && !self.prog.ref_impls.iter().any(|(_, tr)| tr == "Default")
+            && !self.prog.ref_impl_pats.iter().any(|p| p.1 == "Default")
+            && !self.prog.has_param(t) && !self.prog.names_placeholder(t, 0)
+        {
+            return Err(self.at(path.pos, format!("the trait bound `{}: Default` is not satisfied (E0277)", self.prog.tn(t))));
+        }
         // (a type of the program's without Default: `X::default()` names no item of X (E0599), `Default::default()`
         // as an X needs the impl (E0277))
         if self.user_code && let Some(x) = self.default_lacking(t, 0) {

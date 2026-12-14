@@ -2393,6 +2393,23 @@ impl Cx<'_> {
                     self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?
                 }
                 None => {
+                    // (first a bound of a parameter that the values decide, which they do not meet: `Wrapper(t)` of a
+                    // `struct Wrapper<T: Wf<Assoc = U>, U>(T)` with an unbounded `t: T` is E0277 at `t`, as rustc
+                    // reports it (methods/bad-wf-when-selecting-method))
+                    if self.user_code && self.inline_depth == 0 {
+                        let p = self.prog;
+                        for (k, tr) in p.adt_trait_bounds.get(&p.base_of(base)).into_iter().flatten() {
+                            let Some(Some(a)) = sol.get(*k).copied() else { continue };
+                            if self.unmet_param_bound(a, tr) {
+                                let message = self.unmet_adt_message(a, tr.trim());
+                                let at = vals.iter().find(|(fi, ..)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, *k as u32, 0)));
+                                return match at {
+                                    Some(&(.., at)) => Err(self.at(at, message)),
+                                    None => err(span, message),
+                                };
+                            }
+                        }
+                    }
                     let n = &self.prog.structs[base as usize].name;
                     return err(span, format!("type annotations needed for `{n}<..>`"));
                 }

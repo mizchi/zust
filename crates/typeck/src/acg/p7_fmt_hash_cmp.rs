@@ -322,6 +322,53 @@ impl Cx<'_> {
         }
     }
 
+    /// A bound of a trait of the program's on a parameter of the program's Debug impl for t's type (through
+    /// references) that t's argument surely lacks, by the trait solver, with the bound: `&Chars: Trait` of
+    /// `FlatMap(&Chars)` with `impl<T: Trait> Debug for FlatMap<T>` and only `impl Trait for Chars`
+    /// (traits/suggest-remove-deref-issue-140166)
+    pub(crate) fn debug_impl_unmet(&self, t: Ty) -> Option<(Ty, String)> {
+        let p = self.prog;
+        let mut t = t;
+        while let Ty::Ref(_, i) = t {
+            t = *i;
+        }
+        let Ty::Struct(sid) = t else { return None };
+        let sd = &p.structs[sid as usize];
+        if sd.args.is_empty() || sd.placeholder.is_some() || p.tdb.user.is_empty() || p.tdb.user.contains("Debug") {
+            return None;
+        }
+        let b = p.base_of(sid);
+        if !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) || !p.impls.contains(&(b, "Debug".to_string()))
+            || p.has_param(t) || p.names_placeholder(t, 0)
+        {
+            return None;
+        }
+        // (a std trait's method of an impl: `FlatMap::<Debug>::fmt`, or `FlatMap::fmt` where nothing else names it)
+        let name = &p.structs[b as usize].name;
+        let key = [format!("{name}::<Debug>::fmt"), format!("{name}::fmt")].into_iter().find(|k| p.index.contains_key(k))?;
+        let debug_impl = |i: &u32| p.sigs[*i as usize].impl_trait.as_deref().is_some_and(|tr| {
+            let n = tr.split('<').next().unwrap_or(tr).trim();
+            n.rsplit("::").next() == Some("Debug")
+        }) && self.self_fits(*i, t);
+        let mut found = p.index.get(&key).into_iter().chain(p.overloads.get(&key).into_iter().flatten()).copied().filter(debug_impl);
+        let id = found.next()?;
+        let sg = &p.sigs[id as usize];
+        let st = sg.self_ty?;
+        let mut sol = vec![None; sg.generics.len().max(1)];
+        if !p.match_ty(st, t, &mut sol) {
+            return None;
+        }
+        sg.generics.iter().zip(&sol).find_map(|(g, a)| {
+            let a = (*a)?;
+            if p.has_param(a) || p.names_placeholder(a, 0) {
+                return None;
+            }
+            g.1.iter().map(|bound| bound.trim()).find(|n| {
+                !n.contains(['<', '(', ' ', ':', '\'', '?']) && p.tdb.user.contains(*n) && p.tdb.holds(p, a, n) == crate::traits::Ans::No
+            }).map(|n| (a, n.to_string()))
+        })
+    }
+
     /// A type of the program's with no Debug that t's Debug requires: an argument of an instance whose Debug is
     /// derived (`X` of `S<X>`: the derive's impl is `impl<T: Debug> Debug for S<T>`), of a tuple, or of std's Option,
     /// Vec or Result. outer: t itself is not judged (fmt_ok has). None where none is known to lack it (a placeholder,
@@ -712,6 +759,9 @@ impl Cx<'_> {
                                 if *debug { "Debug" } else { "Display" }
                             ),
                         );
+                    }
+                    if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some((a, b)) = self.debug_impl_unmet(t) {
+                        return Err(self.at(asp, format!("the trait bound `{}: {b}` is not satisfied (E0277)", self.prog.tn(a))));
                     }
                     // (`{:?}` of `S(X)` with `#[derive(Debug)] struct S<T>`: the derive's `T: Debug`, which X has not)
                     if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some(x) = self.debug_lacking(t, true, 0) {

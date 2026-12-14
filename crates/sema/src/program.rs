@@ -2483,12 +2483,14 @@ impl Insts {
                 // their supertraits) gives (`need(t)` of an unbounded `t: T` for `fn need<T: Wf>`), where the solver,
                 // with the placeholder's bounds as its whole environment, agrees: the same, whatever the caller's
                 // parameters are)
-                if own && !tr.contains(['<', '(', '=', '\''])
-                    && prog.tdb.placeholder_lacks_own(prog, t, tr.trim())
-                    && prog.tdb.excludes_rigid(prog, t, tr.trim())
+                // (`Wf<Assoc = u8>` too, by its trait: a placeholder without `Wf` has no binding of it either. rustc
+                // names the trait alone, `T: Wf`)
+                if own && let Some(n) = crate::traits::bindings_only_trait(tr)
+                    && prog.tdb.placeholder_lacks_own(prog, t, n)
+                    && prog.tdb.excludes_rigid(prog, t, n)
                     && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
                 {
-                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), tr.trim().replace("__u_", ""), crate::traits::SOLVED_NO));
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), n.replace("__u_", ""), crate::traits::SOLVED_NO));
                 }
                 if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
@@ -2692,7 +2694,22 @@ impl Insts {
                     let r = !blanket && !fn_of_ref && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
                     r
                 };
-                if std_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
+                // (std's Borrow, which `blanket` leaves to its impls above: a bound of the program's fn whose type and
+                // argument name no parameter, that neither std's impls (`impl<T> Borrow<T> for T`, `for &T`, `String:
+                // Borrow<str>`, ..) nor the program's give: `&String: Borrow<str>` of `f(&s)` for `fn f<T: Borrow<str>>`
+                // (suggestions/dont-suggest-borrow-whole-call-issue-155088))
+                let borrow_no = !std_no && !own && !prog.tdb.user.contains("Borrow")
+                    && tr.split('<').next().is_some_and(|n| n.trim().path_tail() == Some("Borrow"))
+                    && prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
+                    && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !prog.mentions_assoc(t)
+                    && crate::ast_summary::bound_args(tr).is_some_and(|(_, inputs)| match inputs.as_slice() {
+                        [input] => prog.resolve_g(input, &gn).ok().map(|q| prog.subst(q, &args)).is_some_and(|q| {
+                            !prog.has_param(q) && !prog.names_placeholder(q, 0) && !prog.mentions_assoc(q)
+                                && prog.tdb.excludes_standard_borrow(prog, t, q)
+                        }),
+                        _ => false,
+                    });
+                if std_no || borrow_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
                         // (without zustc's mark of std's types: `String`, not `__u_String`)

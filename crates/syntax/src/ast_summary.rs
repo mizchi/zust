@@ -467,6 +467,12 @@ fn adt_unsized(g: &Generics) -> Vec<String> {
     v
 }
 
+/// A one-segment bound without arguments but its associated types' (`Wf`, `Wf<Assoc = U>`): adt_bounds keeps its
+/// trait, which a type without an impl of it lacks with any binding (methods/bad-wf-when-selecting-method)
+fn bindings_only(bp: &Path) -> bool {
+    bp.segs.len() == 1 && bp.segs[0].fn_args.is_none() && bp.segs[0].args.iter().all(|a| matches!(a, crate::parse::GArg::Bind(..)))
+}
+
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
@@ -480,7 +486,7 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
             let trs: Vec<String> = bs
                 .iter()
                 .filter_map(|b| match b {
-                    Bound::Trait(false, bp) if bp.segs.len() == 1 && bp.segs[0].args.is_empty() && bp.segs[0].fn_args.is_none() => Some(bp.segs[0].name.clone()),
+                    Bound::Trait(false, bp) if bindings_only(bp) => Some(bp.segs[0].name.clone()),
                     _ => None,
                 })
                 .collect();
@@ -502,7 +508,7 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
         let trs: Vec<String> = bs
             .iter()
             .filter_map(|b| match b {
-                Bound::Trait(false, bp) if bp.segs.len() == 1 && bp.segs[0].args.is_empty() && bp.segs[0].fn_args.is_none() => Some(bp.segs[0].name.clone()),
+                Bound::Trait(false, bp) if bindings_only(bp) => Some(bp.segs[0].name.clone()),
                 _ => None,
             })
             .collect();
@@ -1204,7 +1210,15 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
                 own_unsized.push(g.clone());
             }
             impl_lts.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((g.clone(), l.clone())) } else { None }));
-            generics.push((g.clone(), bound_names(bs)?));
+            generics.push((g.clone(), vec![]));
+            // (`impl IntoIterator<Item = impl Borrow<str>>`: each `impl Trait` its bounds write as a type argument or an
+            // associated type's value is a parameter without a name of its own, `__impl0: IntoIterator<Item = __impl1>,
+            // __impl1: Borrow<str>`, which a call infers and checks (dont-suggest-borrow-whole-call-issue-155088))
+            let lifted = lift_arg_bound_impls(bs, &mut generics, &mut impl_lts, &mut own_unsized)?;
+            let names = bound_names(lifted.as_deref().unwrap_or(bs))?;
+            if let Some(entry) = generics.iter_mut().find(|(n, _)| *n == g) {
+                entry.1 = names;
+            }
             let n = TySyn::Named(g);
             params.push(match rf {
                 Some(m) => TySyn::Ref(m, Box::new(n)),
@@ -4380,6 +4394,67 @@ fn fresh_impl_name(generics: &[(String, Vec<String>)]) -> String {
         k += 1;
     }
     format!("__impl{k}")
+}
+
+/// The bounds of an `impl Trait` argument with each `impl Trait` they write as a type argument or an associated type's
+/// value replaced by a new type parameter `__implN` (added to generics with its bounds, as lift_impls does): None when
+/// none writes one, or one has a const argument
+fn lift_arg_bound_impls(bs: &[Bound], generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<(String, String)>, unsized_names: &mut Vec<String>) -> R<Option<Vec<Bound>>> {
+    use crate::parse::{GArg, Seg};
+    if !bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(seg_writes_impl))) {
+        return Ok(None);
+    }
+    // (a type argument / binding as text; None for a const argument or an array type, whose length ty_text leaves out)
+    fn arg_text(a: &GArg) -> Option<String> {
+        Some(match a {
+            GArg::Ty(t) => Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?,
+            GArg::Lifetime(l) => l.clone(),
+            GArg::Bind(n, t) => format!("{n} = {}", Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?),
+            GArg::Const(_) => return None,
+        })
+    }
+    let mark = (generics.len(), lts.len(), unsized_names.len());
+    let mut bs = bs.to_vec();
+    for b in bs.iter_mut() {
+        let Bound::Trait(_, bp) = b else { continue };
+        for s in bp.segs.iter_mut().filter(|s| seg_writes_impl(s)) {
+            let mut text = format!("{}<", s.name);
+            for (j, a) in s.args.iter_mut().enumerate() {
+                if j > 0 {
+                    text.push_str(", ");
+                }
+                if let GArg::Ty(PTy::Impl(ibs)) | GArg::Bind(_, PTy::Impl(ibs)) = a {
+                    let ibs = std::mem::take(ibs);
+                    let n = fresh_impl_name(generics);
+                    if relaxes_sized(&ibs) {
+                        unsized_names.push(n.clone());
+                    }
+                    lts.extend(ibs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((n.clone(), l.clone())) } else { None }));
+                    generics.push((n.clone(), vec![]));
+                    let inner = lift_arg_bound_impls(&ibs, generics, lts, unsized_names)?;
+                    let names = bound_names(inner.as_deref().unwrap_or(&ibs))?;
+                    if let Some(entry) = generics.iter_mut().find(|(g, _)| *g == n) {
+                        entry.1 = names;
+                    }
+                    let t = PTy::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: vec![], fn_args: None, text: n }], pos: Default::default() });
+                    *a = match a {
+                        GArg::Bind(b, _) => GArg::Bind(b.clone(), t),
+                        _ => GArg::Ty(t),
+                    };
+                }
+                let Some(t) = arg_text(a) else {
+                    generics.truncate(mark.0);
+                    lts.truncate(mark.1);
+                    unsized_names.truncate(mark.2);
+                    return Ok(None);
+                };
+                text.push_str(&t);
+            }
+            text.push('>');
+            s.text = text;
+        }
+    }
+    Ok(Some(bs))
 }
 
 /// t with each `impl Trait` in it replaced by a new type parameter `__implN` (added to generics with its bounds; its

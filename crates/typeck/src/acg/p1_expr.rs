@@ -89,33 +89,8 @@ impl Cx<'_> {
                 let base = sd.base?;
                 for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
                     let Some(&a) = sd.args.get(*k) else { continue };
-                    // (a type parameter's placeholder, `W(t)` of an unbounded `t: T` for `struct W<T: Wf>`: by its
-                    // bounds, which are its whole environment (Insts::request's placeholder_lacks))
-                    if prog.is_placeholder_ty(a) {
-                        let tr = tr.trim();
-                        let lacks = if prog.tdb.user.contains(tr) {
-                            prog.tdb.placeholder_lacks_own(prog, a, tr) && prog.tdb.excludes_rigid(prog, a, tr)
-                        } else {
-                            prog.tdb.placeholder_lacks(prog, a, tr)
-                        };
-                        if lacks {
-                            return Some((a, tr.to_string()));
-                        }
-                        continue;
-                    }
-                    if prog.has_param(a) || prog.names_placeholder(a, 0) {
-                        continue;
-                    }
-                    // (std's marker traits, `struct AssertSync<T: Sync>` given a struct with a raw pointer field, or
-                    // `MustBeCopy<String>`: by what the type is made of)
-                    if !prog.tdb.user.contains(tr.as_str()) {
-                        if marker_surely_lacks(prog, a, tr) {
-                            return Some((a, tr.clone()));
-                        }
-                        continue;
-                    }
-                    if prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No {
-                        return Some((a, tr.clone()));
+                    if self.unmet_param_bound(a, tr) {
+                        return Some((a, tr.trim().to_string()));
                     }
                 }
                 sd.args.iter().find_map(|&a| self.unmet_adt_bound(a, depth + 1))
@@ -123,6 +98,32 @@ impl Cx<'_> {
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.unmet_adt_bound(*i, depth + 1),
             _ => None,
         }
+    }
+
+    /// Whether a, the argument of a struct's or enum's parameter bounded by tr (adt_trait_bounds'), surely does not meet
+    /// it: of a type parameter's placeholder by its bounds, of a type without parameters or placeholders by the trait
+    /// solver, or for std's marker traits by what the type is made of
+    pub(crate) fn unmet_param_bound(&self, a: Ty, tr: &str) -> bool {
+        let prog = self.prog;
+        let tr = tr.trim();
+        // (a type parameter's placeholder, `W(t)` of an unbounded `t: T` for `struct W<T: Wf>`: by its bounds, which
+        // are its whole environment (Insts::request's placeholder_lacks))
+        if prog.is_placeholder_ty(a) {
+            return if prog.tdb.user.contains(tr) {
+                prog.tdb.placeholder_lacks_own(prog, a, tr) && prog.tdb.excludes_rigid(prog, a, tr)
+            } else {
+                prog.tdb.placeholder_lacks(prog, a, tr)
+            };
+        }
+        if prog.has_param(a) || prog.names_placeholder(a, 0) {
+            return false;
+        }
+        // (std's marker traits, `struct AssertSync<T: Sync>` given a struct with a raw pointer field, or
+        // `MustBeCopy<String>`: by what the type is made of)
+        if !prog.tdb.user.contains(tr) {
+            return marker_surely_lacks(prog, a, tr);
+        }
+        prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No
     }
 
     /// The error of unmet_adt_bound's (x, tr): one of a type parameter's placeholder holds whatever the caller's

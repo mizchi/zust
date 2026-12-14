@@ -15055,3 +15055,102 @@ fn part153_closure_and_auto_trait_bounds_of_signatures() {
         ("struct X<T: Sync>(T);\nfn outer() {\n    fn inner<F: Copy>(_: X<F>) {}\n}\n", Some((3, "`F` cannot be shared between threads safely")), Some((3, "`F` cannot be shared between threads safely"))),
     ]);
 }
+
+#[test]
+fn part154_std_borrow_and_nested_impl_trait_bounds() {
+    // (std's `Borrow` impls are `T: Borrow<T>`, `&T: Borrow<T>`, `&mut T: Borrow<T>` and the owned ones, `String:
+    // Borrow<str>`, `Vec<T>: Borrow<[T]>`, `Box<T>`/`Rc<T>`/`Arc<T>: Borrow<T>`, ...: `&String` is not `Borrow<str>`,
+    // nor `&&str`, E0277 at the call, also through an `IntoIterator<Item = B>` and for a nested `impl Borrow<str>` in
+    // an argument's `impl IntoIterator<Item = ...>`, which is the fn's own type parameter. Each as rustc 1.97)
+    part118_cases(&[
+        ("use std::borrow::Borrow;\nfn f<T: Borrow<str>>(_t: T) {}\nfn t() { f(&String::new()); }\n", Some((3, "the trait bound `&String: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&String: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn f<T: Borrow<str>>(_t: T) {}\nfn t() { let mut s = String::new(); f(&mut s); }\n", Some((3, "the trait bound `&mut String: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&mut String: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn g<T: Borrow<[u8]>>(_t: T) {}\nfn t() { g(&vec![1u8]); }\n", Some((3, "the trait bound `&Vec<u8>: Borrow<[u8]>` is not satisfied")), Some((3, "the trait bound `&Vec<u8>: Borrow<[u8]>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn foo<I: IntoIterator<Item = B>, B: Borrow<str>>(_v: I) {}\nfn t() { foo(&[String::from(\"a\")]); }\n", Some((3, "the trait bound `&String: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&String: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn foo<I: IntoIterator<Item = B>, B: Borrow<str>>(_v: I) {}\nfn t() { foo(vec![&String::new()]); }\n", Some((3, "the trait bound `&String: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&String: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn foo(_v: impl IntoIterator<Item = impl Borrow<str>>) {}\nfn t() { foo(&[String::from(\"a\")]); }\n", Some((3, "the trait bound `&String: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&String: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn foo(_v: impl IntoIterator<Item = impl Borrow<str>>) {}\nfn t() { foo(vec![1u8]); }\n", Some((3, "the trait bound `u8: Borrow<str>` is not satisfied")), Some((3, "the trait bound `u8: Borrow<str>` is not satisfied"))),
+        ("fn bar(_v: impl IntoIterator<Item = impl Copy>) {}\nfn t() { bar(vec![String::new()]); }\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("trait Wf {}\nfn baz(_v: impl IntoIterator<Item = impl Wf>) {}\nfn t() { baz(vec![1u8]); }\n", Some((3, "the trait bound `u8: Wf` is not satisfied")), Some((3, "the trait bound `u8: Wf` is not satisfied"))),
+        ("use std::borrow::Borrow;\nfn f<T: Borrow<str>>(_t: T) {}\nfn t() { f(String::new()); f(\"a\"); let s = String::new(); f(&s[..]); let x: &String = &s; let _: &String = x.borrow(); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn g<T: Borrow<[u8]>>(_t: T) {}\nfn t() { g(vec![1u8]); g(&[1u8][..]); g([1u8; 2]); }\n", None, None),
+        ("use std::borrow::Borrow;\nuse std::rc::Rc;\nfn f<T: Borrow<str>>(_t: T) {}\nfn t() { f(Rc::<str>::from(\"a\")); f(Box::<str>::from(\"a\")); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn f<T: Borrow<str>>(_t: T) {}\nstruct Key(String);\nimpl Borrow<str> for Key { fn borrow(&self) -> &str { &self.0 } }\nfn t() { f(Key(String::new())); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn h<K: Borrow<Q>, Q: ?Sized>(_k: K, _q: &Q) {}\nfn t() { h(String::new(), \"a\"); h(1u8, &1u8); h(&1u8, &1u8); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn foo(_v: impl IntoIterator<Item = impl Borrow<str>>) {}\nfn t() { foo(vec![String::new()]); foo([\"a\"]); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn foo<I: IntoIterator<Item = B>, B: Borrow<str>>(_v: I) {}\nfn t() { foo(vec![String::new()]); foo(&[\"a\"]); }\n", Some((3, "the trait bound `&&str: Borrow<str>` is not satisfied")), Some((3, "the trait bound `&&str: Borrow<str>` is not satisfied"))),
+        ("use std::borrow::Borrow;\nuse std::fmt::Debug;\nfn foo(v: impl IntoIterator<Item = impl Borrow<str>>) -> usize { let mut n = 0; for s in v { let r: &str = s.borrow(); n += r.len(); } n }\nfn bar(v: impl IntoIterator<Item = impl Debug>) { for x in v { println!(\"{:?}\", x); } }\nfn deep(v: impl IntoIterator<Item = impl IntoIterator<Item = impl Debug>>) { for a in v { for b in a { println!(\"{:?}\", b); } } }\nfn t() { foo(vec![\"a\"]); bar([1u8]); deep(vec![vec![1u8]]); }\n", None, None),
+        ("fn baz(v: impl Iterator<Item = impl Into<String>>) -> Vec<String> { v.map(Into::into).collect() }\nfn t() { let _ = baz([\"a\"].into_iter()); }\n", None, None),
+        ("trait Wf { fn w(&self) -> u8; }\nimpl Wf for u8 { fn w(&self) -> u8 { *self } }\nfn user(v: impl IntoIterator<Item = impl Wf>) -> u8 { v.into_iter().map(|x| x.w()).sum() }\nfn t() { let _ = user(vec![1u8]); }\n", None, None),
+        ("use std::borrow::Borrow;\nuse std::path::Path;\nfn f<T: Borrow<Path>>(_t: T) {}\nfn t() { f(std::path::PathBuf::new()); }\n", None, None),
+        ("use std::borrow::Borrow;\nfn f<T: Borrow<str>>(_t: T) {}\nfn t<'a>(s: &'a String) { f(s.as_str()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part154_bounds_with_associated_type_bindings_and_adt_self_where_clauses() {
+    // (a struct's `T: Wf<Assoc = U>` bound, and a fn's `T: Wf<Assoc = u8>` or `T: Wf<Assoc: Clone>`, is still a `T:
+    // Wf` bound at the constructor or the call: E0277 for an argument that is not `Wf`, a placeholder or a concrete
+    // type, in the header or a where clause. An ADT whose own where clause names `Self` is not checked against its
+    // fields through a generic ADT (associated-types/issue-71113.rs); without generics, as `enum E { A(Box<W<E>>) }`,
+    // its field is. Each as rustc 1.97)
+    part118_cases(&[
+        ("trait Wf { type Assoc; }\nstruct Wrapper<T: Wf<Assoc = U>, U>(T);\nfn t<T>(t: T) { let _ = Wrapper(t); }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nstruct W<T: Wf<Assoc = u8>>(T);\nfn t() { let _ = W(1u16); }\n", Some((3, "the trait bound `u16: Wf` is not satisfied")), Some((3, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nstruct W<T>(T) where T: Wf<Assoc = u8>;\nfn t() { let _ = W(1u16); }\n", Some((3, "the trait bound `u16: Wf` is not satisfied")), Some((3, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nstruct Wrapper<T: Wf<Assoc = U>, U>(T, U);\nfn t() { let _ = Wrapper(1u16, 1u8); }\n", Some((3, "the trait bound `u16: Wf` is not satisfied")), Some((3, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nstruct Wrapper<T: Wf<Assoc = U>, U>(T);\nfn t() { let _: Wrapper<u16, u8> = Wrapper(1u16); }\n", Some((3, "the trait bound `u16: Wf` is not satisfied")), Some((3, "the trait bound `u16: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nstruct W<T: Wf<Assoc = u8>>(T);\nimpl Wf for u16 { type Assoc = u8; }\nfn t() { let _ = W(1u16); }\n", None, None),
+        ("trait Wf { type Assoc; }\nstruct W<T: Wf<Assoc = u8>>(T);\nfn t<T: Wf<Assoc = u8>>(t: T) { let _ = W(t); }\n", None, None),
+        ("trait Wf { type Assoc; }\nstruct Wrapper<T: Wf<Assoc = U>, U>(T, U);\nimpl Wf for u16 { type Assoc = u8; }\nfn t() { let _ = Wrapper(1u16, 1u8); }\n", None, None),
+        ("trait Wf { type Assoc; }\nstruct W<T: Wf<Assoc = u8>>(T);\nfn t<T: Wf<Assoc = u8>>(t: Option<T>) { if let Some(t) = t { let _ = W(t); } }\n", None, None),
+        ("use std::borrow::Cow;\nenum Recursive<'a> where Self: ToOwned<Owned = Box<Self>> { Variant(MyCow<'a, Recursive<'a>>) }\npub struct Wrapper<T>(T);\npub struct MyCow<'a, T: ToOwned<Owned = Box<T>> + 'a>(Wrapper<Cow<'a, T>>);\n", None, None),
+        ("trait Tr {}\nstruct W<T: Tr>(T);\nenum E { A(Box<W<E>>) }\n", Some((3, "the trait bound `E: Tr` is not satisfied")), Some((3, "the trait bound `E: Tr` is not satisfied"))),
+        ("trait Tr {}\nstruct W<T: Tr>(T);\nenum F<'a> where Self: Tr { A(Box<W<F<'a>>>), B(&'a u8) }\n", None, None),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nfn t<T>(t: T) { need(t) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nfn t<T: Clone>(t: T) { need(t.clone()) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nstruct S<T>(T);\nimpl<T> S<T> { fn g(t: T) { need(t) } }\n", Some((4, "the trait bound `T: Wf` is not satisfied")), Some((4, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nfn t<T: Wf<Assoc = u8>>(t: T) { need(t) }\n", None, None),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nfn t<T>(t: T) where T: Wf<Assoc = u8> { need(t) }\n", None, None),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nfn t<T: Wf>(t: T) { need(t) }\n", Some((3, "type mismatch resolving `<T as Wf>::Assoc == u8`: it is `<T as Wf>::Assoc` (E0271)")), Some((3, "type mismatch resolving `<T as Wf>::Assoc == u8`: it is `<T as Wf>::Assoc` (E0271)"))),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\nimpl<T> Wf for T { type Assoc = u8; }\nfn t<T>(t: T) { need(t) }\n", None, None),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc = u8>>(_: T) {}\ntrait Sub: Wf<Assoc = u8> {}\nfn t<T: Sub>(t: T) { need(t) }\n", None, None),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc: Clone>>(_: T) {}\nfn t<T>(t: T) { need(t) }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Wf { type Assoc; }\nfn need<T: Wf<Assoc: Clone>>(_: T) {}\nfn t<T: Wf<Assoc = u8>>(t: T) { need(t) }\n", None, None),
+        ("trait Wf<X> { type Assoc; }\nfn need<T: Wf<u8, Assoc = u8>>(_: T) {}\nfn t<T: Wf<u8, Assoc = u8>>(t: T) { need(t) }\n", None, None),
+        ("trait Wf { type Assoc; }\nstruct W<T: Wf<Assoc: Clone>>(T);\nfn t<T>(t: T) { let _ = W(t); }\n", Some((3, "the trait bound `T: Wf` is not satisfied")), Some((3, "the trait bound `T: Wf` is not satisfied"))),
+        ("trait Tr {}\nstruct W<T: Tr>(T);\nenum E where Self: Tr { A(Box<W<E>>) }\n", Some((3, "the trait bound `E: Tr` is not satisfied")), Some((3, "the trait bound `E: Tr` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part154_where_clauses_of_debug_impls_and_defaults_of_references() {
+    // (`{:?}` of a value of the program's struct whose `Debug` impl has a bound of the program's trait that the
+    // type argument does not meet: E0277 at the format argument, "the trait bound `&Chars: Trait` is not satisfied".
+    // `Default::default()` at a reference type other than `&str`, `&[T]`, `&mut [T]` and a type with an impl for
+    // the reference: "the trait bound `&mut usize: Default` is not satisfied". Each as rustc 1.97)
+    part118_cases(&[
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap(&Chars)); }\n", Some((7, "the trait bound `&Chars: Trait` is not satisfied")), Some((7, "the trait bound `&Chars: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T> fmt::Debug for FlatMap<T> where T: Trait { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap(&Chars)); }\n", Some((7, "the trait bound `&Chars: Trait` is not satisfied")), Some((7, "the trait bound `&Chars: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { let _ = format!(\"{:?}\", FlatMap(&Chars)); }\n", Some((7, "the trait bound `&Chars: Trait` is not satisfied")), Some((7, "the trait bound `&Chars: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nstruct Other;\nfn t() { println!(\"{:?}\", FlatMap(Other)); }\n", Some((8, "the trait bound `Other: Trait` is not satisfied")), Some((8, "the trait bound `Other: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap(&&Chars)); }\n", Some((7, "the trait bound `&&Chars: Trait` is not satisfied")), Some((7, "the trait bound `&&Chars: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait, U> fmt::Debug for FlatMap<(T, U)> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap((1u8, Chars))); }\n", Some((7, "the trait bound `u8: Trait` is not satisfied")), Some((7, "the trait bound `u8: Trait` is not satisfied"))),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap(Chars)); }\n", None, None),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nimpl<T: Trait> Trait for &T {}\nfn t() { println!(\"{:?}\", FlatMap(&Chars)); }\n", None, None),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nimpl Trait for &Chars {}\nfn t() { println!(\"{:?}\", FlatMap(&Chars)); }\n", None, None),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn f<T: Trait>(t: T) { println!(\"{:?}\", FlatMap(t)); }\n", None, None),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\ntrait Sub: Trait {}\nimpl Sub for Chars {}\nimpl<T: Sub> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nfn t() { println!(\"{:?}\", FlatMap(Chars)); }\n", None, None),
+        ("use std::fmt;\ntrait Trait {}\nstruct Chars;\nimpl Trait for Chars {}\nstruct FlatMap<T>(T);\nimpl<T: Trait> fmt::Debug for FlatMap<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"FM\") } }\nimpl<T> Trait for Box<T> {}\nfn t() { println!(\"{:?}\", FlatMap(Box::new(1u8))); }\n", None, None),
+        ("fn foo(_: &mut usize) {}\nfn t() { foo(Default::default()); }\n", Some((2, "the trait bound `&mut usize: Default` is not satisfied")), Some((2, "the trait bound `&mut usize: Default` is not satisfied"))),
+        ("fn bar(_: &usize) {}\nfn t() { bar(Default::default()); }\n", Some((2, "the trait bound `&usize: Default` is not satisfied")), Some((2, "the trait bound `&usize: Default` is not satisfied"))),
+        ("fn s(_: &str) {}\nfn sl(_: &[u8]) {}\nfn ms(_: &mut [u8]) {}\nfn t() { s(Default::default()); sl(Default::default()); ms(Default::default()); let _ = <&[u8]>::default(); }\n", None, None),
+        ("struct Foo;\nimpl Default for &Foo { fn default() -> Self { &Foo } }\nfn f(_: &Foo) {}\nfn t() { f(Default::default()); }\n", None, None),
+        ("fn f(_: &String) {}\nfn t() { f(Default::default()); }\n", Some((2, "the trait bound `&String: Default` is not satisfied")), Some((2, "the trait bound `&String: Default` is not satisfied"))),
+        ("fn f(_: u8, _: String, _: Vec<u8>) {}\nfn t() { f(Default::default(), Default::default(), Default::default()); }\n", None, None),
+        ("fn t() { let _: &std::ffi::OsStr = Default::default(); let _: &std::ffi::CStr = Default::default(); }\n", None, None),
+        ("fn t() { let _: &mut str = Default::default(); let _: &mut [u8] = Default::default(); }\n", None, None),
+        ("fn t() { let _: &() = Default::default(); }\n", Some((1, "the trait bound `&(): Default` is not satisfied")), Some((1, "the trait bound `&(): Default` is not satisfied"))),
+        ("fn t() { let _: &[u8; 0] = Default::default(); }\n", Some((1, "the trait bound `&[u8; 0]: Default` is not satisfied")), Some((1, "the trait bound `&[u8; 0]: Default` is not satisfied"))),
+    ]);
+}

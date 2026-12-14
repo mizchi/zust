@@ -464,6 +464,43 @@ pub(crate) fn trait_name(b: &str) -> &str {
     n.path_tail().unwrap_or(n).trim()
 }
 
+/// The trait of a bound written without arguments but its associated types' (`Wf<Assoc = U>`, `Tr<A: Clone>`:
+/// `Wf`, `Tr`), or without any (`Wf`): a type that has no impl of the trait meets neither. None for a bound with type,
+/// const or lifetime arguments (`Tr<u8>`), a closure bound or one under a binder
+pub fn bindings_only_trait(b: &str) -> Option<&str> {
+    let b = b.trim();
+    let Some(lt) = b.find('<') else {
+        return (!b.is_empty() && !b.contains(['(', '\'', ' ', '?', '#'])).then(|| b.path_tail().unwrap_or(b));
+    };
+    let (n, rest) = (b[..lt].trim(), b[lt + 1..].strip_suffix('>')?);
+    if n.is_empty() || n.contains(['(', '\'', ' ', '?', '#']) || n == "for" {
+        return None;
+    }
+    // (each argument at the top level an associated type's name, then `=` or one `:`)
+    let (mut depth, mut start) = (0u32, 0);
+    let bytes = rest.as_bytes();
+    for i in 0..=bytes.len() {
+        match bytes.get(i) {
+            Some(b'<' | b'(' | b'[') => depth += 1,
+            Some(b'>') if i > 0 && bytes[i - 1] == b'-' => {}
+            Some(b'>' | b')' | b']') => depth = depth.saturating_sub(1),
+            Some(b',') | None if depth == 0 => {
+                let part = rest[start..i].trim_start();
+                let name = part.len() - part.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').len();
+                let after = part[name..].trim_start();
+                let binding = after.starts_with('=') && !after.starts_with("==")
+                    || after.starts_with(':') && !after.starts_with("::");
+                if name == 0 || !binding {
+                    return None;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    Some(n.path_tail().unwrap_or(n))
+}
+
 /// A closure bound's kind (`Fn`, `FnMut`, `FnOnce`), its text without lifetimes, and the lifetimes of its parameters
 /// in order: None for one in scope or 'static, which is one region; Some(k) for one the bound binds (elided, `'_`,
 /// or named and not in scope: a `for<'x>` binder's), numbered by name, an elided one a fresh one each. A path that
