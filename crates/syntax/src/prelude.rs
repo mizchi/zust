@@ -1961,9 +1961,17 @@ impl ByteIdx {
             .filter(|(_, b)| indexed_byte(**b))
             .min_by_key(|(_, b)| self.start[**b as usize + 1] - self.start[**b as usize])?;
         let ps = &self.pos[self.start[*b as usize] as usize..self.start[*b as usize + 1] as usize];
+        let check_offset = if j == 0 { pat.len() - 1 } else { 0 };
         Some(ps.iter().any(|&p| {
             let p = p as usize;
-            p >= j && src.len() - (p - j) >= pat.len() && &src[p - j..p - j + pat.len()] == pat && accept(p - j)
+            if p < j {
+                return false;
+            }
+            let start = p - j;
+            src.len() - start >= pat.len()
+                && src[start + check_offset] == pat[check_offset]
+                && &src[start..start + pat.len()] == pat
+                && accept(start)
         }))
     }
 }
