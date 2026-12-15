@@ -2,6 +2,99 @@
 use zustc::{Options, Session};
 
 #[test]
+fn opaque_future_infers_inherited_output_binding() {
+    let source = r#"
+use std::{future::{self, Future}, pin::Pin, task::{Context, Poll}};
+trait Started: Future {}
+struct Wrapper<F>(F);
+impl<F: Future + Unpin> Started for Wrapper<F> {}
+impl<F: Future + Unpin> Future for Wrapper<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().0).poll(cx)
+    }
+}
+enum Either<A, B> { Left(A), Right(B) }
+impl<A, B> Future for Either<A, B>
+where
+    A: Future + Unpin,
+    B: Future<Output = A::Output> + Unpin,
+{
+    type Output = A::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Left(future) => Pin::new(future).poll(cx),
+            Self::Right(future) => Pin::new(future).poll(cx),
+        }
+    }
+}
+fn make(flag: bool) -> impl Started<Output = Result<u32, &'static str>> {
+    Wrapper(if flag {
+        Either::Left(future::ready(Ok::<u32, &'static str>(42)))
+    } else {
+        Either::Right(future::ready(Err("stopped")))
+    })
+}
+async fn consume() { let _: Result<u32, _> = make(true).await; }
+fn main() { let _ = consume(); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let invalid = source.replace("Err(\"stopped\")", "Err::<u64, _>(\"stopped\")");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0271")), "{diagnostics:?}");
+}
+
+#[test]
+fn generic_opaque_return_uses_its_defining_module() {
+    let source = r#"
+mod transport {
+    pub struct Client<T> { connector: T }
+
+    impl<T: Clone> Client<T> {
+        pub fn new(connector: T) -> Self { Self { connector } }
+
+        pub fn connect(&self) -> impl Iterator<Item = T> + use<T> {
+            std::iter::once(self.connector.clone())
+        }
+    }
+}
+
+mod application {
+    pub fn read() -> String {
+        let client = super::transport::Client::new(String::from("socket"));
+        client.connect().next().unwrap()
+    }
+}
+
+fn main() { assert_eq!(application::read(), "socket"); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let invalid = source.replace("client.connect().next().unwrap()", "client.connector");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("private")), "{diagnostics:?}");
+}
+
+#[test]
+fn future_output_equality_rejects_conflicting_branches() {
+    let source = include_str!("acg/future_result_branch_outputs.rs");
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let invalid = source.replace("future::ready(Err(\"stopped\"))", "future::ready(Err::<u64, _>(\"stopped\"))");
+    assert_ne!(invalid, source);
+    let adapter = invalid.lines().position(|line| line.contains("adapt(|i|")).unwrap() + 1;
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.line == adapter), "{diagnostics:?}");
+}
+
+#[test]
 fn iterator_callback_parameter_requires_the_method_bound() {
     let source = r#"
 trait BitBlock { fn count_ones(self) -> u32; }
@@ -11510,4 +11603,16 @@ fn main() {{
 ");
     let diagnostics = check(&ambiguous);
     assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `Request`")), "{diagnostics:?}");
+}
+
+#[test]
+fn dyn_future_rejects_incompatible_delegated_output() {
+    let src = include_str!("acg/pinned_delegated_future_output.rs").replacen(
+        "-> Pin<Box<dyn Future<Output = u64> + Send>>",
+        "-> Pin<Box<dyn Future<Output = u8> + Send>>",
+        1,
+    );
+    let mut session = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    let diagnostics = session.check(&src);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("as Future>::Output == u8") && d.msg.contains("it is `u64` (E0271)")), "{diagnostics:?}");
 }

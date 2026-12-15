@@ -3,6 +3,74 @@
 use zustc::{Options, Session};
 
 #[test]
+fn named_variant_pattern_preserves_field_regions() {
+    let src = r#"
+enum Ticket<'a, 'b> {
+    Held { short: &'a u32, long: &'b u32 },
+}
+fn project(ticket: Ticket<'_, 'static>) -> &'static u32 {
+    match ticket {
+        Ticket::Held { long: value, .. } => value,
+    }
+}
+fn main() {}
+"#;
+    let valid = check(src);
+    assert!(valid.is_empty(), "{valid:?}");
+    let invalid = check(&src.replace("long: value", "short: value"));
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert!(invalid[0].1.contains("must outlive `'static`"), "{invalid:?}");
+}
+
+#[test]
+fn projecting_a_pin_preserves_borrows_held_by_the_future() {
+    let src = r#"
+use std::{future::Future, pin::Pin, task::{Context, Poll, Waker}};
+
+struct FromRef<'a>(Option<&'a mut u8>);
+impl<'a> Future for FromRef<'a> {
+    type Output = &'a mut u8;
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(self.0.take().unwrap())
+    }
+}
+
+struct Wrapper<F> { future: F, done: bool }
+impl<F: Future> Future for Wrapper<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Projection keeps the future at its original address.
+        let future = unsafe { self.as_mut().map_unchecked_mut(|wrapper| &mut wrapper.future) };
+        let output = match future.poll(cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => return Poll::Pending,
+        };
+        // Only the separate, unpinned flag changes.
+        unsafe { self.get_unchecked_mut() }.done = true;
+        Poll::Ready(output)
+    }
+}
+
+fn main() {
+    let mut number = 3;
+    let mut wrapped = Box::pin(Wrapper { future: FromRef(Some(&mut number)), done: false });
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(output) = wrapped.as_mut().poll(&mut cx) else { return };
+    drop(wrapped);
+    *output += 1;
+    assert_eq!(number, 4);
+}
+"#;
+    let valid = check(src);
+    assert!(valid.is_empty(), "{valid:?}");
+    let invalid = check(&src.replace("*output += 1;", "number = 9; *output += 1;"));
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert!(invalid[0].1.contains("cannot assign to `number` because it is borrowed"), "{invalid:?}");
+}
+
+#[test]
 fn pinned_trait_method_cannot_return_the_receivers_borrow() {
     let errors = check(r#"
 use std::pin::Pin;

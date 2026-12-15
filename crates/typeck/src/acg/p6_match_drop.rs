@@ -2022,7 +2022,7 @@ impl Cx<'_> {
                     }
                     Pat::Struct(..) => {
                         let fields = self.struct_pat_fields(pat, p, Some(fail))?;
-                        for (sub, fp) in fields {
+                        for (_, sub, fp) in fields {
                             self.pat_test(sub, fp, fail)?;
                         }
                         Ok(())
@@ -2104,9 +2104,8 @@ impl Cx<'_> {
         }
     }
 
-    /// `S { a, b: p, .. }` / `E::V { a, .. }` の各フィールドの (サブパターン, place)。
-    /// fail があればバリアントの判定もする
-    pub(crate) fn struct_pat_fields<'e>(&mut self, ps: &'e Pat, p: Place, fail: Option<Block>) -> R<Vec<(&'e Pat, Place)>> {
+    /// Field indices, subpatterns, and places for `S { a, b: p, .. }` or `E::V { a, .. }`.
+    fn struct_pat_fields<'e>(&mut self, ps: &'e Pat, p: Place, fail: Option<Block>) -> R<Vec<(usize, &'e Pat, Place)>> {
         let Pat::Struct(path, pfields, has_rest) = ps else {
             return err(SP, "internal: struct_pat_fields on a non-struct pattern");
         };
@@ -2127,7 +2126,7 @@ impl Cx<'_> {
         };
         let mut out = vec![];
         for (index, (fid, fpat)) in pfields.iter().enumerate() {
-            let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
+            let Some((field, &(_, fty, off))) = fields.iter().enumerate().find(|(_, f)| f.0 == *fid) else {
                 // (E0026 at the field: its subpattern's line where it has one (`state: 0`), else the path's)
                 let at = match fpat {
                     Pat::Lit(e) | Pat::Range(Some(e), ..) | Pat::Range(None, Some(e), _) => crate::parse::expr_pos(e),
@@ -2143,7 +2142,7 @@ impl Cx<'_> {
             {
                 return Err(self.at(path.pos, format!("field `{fid}` bound multiple times in the pattern (E0025)")));
             }
-            out.push((fpat, self.field_place(p, fty, off)?));
+            out.push((field, fpat, self.field_place(p, fty, off)?));
         }
         // (a union's pattern names exactly one field, without `..`; matching the field reads it, which needs `unsafe`
         // (E0133), unless its pattern is `_` (or `_ | _`). The pattern's shape is the type check's, before E0133)
@@ -2162,7 +2161,7 @@ impl Cx<'_> {
                     _ => false,
                 }
             }
-            if self.unsafe_ok == 0 && self.user_code && !wild(out[0].0) {
+            if self.unsafe_ok == 0 && self.user_code && !wild(out[0].1) {
                 return Err(self.at(path.pos, "access to union field is unsafe and requires unsafe function or block (E0133)".into()));
             }
             return Ok(out);
@@ -2809,8 +2808,6 @@ impl Cx<'_> {
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
                 self.rg_pat_lifetimes(spath);
-                // (the borrow check follows the parts by their names, as for a tuple struct's (`S { x: ax, .. } = a`
-                // moves a.x); the region check does not)
                 let var = self.variant_on_record(spath, p.ty());
                 if let (Some((sid, vi)), Place::Mem(a, o, _)) = (var, p) {
                     self.pat_vars.push((Some(a), o, sid, vi));
@@ -2820,19 +2817,27 @@ impl Cx<'_> {
                 // (a union's field is marked, as an expression's is (borrowck::UNION_FIELD): a loan of `u.a` by
                 // `U { a: ref x }` overlaps a write to `u.a` or `u.b`)
                 let union = matches!(p.ty(), Ty::Struct(sid) if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name));
-                let rs = self.rg.pat.take();
+                let track_fields = self.rg.pat.is_some() && !union && matches!(p.ty(), Ty::Struct(_));
+                let saved_regions = if track_fields { None } else { self.rg.pat.take() };
                 let r = (|| {
                     let parts = self.struct_pat_fields(pat, p, None)?;
-                    for ((fname, _), (sub, fp)) in fps.iter().zip(parts) {
+                    for ((fname, _), (field, sub, fp)) in fps.iter().zip(parts) {
                         let uname = format!("{}{fname}", borrowck::UNION_FIELD);
                         let saved = self.bk_pat_field(deref, vname.as_deref(), if union { &uname } else { fname });
+                        let regions = track_fields.then(|| self.rg_pat_field(p.ty(), var.map(|(_, vi)| vi), field));
                         let r = self.pat_bind(sub, fp, mode);
+                        if let Some((tree, referent)) = regions {
+                            self.rg.pat = tree;
+                            self.rg.pat_ref = referent;
+                        }
                         self.bk.pat_path = saved;
                         r?;
                     }
                     Ok(())
                 })();
-                self.rg.pat = rs;
+                if !track_fields {
+                    self.rg.pat = saved_regions;
+                }
                 r
             }
             _ => err(SP, "unsupported pattern"),

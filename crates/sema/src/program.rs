@@ -1159,6 +1159,7 @@ pub struct Program {
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
     /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
     assoc_iter_item_bounds: FxMap<u32, Vec<(u8, Ty)>>,
+    assoc_future_outputs: FxMap<u32, (Option<u8>, Vec<u8>)>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -3859,6 +3860,7 @@ impl Program {
             unwind_safe: None,
             assoc_param_fn_bounds: FxMap::default(),
             assoc_iter_item_bounds: FxMap::default(),
+            assoc_future_outputs: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
@@ -4936,6 +4938,7 @@ impl Program {
                         p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                     }
                     p.note_iterator_item_bounds(items, sums, ii, &gn);
+                    p.note_future_output_bounds(items, sums, ii, &gn);
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -5010,6 +5013,7 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
                 early.push((ii, k));
@@ -5264,6 +5268,7 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
             }
@@ -9266,7 +9271,8 @@ impl Program {
 
     /// An object binding has one declaring trait, including inherited members.
     pub(crate) fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
-        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()));
+        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()))
+            || tr == "Future" && member == "Output" && !self.user_traits.contains(tr);
         let traits = self.supertrait_repetitions(principal);
         let mut owners = traits.iter().filter(|(tr, _)| declares(tr));
         let (&owner, &repeated) = owners.next()?;
@@ -11328,6 +11334,14 @@ impl Program {
         Some(qualified)
     }
 
+    /// Read a callable bound with the trait that owns any parameter projections.
+    pub(crate) fn resolve_callable_bound_type(
+        &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<Ty>,
+    ) -> R<Ty> {
+        let qualified = self.qualify_parameter_bound_type(ty, generics, None);
+        self.resolve_bound_g(qualified.as_ref().unwrap_or(ty), names, self_ty)
+    }
+
     /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
     /// Result<&T>` of a `SliceRead<'a>` method takes a `&SliceRead` (serde_json's parse_str_bytes)
     pub fn resolve_bound_g(&self, t: &TySyn, generics: &[&str], self_ty: Option<Ty>) -> R<Ty> {
@@ -11554,6 +11568,7 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
+                            || matches!(n, "Ok" | "Error") && self.tdb.future_projection_pattern(tr, n).is_some()
                             || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
@@ -14623,7 +14638,17 @@ impl Program {
                 let [Ty::Box(object) | Ty::Ref(true, object)] = self.structs[id as usize].args.as_slice() else { return None };
                 **object
             }
-            _ => return self.builtin_async_output(ty),
+            Ty::Struct(id) => {
+                let base = self.base_of(id);
+                if let [_, output] = self.structs[id as usize].args.as_slice()
+                    && self.structs[base as usize].name == "__PollFn"
+                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                {
+                    return Some(*output);
+                }
+                return self.builtin_async_output(ty);
+            }
+            _ => return None,
         };
         let Ty::Dyn(bounds) = object else { return None };
         self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
@@ -19049,10 +19074,13 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
-        if !self.tdb.user.contains(tr) {
-            return None;
+        if self.tdb.user.contains(tr) {
+            return self.tdb.normalize_open_projection(self, t, name, tr, args);
         }
-        self.tdb.normalize_open_projection(self, t, name, tr, args)
+        if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
+            return self.tdb.normalize_layout_projection(self, t, name, tr, args);
+        }
+        None
     }
 
     /// How many traits' impls give an associated type of the name
@@ -19365,7 +19393,10 @@ impl Program {
                     if let Some(v) = self.assoc_open_value(a, &sol) {
                         return Some(v);
                     }
-                    if let Some(tr) = tr.and_then(|path| path.path_tail()).filter(|&tr| tr == a.trait_name)
+                    let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
+                        (a.trait_name == "Future" && name == "Output").then_some("Future")
+                    });
+                    if let Some(tr) = owner.filter(|&tr| tr == a.trait_name)
                         && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
                     {
                         return Some(value);
@@ -19437,6 +19468,78 @@ impl Program {
         if !inputs.is_empty() {
             self.assoc_iter_item_bounds.insert(self.assocs.len() as u32 - 1, inputs);
         }
+    }
+
+    /// Future adapters can state that two component futures have the same output.
+    fn note_future_output_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
+        let Some(def) = self.assocs.last() else { return };
+        let Ty::Assoc(output) = def.value else { return };
+        if def.name != "Output" || def.trait_name != "Future" || self.user_traits.contains("Future") {
+            return;
+        }
+        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
+        let summary = &sums[header as usize];
+        if summary.hdr_regions.is_some() {
+            return;
+        }
+        // Reuse the type parameter's Future::Output variable when the impl
+        // header establishes which trait owns the written projection.
+        let source = match (output.base, crate::ast_types::split_trait_assoc(&output.name)) {
+            (Ty::Param(index), ("Output", Some("Future"))) => Some(index),
+            (Ty::Param(index), ("Output", None)) if names.get(index as usize).is_some_and(|name| {
+                summary.impl_generics.iter().find(|(parameter, _)| parameter == name).is_some_and(|(_, bounds)| {
+                    bounds.iter().any(|bound| crate::traits::trait_name(bound) == "Future")
+                })
+            }) => Some(index),
+            _ => None,
+        };
+        let mut inputs = Vec::new();
+        for (name, bounds) in &summary.impl_generics {
+            let Some(index) = names.iter().position(|candidate| candidate == name) else { continue };
+            if !self.names_param(def.self_ty, index as u8) {
+                continue;
+            }
+            if bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Future")
+                .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
+                .any(|(member, mut ty)| {
+                    if member != "Output" {
+                        return false;
+                    }
+                    let mut projections = FxSet::default();
+                    param_projection_names(&ty, &mut projections);
+                    qualify_bound_projections(self, &mut ty, &summary.impl_generics, &projections, summary.impl_self_ty.as_ref(), true, 0);
+                    let written = self.resolve_g(&ty, names).ok();
+                    // The bound and the associated type's value may have been
+                    // lowered with different qualification of the same Output.
+                    written == Some(def.value) || matches!(written, Some(Ty::Assoc(other))
+                        if source.map(Ty::Param) == Some(other.base)
+                            && matches!(crate::ast_types::split_trait_assoc(&other.name), ("Output", None | Some("Future"))))
+                })
+            {
+                inputs.push(index as u8);
+            }
+        }
+        if !inputs.is_empty() {
+            self.assoc_future_outputs.insert(self.assocs.len() as u32 - 1, (source, inputs));
+        }
+    }
+
+    pub(crate) fn future_output_bounds(&self, def: &AssocDef) -> (Option<u8>, &[u8]) {
+        if self.assoc_future_outputs.is_empty() {
+            return (None, &[]);
+        }
+        let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assoc_future_outputs.get(&(at as u32)).map_or((None, &[]), |(source, inputs)| (*source, inputs.as_slice()))
+    }
+
+    pub(crate) fn has_future_output_equality(&self, base: u32) -> bool {
+        self.assoc_future_outputs.keys().any(|&index| {
+            matches!(self.assocs[index as usize].self_ty, Ty::Struct(id) if self.base_of(id) == base)
+        })
+    }
+
+    pub(crate) fn has_future_output_equalities(&self) -> bool {
+        !self.assoc_future_outputs.is_empty()
     }
 
     pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[(u8, Ty)] {
