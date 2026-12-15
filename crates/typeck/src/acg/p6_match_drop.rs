@@ -515,7 +515,16 @@ impl Cx<'_> {
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
-            if concrete_pattern {
+            if let Ty::Struct(sid) = place.ty()
+                && let Pat::TupleStruct(path, fields) = pat
+                && path.segs.last().is_some_and(|segment| segment.name == "Err")
+                && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+                && self.std_struct_name(sid) == "Result"
+                && let Some(payload) = self.generic_try_from_error(scrut)
+                && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
+            {
+                self.gen_lets.push((*location, payload));
+            } else if concrete_pattern {
                 self.record_concrete_pattern(0);
             }
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
