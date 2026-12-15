@@ -16835,11 +16835,18 @@ fn part169_futures_of_results_and_trait_methods_written_with_send() {
     // (issue-86507.rs). The type parameters of the fn and of its impl are Send and Sync by their bounds, where
     // clauses and supertraits (`T: Tr` of a `trait Tr: Send`). The future of a trait's `async fn` called through a
     // type parameter (`T::bar()`) is no Send unless the trait writes it so: E0277 "`impl Future<Output = ()>` cannot
-    // be sent between threads safely" when it is the argument itself (in-trait/send-on-async-fn-in-trait.rs). 8
-    // error cases and 27 accepted, each as rustc 1.97, by line)
+    // be sent between threads safely" when it is the argument itself (in-trait/send-on-async-fn-in-trait.rs). The
+    // Send is a bound of the result type itself: one in the where clause (`-> impl Future<..> where B::Data: Send`,
+    // hyper's `Builder::handshake`) or in the result's arguments (`Output = Box<dyn Send>`) asks nothing of the
+    // future. 9 error cases and 33 accepted, each as rustc 1.97, by line)
     part118_cases(&[
         ("use std::future::Future;\ntrait Body { type Data; }\npub fn handshake<T, B: Body>(io: T) -> impl Future<Output = T>\nwhere B::Data: Send { async move { io } }\n", None, None),
         ("use std::future::Future;\nuse std::rc::Rc;\npub fn make(io: Rc<u8>) -> impl Future<Output = Box<dyn Send>> {\n    async move { drop(io); Box::new(1u8) as Box<dyn Send> }\n}\n", None, None),
+        ("use std::future::Future;\npub trait Body { type Data; }\npub fn h<B: Body + 'static>(b: B) -> impl Future<Output = ()> where B::Data: Send {\n    let rc = std::rc::Rc::new(1);\n    async move { let _ = &rc; let _ = b; }\n}\n", None, None),
+        ("use std::future::Future;\npub fn r<F>(f: F) -> impl Future<Output = u8> where F: Fn() -> Box<dyn Send> {\n    let rc = std::rc::Rc::new(1);\n    async move { let _ = &rc; let _ = f(); 1 }\n}\n", None, None),
+        ("use std::future::Future;\npub trait Body { type Data; }\npub fn h<B: Body>(b: B) -> impl Future<Output = ()> + Send where B: Send + 'static, B::Data: Send {\n    let rc = std::rc::Rc::new(1);\n    async move { let _ = &rc; let _ = b; }\n}\n", Some((3, "future cannot be sent between threads safely")), Some((3, "future cannot be sent between threads safely"))),
+        ("use std::future::Future;\nuse std::pin::Pin;\npub fn r<F>(f: F) -> Pin<Box<dyn Future<Output = u8>>> where F: Fn() -> Pin<Box<dyn Future<Output = u8> + Send>> + 'static {\n    let rc = std::rc::Rc::new(1);\n    Box::pin(async move { let _ = &rc; f().await })\n}\n", None, None),
+        ("use std::future::Future;\npub struct B;\nimpl B {\n    pub fn h<T>(&self, t: T) -> impl Future<Output = ()> where T: Send {\n        let rc = std::rc::Rc::new(1);\n        async move { let _ = &rc; let _ = t; }\n    }\n}\n", None, None),
         ("use std::future::Future;\npub fn f<T: Send, U>(t: T, u: U) -> impl Future<Output = (T, U)> + Send {\n    async { (t, u) }\n}\n", Some((2, "future cannot be sent between threads safely")), Some((2, "future cannot be sent between threads safely"))),
         ("use std::future::Future;\npub fn f<T: Send, U: Send>(t: T, u: U) -> impl Future<Output = (T, U)> + Send {\n    async { (t, u) }\n}\n", None, None),
         ("use std::future::Future;\nuse std::rc::Rc;\nasync fn tick() {}\npub fn f() -> impl Future<Output = ()> + Send {\n    async { let r = Rc::new(1); tick().await; drop(r); }\n}\n", Some((4, "future cannot be sent between threads safely")), Some((4, "future cannot be sent between threads safely"))),
