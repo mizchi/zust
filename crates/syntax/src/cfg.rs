@@ -1733,8 +1733,9 @@ pub fn fn_qualifier_order(src: &str) -> Option<String> {
         if a < b.len() && ident(b[a]) { word(a) } else { &b""[..] }
     };
     // (`const` is left out: only another `const` may not follow it, and `const const fn` is read as no item first)
+    // (found with memmem, which reads the text many bytes at a time: this pass reads every file)
     let suspect = ["async", "unsafe", "extern"].iter().any(|q| {
-        src.match_indices(q).any(|(m, _)| {
+        memchr::memmem::find_iter(b, q.as_bytes()).any(|m| {
             let e = m + q.len();
             if m > 0 && ident(b[m - 1]) || b.get(e).is_some_and(|&c| ident(c)) {
                 return false;

@@ -4876,7 +4876,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                     }
                 }
             } else {
-                return err("a returned closure that captures must be `move`");
+                // (one that borrows what it captures (`|| self.0.len()` of a `&self` method's `impl Fn() + '_`): its
+                // fields are references the body's check gives, as another tail's hidden type)
+                sig.ret = TySyn::Named(OPAQUE_RET.into());
+                sm.closures = out;
+                return Ok(());
             }
         }
         for (i, (_, t)) in tps.iter().enumerate() {
