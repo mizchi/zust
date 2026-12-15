@@ -1242,7 +1242,7 @@ fn static_dyn(t: &mut PTy, behind: bool) {
 /// Debug>`): 'static there, in an impl's header. Not an impl for the trait object itself (`impl S for dyn L`), which a
 /// goal reaches through a reference, whose object lifetime in a body is inferred apart from the reference's in rustc,
 /// and zustc's is the reference's
-fn dyn_default_owned(t: &PTy, depth: u32) -> bool {
+pub(crate) fn dyn_default_owned(t: &PTy, depth: u32) -> bool {
     if depth > 8 {
         return false;
     }

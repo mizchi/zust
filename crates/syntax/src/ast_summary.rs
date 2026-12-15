@@ -5467,7 +5467,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // the lifetimes its self type and trait write (nll/normalization-bounds-error.rs), whatever its value)
     let hdr_outlives = ow.regions.as_deref().is_some_and(|r| !r.outlives.is_empty());
     let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.as_slice(), r.self_slots.as_slice())).unwrap_or_default();
-    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
+    let has_object_default = crate::regions::dyn_default_owned(t, 0);
+    if !ow.is_trait && (crate::regions::names_lt(t) || has_object_default || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
             let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
@@ -5475,7 +5476,7 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
             // its codes have the mark R_UNKNOWN, so that no tree is made of them)
-            if (s.any && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
+            if ((s.any || has_object_default) && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
                 sm.assoc_regions.push((sm.assocs.len() as u64, v));
             }
         }
