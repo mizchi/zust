@@ -15628,6 +15628,12 @@ impl Cx<'_> {
         })
     }
 
+    /// Whether `n` is the name of a type parameter of the fn being checked (or of its impl's), which a path's first
+    /// segment names before a trait of that name
+    pub(crate) fn names_type_param(&self, n: &str) -> bool {
+        self.env.params.iter().any(|(p, _)| p == n)
+    }
+
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {
         let Expr::Call(func, cargs) = e else { return None };
         let Expr::Path(qself, p) = &**func else { return None };
@@ -15655,7 +15661,8 @@ impl Cx<'_> {
             let pp = PPath::of(p);
             let q = self.prog.strip_mods_p(&pp);
             let q = q.as_ref().unwrap_or(&pp);
-            if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) {
+            // (not a type parameter's path named as a trait is, `Tr::m(&x)` of `fn h<Tr: B>(x: Tr)`: B's method)
+            if q.segs.len() == 2 && q.segs.iter().all(|s| !s.args) && !(p.segs.len() == 2 && self.names_type_param(&p.segs[0].name)) {
                 let tr = q.segs[0].name.clone();
                 let ms = q.segs[1].name.clone();
                 if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
@@ -16148,14 +16155,24 @@ pub fn surely_not_auto(prog: &Program, t: Ty, sync: bool) -> bool {
     auto_trait_fails(prog, t, sync, &mut seen, 0) && !seen.overflow
 }
 
+/// not_send (sync = false) / not_sync (sync = true) where a type parameter is Send and Sync only as `params` says
+/// (its index: whether its bounds give Send, and Sync), not taken to be both: an `async` block's future in a generic
+/// fn holds the values of its type parameters, which the bound asked of the future asks of them too
+pub fn auto_fails_with_params(prog: &Program, t: Ty, sync: bool, params: &[(bool, bool)]) -> bool {
+    let mut seen = AutoSeen { params: params.to_vec(), ..AutoSeen::default() };
+    auto_trait_fails(prog, t, sync, &mut seen, 0)
+}
+
 /// auto_trait_fails's state for one query: the program's types being looked into, the answers for the structs it
 /// looked into (as std's `Arc<T>` asks Send and Sync of T, a nesting of them would be looked into once for each way
-/// down), and whether the nesting went past the limit
+/// down), whether the nesting went past the limit, and the auto traits of type parameters (auto_fails_with_params;
+/// empty: each is taken to have both)
 #[derive(Default)]
 struct AutoSeen {
     open: Vec<(u32, bool)>,
     done: Vec<(u32, bool, bool)>,
     overflow: bool,
+    params: Vec<(bool, bool)>,
 }
 
 /// not_send (sync = false) / not_sync (sync = true). `seen` holds the types of the program's being looked into: one
@@ -16247,6 +16264,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                 || sd.fields.iter().enumerate().any(|(i, f)| field(i, f.1, seen))
                 || sd.variants.iter().any(|v| v.fields.iter().any(|f| auto_trait_fails(prog, f.1, sync, seen, d + 1)))
         }
+        Ty::Param(k) => seen.params.get(k as usize).is_some_and(|&(send, sync_)| !(if sync { sync_ } else { send })),
         _ => false,
     }
 }

@@ -9058,10 +9058,12 @@ impl Cx<'_> {
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
-        // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef)
+        // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef. Not of a type parameter named
+        // as the trait is, `fn g<Tr: B>(x: Tr) { Tr::m(&x) }`: that is B's method of the parameter)
         if self.user_code
             && let (Expr::Path(None, p), Some(first)) = (strip_paren(func), cargs.first())
             && !p.global && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.user_traits.contains(&p.segs[0].name)
+            && !self.names_type_param(&p.segs[0].name)
         {
             self.ufcs_self_bound(&p.segs[0].name, &p.segs[1].name, first, expected)?;
         }

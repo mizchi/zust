@@ -6665,8 +6665,11 @@ impl Cx<'_> {
                             // a trait of two traits' fn and the arguments name the fn's own parameters)
                             let full = b.trim();
                             let tries: &[&str] = if full != tr && self.prog.multi_trait_methods.contains(m.as_str()) { &[full, tr] } else { &[full] };
+                            // (the type as the parameter's name, which the environment gives: a placeholder's own name,
+                            // `T#`, is not one a path can write)
+                            let shown = if self.prog.is_placeholder_ty(t) { g.clone() } else { self.prog.tn(t) };
                             for trp in tries {
-                                if let Ok(Expr::Path(q2, p2)) = crate::parse::parse_expr(&format!("<{} as {trp}>::{m}", self.prog.tn(t))) {
+                                if let Ok(Expr::Path(q2, p2)) = crate::parse::parse_expr(&format!("<{shown} as {trp}>::{m}")) {
                                     if let Some(r) = self.callee(&Expr::Path(q2, p2)) {
                                         return Some(r);
                                     }
