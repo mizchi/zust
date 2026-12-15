@@ -4139,17 +4139,23 @@ impl Session {
                 }
                 // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
                 // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
-                // text. ZUSTC_SPLICE_VERIFY: expanded again too, and compared)
+                // text. ZUSTC_SPLICE_VERIFY: expanded again too, and compared. With proc macros, an edit outside the items
+                // they read (any with an attribute): their outputs, and the places of their tokens moved by the edit, are
+                // the last expansion's)
                 let splice_input = out_dir.join(format!("{}.prep-in", crates[i].name).as_str());
-                let can_splice = cache_expansion && !crates[i].shared && !track_proc_locations && pms.is_empty();
-                let keep_lines = builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line);
+                let can_splice = cache_expansion && !crates[i].shared;
+                let keep_lines = builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line)
+                    .then_some(map.segs.as_slice());
                 let mut spliced = can_splice.then(|| old_prep.as_deref().and_then(|old| {
                     let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
                     let (rk, rest) = input.split_once('\n')?;
                     let (pk, before) = rest.split_once('\n')?;
                     let (k, rest) = old.split_once('\n')?;
-                    // (with macro spans: the own text's and the interface's, a line each. The interface is made again)
-                    let (own_spans, rest) = if track_macro_spans {
+                    // (with macro spans, or proc macros' locations under their header: the own text's and the
+                    // interface's, a line each. The interface is made again)
+                    let proc_spans = !track_macro_spans && track_proc_locations && rest.starts_with("proc locations\n");
+                    let rest = if proc_spans { &rest["proc locations\n".len()..] } else { rest };
+                    let (own_spans, rest) = if track_macro_spans || proc_spans {
                         let (own, rest) = rest.split_once('\n')?;
                         let (_, rest) = rest.split_once('\n')?;
                         (if own.is_empty() { None } else { Some(crate::macro_spans::MacroSpans::from_text(own)?) }, rest)
@@ -4166,7 +4172,11 @@ impl Session {
                         }
                         return None;
                     }
-                    let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines)?;
+                    let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines, !pms.is_empty())?;
+                    // (a proc macro's output, as when it expanded here: the hoisting looks for its marked lines)
+                    if !pms.is_empty() && edit.text.contains(crate::lexer::PM_MARK) {
+                        crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let own_spans = own_spans.map(|mut spans| {
                         for e in &edit.edits {
                             spans.splice_edit(e.at, e.old_len, e.new_len, e.like, e.line, e.lines);

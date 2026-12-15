@@ -63,10 +63,13 @@ fn balanced(s: &[u8], toks: &[(u8, usize, usize)]) -> bool {
 /// (inert), outside every macro call, macro definition and attribute, whose tokens start and end where the text's do
 /// (the text before and after is read as the same tokens), and whose surroundings, as far as the nearest `!`, `#` or
 /// `$` (where the expansion may have written something else), are once in the old text and once in its expansion, and
-/// not in the dependencies' macros (`deps`). With `keep_lines` (a `line!()` the expansion wrote as a number), only
-/// edits that keep their number of lines. None otherwise: the text is expanded again
-pub fn splice_expansion(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool) -> Option<Splice> {
-    match splice(old, new, expanded, deps, keep_lines) {
+/// not in the dependencies' macros (`deps`). With `keep_lines` (a `line!()` the expansion wrote as a number: the new
+/// text's segments, SrcMap::segs), only edits that keep their number of lines, or after which the rest of their file
+/// writes no line (lines_may_move). With `pm` (the crate uses proc macros), only edits outside every item with an
+/// outer attribute (in_attributed_item): a derive's or an attribute macro's input, whose output would change with it.
+/// None otherwise: the text is expanded again
+pub fn splice_expansion(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: Option<&[(u32, u32, u32)]>, pm: bool) -> Option<Splice> {
+    match splice(old, new, expanded, deps, keep_lines, pm) {
         Ok(out) => Some(out),
         Err(why) => {
             if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
@@ -83,23 +86,25 @@ type Tok = (u8, usize, usize);
 const MAX_HUNKS: usize = 16;
 const MAX_DIFF: usize = 256;
 
-fn splice(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool) -> Result<Splice, &'static str> {
+fn splice(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: Option<&[(u32, u32, u32)]>, pm: bool) -> Result<Splice, &'static str> {
     if old == new {
         return Ok(Splice { text: expanded.to_string(), edits: vec![] });
     }
     let hunks = hunks(old.as_bytes(), new.as_bytes())?;
     let mut toks = crate::lexer::tokenize_text(old.as_bytes());
     if let [_] = hunks[..] {
-        let (text, edit) = splice_one(old, new, expanded, deps, keep_lines, &mut toks, false)?;
+        let (text, edit) = splice_one(old, new, expanded, deps, keep_lines, pm, &mut toks, false)?;
         return Ok(Splice { text, edits: vec![edit] });
     }
-    // (one place after another: the text with the places before it made as they are in the new text)
+    // (one place after another: the text with the places before it made as they are in the new text. The segments are
+    // the new text's, not those of the texts between: lines may move only where the whole rest writes none)
+    let keep_lines = keep_lines.map(|_| &[][..]);
     let mut edits = Vec::with_capacity(hunks.len());
     let (mut cur, mut exp) = (old.to_string(), expanded.to_string());
     for (h, &(oe, ne)) in hunks.iter().enumerate() {
         let last = h + 1 == hunks.len();
         let next = if last { new.to_string() } else { format!("{}{}", &new[..ne], &old[oe..]) };
-        let (text, edit) = splice_one(&cur, &next, &exp, deps, keep_lines, &mut toks, !last)?;
+        let (text, edit) = splice_one(&cur, &next, &exp, deps, keep_lines, pm, &mut toks, !last)?;
         edits.push(edit);
         (cur, exp) = (next, text);
     }
@@ -205,7 +210,8 @@ fn hunks(o: &[u8], n: &[u8]) -> Result<Vec<(usize, usize)>, &'static str> {
 
 /// splice_expansion of texts that differ in one place, with the old text's tokens, which become the new text's when
 /// `next` (another place is spliced after it)
-fn splice_one(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool, tokens: &mut Vec<Tok>, next: bool) -> Result<(String, SpliceEdit), &'static str> {
+#[allow(clippy::too_many_arguments)]
+fn splice_one(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: Option<&[(u32, u32, u32)]>, pm: bool, tokens: &mut Vec<Tok>, next: bool) -> Result<(String, SpliceEdit), &'static str> {
     let (o, n) = (old.as_bytes(), new.as_bytes());
     let toks = &tokens[..];
     let mut p = common_prefix(o, n);
@@ -323,7 +329,10 @@ fn splice_one(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool
     if !inert(&old[p..e0]) || !inert(&new[p..e1]) {
         return Err("not inert");
     }
-    if keep_lines && crate::lexer::count_newlines(&o[p..e0]) != crate::lexer::count_newlines(&n[p..e1]) {
+    if let Some(segs) = keep_lines
+        && crate::lexer::count_newlines(&o[p..e0]) != crate::lexer::count_newlines(&n[p..e1])
+        && !lines_may_move(o, toks, m, deps, &file_after(o, p, e0, crate::lexer::count_newlines(&n[p..e1]) as i64 - crate::lexer::count_newlines(&o[p..e0]) as i64, segs))
+    {
         return Err("lines moved");
     }
     if !balanced(o, &toks[k..m]) {
@@ -348,6 +357,9 @@ fn splice_one(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool
     let tk = |i: usize| &o[toks[i].1..toks[i].2];
     if open.iter().any(|&j| (1..=3).any(|d| j >= d && matches!(tk(j - d), b"!" | b"#" | b"$" | b"macro_rules" | b"macro"))) {
         return Err("in a macro or an attribute");
+    }
+    if pm && in_attributed_item(o, toks, &open, k) {
+        return Err("in an item with attributes");
     }
     // (the new text read from the token before the change to a few tokens past it: the same tokens before and after,
     // and between them only the change's own, which balance)
@@ -451,6 +463,118 @@ fn splice_one(old: &str, new: &str, expanded: &str, deps: &str, keep_lines: bool
     Ok((out, SpliceEdit { at: start, old_len: e0 - p, new_len: e1 - p, like, line, lines }))
 }
 
+/// The macros whose expansion writes no `line!()`: std's printing and formatting ones
+const LINELESS_CALLS: [&str; 15] = [
+    "println", "print", "eprintln", "eprint", "format", "format_args", "write", "writeln", "vec", "assert", "assert_eq",
+    "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+];
+
+/// The byte ranges of the old text `o` after a change (p..e0, whose new text has `lines` more lines) in the file it is
+/// in: the rest of its segment and the file's later segments (segs: the new text's, SrcMap::segs), whose lines the
+/// change moves within their file. (Another file's lines keep their numbers: a `line!()` counts its own file's)
+fn file_after(o: &[u8], p: usize, e0: usize, lines: i64, segs: &[(u32, u32, u32)]) -> Vec<(usize, usize)> {
+    // (1-based lines of the old text: the change's first, and its end's)
+    let first = 1 + crate::lexer::count_newlines(&o[..p]) as i64;
+    let end = first + crate::lexer::count_newlines(&o[p..e0]) as i64;
+    let seg_of = |line: i64| segs.partition_point(|s| i64::from(s.0) <= line).checked_sub(1);
+    // (no segments, or the change's not found: the whole rest of the text)
+    let Some(k) = seg_of(first) else { return vec![(e0, o.len())] };
+    let file = segs[k].1;
+    // (each later segment of the file, in the old text's lines: past the change, its new lines are `lines` more)
+    let mut line_ranges: Vec<(i64, i64)> = vec![];
+    for (s, seg) in segs.iter().enumerate().skip(k) {
+        if seg.1 != file {
+            continue;
+        }
+        let from = if s == k { end } else { i64::from(seg.0) - lines };
+        let to = segs.get(s + 1).map_or(i64::MAX, |next| i64::from(next.0) - lines);
+        if to > from {
+            line_ranges.push((from, to));
+        }
+    }
+    // (to bytes: a line's start)
+    let mut starts = vec![0usize];
+    starts.extend(o.iter().enumerate().filter(|&(_, &c)| c == b'\n').map(|(i, _)| i + 1));
+    let at = |line: i64| if line < 1 { 0 } else { starts.get(line as usize - 1).copied().unwrap_or(o.len()) };
+    line_ranges.into_iter().map(|(a, b)| (at(a).max(e0), if b == i64::MAX { o.len() } else { at(b) })).filter(|&(a, b)| a < b).collect()
+}
+
+/// Whether the lines from token m on may move although the expansion wrote a `line!()` through a re-export as a number
+/// (keep_lines: written where a macro is called, one of the text's or of a dependency's): in the byte ranges `file`
+/// (file_after: the rest of the change's file), there is no attribute, and no macro call but std's of LINELESS_CALLS,
+/// by a name that no `macro_rules!` of the text's or of the dependencies' (deps) defines, and that the text writes only
+/// as such a call's (not imported, renamed nor qualified)
+fn lines_may_move(o: &[u8], toks: &[Tok], m: usize, deps: &str, file: &[(usize, usize)]) -> bool {
+    let tk = |i: usize| &o[toks[i].1..toks[i].2];
+    let sym = |i: usize, c: u8| toks.get(i).is_some_and(|t| t.0 == 1 && o[t.1] == c);
+    const NOT_CALLS: [&[u8]; 12] = [b"if", b"while", b"match", b"return", b"in", b"let", b"else", b"break", b"mut", b"as", b"move", b"loop"];
+    let mut called: Vec<&[u8]> = vec![];
+    for i in m..toks.len() {
+        if !file.iter().any(|&(a, b)| a <= toks[i].1 && toks[i].1 < b) {
+            continue;
+        }
+        if sym(i, b'#') || sym(i, b'$') {
+            return false;
+        }
+        if sym(i, b'!') && i > m && toks[i - 1].0 == 0 && !NOT_CALLS.contains(&tk(i - 1))
+            && (sym(i + 1, b'(') || sym(i + 1, b'[') || sym(i + 1, b'{'))
+        {
+            let name = tk(i - 1);
+            if !LINELESS_CALLS.iter().any(|c| c.as_bytes() == name) || i >= 2 && sym(i - 2, b':') {
+                return false;
+            }
+            if !called.contains(&name) {
+                called.push(name);
+            }
+        }
+    }
+    called.iter().all(|&name| {
+        // (in the text: only as a call's)
+        let only_calls = toks.iter().enumerate().all(|(i, t)| t.0 != 0 || tk(i) != name || sym(i + 1, b'!') && !(i >= 1 && sym(i - 1, b':')));
+        // (nor a dependency's macro: `macro_rules! name`)
+        let d = deps.as_bytes();
+        let defined = memchr::memmem::find_iter(d, b"macro_rules").any(|at| {
+            let rest = &d[at + "macro_rules".len()..];
+            let rest = rest.trim_ascii_start();
+            let rest = rest.strip_prefix(b"!").unwrap_or(rest).trim_ascii_start();
+            rest.starts_with(name) && rest.get(name.len()).is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+        });
+        only_calls && !defined
+    })
+}
+
+/// Whether the change that starts at token k, inside the brackets `open` (outermost first), is in an item with an outer
+/// attribute (`#[derive(..)]`, `#[instrument]`, `#[cfg_attr(..)]`), or in one inside such an item, at any depth: at
+/// each depth from the change out, a `#` among the tokens before it at that depth, back to the bracket that opens the
+/// depth or the end of the item before it (its `;`, or a `}` that an identifier follows: not a block of the header's,
+/// `-> A<{ 3 }>`). (A `#` is an attribute's: in a macro's arguments the change is not spliced)
+fn in_attributed_item(o: &[u8], toks: &[Tok], open: &[usize], k: usize) -> bool {
+    let mut from = k;
+    for level in (0..=open.len()).rev() {
+        let stop = if level == 0 { 0 } else { open[level - 1] + 1 };
+        let mut depth = 0i32;
+        let mut i = from;
+        while i > stop {
+            i -= 1;
+            if toks[i].0 != 1 {
+                continue;
+            }
+            match o[toks[i].1] {
+                b'}' if depth == 0 && (i + 1 == from || toks[i + 1].0 != 1) => break,
+                b';' if depth == 0 => break,
+                b'#' if depth == 0 => return true,
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        if level > 0 {
+            from = open[level - 1];
+        }
+    }
+    false
+}
+
 /// A spliced expansion (splice_expansion): the text, and the edits made in the old expansion to give it, one after
 /// another
 pub struct Splice {
@@ -484,7 +608,7 @@ mod tests {
     #[test]
     fn splices_a_statement_in_a_body() {
         let new = edit("let x = 1;\n", "        let _ = core::hint::black_box(7u32);\n");
-        let got = splice_expansion(OLD, &new, EXP, "", false).unwrap().text;
+        let got = splice_expansion(OLD, &new, EXP, "", None, false).unwrap().text;
         let k = EXP.find("let x = 1;\n").unwrap() + "let x = 1;\n".len();
         assert_eq!(got, format!("{}        let _ = core::hint::black_box(7u32);\n{}", &EXP[..k], &EXP[k..]));
     }
@@ -495,20 +619,20 @@ mod tests {
             "        let s = \"macro_rules\";\n", "        let a__mh = 1;\n"]
         {
             let new = edit("let x = 1;\n", add);
-            assert!(splice_expansion(OLD, &new, EXP, "", false).is_none(), "{add:?}");
+            assert!(splice_expansion(OLD, &new, EXP, "", None, false).is_none(), "{add:?}");
         }
         // (inside a macro call's arguments)
         let new = edit("m!(a", "b");
-        assert!(splice_expansion(OLD, &new, EXP, "", false).is_none());
+        assert!(splice_expansion(OLD, &new, EXP, "", None, false).is_none());
         // (a token that grows into the one after it)
         let new = edit("let x", "y");
-        assert!(splice_expansion(OLD, &new, EXP, "", false).is_none());
+        assert!(splice_expansion(OLD, &new, EXP, "", None, false).is_none());
     }
 
     #[test]
     fn comments_and_fns_of_their_own() {
         let new = edit("fn g() {}\n", "    // a comment\n    pub fn added() -> u32 {\n        7\n    }\n");
-        let got = splice_expansion(OLD, &new, EXP, "", false).unwrap().text;
+        let got = splice_expansion(OLD, &new, EXP, "", None, false).unwrap().text;
         let k = EXP.find("fn g() {}\n").unwrap() + "fn g() {}\n".len();
         assert_eq!(got, format!("{}    // a comment\n    pub fn added() -> u32 {{\n        7\n    }}\n{}", &EXP[..k], &EXP[k..]));
     }
@@ -527,24 +651,74 @@ mod tests {
     fn in_a_few_places_and_in_tokens() {
         let edits = [("let x = 1;", "let x = 12;"), ("fn g() {}", "fn g(_a: u32) {}")];
         let new = made(OLD, &edits);
-        assert_eq!(splice_expansion(OLD, &new, EXP, "", false).unwrap().text, made(EXP, &edits));
+        assert_eq!(splice_expansion(OLD, &new, EXP, "", None, false).unwrap().text, made(EXP, &edits));
         // (a fn of its own, and then its name and its value: a change from in its name to in its body)
         let old = format!("{OLD}\n/// Added.\npub fn added_7() -> u32 {{\n    7\n}}\n");
         let exp = format!("{EXP}\n/// Added.\npub fn added_7() -> u32 {{\n    7\n}}\n");
         let new = old.replace("added_7() -> u32 {\n    7", "added_8() -> u32 {\n    8");
-        let got = splice_expansion(&old, &new, &exp, "", false).unwrap();
+        let got = splice_expansion(&old, &new, &exp, "", None, false).unwrap();
         assert_eq!(got.text, exp.replace("added_7() -> u32 {\n    7", "added_8() -> u32 {\n    8"));
         // (and a comment's text)
         let old = format!("{OLD}// edit 7\nfn h() {{}}\n");
         let exp = format!("{EXP}// edit 7\nfn h() {{}}\n");
-        assert_eq!(splice_expansion(&old, &old.replace("edit 7", "edit 8"), &exp, "", false).unwrap().text, exp.replace("edit 7", "edit 8"));
+        assert_eq!(splice_expansion(&old, &old.replace("edit 7", "edit 8"), &exp, "", None, false).unwrap().text, exp.replace("edit 7", "edit 8"));
         // (after doc comments, which are attributes)
         let old = format!("{OLD}//! Docs.\n// edit 7\nfn h() {{}}\n");
         let exp = format!("{EXP}//! Docs.\n// edit 7\nfn h() {{}}\n");
-        assert_eq!(splice_expansion(&old, &old.replace("edit 7", "edit 8"), &exp, "", false).unwrap().text, exp.replace("edit 7", "edit 8"));
+        assert_eq!(splice_expansion(&old, &old.replace("edit 7", "edit 8"), &exp, "", None, false).unwrap().text, exp.replace("edit 7", "edit 8"));
         // (not where one of the places is in a macro call)
         let new = made(OLD, &[("let x = 1;", "let x = 12;"), ("m!(a)", "m!(ab)")]);
-        assert!(splice_expansion(OLD, &new, EXP, "", false).is_none());
+        assert!(splice_expansion(OLD, &new, EXP, "", None, false).is_none());
+    }
+
+    #[test]
+    fn with_proc_macros_not_in_an_item_with_attributes() {
+        let old = "#[derive(Serialize)]\nstruct S {\n    a: u8,\n}\nimpl S {\n    fn f(&self) -> u8 {\n        let x = 1;\n        x\n    }\n}\n#[instrument]\nfn g() -> u32 {\n    let y = 2;\n    y\n}\nfn main() {\n    let z = 3;\n}\n";
+        let expanded = format!("{old}/*zust:pm*/ impl Serialize for S {{}}\n");
+        let pm = |from: &str, to: &str| splice_expansion(old, &old.replace(from, to), &expanded, "", None, true).map(|s| s.text);
+        // (a field of a derive's struct, a statement of an attribute macro's fn: expanded again)
+        assert!(pm("a: u8", "a: u16").is_none());
+        assert!(pm("let y = 2;", "let y = 2;\n    let w = 4;").is_none());
+        // (a fn of an impl with no attribute, and main: spliced)
+        assert_eq!(pm("let x = 1;", "let x = 12;").unwrap(), expanded.replace("let x = 1;", "let x = 12;"));
+        assert_eq!(pm("let z = 3;", "let z = 3;\n    let v = 5;").unwrap(), expanded.replace("let z = 3;", "let z = 3;\n    let v = 5;"));
+        // (without proc macros the field is spliced: no derive's output is in the expansion)
+        assert!(splice_expansion(old, &old.replace("a: u8", "a: u16"), &expanded, "", None, false).is_some());
+        // (a block in a header is not the end of the item before it)
+        let old = "#[instrument]\nfn h() -> A<{ 3 }> {\n    let y = 2;\n    y\n}\nfn main() {}\n";
+        let expanded = format!("{old}\n");
+        assert!(splice_expansion(old, &old.replace("let y = 2;", "let y = 22;"), &expanded, "", None, true).is_none());
+    }
+
+    #[test]
+    fn moves_lines_past_std_calls_only() {
+        let old = "fn g() {\n    tracing_info!(1);\n}\nfn main() {\n    let z = 3;\n    println!(\"{z}\");\n}\n";
+        let expanded = old.replace("tracing_info!(1)", "log(2u32)");
+        let add = |old: &str, deps: &str| splice_expansion(old, &old.replace("let z = 3;", "let z = 3;\n    let v = 5;"), &expanded, deps, Some(&[]), false).map(|s| s.text);
+        // (a line added after the call that wrote a line, before a println only)
+        assert_eq!(add(old, "").unwrap(), expanded.replace("let z = 3;", "let z = 3;\n    let v = 5;"));
+        // (not before another macro's call, an attribute, a println a dependency defines or the text imports)
+        let after = |tail: &str| old.replace("    println!(\"{z}\");\n}\n", &format!("    println!(\"{{z}}\");\n}}\n{tail}"));
+        let expanded_after = |tail: &str| expanded.replace("    println!(\"{z}\");\n}\n", &format!("    println!(\"{{z}}\");\n}}\n{tail}"));
+        for tail in ["fn h() { tracing_info!(3); }\n", "#[inline]\nfn h() {}\n", "use log::println;\n"] {
+            let old = after(tail);
+            let expanded = expanded_after(tail);
+            let new = old.replace("let z = 3;", "let z = 3;\n    let v = 5;");
+            assert!(splice_expansion(&old, &new, &expanded, "", Some(&[]), false).is_none(), "{tail:?}");
+        }
+        assert!(add(old, "macro_rules! println { () => {} }").is_none());
+        // (another file's macro calls after the change, which count their own lines: spliced)
+        let old2 = after("fn h() { tracing_info!(3); }\n");
+        let expanded2 = expanded_after("fn h() { tracing_info!(3); }\n");
+        let new2 = old2.replace("let z = 3;", "let z = 3;\n    let v = 5;");
+        // (main.rs: lines 1..=7, then the other file's from line 8, in the new text from line 9)
+        let segs = [(1, 0, 1), (9, 1, 1)];
+        assert!(splice_expansion(&old2, &new2, &expanded2, "", Some(&segs), false).is_some());
+        // (the same file's: not)
+        assert!(splice_expansion(&old2, &new2, &expanded2, "", Some(&[(1, 0, 1)]), false).is_none());
+        // (and a line kept is spliced as before)
+        let new = old.replace("let z = 3;", "let z = 4;");
+        assert!(splice_expansion(old, &new, &expanded, "", Some(&[]), false).is_some());
     }
 
     #[test]
@@ -553,9 +727,9 @@ mod tests {
         let old = "m!();\nfn f() {\n    let x = 1;\n    x\n}\n";
         let expanded = "\nfn f() {\n    let x = 1;\n    x\n}\n\nfn f() {\n    let x = 1;\n    x\n}\n";
         let new = "m!();\nfn f() {\n    let x = 1;\n    let y = 2;\n    x\n}\n";
-        assert!(splice_expansion(old, new, expanded, "", false).is_none());
+        assert!(splice_expansion(old, new, expanded, "", None, false).is_none());
         // (once: spliced)
         let expanded = "fn h() {}\nfn f() {\n    let x = 1;\n    x\n}\n";
-        assert_eq!(splice_expansion(old, new, expanded, "", false).unwrap().text, "fn h() {}\nfn f() {\n    let x = 1;\n    let y = 2;\n    x\n}\n");
+        assert_eq!(splice_expansion(old, new, expanded, "", None, false).unwrap().text, "fn h() {}\nfn f() {\n    let x = 1;\n    let y = 2;\n    x\n}\n");
     }
 }
