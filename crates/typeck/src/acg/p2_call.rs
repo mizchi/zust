@@ -3141,6 +3141,12 @@ impl Cx<'_> {
                 return self.lower_borrow(ne, e, expected);
             }
         }
+        if method == "borrow_mut" && margs.is_empty() && gargs.is_empty()
+            && let Some((rewritten, target)) = self.bound_borrow_mut(recv, expected.or_else(|| self.peek(e)))
+        {
+            let rewritten = self.keep_expr(rewritten);
+            return self.lower_borrow(rewritten, e, Some(target));
+        }
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
         if method == "as_ref" && margs.is_empty() {
             if gargs.is_empty()
@@ -6672,6 +6678,43 @@ impl Cx<'_> {
         };
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
             .or_else(|| (!matches!(base, Ty::Struct(_)) && any_bound()).then(|| self.borrow_as(recv, t, base, t)).flatten())
+    }
+
+    /// Reborrow the receiver for a reflexive standard BorrowMut bound.
+    #[cold]
+    fn bound_borrow_mut(&self, recv: &Expr, expected: Option<Ty>) -> Option<(Expr, Ty)> {
+        if self.prog.tdb.user.contains("BorrowMut") || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr != "BorrowMut") {
+            return None;
+        }
+        let result @ Ty::Ref(true, target) = expected? else { return None };
+        let ty = self.peek(recv)?;
+        let deref = match ty {
+            ty if ty == *target => false,
+            Ty::Ref(true, inner) if inner == target => true,
+            _ => return None,
+        };
+        if matches!(self.strip_refs(ty), Ty::Struct(id) if self.prog.method(id, "borrow_mut").is_some()) {
+            return None;
+        }
+        let generics = &self.prog.sigs[self.root as usize].generics;
+        let from_parameter = self.gen_ty(recv, 0).and_then(|ty| match self.strip_refs(ty) {
+            Ty::Param(index) => Some(index as usize),
+            _ => None,
+        });
+        let bound = generics.iter().enumerate().any(|(index, (name, bounds))| {
+            from_parameter.is_none_or(|parameter| parameter == index)
+                && self.env.params.iter().any(|(param, ty)| param == name && ty == target)
+                && bounds.iter().any(|bound| {
+                    let Some((name, args)) = crate::ast_summary::bound_args(bound) else { return false };
+                    matches!(args.as_slice(), [argument] if name == "BorrowMut"
+                        && self.prog.resolve_env_bound_type(argument, generics, &self.env) == Ok(*target))
+                })
+        });
+        if !bound {
+            return None;
+        }
+        let place = if deref { Expr::Unary("*".into(), Box::new(recv.clone()), Default::default()) } else { recv.clone() };
+        Some((Expr::Ref(true, Box::new(place)), result))
     }
 
     /// The `from_iter` of a FromIterator impl of the program's for the type a `collect()` call makes (its turbofish's,

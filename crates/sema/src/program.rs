@@ -8806,6 +8806,15 @@ impl Program {
                 }
             }
         }
+        if tr.strip_prefix("BorrowMut").is_some_and(|args| args.trim_start().starts_with('<'))
+            && !self.tdb.user.contains("BorrowMut")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [target] = args.as_slice()
+            && let Ok(target) = self.resolve(target)
+            && !self.has_param(target)
+        {
+            return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
+        }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
         if let Some(i) = tr.find('<') {
             if parse_fn_bound(tr).is_none() {

@@ -2574,6 +2574,11 @@ impl TraitDb {
         cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
     }
 
+    pub(crate) fn holds_borrow_mut(&self, p: &Program, receiver: Ty, target: Ty) -> Ans {
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.solve(FUEL, receiver, "BorrowMut", "BorrowMut", Some(&[target]))
+    }
+
     /// A default method still requires an impl of the trait with its inferred arguments.
     #[cold]
     pub fn excludes_default_call(&self, p: &Program, t: Ty, tr: &str, args: &[Ty], strict: bool) -> bool {
@@ -4013,10 +4018,12 @@ impl Cx<'_> {
         }
         let explicit_as_ref = standard_as_ref && self.db.clauses.contains_key(tr);
         let borrow_query = match args {
-            Some([query]) if tr == "Borrow" && !self.db.user.contains(tr) => Some(*query),
+            Some([query]) if matches!(tr, "Borrow" | "BorrowMut") && !self.db.user.contains(tr) => Some(*query),
             _ => None,
         };
-        if let Some(query) = borrow_query && (t == query || standard_borrows(self.p, t, query)) {
+        if let Some(query) = borrow_query
+            && (t == query || if tr == "Borrow" { standard_borrows(self.p, t, query) } else { standard_borrows_mutably(self.p, t, query) })
+        {
             return Ans::Yes;
         }
         let layout_marker = self.search.region_free && matches!(tr, "Clone" | "Default") && !self.db.user.contains(tr)
@@ -5380,6 +5387,18 @@ pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
         (Some(StandardBorrowView::Exact(target)), query) => target == query,
         (Some(StandardBorrowView::SliceOf(element)), Ty::Slice(target)) => element == *target,
         (Some(StandardBorrowView::CStr), Ty::Struct(id)) => prelude_struct_name(p, id) == "CStr",
+        _ => false,
+    }
+}
+
+fn standard_borrows_mutably(p: &Program, receiver: Ty, target: Ty) -> bool {
+    match (receiver, target) {
+        (Ty::Ref(true, inner) | Ty::Box(inner), target) => *inner == target,
+        (Ty::Array(element, _), Ty::Slice(target)) => element == target,
+        (Ty::Struct(id), Ty::Slice(element)) if prelude_struct_name(p, id) == "Vec" => {
+            p.structs[id as usize].args.as_slice() == [*element]
+        }
+        (Ty::Struct(id), Ty::Str) => prelude_struct_name(p, id) == "String",
         _ => false,
     }
 }
