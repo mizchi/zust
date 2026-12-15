@@ -5871,7 +5871,12 @@ impl Cx<'_> {
             Ty::Box(d @ Ty::Dyn(_)) => err(span, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(*d))),
             Ty::Box(inner) => self.to_dyn(v, *inner, tr.as_str(), span).map(Some),
             _ if matches!(t, Ty::Ref(_, Ty::Str)) || Some(t) == string => {
-                let (b, bt) = self.call_named("__exr_str_error", vec![t], &[(v, t)], span)?;
+                let (constructor, argument_type) = if Some(t) == string {
+                    ("__exr_string_error", t)
+                } else {
+                    ("__exr_str_error", Ty::Ref(false, intern(Ty::Str)))
+                };
+                let (b, bt) = self.call_named(constructor, vec![], &[(v, argument_type)], span)?;
                 let (Some(b), Ty::Box(inner)) = (b, bt) else { return Ok(None) };
                 self.to_dyn(b, *inner, tr.as_str(), span).map(Some)
             }
