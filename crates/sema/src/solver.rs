@@ -1048,7 +1048,7 @@ impl<'p> Solver<'p> {
                 ))
             }
             Ty::Dyn(s) => {
-                let (_, ps, r) = crate::ast_summary::parse_fn_bound(s)?;
+                let (_, ps, r) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0)?;
                 let ps = ps
                     .iter()
                     .map(|t| self.prog.resolve_env(t, self.env).ok())
@@ -1075,12 +1075,17 @@ impl<'p> Solver<'p> {
                     let vs = self.adt_args[st as usize..=(st + k) as usize].to_vec();
                     return Some((vs[..n].to_vec(), vs[n]));
                 }
-                Some(Shape::Known(Ty::Ref(_, t))) => {
-                    let (ps, r) = self.closure_sig(*t)?;
-                    let ps = ps.into_iter().map(|t| self.known(t)).collect();
-                    return Some((ps, self.known(r)));
-                }
-                Some(Shape::Known(t)) => {
+                Some(Shape::Known(mut t)) => {
+                    // Follow the same built-in pointer dereferences as a value call.
+                    for _ in 0..16 {
+                        t = match t {
+                            Ty::Ref(_, inner) | Ty::Box(inner) => *inner,
+                            t => match self.prog.rc_receiver(t) {
+                                Some((_, inner)) => inner,
+                                None => break,
+                            },
+                        };
+                    }
                     let (ps, r) = self.closure_sig(t)?;
                     let ps = ps.into_iter().map(|t| self.known(t)).collect();
                     return Some((ps, self.known(r)));
@@ -1088,8 +1093,8 @@ impl<'p> Solver<'p> {
                 // (a generic fn's closure, its type parameters still variables: what `fn equivalent_key<Q, K, V>(k: &Q)
                 // -> impl Fn(&(K, V)) -> bool` gives, passed to `impl FnMut(&T) -> bool` (hashbrown), whose bound
                 // then gives K and V)
-                // (`AssertUnwindSafe<F>`, F still a variable: called as F, without arguments)
-                Some(Shape::Adt(b, st, 1)) if n == 0 && self.prog.unwind_safe == Some(b) => {
+                // The pointer's argument can itself still be an inference variable.
+                Some(Shape::Adt(b, st, 1)) if self.prog.is_prelude_rc(b) || n == 0 && self.prog.unwind_safe == Some(b) => {
                     f = self.adt_args[st as usize];
                 }
                 Some(Shape::Adt(b, st, l)) => {
