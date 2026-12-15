@@ -18254,7 +18254,12 @@ impl Program {
             if !crate::traits::mtch(self, a.self_ty, t, &mut sol, false, 0) || !ta.iter().zip(args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)) {
                 continue;
             }
-            let Some(full) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
+            let full = sol.iter().copied().collect::<Option<Vec<Ty>>>().or_else(|| {
+                // A trait argument may be selected through a callable in the impl's where clause.
+                self.solve_param_fn_bounds(a, &mut sol);
+                sol.iter().copied().collect()
+            });
+            let Some(full) = full else {
                 // Matching the trait reference can leave impl parameters to its where-clause equalities.
                 return if !unique {
                     self.infer_open_associated_type(t, name, tr, Some(args))

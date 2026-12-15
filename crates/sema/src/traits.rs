@@ -2439,7 +2439,8 @@ impl TraitDb {
         self.infer_bound_args_in(p, subject, name, args, None)
     }
 
-    pub(crate) fn infer_bound_args_in(
+    /// Infer arguments with an additional trait reference proved in the caller.
+    pub fn infer_bound_args_in(
         &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
     ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
@@ -3460,7 +3461,7 @@ impl Cx<'_> {
 
     /// Use signatures and built-in projections to solve parameters used only in impl predicates.
     #[cold]
-    fn infer_builtin_bound(&self, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
+    fn infer_builtin_bound(&self, trait_name: &str, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
         if pred.hr.is_some() || pred.raw.contains('\'') || self.db.user.contains(&pred.tr) {
             return Ans::Overflow;
         }
@@ -3484,6 +3485,33 @@ impl Cx<'_> {
                 formal.params.iter().copied().zip(actual.params.iter().copied()).chain([(formal.ret, actual.ret)]),
                 sol,
             );
+        }
+        // For a nominal adapter, a separate impl parameter is the callback. Its concrete
+        // signature can determine a request type that is absent from the impl's self type.
+        if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce")
+            && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
+            && let Ty::Param(parameter) = pred.ty
+            && let Some(bounds) = self.db.nominal_callable_bounds.get(trait_name).and_then(|items| items.get(&clause.item))
+        {
+            let mut signatures = bounds.iter().filter(|(index, _)| *index == parameter);
+            let (Some((_, formal)), None) = (signatures.next(), signatures.next()) else { return Ans::Overflow };
+            let call_trait_known = match subject {
+                Ty::Fn(actual) => actual.implements_call_traits(),
+                Ty::Struct(id) => self.p.closure_of_struct.get(&self.p.base_of(id))
+                    .is_some_and(|closure| self.p.closures[closure].captures.is_empty()),
+                _ => false,
+            };
+            if !call_trait_known {
+                return Ans::Overflow;
+            }
+            let Some((params, ret)) = self.p.callable_sig(subject) else { return Ans::Overflow };
+            if formal.params.len() != params.len() {
+                return Ans::No;
+            }
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+                return Ans::Overflow;
+            }
+            return self.infer_builtin_types(formal.params.iter().copied().zip(params).chain([(formal.ret, ret)]), sol);
         }
         if pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
             && let [(name, formal)] = pred.eqs.as_slice()
@@ -3609,7 +3637,7 @@ impl Cx<'_> {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
                 if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce" | "Future") {
-                    match self.infer_builtin_bound(clause, pred, subject, &mut sol) {
+                    match self.infer_builtin_bound(name, clause, pred, subject, &mut sol) {
                         Ans::Yes => {
                             builtin = true;
                             if pred.tr != "Future" && async_no_suspend
@@ -3634,9 +3662,18 @@ impl Cx<'_> {
                     .collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
                 if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
-                    if assumed_trait == Some((subject, pred.tr.as_str(), actual.as_slice())) {
-                        discharged.push(index);
-                        continue;
+                    if let Some((given_subject, given_trait, given_args)) = assumed_trait
+                        && given_subject == subject && given_trait == pred.tr
+                        && given_args.len() == formals.len()
+                        && given_args.iter().all(|&ty| ground(self.p, ty, 0))
+                        && actual.iter().zip(given_args).all(|(&wanted, &given)| wanted == given || self.p.fits_holes(wanted, given, 0))
+                    {
+                        let mut inferred = sol.clone();
+                        if formals.iter().zip(given_args).all(|(&formal, &given)| mtch(self.p, formal, given, &mut inferred, false, 0)) {
+                            sol = inferred;
+                            discharged.push(index);
+                            continue;
+                        }
                     }
                     if self.db.has_callable_signatures()
                         && let Some(inferred) = self.forwarded_callable_args(subject, &pred.tr, &actual)

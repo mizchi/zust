@@ -8934,19 +8934,35 @@ impl Cx<'_> {
                     continue;
                 }
                 let mut cands: Vec<Vec<Ty>> = vec![];
+                let mut forwarded = Vec::new();
                 for (ci, (_, bs)) in cg.iter().enumerate() {
                     if cargs[ci] != st {
                         continue;
                     }
                     for cb in bs {
                         let Some((n, ys)) = crate::ast_summary::bound_args(cb) else { continue };
-                        if n != tr || ys.len() != want.len() {
-                            continue;
-                        }
-                        if let Some(a) = ys.iter().map(|y| self.prog.resolve_env(y, &self.env).ok()).collect::<Option<Vec<Ty>>>() {
-                            cands.push(a);
+                        let direct = n == tr && ys.len() == want.len();
+                        let forwards = n != tr && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
+                            clauses.iter().any(|clause| clause.body.iter().any(|pred| pred.tr == n && pred.args.is_some()))
+                        });
+                        if (direct || forwards)
+                            && let Some(args) = ys.iter().map(|y| self.prog.resolve_env(y, &self.env).ok()).collect::<Option<Vec<Ty>>>()
+                        {
+                            if direct {
+                                cands.push(args);
+                            } else {
+                                forwarded.push((n, args));
+                            }
                         }
                     }
+                }
+                // A blanket extension can derive its arguments from a bound of the caller's receiver.
+                if cands.is_empty() && !forwarded.is_empty() {
+                    let types: Vec<_> = sol.iter().map(|&ty| ty.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
+                    let partial: Vec<_> = want.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
+                    cands.extend(forwarded.iter().filter_map(|(name, args)| {
+                        self.prog.tdb.infer_bound_args_in(self.prog, st, &tr, &partial, Some((st, name, args)))
+                    }));
                 }
                 cands.dedup();
                 if let [a] = cands.as_slice() {
