@@ -1963,6 +1963,57 @@ impl Session {
         }
     }
 
+    /// A dependency interface text's fn bodies (stub::fn_bodies), kept by the text's hash
+    fn kept_fn_bodies(&mut self, t: &str) -> crate::stub::FnBodies {
+        let key = {
+            let mut h = KeyHasher::new();
+            h.add("stub: fn bodies");
+            h.add(&crate::key::text_key(t.as_bytes()));
+            h.finish()
+        };
+        if let Some(fns) = self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
+            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && fns != crate::stub::fn_bodies(t) {
+                panic!("internal: the kept fn bodies of a dependency differ from its text's");
+            }
+            return fns;
+        }
+        let fns = crate::stub::fn_bodies(t);
+        self.put(key, crate::stub::fn_bodies_bytes(&fns));
+        fns
+    }
+
+    /// For each dependency (by its place in deps) and each of its stub items: whether the item has fns with bodies and
+    /// the record leaves out all of those bodies, as ws_source leaves them out (reach_by_name then reads only the item's
+    /// words outside them). A fn counts only as the first fn of its line (body_places' ordinal 0): its place is the same
+    /// in the pruned text ws_source drops bodies in. None where the record leaves out no body of any
+    fn sig_only_items(&mut self, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
+        dep_items: &[Option<Vec<crate::stub::StubItem>>], record: &bodies::BodyRecord) -> Option<Vec<Vec<bool>>> {
+        let mut any = false;
+        let mut out = Vec::with_capacity(deps.len());
+        for &j in deps {
+            let items = dep_items[j].as_ref().map_or(&[][..], Vec::as_slice);
+            let mut v = vec![false; items.len()];
+            let t = &texts[j].as_ref().unwrap().0;
+            if let Some(set) = record.places(&crates[j].name, bodies::text_fp(t)) {
+                let fns = self.kept_fn_bodies(t);
+                for (k, it) in items.iter().enumerate() {
+                    let from = fns.partition_point(|f| f.1.0 < it.start);
+                    let inside = fns[from..].iter().take_while(|f| f.1.1 <= it.end);
+                    let mut n = 0;
+                    let mut all = true;
+                    for &((line, o), _, may) in inside {
+                        n += 1;
+                        all &= o == 0 && may && set.contains(&bodies::place(line, 0));
+                    }
+                    v[k] = n > 0 && all;
+                }
+                any |= v.iter().any(|&x| x);
+            }
+            out.push(v);
+        }
+        any.then_some(out)
+    }
+
     /// The key a dependency's interface text keeps its stub items by (dep_stub_items), and its reach by (Reach)
     fn stub_items_key(&self, text: &str) -> String {
         let mut h = KeyHasher::new();
@@ -2147,7 +2198,9 @@ impl ReachWords {
 /// c names an item of c or of a crate c depends on (`Match` in memchr is not regex-automata's), and an impl of a trait
 /// for a type of a crate is reached by the type's names once the trait is too (StubItem::gate), not by every crate
 /// that writes `Serialize`, nor by an item that writes `T` or `fmt`. ZUSTC_REACH_OR: by every name, as before
-fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+/// (sig_only[p][k]: item k of the dependency at place p of deps has fns whose bodies are all left out (session/bodies.rs):
+/// its words in those bodies name nothing, StubItem::sig_idents)
+fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>], sig_only: Option<&[Vec<bool>]>) -> Vec<(usize, usize)> {
     if std::env::var_os("ZUSTC_REACH_OR").is_some() || deps.len() >= 127 {
         return reach_by_any_name(c, words, deps, dep_items);
     }
@@ -2459,8 +2512,9 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 }
             }
             let it = &items(p)[k];
+            let sig = sig_only.is_some_and(|s| s[p].get(k).copied().unwrap_or(false));
             for (q, (x, &path)) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))).enumerate() {
-                if KEYWORDS.contains(&x.as_str()) {
+                if KEYWORDS.contains(&x.as_str()) || sig && !it.sig_idents.get(q).copied().unwrap_or(true) {
                     continue;
                 }
                 let any = read_in.entry(x.as_str()).or_default();
@@ -2590,44 +2644,73 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 
 /// The key of a crate's kept reach (reach_by_name): each dependency's name and interface (item_keys, dep_stub_items'
 /// key of its text). The reach keeps the words it was found from (ReachWords)
-fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>]) -> String {
+/// (bodies: the crate's record of the dependency bodies its builds leave out (session/bodies.rs), as read: the reach
+/// reads only the signatures of the fns whose bodies it leaves out)
+fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 2");
+    h.add("reach by name 3");
     for &j in deps {
         h.add(&crates[j].name);
         h.add(&item_keys[j]);
     }
+    if let Some(b) = bodies {
+        h.add(&crate::key::text_key(b));
+    }
     key_hex(h.finish())
 }
 
+/// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
+/// and of those reached when the bodies the record leaves out are not, if it leaves out any (`part`: what a build
+/// that leaves them out reads; `full`, what one with every body does)
+#[derive(Clone, PartialEq, Debug)]
+struct Reach {
+    full: Vec<(usize, usize, Key)>,
+    part: Option<Vec<(usize, usize)>>,
+}
+
 /// A reach write_reach kept under key: the words it was found from, and (crate, item, the item's hash), each crate by its
-/// place in deps
-fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(ReachWords, Vec<(usize, usize, Key)>)> {
+/// place in deps (a line marked `-`: an item of the full reach only)
+fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(ReachWords, Reach)> {
     let text = std::fs::read_to_string(path).ok()?;
     let rest = text.strip_prefix(key)?.strip_prefix('\n')?;
     let (words, rest) = rest.split_once('\n')?;
+    let (has_part, rest) = match rest.split_once('\n')? {
+        ("part", rest) => (true, rest),
+        ("full", rest) => (false, rest),
+        _ => return None,
+    };
     let words = ReachWords::decode(words)?;
-    let reached = rest.lines().map(|line| {
+    let mut part = vec![];
+    let full = rest.lines().map(|line| {
         let mut f = line.split(' ');
         let at: usize = f.next()?.parse().ok()?;
         let k = f.next()?.parse().ok()?;
         let hash = Key::from_str_radix(f.next()?, 16).ok()?;
-        f.next().is_none().then_some((*deps.get(at)?, k, hash))
+        let j = *deps.get(at)?;
+        match f.next() {
+            None => part.push((j, k)),
+            Some("-") => {}
+            Some(_) => return None,
+        }
+        f.next().is_none().then_some((j, k, hash))
     }).collect::<Option<Vec<_>>>()?;
-    Some((words, reached))
+    Some((words, Reach { full, part: has_part.then_some(part) }))
 }
 
-fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[usize], reached: &[(usize, usize, Key)]) {
+fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[usize], reach: &Reach) {
     use std::fmt::Write;
-    let mut out = String::with_capacity(key.len() + 1 + reached.len() * 40);
+    let mut out = String::with_capacity(key.len() + 1 + reach.full.len() * 40);
     out.push_str(key);
     out.push('\n');
     out.push_str(&words.encode());
     out.push('\n');
-    for &(j, k, hash) in reached {
+    out.push_str(if reach.part.is_some() { "part\n" } else { "full\n" });
+    let in_part: FxSet<(usize, usize)> = reach.part.iter().flatten().copied().collect();
+    for &(j, k, hash) in &reach.full {
         let Some(at) = deps.iter().position(|&d| d == j) else { return };
-        let _ = writeln!(out, "{at} {k} {hash:x}");
+        let mark = if reach.part.is_some() && !in_part.contains(&(j, k)) { " -" } else { "" };
+        let _ = writeln!(out, "{at} {k} {hash:x}{mark}");
     }
     let _ = std::fs::write(path, out);
 }
@@ -3258,7 +3341,7 @@ impl Session {
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
-        prune: (&[Option<Vec<crate::stub::StubItem>>], Option<&[(usize, usize)]>),
+        prune: (&[Option<Vec<crate::stub::StubItem>>], Option<(&[(usize, usize)], Option<&[(usize, usize)]>)>),
         i: usize,
         deps: &[usize],
         out_dir: &std::path::Path,
@@ -3276,7 +3359,10 @@ impl Session {
         // the check's. Not for an editor's check (marks: zago check alone))
         let record = (marks.is_some() && bodies::enabled())
             .then(|| bodies::BodyRecord::read(out_dir.join(format!("{}.bodies", crates[i].name).as_str()).as_path()));
-        let mut src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, record.as_ref());
+        // (the reach without the bodies left out (Reach::part) with them; the whole one without)
+        let full = (prune.0, prune.1.map(|(full, _)| full));
+        let part = (prune.0, prune.1.map(|(full, part)| if record.is_some() { part.unwrap_or(full) } else { full }));
+        let mut src = self.ws_source(crates, loaded, dep_loaded, part, i, deps, record.as_ref());
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
@@ -3295,7 +3381,7 @@ impl Session {
                     eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
                 }
             }
-            src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
+            src = self.ws_source(crates, loaded, dep_loaded, full, i, deps, None);
             diags = self.check(&src);
         }
         if let Some(p) = &marks {
@@ -3378,7 +3464,7 @@ impl Session {
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
-        prune: (&[Option<Vec<crate::stub::StubItem>>], Option<&[(usize, usize)]>),
+        prune: (&[Option<Vec<crate::stub::StubItem>>], Option<(&[(usize, usize)], Option<&[(usize, usize)]>)>),
         i: usize,
         deps: &[usize],
         fp: &str,
@@ -3402,7 +3488,9 @@ impl Session {
         let mut needed = bodies::BodyRecord::default();
         let mut drop = record.as_ref();
         let (a, obj) = loop {
-            let src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, drop);
+            // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
+            let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
+            let src = self.ws_source(crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
@@ -3462,8 +3550,7 @@ impl Session {
 
     /// The precise fingerprint (build_workspace's .fp2): the hash of the compiler, the settings, own source (after expansion), the names and
     /// files of the dependency crates, and the items of the dependency crates' interfaces reachable by name from own identifiers
-    /// (reach: the reached items with their hashes, Reach's (kept from an earlier build); Err: found from the items
-    /// by the words, as reach_by_name finds them)
+    /// (reached: with their hashes, Reach::full)
     #[allow(clippy::too_many_arguments)]
     fn precise_fp(
         &self,
@@ -3474,15 +3561,10 @@ impl Session {
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         prepared: &[Option<(String, crate::srcmap::SrcMap)>],
-        dep_items: &[Option<Vec<crate::stub::StubItem>>],
-        reach: Result<Vec<(usize, usize, Key)>, &ReachWords>,
+        reached: &[(usize, usize, Key)],
         paths: bool,
         out_dir: &str,
-    ) -> (String, Vec<(usize, usize, Key)>) {
-        let reached = reach.unwrap_or_else(|words| {
-            let reached = reach_by_name(c, words, deps, crates, dep_items);
-            reached.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
-        });
+    ) -> String {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
@@ -3518,11 +3600,11 @@ impl Session {
                 h.add(portable_display(f, out_dir));
             }
         }
-        for &(j, _, hash) in &reached {
+        for &(j, _, hash) in reached {
             h.add(&crates[j].name);
             h.add(&hash);
         }
-        (key_hex(h.finish()), reached)
+        key_hex(h.finish())
     }
 
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
@@ -3661,6 +3743,9 @@ impl Session {
         Ok(())
         });
         load?;
+        if self.opts.time {
+            eprintln!("  {:<12} {:>8.2} ms", "(load)", (now_ns() - t0) as f64 / 1e6);
+        }
         env_reads.extend(cached_env);
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
@@ -3684,7 +3769,11 @@ impl Session {
         // (if the source is the same as last time, read last time's from out_dir/<name>.iface: `source-hash interface-hash`)
         let mut ifaces: Vec<Key> = vec![0; crates.len()];
         // (each loaded text's key, once: the interface's key and the fingerprint read it, and the texts are megabytes)
+        let t_keys = now_ns();
         let text_keys: Vec<Key> = loaded.iter().map(|l| l.as_ref().map_or(0, |(t, _)| crate::key::text_key(t.as_bytes()))).collect();
+        if self.opts.time {
+            eprintln!("  {:<12} {:>8.2} ms", "(text keys)", (now_ns() - t_keys) as f64 / 1e6);
+        }
         for i in 0..crates.len() {
             if !crates[i].lib {
                 continue;
@@ -3824,7 +3913,8 @@ impl Session {
         let reuse = std::env::var_os("ZUSTC_NO_DEP_STUB").is_none() || crates.iter().any(|c| c.proc_macro.is_some());
         let mut fp2s: Vec<(usize, String)> = vec![];
         // (for each stale crate, the items of the dependency crates' interfaces reachable by name: only those are passed to the user)
-        let mut reach_of: Vec<Option<Vec<(usize, usize)>>> = vec![None; crates.len()];
+        // (with the reach that leaves out the bodies the record does, if it leaves out any: Reach)
+        let mut reach_of: Vec<Option<(Vec<(usize, usize)>, Option<Vec<(usize, usize)>>)>> = vec![None; crates.len()];
         let mut dep_items_all: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
         let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
@@ -4344,7 +4434,11 @@ impl Session {
                 // (the reach of the last build with the same own identifiers and interfaces: <name>.reach. With it the
                 // interfaces' items are read for their ranges only (pruning reads those), their names not)
                 let reach_file = out_dir.join(format!("{}.reach", crates[i].name).as_str());
-                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys));
+                // (the record of the bodies the crate's builds leave out (session/bodies.rs): read by build_one, and by
+                // check_one for zago check. The reach reads only the signatures of the fns whose bodies it leaves out)
+                let body_path = out_dir.join(format!("{}.bodies", crates[i].name).as_str());
+                let body_bytes = (!self.opts.no_cache && bodies::enabled()).then(|| std::fs::read(body_path.as_path()).unwrap_or_default());
+                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref()));
                 // (a kept reach found from words that cover own's is the reach; else one is found from its words and
                 // own's (from own's alone where it has many own has not: what was written and taken away))
                 let cur = ReachWords::of(&crates[i], own, &deps, crates);
@@ -4367,21 +4461,44 @@ impl Session {
                         }
                     }
                     // (a kept reach names items its interfaces have: else it is made again, from the whole items)
-                    if kept.as_ref().is_some_and(|r| r.iter().any(|&(j, k, _)| dep_items[j].as_ref().is_none_or(|v| k >= v.len()))) {
+                    if kept.as_ref().is_some_and(|r: &Reach| r.full.iter().any(|&(j, k, _)| dep_items[j].as_ref().is_none_or(|v| k >= v.len()))) {
                         kept = None;
                         continue;
                     }
                     break;
                 }
                 let made = kept.is_none() || verify_reach;
-                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, if made { Err(&words) } else { Ok(kept.clone().unwrap()) }, paths[i], out_s);
-                if verify_reach && kept.as_ref().is_some_and(|k| *k != reached) {
+                let reach = if made {
+                    let sig = match &body_bytes {
+                        Some(b) if !b.is_empty() => self.sig_only_items(crates, &deps, &dep_v, &dep_items, &bodies::BodyRecord::read(body_path.as_path())),
+                        _ => None,
+                    };
+                    let hashed = |r: Vec<(usize, usize)>| -> Vec<(usize, usize, Key)> {
+                        r.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
+                    };
+                    let full = hashed(reach_by_name(&crates[i], &words, &deps, crates, &dep_items, None));
+                    let part = sig.map(|sig| reach_by_name(&crates[i], &words, &deps, crates, &dep_items, Some(&sig)));
+                    if verify_reach && let Some(part) = &part {
+                        let full: FxSet<(usize, usize)> = full.iter().map(|&(j, k, _)| (j, k)).collect();
+                        if part.iter().any(|x| !full.contains(x)) {
+                            panic!("internal: the reach of crate `{}` without the bodies left out is not within its reach", crates[i].name);
+                        }
+                    }
+                    if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
+                        eprintln!("reach {}: {} items, {} without the bodies left out", crates[i].name, full.len(), part.as_ref().map_or(full.len(), Vec::len));
+                    }
+                    Reach { full, part }
+                } else {
+                    kept.clone().unwrap()
+                };
+                let fp2 = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s);
+                if verify_reach && kept.as_ref().is_some_and(|k| *k != reach) {
                     panic!("internal: the kept reach of crate `{}` differs from its own", crates[i].name);
                 }
                 if kept.is_none() && let Some(key) = &reach_key {
-                    write_reach(reach_file.as_path(), key, &words, &deps, &reached);
+                    write_reach(reach_file.as_path(), key, &words, &deps, &reach);
                 }
-                let reached: Vec<(usize, usize)> = reached.into_iter().map(|(j, k, _)| (j, k)).collect();
+                let reached: Vec<(usize, usize)> = reach.full.iter().map(|&(j, k, _)| (j, k)).collect();
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
                 // (a check: one an earlier check found nothing in, with this same used interface (<name>.chk2, as
@@ -4402,7 +4519,8 @@ impl Session {
                     continue;
                 }
                 fp2s.push((i, fp2));
-                reach_of[i] = Some(reached);
+                // (ZUSTC_REACH_EVERY_BODY=1: the whole reach, also where bodies are left out)
+                reach_of[i] = Some((reached, reach.part.filter(|_| std::env::var_os("ZUSTC_REACH_EVERY_BODY").is_none())));
                 keep.push((i, fp));
             }
             stale = keep;
@@ -4463,7 +4581,7 @@ impl Session {
                         if pid == 0 {
                             unsafe { c_close(fds[0]) };
                             self.opts.jobs = inner;
-                            let d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir);
+                            let d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), out_dir);
                             let mut buf = vec![0u8];
                             crate::build_cache::put_uv(&mut buf, d.len() as u64);
                             for e in &d {
@@ -4516,7 +4634,7 @@ impl Session {
                 } else if is_stale[i] {
                     let mut d = match checked[i].take() {
                         Some(d) => d,
-                        None => self.check_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), out_dir),
+                        None => self.check_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), out_dir),
                     };
                     // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
@@ -4558,7 +4676,7 @@ impl Session {
                         self.opts.jobs = inner;
                         let (i, fp) = (stale[k].0, stale[k].1.clone());
                         self.fresh.clear();
-                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), &fp, out_dir);
+                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir);
                         let mut buf = vec![];
                         match r {
                             Ok((rp, ch, ns)) => {
@@ -4630,7 +4748,7 @@ impl Session {
             let (i, fp) = (stale[k].0, stale[k].1.clone());
             let r = match results[k].take() {
                 Some(r) => r,
-                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, match &reach_of[i] { Some(v) => Some(v.as_slice()), None => None }), i, &all_deps(i), &fp, out_dir),
+                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir),
             };
             let (r, ch, ns) = r?;
             if !self.opts.no_cache {

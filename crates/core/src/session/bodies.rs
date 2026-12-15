@@ -30,6 +30,9 @@ pub(super) struct DepBodies {
     pub(super) drop: FxSet<u64>,
     pub(super) keep: FxSet<u64>,
     pub(super) keep_all: bool,
+    /// (a build's, not written: the places of the fns with a body its source had, left out or not. One not there
+    /// (pruned: the reach reads only the signatures of the fns whose bodies are left out) stays left out (settle))
+    pub(super) present: FxSet<u64>,
 }
 
 /// How many bodies of one dependency may be found needed before none of its bodies is left out
@@ -147,6 +150,9 @@ impl BodyRecord {
         for (name, d) in &mut self.deps {
             if let Some(o) = old.deps.get(name).filter(|o| o.fp == d.fp) {
                 d.drop.retain(|p| o.drop.contains(p));
+                let present = &d.present;
+                let absent: Vec<u64> = o.drop.iter().copied().filter(|p| !present.contains(p)).collect();
+                d.drop.extend(absent);
                 d.keep_all |= o.keep_all;
                 d.keep.extend(o.keep.iter().copied());
             }
@@ -245,13 +251,16 @@ impl Session {
         for (line, mut v) in on_line {
             v.sort_unstable();
             for (o, &(_, ii)) in v.iter().enumerate() {
-                if reached[ii] || !src.get(items[ii].start..items[ii].end).unwrap_or("").trim_end().ends_with('}') {
-                    continue;
-                }
                 let Some(k) = self.ctx.dep_ranges.iter().position(|r| (r.0 as usize) <= line && line < r.1 as usize) else { continue };
                 let (Some(name), Some(Some(fp))) = (self.ctx.deps.get(k), fps.get(k)) else { continue };
                 let at = self.ctx.dep_ranges[k].0 as usize;
-                rec.deps.entry(name.clone()).or_insert(DepBodies { fp: *fp, ..DepBodies::default() }).drop.insert(place((line - at) as u32, o as u32));
+                let d = rec.deps.entry(name.clone()).or_insert(DepBodies { fp: *fp, ..DepBodies::default() });
+                let x = place((line - at) as u32, o as u32);
+                d.present.insert(x);
+                if reached[ii] || !src.get(items[ii].start..items[ii].end).unwrap_or("").trim_end().ends_with('}') {
+                    continue;
+                }
+                d.drop.insert(x);
             }
         }
         // (a dependency none of whose bodies is left out: its fingerprint, so that the next build reads it as recorded)
@@ -327,6 +336,17 @@ mod tests {
         more.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0), (20, 0)]));
         more.settle(&third, &BodyRecord::default());
         assert!(more.places("serde", text_fp("a")).is_some_and(|s| s.len() == 1 && !s.contains(&place(20, 0))));
+        // (a body the build's source did not have (its fn pruned: the reach reads only the signatures of the fns
+        // whose bodies are left out) stays left out; one it had and called does not)
+        let mut pruned = BodyRecord::default();
+        let mut d = dep("a", &[(3, 1)]);
+        d.present.extend([place(3, 0), place(3, 1)]);
+        pruned.deps.insert("serde".into(), d);
+        let mut old = BodyRecord::default();
+        old.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0)]));
+        pruned.settle(&old, &BodyRecord::default());
+        let set = pruned.places("serde", text_fp("a")).unwrap();
+        assert!(set.len() == 2 && set.contains(&place(10, 0)) && set.contains(&place(3, 1)) && !set.contains(&place(3, 0)));
         // (a new text of serde: its places are recorded afresh)
         let mut new_text = BodyRecord::default();
         new_text.deps.insert("serde".into(), dep("a2", &[(3, 0), (3, 1)]));

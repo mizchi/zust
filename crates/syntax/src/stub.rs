@@ -393,6 +393,9 @@ pub struct StubItem {
     /// member of an inherent impl is reached by such a word or a path (StubItem::parent), not by its definition's
     /// name, `fn len(`, nor a field's, `len: usize`
     pub dot_idents: Vec<bool>,
+    /// For each of idents, whether it is written outside every fn's body somewhere (in a signature, a field, a
+    /// type): what is left of the item's words where its fns' bodies are left out (session/bodies.rs)
+    pub sig_idents: Vec<bool>,
     /// A use's: for each of keys, the words of its own path (the segments before it and the name it is written by: `a`,
     /// `b` and `C` of `C` in `use a::{b::C, d::D as E}`). A use reached by one of its keys reads only that key's words,
     /// not the other leaves' (empty for any other item)
@@ -480,8 +483,9 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
             out.push_str(t);
         }
         out.push('\t');
-        // (each ident's: 1 a path, 2 after a dot, 3 both)
-        out.extend(it.path_idents.iter().enumerate().map(|(k, &p)| (b'0' + u8::from(p) + 2 * u8::from(it.dot_idents.get(k).copied().unwrap_or(false))) as char));
+        // (each ident's: 1 a path, 2 after a dot, 4 outside every fn's body, added)
+        out.extend(it.path_idents.iter().enumerate().map(|(k, &p)| (b'0' + u8::from(p) + 2 * u8::from(it.dot_idents.get(k).copied().unwrap_or(false))
+            + 4 * u8::from(it.sig_idents.get(k).copied().unwrap_or(true))) as char));
         for v in [&it.keys, &it.trait_members] {
             out.push('\t');
             if let Some(v) = v {
@@ -532,11 +536,12 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let methods = words(f.next()?);
         let open_trait = Some(f.next()?).filter(|t| !t.is_empty()).map(str::to_string);
         let flags = f.next()?.as_bytes();
-        if flags.iter().any(|c| !(b'0'..=b'3').contains(c)) {
+        if flags.iter().any(|c| !(b'0'..=b'7').contains(c)) {
             return None;
         }
         let path_idents: Vec<bool> = flags.iter().map(|c| (c - b'0') & 1 != 0).collect();
         let dot_idents: Vec<bool> = flags.iter().map(|c| (c - b'0') & 2 != 0).collect();
+        let sig_idents: Vec<bool> = flags.iter().map(|c| (c - b'0') & 4 != 0).collect();
         if path_idents.len() != idents.len() {
             return None;
         }
@@ -551,7 +556,7 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
             "" => vec![],
             field => field.strip_prefix('=')?.split(',').map(words).collect(),
         };
-        (f.next().is_none() && head.next().is_none()).then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, key_paths, parent })
+        (f.next().is_none() && head.next().is_none()).then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, sig_idents, key_paths, parent })
     }).collect()
 }
 
@@ -571,7 +576,7 @@ pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
         let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
-        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], dot_idents: vec![], key_paths: vec![], parent })
+        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], dot_idents: vec![], sig_idents: vec![], key_paths: vec![], parent })
     }).collect()
 }
 
@@ -677,29 +682,67 @@ pub fn items(src: &str) -> Vec<StubItem> {
             let mut idents: Vec<String> = vec![];
             let mut path_idents: Vec<bool> = vec![];
             let mut dot_idents: Vec<bool> = vec![];
+            let mut sig_idents: Vec<bool> = vec![];
             let mut at: HashMap<&[u8], usize> = HashMap::default();
-            for q in from..=to {
+            // (the fn body the tokens are in, its `{` and its `}`: a body is the first `{` after a `fn` outside
+            //  parentheses, brackets and angles, before a `;`)
+            let (mut body_open, mut body_end) = (usize::MAX, 0usize);
+            let mut q = from;
+            while q <= to {
+                if (body_open == usize::MAX || q > body_end) && id(q, b"fn") {
+                    let mut x = q + 1;
+                    let mut angles = 0u32;
+                    while x <= to {
+                        if sym(x, b';') {
+                            break;
+                        }
+                        if sym(x, b'<') {
+                            angles += 1;
+                        } else if sym(x, b'>') && !(x > 0 && sym(x - 1, b'-')) {
+                            angles = angles.saturating_sub(1);
+                        }
+                        if (sym(x, b'(') || sym(x, b'[')) && close[x] != usize::MAX {
+                            x = close[x] + 1;
+                            continue;
+                        }
+                        if sym(x, b'{') {
+                            if angles == 0 && close[x] != usize::MAX {
+                                (body_open, body_end) = (x, close[x]);
+                                break;
+                            }
+                            if close[x] != usize::MAX {
+                                x = close[x] + 1;
+                                continue;
+                            }
+                        }
+                        x += 1;
+                    }
+                }
                 // (not a lifetime's name: `'a` names no item)
                 if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
                     let path = !member_position(s, &toks, q);
                     let dot = after_dot(s, &toks, q);
+                    let sig = !(body_open != usize::MAX && body_open < q && q <= body_end);
                     match at.get(t(q)) {
                         Some(&x) => {
                             path_idents[x] |= path;
                             dot_idents[x] |= dot;
+                            sig_idents[x] |= sig;
                         }
                         None => {
                             at.insert(t(q), idents.len());
                             idents.push(String::from_utf8_lossy(t(q)).into_owned());
                             path_idents.push(path);
                             dot_idents.push(dot);
+                            sig_idents.push(sig);
                         }
                     }
                 }
+                q += 1;
             }
-            (idents, path_idents, dot_idents)
+            (idents, path_idents, dot_idents, sig_idents)
         };
-        let (mut idents, mut path_idents, mut dot_idents) = collect(k, e);
+        let (mut idents, mut path_idents, mut dot_idents, mut sig_idents) = collect(k, e);
         let mut names: Vec<String> = vec![];
         let mut methods: Vec<String> = vec![];
         let mut open_trait: Option<String> = None;
@@ -957,18 +1000,18 @@ pub fn items(src: &str) -> Vec<StubItem> {
             _ => None,
         };
         if members.is_some() {
-            (idents, path_idents, dot_idents) = collect(k, open.unwrap());
+            (idents, path_idents, dot_idents, sig_idents) = collect(k, open.unwrap());
         }
         let parent = out.len();
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, key_paths, parent: None });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, sig_idents, key_paths, parent: None });
         for (m0, me, name, vis) in members.into_iter().flatten() {
-            let (idents, path_idents, dot_idents) = collect(m0, me);
+            let (idents, path_idents, dot_idents, sig_idents) = collect(m0, me);
             let mut h = crate::key::KeyHasher::new();
             let start = toks[m0].1;
             h.add(&src[start..toks[me].2]);
             out.push(StubItem {
                 names: vec![name], hash: h.finish(), idents, start, end: toks[me].2, is_use: false, methods: vec![], open_trait: None, keys: None, gate: None,
-                trait_members: None, is_impl: false, is_pub: vis, path_idents, dot_idents, key_paths: vec![], parent: Some(parent),
+                trait_members: None, is_impl: false, is_pub: vis, path_idents, dot_idents, sig_idents, key_paths: vec![], parent: Some(parent),
             });
         }
         k = e + 1;
@@ -1273,6 +1316,30 @@ mod tests {
         // (an empty body is left as it is)
         let (_, n) = drop_bodies_with_spans(src, &|l, _| l == 4, None);
         assert_eq!(n, 0);
+    }
+
+    /// An item's words outside its fns' bodies (sig_idents): a signature's and a field's, not a body's, nor a nested
+    /// fn's; an impl's fns' bodies are bodies too, and a member's signature is its own
+    #[test]
+    fn sig_idents_leave_out_bodies() {
+        let src = "pub fn f<T: Tr>(x: Arg<{ N }>) -> Ret where T: Wh { let y: InBody = g(); fn nested(n: Deep) {} y }\n\
+            impl Debug for S { fn fmt(&self, f: &mut Formatter) -> Result { write!(f, \"{}\", Shown) } }\n\
+            impl S { pub fn m(&self) -> Out { Inner::new() } const C: Cty = 1; }\n\
+            pub struct P { field: Fty }\n";
+        let its = items(src);
+        let sig = |k: usize, w: &str| its[k].idents.iter().position(|x| x == w).map(|q| its[k].sig_idents[q]);
+        assert_eq!((sig(0, "Arg"), sig(0, "N"), sig(0, "Ret"), sig(0, "Wh"), sig(0, "Tr")), (Some(true), Some(true), Some(true), Some(true), Some(true)));
+        assert_eq!((sig(0, "InBody"), sig(0, "g"), sig(0, "nested"), sig(0, "Deep")), (Some(false), Some(false), Some(false), Some(false)));
+        // (`y` is a body's word only; `x` is the parameter's)
+        assert_eq!((sig(0, "y"), sig(0, "x")), (Some(false), Some(true)));
+        assert_eq!((sig(1, "Formatter"), sig(1, "Result"), sig(1, "Shown"), sig(1, "write")), (Some(true), Some(true), Some(false), Some(false)));
+        let m = its.iter().position(|it| it.names == ["m"]).unwrap();
+        assert_eq!((sig(m, "Out"), sig(m, "Inner")), (Some(true), Some(false)));
+        let p = its.iter().position(|it| it.names.first().is_some_and(|n| n == "P")).unwrap();
+        assert_eq!(sig(p, "Fty"), Some(true));
+        // (kept by encode_items)
+        let back = decode_items(&encode_items(&its).unwrap()).unwrap();
+        assert_eq!(back, its);
     }
 
     /// The bodies zust reads without compiling them are kept whatever is asked: const fns, `-> impl Trait`, the fns of
