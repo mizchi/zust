@@ -2283,6 +2283,12 @@ pub struct Insts {
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
     pub fx_log: Vec<u32>,
+    /// The hidden types of generic fns' `impl Trait` results in the instances made (`PhantomData<T#>` of
+    /// `opaque::<T#>()` for `fn opaque<T>() -> impl Project2 { PhantomData::<T> }`), with the traits of their bounds. A
+    /// caller sees those bounds only (rustc's analysis typing mode): an impl of one of these traits for the hidden
+    /// type holds there by the bound, whatever the impl's where clauses ask of the caller's placeholders
+    /// (layout/normalization-failure.rs without its transmute)
+    pub opaque_hidden: FxMap<Ty, Vec<String>>,
 }
 
 /// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg)
@@ -2480,6 +2486,7 @@ impl Insts {
             kind_free: FxSet::default(),
             fnonce_clo: FxSet::default(),
             fx_log: vec![],
+            opaque_hidden: FxMap::default(),
         }
     }
 
@@ -2504,6 +2511,16 @@ impl Insts {
             ));
         }
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
+        // (a method of an impl for the hidden type of a generic fn's `impl Trait` result, of a trait of its bounds, in a
+        // placeholder instance: the impl holds by the bound (Insts::opaque_hidden), so its where clauses' bindings are
+        // not asked of the caller's placeholders)
+        let by_opaque_bound = self.lenient && !self.opaque_hidden.is_empty() && b.impl_trait.as_deref().is_some_and(|tr| {
+            let name = tr.split('<').next().unwrap_or(tr).trim();
+            let name = name.path_tail().unwrap_or(name);
+            b.self_ty.map(|s| prog.subst(s, &args))
+                .and_then(|s| self.opaque_hidden.get(&s))
+                .is_some_and(|traits| traits.iter().any(|t| t == name))
+        });
         for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
             if let Ty::Dyn(object) = t && object.contains('=')
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
@@ -2546,7 +2563,7 @@ impl Insts {
                             return Err(format!("implementation of `{tn}` is not general enough: the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
                         }
                     }
-                    if tr.contains('=') && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                    if tr.contains('=') && !by_opaque_bound && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                         && let Some((projection, got, want)) = prog.tdb.caller_projection_mismatch(prog, t, tr, &gn, &args)
                     {
                         return Err(format!("type mismatch resolving `{projection} == {}`: it is `{}` {}",
@@ -2605,7 +2622,7 @@ impl Insts {
                 if matches!(tr.as_str(), "Send" | "Sync") && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) && prog.tdb.holds(prog, t, tr) == crate::traits::Ans::No {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
-                if self.lenient && tr.contains('=') && prog.is_placeholder_ty(t)
+                if self.lenient && tr.contains('=') && !by_opaque_bound && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                     && let Some((projection, got, want)) = prog.tdb.placeholder_binding_mismatch(prog, t, tr, &gn, &args)
                 {
@@ -2811,7 +2828,7 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
+                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -2885,7 +2902,13 @@ impl Insts {
             };
             let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, base);
             match r.filter(|&t| !prog.has_param(t)) {
-                Some(t) => sig.ret = t,
+                Some(t) => {
+                    // (a result that is an `impl` itself: the traits of its bounds)
+                    if (written.is_some() || body.3.is_none()) && let Some(binds) = prog.opaque_binds.get(&base) {
+                        self.opaque_hidden.entry(t).or_default().extend(binds.iter().map(|(tr, _)| tr.clone()));
+                    }
+                    sig.ret = t;
+                }
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
             }
         }
