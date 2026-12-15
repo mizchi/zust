@@ -2061,12 +2061,13 @@ fn impl_self_fn_bound(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usiz
     Some((ps, p.resolve_g(&r, gn).ok()?))
 }
 
-/// The Fn bounds of an impl's parameters (Program::assoc_param_fn_bounds), where its self type is no parameter itself
-/// (that one is impl_self_fn_bound's) and some parameter is one the self type does not name
+/// Bounds that can supply parameters the self type does not name. Callable blanket
+/// bounds are handled by impl_self_fn_bound, while Future bounds work on either head.
 fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: usize, gn: &[&str], self_ty: Ty) -> Vec<(u8, Option<Vec<Ty>>, Ty)> {
-    if matches!(self_ty, Ty::Param(_)) || gn.len() < 2 {
+    if gn.len() < 2 {
         return vec![];
     }
+    let blanket = matches!(self_ty, Ty::Param(_));
     let h = match items.get(ii).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h)) => h as usize,
         _ => ii,
@@ -2078,7 +2079,7 @@ fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: us
     // (also a `Future<Output = X>` bound: tokio's `impl<F1, F2, T1, T2, E> Future for TryJoin<F1, F2>` with `F1:
     // Future<Output = Result<T1, E>>`, its Output of what the futures give)
     let fut = |b: &str| b.contains("Output") && b.split('<').next().is_some_and(|h| h.trim().path_tail() == Some("Future"));
-    if !sm.impl_generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains("Fn") || fut(b))) {
+    if !sm.impl_generics.iter().any(|(_, bs)| bs.iter().any(|b| !blanket && b.contains("Fn") || fut(b))) {
         return vec![];
     }
     // (by a walk of the self type: no instance is made for the question)
@@ -2093,6 +2094,9 @@ fn impl_param_fn_bounds(p: &Program, items: &[SrcItem], sums: &[Summary], ii: us
             && let Ok(o) = p.resolve_g(&o, gn)
         {
             out.push((k as u8, None, o));
+            continue;
+        }
+        if blanket {
             continue;
         }
 
@@ -14332,6 +14336,19 @@ impl Program {
         self.is_async_fut(id).then(|| self.structs[id as usize].args.first().copied()).flatten()
     }
 
+    pub(crate) fn builtin_future_output(&self, ty: Ty) -> Option<Ty> {
+        let object = match ty {
+            Ty::Dyn(_) => ty,
+            Ty::Struct(id) if self.is_prelude_pin(id) => {
+                let [Ty::Box(object) | Ty::Ref(true, object)] = self.structs[id as usize].args.as_slice() else { return None };
+                **object
+            }
+            _ => return self.builtin_async_output(ty),
+        };
+        let Ty::Dyn(bounds) = object else { return None };
+        self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+    }
+
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
         let crate::parse::Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
         let (element, count, align) = crate::ast_summary::fn_pointer_array_layout(&body, source)?;
@@ -18238,7 +18255,13 @@ impl Program {
     /// Resolve a conversion's associated input using its declaring trait and arguments.
     fn projection_bound_input(&self, sig: &FnSig, bound: &str, names: &[&str], arguments: &[Ty]) -> Option<Ty> {
         let (_, inputs) = crate::ast_summary::bound_args(bound)?;
-        let [TySyn::Assoc(subject, member)] = inputs.as_slice() else { return None };
+        let [input] = inputs.as_slice() else { return None };
+        self.signature_projection(sig, input, names, arguments)
+    }
+
+    /// Resolve a signature projection through the selected trait and its arguments.
+    pub fn signature_projection(&self, sig: &FnSig, input: &TySyn, names: &[&str], arguments: &[Ty]) -> Option<Ty> {
+        let TySyn::Assoc(subject, member) = input else { return None };
         let TySyn::Named(parameter) = &**subject else { return None };
         if member.contains([':', '#']) {
             return None;
@@ -19173,7 +19196,13 @@ impl Program {
     /// assoc_of (whose nested lookups give nothing while one runs: solve_param_fn_bounds asks it in one), its open
     /// parameters solved from their own bounds in turn
     fn future_output_direct(&self, t: Ty, depth: u32) -> Option<Ty> {
-        if depth > 4 || !matches!(t, Ty::Struct(_)) {
+        if depth > 4 {
+            return None;
+        }
+        if !self.user_traits.contains("Future") && let Some(output) = self.builtin_future_output(t) {
+            return Some(output);
+        }
+        if !matches!(t, Ty::Struct(_)) {
             return None;
         }
         let at = |a: &AssocDef| (a as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();

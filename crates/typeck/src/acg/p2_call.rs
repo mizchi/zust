@@ -11215,6 +11215,24 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// Keep the selected supertrait's arguments when its associated type is a closure input.
+    #[cold]
+    fn inherited_callback_inputs(&self, sig: &FnSig, trait_name: &str, sol: &mut [Option<Ty>], inputs: &mut [Ty], bound: &str) {
+        if self.prog.trait_ngen.get(trait_name).and_then(|&count| sol.get(..count)).is_some_and(|args| args.contains(&None)) {
+            self.args_from_caller_bounds(sig, sol);
+        }
+        let Some((_, syntax, _)) = crate::ast_summary::parse_fn_bound(bound) else { return };
+        let names: Vec<_> = sig.generics.iter().map(|param| param.0.as_str()).collect();
+        let arguments: Vec<_> = sol.iter().enumerate().map(|(i, ty)| ty.unwrap_or(Ty::Param(i as u8))).collect();
+        for (input, syntax) in inputs.iter_mut().zip(syntax) {
+            if matches!(*input, Ty::Assoc(assoc) if assoc.base == Ty::Param(0))
+                && let Some(ty) = self.prog.signature_projection(sig, &syntax, &names, &arguments)
+            {
+                *input = ty;
+            }
+        }
+    }
+
     /// `parse(F) -> Result<F::Output, E>` can determine the type of a generic function item
     /// when the expected result fixes the output of the trait's callable blanket impl.
     fn projected_callable_hint(&self, sig: &FnSig, param: Ty, expected: Ty) -> Option<Ty> {
@@ -12117,7 +12135,7 @@ impl Cx<'_> {
                 }
             }
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
-            let fbt = self.fn_bound_with_text(&sig0, pt);
+            let mut fbt = self.fn_bound_with_text(&sig0, pt);
             // A caller's bound can fix a closure's input even when the
             // selected impl's receiver does not name the type parameter.
             if let Some((inputs, _, _)) = &fbt
@@ -12126,6 +12144,14 @@ impl Cx<'_> {
                 && inputs.iter().any(|&ty| self.prog.has_param(self.prog.partial_subst(ty, &sol)))
             {
                 self.impl_args_from_caller_bound(&sig0, &mut sol);
+            }
+            if let Some((inputs, _, bound)) = &mut fbt
+                && let Some(trait_name) = sig0.trait_of.as_deref()
+                && self.prog.trait_super_args.contains_key(trait_name)
+                && matches!(strip_paren(a), Expr::Closure(..))
+                && inputs.iter().any(|input| matches!(input, Ty::Assoc(assoc) if assoc.base == Ty::Param(0)))
+            {
+                self.inherited_callback_inputs(&sig0, trait_name, &mut sol, inputs, bound);
             }
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
             if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
