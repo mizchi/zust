@@ -11502,3 +11502,15 @@ fn main() {{
     let diagnostics = check(&ambiguous);
     assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `Request`")), "{diagnostics:?}");
 }
+
+#[test]
+fn dyn_future_rejects_incompatible_delegated_output() {
+    let src = include_str!("acg/pinned_delegated_future_output.rs").replacen(
+        "-> Pin<Box<dyn Future<Output = u64> + Send>>",
+        "-> Pin<Box<dyn Future<Output = u8> + Send>>",
+        1,
+    );
+    let mut session = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    let diagnostics = session.check(&src);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("as Future>::Output == u8") && d.msg.contains("it is `u64` (E0271)")), "{diagnostics:?}");
+}

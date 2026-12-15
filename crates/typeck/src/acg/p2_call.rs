@@ -581,7 +581,7 @@ impl Cx<'_> {
             }
             // (E0658: a closure's, a fn pointer's or an `F: Fn..` parameter's `call` / `call_mut` / `call_once`, which
             // need `fn_traits`)
-            if self.user_code && !self.prog.fn_traits && m.starts_with("call") && matches!(m.as_str(), "call" | "call_mut" | "call_once") && self.fn_like(r) {
+            if self.user_code && !self.prog.fn_traits && matches!(m.as_str(), "call" | "call_mut" | "call_once") && self.fn_like(r, m) {
                 return Err(self.at(sp.at, "use of unstable library feature `fn_traits` (E0658)".to_string()));
             }
             // (E0040: `x.drop()` of a value whose type has a Drop impl)
@@ -756,14 +756,29 @@ impl Cx<'_> {
     /// `Fn` trait (behind references)
     #[cold]
     #[inline(never)]
-    fn fn_like(&self, r: &Expr) -> bool {
+    fn fn_like(&self, r: &Expr, method: &str) -> bool {
         let fn_trait = |b: &String| matches!(b.split(['<', '(']).next().map(str::trim), Some("Fn" | "FnMut" | "FnOnce"));
+        let callable = |b: &String| fn_trait(b) || self.prog.bound_implies(b, &["Fn", "FnMut", "FnOnce"], false, 0);
         // A generic body's method comes from its declared bounds. Its concrete
         // receiver may implement Fn in addition to the trait used by this call.
         if let Some(bounds) = self.parameter_bounds(r) {
-            return bounds.iter().any(|b| fn_trait(b) || self.prog.bound_implies(b, &["Fn", "FnMut", "FnOnce"], false, 0));
+            return bounds.iter().any(callable);
         }
-        match self.peek(r).map(|t| self.strip_refs(t)) {
+        let receiver = self.peek(r).map(|t| self.strip_refs(t));
+        if self.concrete_generic_inst && let Some(ty @ Ty::Struct(id)) = receiver
+            && self.prog.is_closure(self.prog.base_of(id))
+        {
+            // A destructured field can carry the closure stored in a type parameter.
+            let mut parameters = self.env.params.iter().filter(|(_, value)| *value == ty);
+            if let (Some((name, _)), None) = (parameters.next(), parameters.next())
+                && let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.iter().find(|(parameter, _)| parameter == name)
+                && !bounds.iter().any(callable)
+                && super::bound_method_candidates(self.prog, bounds, method).next().is_some()
+            {
+                return false;
+            }
+        }
+        match receiver {
             Some(Ty::Struct(sid)) => {
                 let sd = &self.prog.structs[sid as usize];
                 self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))

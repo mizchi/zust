@@ -19054,10 +19054,13 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
-        if !self.tdb.user.contains(tr) {
-            return None;
+        if self.tdb.user.contains(tr) {
+            return self.tdb.normalize_open_projection(self, t, name, tr, args);
         }
-        self.tdb.normalize_open_projection(self, t, name, tr, args)
+        if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
+            return self.tdb.normalize_layout_projection(self, t, name, tr, args);
+        }
+        None
     }
 
     /// How many traits' impls give an associated type of the name
@@ -19370,7 +19373,10 @@ impl Program {
                     if let Some(v) = self.assoc_open_value(a, &sol) {
                         return Some(v);
                     }
-                    if let Some(tr) = tr.and_then(|path| path.path_tail()).filter(|&tr| tr == a.trait_name)
+                    let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
+                        (a.trait_name == "Future" && name == "Output").then_some("Future")
+                    });
+                    if let Some(tr) = owner.filter(|&tr| tr == a.trait_name)
                         && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
                     {
                         return Some(value);
