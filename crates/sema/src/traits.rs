@@ -871,11 +871,8 @@ impl TraitDb {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.path_tail().unwrap_or(tr).to_string();
             let future_binding = tr == "Future" && !db.user.contains("Future") && s.where_types.is_empty()
-                && s.hdr_regions.is_none() && (s.impl_generics.iter().any(|(_, bounds)| {
-                    bounds.iter().any(|bound| bound.contains("Output") && bound.contains('='))
-                }) || defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| {
-                    def.name == "Output" && crate::program::syn_has_assoc(&def.value)
-                })));
+                && s.hdr_regions.is_none()
+                && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output"));
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
@@ -935,8 +932,9 @@ impl TraitDb {
                         return None;
                     }
                     let (_, params, ret) = crate::ast_summary::parse_fn_bound(&predicate.raw)?;
-                    let params = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect::<Option<Vec<_>>>()?;
-                    let ret = p.resolve_g(&ret, &gn).ok()?;
+                    let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
+                    let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    let ret = resolve(&ret)?;
                     Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
@@ -1009,9 +1007,7 @@ impl TraitDb {
                     clause.exact = true;
                 }
                 if let Some(Ty::Struct(id)) = clause.self_ty
-                    && clause.exact && clause.assocs.iter().any(|(member, ty)| {
-                        member == "Output" && (p.has_param(*ty) || p.mentions_assoc(*ty))
-                    })
+                    && clause.exact && clause.assocs.iter().any(|(member, _)| member == "Output")
                 {
                     db.future_output_clauses.entry(p.base_of(id)).or_default().push(clause);
                 }
@@ -3586,7 +3582,7 @@ impl Cx<'_> {
             let call_trait_known = match subject {
                 Ty::Fn(actual) => actual.implements_call_traits(),
                 Ty::Struct(id) => self.p.closure_of_struct.get(&self.p.base_of(id))
-                    .is_some_and(|closure| self.p.closures[closure].captures.is_empty()),
+                    .is_some_and(|closure| pred.tr == "FnOnce" || self.p.closures[closure].captures.is_empty()),
                 _ => false,
             };
             if !call_trait_known {
@@ -3596,7 +3592,7 @@ impl Cx<'_> {
             if formal.params.len() != params.len() {
                 return Ans::No;
             }
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(formal.params.iter().copied().zip(params).chain([(formal.ret, ret)]), sol);

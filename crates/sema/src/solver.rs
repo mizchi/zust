@@ -1474,7 +1474,17 @@ impl<'p> Solver<'p> {
             return None;
         }
         let member = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
-        let output = self.assoc_var_at(subject, &member, depth + 1)?;
+        let root = self.find(subject);
+        let shape = self.shape[root as usize];
+        // The receiver can contain a closure whose signature and captures are
+        // already known. Resolve such a receiver without defaulting literals.
+        let concrete = match shape {
+            Some(Shape::Known(t)) => Some(t),
+            Some(Shape::Adt(..)) if self.known_in_full_m::<true>(subject, 0, &mut Default::default()) => self.resolve(subject),
+            _ => None,
+        };
+        let normalized = concrete.and_then(|t| self.prog.future_output(t)).map(|ty| self.known(ty));
+        let output = normalized.or_else(|| self.assoc_var_at(subject, &member, depth + 1))?;
         let root = self.find(output);
         let base = match self.shape[root as usize]? {
             Shape::Adt(base, ..) => base,
@@ -1579,7 +1589,7 @@ impl<'p> Solver<'p> {
         for (g, (_, bounds)) in generics.iter().enumerate() {
             let Some(v) = pv.get(g).copied().flatten() else { continue };
             for b in bounds {
-                if future_projections_only && (!self.has_future_output_equality(v) || !self.is_future_projection_bound(b)) {
+                if future_projections_only && !self.is_future_projection_bound(b) {
                     continue;
                 }
                 // (`B: Into<Vec<u8>>` given a Vec whose element is not known yet, `vec![]` (regex-syntax's
@@ -1639,17 +1649,19 @@ impl<'p> Solver<'p> {
                             self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
                         }).collect::<Option<Vec<_>>>() else { continue };
                         for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
-                            let Ok(wanted) = self.prog.resolve_g(&wanted, &names) else { continue };
-                            let actual = match subject {
-                                Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
-                                None => self.projection_var(v, tr, &args, &member).or_else(|| {
-                                    if args.is_empty() && self.has_future_output_equality(v) {
-                                        self.future_projection_component(v, tr, &member, 0)
-                                    } else {
-                                        None
-                                    }
-                                }),
+                            let project_future = args.is_empty() && self.prog.tdb.future_projection_pattern(tr, &member).is_some();
+                            let wanted = if project_future {
+                                self.prog.resolve_callable_bound_type(&wanted, &names, generics, None)
+                            } else {
+                                self.prog.resolve_g(&wanted, &names)
                             };
+                            let Ok(wanted) = wanted else { continue };
+                            let actual = project_future.then(|| self.future_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
+                                match subject {
+                                    Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
+                                    None => self.projection_var(v, tr, &args, &member),
+                                }
+                            });
                             if let Some(actual) = actual {
                                 let bound = self.known_g(wanted, pv);
                                 self.unify(bound, actual);
@@ -2122,14 +2134,14 @@ impl<'p> Solver<'p> {
     /// resolve would make an i32 (depth stops a cycle of shapes)
     pub fn known_in_full(&mut self, v: u32, depth: u32) -> bool {
         let mut memo = crate::fxhash::FxMap::default();
-        self.known_in_full_m(v, depth, &mut memo)
+        self.known_in_full_m::<false>(v, depth, &mut memo)
     }
 
     /// known_in_full, each type variable once per question: shapes share their parts (`pair(pair(..))` gives both
     /// arguments one variable), which a walk without it would go through as a tree, in steps exponential in the
     /// nesting. A part is kept known in full, or not, only where the depth cut off nothing below it: a true, or the
     /// answer of its own shape
-    fn known_in_full_m(&mut self, v: u32, depth: u32, memo: &mut crate::fxhash::FxMap<u32, bool>) -> bool {
+    fn known_in_full_m<const CALLABLES: bool>(&mut self, v: u32, depth: u32, memo: &mut crate::fxhash::FxMap<u32, bool>) -> bool {
         if depth > 64 {
             return false;
         }
@@ -2139,11 +2151,26 @@ impl<'p> Solver<'p> {
         }
         let (k, own) = match self.shape[r as usize] {
             Some(Shape::Known(t)) => (!self.prog.has_param(t), true),
-            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i) | Shape::Ptr(_, i)) => (self.known_in_full_m(i, depth + 1, memo), false),
+            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i) | Shape::Ptr(_, i)) => (self.known_in_full_m::<CALLABLES>(i, depth + 1, memo), false),
             Some(Shape::Adt(_, st, l)) => (
                 (st..st + l).all(|k| {
                     let a = self.adt_args[k as usize];
-                    self.known_in_full_m(a, depth + 1, memo)
+                    self.known_in_full_m::<CALLABLES>(a, depth + 1, memo)
+                }),
+                false,
+            ),
+            Some(Shape::Clo(start, count)) if CALLABLES => {
+                let Some((id, captures, _, _)) = self.clo_info.get(&start) else { return false };
+                let parents = self.prog.closures[id].n_parent;
+                let variables: Vec<_> = captures.iter().copied()
+                    .chain(self.adt_args[start as usize..(start + count + 1) as usize].iter().copied()).collect();
+                (self.env.params.iter().take(parents).all(|(_, ty)| !self.prog.has_param(*ty))
+                    && variables.into_iter().all(|var| self.known_in_full_m::<CALLABLES>(var, depth + 1, memo)), false)
+            }
+            Some(Shape::Fnp(start, count, _)) if CALLABLES => (
+                (start..start + count + 1).all(|index| {
+                    let var = self.adt_args[index as usize];
+                    self.known_in_full_m::<CALLABLES>(var, depth + 1, memo)
                 }),
                 false,
             ),
@@ -2653,12 +2680,6 @@ impl<'p> Solver<'p> {
 
     fn is_future_projection_bound(&self, bound: &str) -> bool {
         bound.contains('=') && self.prog.tdb.has_future_projection(crate::traits::trait_name(bound))
-    }
-
-    fn has_future_output_equality(&mut self, var: u32) -> bool {
-        let root = self.find(var);
-        let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { return false };
-        self.prog.has_future_output_equality(base)
     }
 
     /// `<v as Future>::Output`: of Future's impl only, not another trait's `Output` the type has too
