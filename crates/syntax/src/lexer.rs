@@ -5879,6 +5879,30 @@ pub fn selected_trait_scopes(
     resolve_trait_scopes::<true>(src, tokens, root_module, crates, selected)
 }
 
+#[test]
+fn private_dependency_module_cannot_shadow_the_crate_import() {
+    let source = "\
+pub mod dep {
+    #[macro_export]
+    macro_rules! dep { () => {} }
+    mod dep {}
+    pub trait Extension {}
+    pub trait Other {}
+}
+pub mod consumer {
+    use dep::{dep, Extension};
+    fn call() {}
+}
+";
+    let crates = ["dep".to_string(), "consumer".to_string()];
+    let scopes = selected_trait_scopes(source, None, Some("consumer"), &crates, &["dep__Extension"]);
+    let position = (10, 4);
+    let (_, _, visible) = scopes.iter().rev()
+        .find(|(start, end, _)| *start <= position && position <= *end)
+        .unwrap();
+    assert_eq!(visible, &["dep__Extension"]);
+}
+
 fn resolve_trait_scopes<const LEXICAL: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitScope> {
@@ -6131,9 +6155,11 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
         mod_of_path(&path)
     };
     let module_binding = |aliases: &[ModuleAlias], from, module, name: &[u8]| {
-        child_module(module, name).or_else(|| aliases.iter()
-            .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
-            .min_by_key(|alias| alias.glob).map(|alias| alias.target))
+        child_module(module, name)
+            .filter(|&target| accessible(from, module, mods[target].3))
+            .or_else(|| aliases.iter()
+                .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
+                .min_by_key(|alias| alias.glob).map(|alias| alias.target))
     };
     let imported_module = |aliases: &[ModuleAlias], import: &Import| {
         let walk = |module, path: &[Vec<u8>]| {

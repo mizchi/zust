@@ -7753,10 +7753,22 @@ impl Inf<'_> {
             self.turbofish = None;
             return res;
         }
+        let prog = self.prog;
+        let default_method = |sid| {
+            prog.self_default_method(sid, n).filter(|&id| {
+                // A blanket method whose bounds fail must leave the deref target
+                // available for method lookup.
+                prog.method(sid, "deref").is_none()
+                    || !prog.blanket_all.get(n).is_some_and(|candidates| candidates.contains(&id))
+                        && prog.blanket_method(n) != Some(id)
+                    || prog.has_param(Ty::Struct(sid))
+                    || prog.blanket_applies(id, Ty::Struct(sid))
+            })
+        };
         let mut callee = sid.and_then(|sid| {
-            self.prog.self_method_at(sid, n, wrap).map(|id| {
-                io_position.and_then(|position| self.prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
-            }).or_else(|| self.prog.self_default_method(sid, n))
+            prog.self_method_at(sid, n, wrap).map(|id| {
+                io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
+            }).or_else(|| default_method(sid))
         });
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
@@ -7851,7 +7863,7 @@ impl Inf<'_> {
                     Some(Shape::Adt(b, _, _)) => Some(b),
                     _ => None,
                 };
-                callee = sid.and_then(|sid| self.prog.self_method(sid, n).or_else(|| self.prog.self_default_method(sid, n)));
+                callee = sid.and_then(|sid| self.prog.self_method(sid, n).or_else(|| default_method(sid)));
             } else {
                 break;
             }
