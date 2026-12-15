@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797360623921,
+  "lastUpdate": 1797360634304,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -427575,6 +427575,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 85.853,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eff99cccd161a396fc6dd45f5782eba38071027b",
+          "message": "Fix trait and borrow checking in Reqwest’s dependency stack (#2086)\n\n* Resolve concrete Future layout bounds with bounded proofs\n\n* Track projected pin regions and infer empty Option arguments\n\n* Honor consuming trait methods on fields captured by closures\n\n* Check projected bounds before selecting a nominal trait impl\n\n* Keep Cursor payload types visible during method probing\n\n* Preserve two-phase borrows when lowering calls through trait bounds\n\n* Infer Result residuals through Poll wrappers\n\n* Propagate caller trait arguments before lowering enum values\n\n* Qualify associated types in caller trait arguments\n\n* Infer generic arguments through mutable deref coercions\n\n* Support replacing values in boxed pins\n\n* Track consuming conversions in nested closure captures\n\n* End statement temporary loans on loop exits\n\n* Limit early trait inference to enum constructor arguments\n\n* Resolve reflexive BorrowMut bounds for method receivers\n\n* Infer patterned encoder results from their conversion bounds\n\n* Record expected outputs for Reqwest regressions",
+          "timestamp": "2026-12-16T03:30:53+09:00",
+          "tree_id": "eb2e1331bfd0cea3faee375eb169d5a2c8e7010f",
+          "url": "https://github.com/mizchi/zust/commit/eff99cccd161a396fc6dd45f5782eba38071027b"
+        },
+        "date": 1797360633198,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 65.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.583,
             "unit": "%"
           }
         ]
