@@ -2892,7 +2892,7 @@ impl<'p> Solver<'p> {
         loop {
             let before = pending.len();
             pending.retain(|(v, tr, args)| match args {
-                Some(args) => !self.hint_impl_args(*v, tr, args, root),
+                Some(args) => !self.hint_impl_args(*v, tr, args, root, 0),
                 None => !self.hint_impl(*v, tr, 0),
             });
             if pending.len() == before {
@@ -3066,8 +3066,26 @@ impl<'p> Solver<'p> {
         true
     }
 
+    fn has_open_callable(&mut self, v: u32, depth: u32) -> bool {
+        if depth >= 6 {
+            return false;
+        }
+        let v = self.find(v);
+        match self.shape[v as usize] {
+            Some(Shape::Clo(..) | Shape::Fnp(..)) => !self.known_in_full(v, 0),
+            Some(Shape::Adt(_, start, len)) => (start..start + len).any(|i| {
+                self.has_open_callable(self.adt_args[i as usize], depth + 1)
+            }),
+            Some(Shape::Ref(_, inner) | Shape::Bx(inner)) => self.has_open_callable(inner, depth + 1),
+            _ => false,
+        }
+    }
+
     /// Infer the subject or trait arguments from the only impl that can satisfy the bound.
-    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
+    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
+        if depth >= 4 {
+            return false;
+        }
         if self.deferred_opaque.is_some() && let Some(actual) = self.opaque_trait_args(v, tr, args.len()) {
             for (&formal, actual) in args.iter().zip(actual) {
                 self.unify(formal, actual);
@@ -3151,18 +3169,36 @@ impl<'p> Solver<'p> {
         for (&arg, &param) in args.iter().zip(params) {
             self.unify_pat(arg, param, &mut vars, 0);
         }
-        if self.deferred_opaque.is_some() && let Some(predicates) = prog.tdb.impl_head_predicates(tr, *st, params, *n) {
+        let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
+        if (self.deferred_opaque.is_some() || open_callable)
+            && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
+        {
+            if open_callable {
+                for &(index, signature) in callables {
+                    let Some(Some(callback)) = vars.get(index as usize).copied() else { continue };
+                    let Some((inputs, output)) = self.callable(callback, signature.params.len()) else { continue };
+                    for (var, ty) in inputs.into_iter().zip(signature.params.iter().copied()).chain([(output, signature.ret)]) {
+                        let ty = self.known_g(ty, &mut vars);
+                        self.unify(var, ty);
+                    }
+                }
+            }
             for predicate in predicates {
                 let (Ty::Param(index), Some(args)) = (predicate.ty, predicate.args.as_ref()) else { continue };
                 let Some(Some(subject)) = vars.get(index as usize).copied() else { continue };
-                if !predicate.eqs_read || !predicate.eqs.is_empty() || predicate.hr.is_some()
-                {
+                if !predicate.eqs_read || !predicate.eqs.is_empty() || predicate.hr.is_some() {
                     continue;
                 }
-                let Some(actual) = self.opaque_trait_args(subject, &predicate.tr, args.len()) else { continue };
-                for (&arg, actual) in args.iter().zip(actual) {
-                    let formal = self.known_g(arg, &mut vars);
-                    self.unify(formal, actual);
+                if let Some(actual) = self.opaque_trait_args(subject, &predicate.tr, args.len()) {
+                    for (&arg, actual) in args.iter().zip(actual) {
+                        let formal = self.known_g(arg, &mut vars);
+                        self.unify(formal, actual);
+                    }
+                } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
+                    && self.has_open_callable(subject, 0)
+                {
+                    let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
                 }
             }
         }

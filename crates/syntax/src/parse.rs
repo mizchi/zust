@@ -1388,27 +1388,32 @@ pub fn norm_tokens(s: &str) -> Option<String> {
 /// if written without spaces (`A<&i32>` is `A <& i32 >`). None where nothing was replaced, or the text does not lex
 pub fn rewrite_tokens(s: &str, f: &mut dyn FnMut(usize, &[Tok]) -> Option<String>) -> Option<String> {
     let toks = tokenize(s).ok()?;
-    let mut out = String::new();
-    let mut any = false;
-    for (k, t) in toks.iter().enumerate() {
-        let mut replaced = false;
-        let piece = match t.kind {
-            TokKind::Ident => f(k, &toks).inspect(|_| { any = true; replaced = true; }).unwrap_or_else(|| t.text.clone()),
-            _ => t.text.clone(),
-        };
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '"';
-        // (two punctuations apart in the text stay apart: `/ *` is no comment, `- >` no arrow. A replacement right after
-        // `<` or `&` is read as the program writes it there, `A<&str>` and `&&str` (`A <& str >`, as the object's text
-        // where the program writes it), not `A< &str>`)
-        let apart = k > 0 && toks[k - 1].kind == TokKind::Punct && !toks[k - 1].joint && piece.starts_with(|c: char| !word(c) && !c.is_whitespace())
-            && !(replaced && matches!(toks[k - 1].text.as_str(), "<" | "&"));
+    let mut remaining = toks.iter().enumerate();
+    // Most probes leave the spelling as written. Skip reconstruction in that case.
+    let (first, replacement) = remaining.find_map(|(k, token)| {
+        if token.kind == TokKind::Ident { f(k, &toks).map(|text| (k, text)) } else { None }
+    })?;
+    let mut out = String::with_capacity(s.len());
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '"';
+    let mut write = |k: usize, t: &Tok, replacement: Option<&str>| {
+        let piece = replacement.unwrap_or(&t.text);
+        // Preserve punctuation spacing so slash-star cannot become a comment.
+        // A replacement after `<` or `&` keeps its type's leading punctuation attached.
+        let apart = k > 0 && toks[k - 1].kind == TokKind::Punct && !toks[k - 1].joint
+            && piece.starts_with(|c: char| !word(c) && !c.is_whitespace())
+            && !(replacement.is_some() && matches!(toks[k - 1].text.as_str(), "<" | "&"));
         if (out.ends_with(word) && piece.starts_with(word)) || apart {
             out.push(' ');
         }
-        out.push_str(&piece);
+        out.push_str(piece);
+    };
+    for (k, token) in toks[..first].iter().enumerate() {
+        write(k, token, None);
     }
-    if !any {
-        return None;
+    write(first, &toks[first], Some(&replacement));
+    for (k, token) in remaining {
+        let replacement = if token.kind == TokKind::Ident { f(k, &toks) } else { None };
+        write(k, token, replacement.as_deref());
     }
     let toks = tokenize(&out).ok()?;
     Some(join_tokens(&toks, None))

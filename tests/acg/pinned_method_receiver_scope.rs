@@ -42,6 +42,9 @@ mod uses_second {
     }
 }
 
+// The receiver method must use the imports of its own module even when module expansion puts both on one line.
+mod inline_first { use super::{first::First, Pin, Stream}; pub fn fill(stream: Pin<&mut Stream>) -> usize { stream.fill() } } mod inline_second { use super::{second::Second, Pin, Stream}; pub fn fill(stream: Pin<&mut Stream>) -> usize { stream.fill() } }
+
 mod owner {
     use super::Pin;
 
@@ -76,6 +79,8 @@ fn main() {
     let mut stream = Stream;
     let a = uses_first::fill(Pin::new(&mut stream));
     let b = uses_second::fill(Pin::new(&mut stream));
+    assert_eq!(inline_first::fill(Pin::new(&mut stream)), a);
+    assert_eq!(inline_second::fill(Pin::new(&mut stream)), b);
     println!("{} {}", a, b);
     let mut marker = owner::Marker;
     let inner = Pin::new(&mut marker).inner();
