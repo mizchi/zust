@@ -11853,11 +11853,11 @@ impl Cx<'_> {
                 };
                 deref_args.push((i, ne));
             }
-            // (an argument cast to a pointer of an inferred pointee for a `*mut T` / `*const T` parameter,
-            // `slice::from_raw_parts_mut(ptr as *mut _, len)` where a `&mut [MaybeUninit<u8>]` is expected (bytes'
-            // UninitSlice): T is the expected result's, as rustc unifies the result first, not the source's pointee)
+            // A pointer argument cast as `_` or `*const _` can get its pointee from the expected result,
+            // as in `ptr::read(raw as _)` or `slice::from_raw_parts_mut(ptr as *mut _, len)`.
             for (a, &pt) in args.iter().zip(&sig0.params[skip.min(sig0.params.len())..]) {
-                let hole_ptr = matches!(strip_paren(a), Expr::Cast(_, t) if matches!(&**t, crate::parse::Ty::Ptr(_, i) if matches!(**i, crate::parse::Ty::Infer)));
+                let hole_ptr = matches!(strip_paren(a), Expr::Cast(_, t) if matches!(&**t, crate::parse::Ty::Infer)
+                    || matches!(&**t, crate::parse::Ty::Ptr(_, i) if matches!(**i, crate::parse::Ty::Infer)));
                 if hole_ptr && matches!(pt, Ty::Ptr(_, Ty::Param(g)) if sol.get(*g as usize).is_some_and(|x| x.is_none())) {
                     by_ret = true;
                 }

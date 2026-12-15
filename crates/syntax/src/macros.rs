@@ -2450,6 +2450,8 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
             // literal, `WasmSlice { len: n }`, is renamed as well: the parser drops the suffix of field names)
             Pt::Tok(TokenTree::Ident(i))
                 if lets.iter().any(|l| *i == l.as_str())
+                    // Lifetimes and labels use different bindings from local values of the same name.
+                    && !(k > 0 && punct(k - 1, '\''))
                     // (nor a call an initializer makes of its let's name: kept_calls)
                     && !keep.contains(&(p as *const Pt as usize))
                     && !(k > 0

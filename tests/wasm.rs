@@ -128,6 +128,19 @@ fn wasm_process_abort_terminates_without_running_drops() {
     assert_eq!(stderr, "before abort\n");
 }
 
+#[test]
+fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_aggregate_function_address");
+    let src = Path::new("tests/wasm/aggregate_function_address.rs");
+    let module = dir.0.join("aggregate_function_address.wasm");
+    build_wasm(src, &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("function address probe timed out");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
