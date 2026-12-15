@@ -11758,14 +11758,19 @@ impl Cx<'_> {
                 }
             }
             vals.push((r, rt, span));
-            if sig0.self_ty.is_none() {
-                self.trait_args_from_receiver(&sig0, &mut sol);
-            }
+            // An enum variant may leave some type parameters unspecified in its fields.
+            // The receiver's trait bound must determine them before evaluating the argument.
+            let fill_bound = |types: &mut [Option<Ty>]| {
+                if sig0.self_ty.is_none() {
+                    self.trait_args_from_receiver(&sig0, types);
+                } else if sig0.impl_trait.is_some() && !self.env.params.is_empty() && types.iter().any(Option::is_none) {
+                    self.impl_args_from_caller_bound(&sig0, types);
+                }
+            };
+            fill_bound(&mut sol);
             if let Some(hs) = &mut arg_sol {
                 self.prog.match_ty(sig0.params[0], rt, hs);
-                if sig0.self_ty.is_none() {
-                    self.trait_args_from_receiver(&sig0, hs);
-                }
+                fill_bound(hs);
             }
         }
         // `Iterator` を受ける引数に Vec / &Vec / スライス / 配列を渡したら (IntoIterator 相当) イテレータにする
