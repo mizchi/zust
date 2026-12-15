@@ -6,6 +6,7 @@
 
 use crate::key::{Key, KeyHasher};
 use crate::macro_spans::MacroSpans;
+use std::rc::Rc;
 
 /// モジュールの名前の付け替えの表用の速いハッシュ (fxhash.rs と同じ方式。lexer は単独でもコンパイルされるので自前で持つ)
 #[derive(Default, Clone, Copy)]
@@ -104,14 +105,23 @@ pub fn count_newlines(b: &[u8]) -> usize {
     const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const EVEN: u64 = 0x00ff_00ff_00ff_00ff;
     let mut n = 0usize;
     let mut i = 0;
     while i + 8 <= b.len() {
-        let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) ^ NL;
-        // (a byte's high bit is set where the byte is not zero, that is, not a newline; no carry crosses bytes)
-        let nonzero = ((w & LOW7) + LOW7) | w;
-        n += (!nonzero & HIGH).count_ones() as usize;
-        i += 8;
+        // (each byte of acc counts the newlines at its place in up to 255 words, then the bytes are summed: a popcount
+        // a word was most of the time)
+        let end = i + ((b.len() - i) / 8).min(255) * 8;
+        let mut acc = 0u64;
+        while i < end {
+            let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) ^ NL;
+            // (a byte's high bit is set where the byte is not zero, that is, not a newline; no carry crosses bytes)
+            let nonzero = ((w & LOW7) + LOW7) | w;
+            acc += (!nonzero & HIGH) >> 7;
+            i += 8;
+        }
+        let pairs = (acc & EVEN) + ((acc >> 8) & EVEN);
+        n += (pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize;
     }
     while i < b.len() {
         n += (b[i] == b'\n') as usize;
@@ -880,6 +890,59 @@ fn string_lit(s: &[u8], mut i: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The tokens retokenize works out from a text's and a rewrite's edits are the rewritten text's: edits at random
+    /// places of texts of every kind of token, comments and raw strings, with replacements that join, split or open them
+    #[test]
+    fn retokenize_matches_tokenize() {
+        let base: &[u8] = b"fn main() { let r#x = r##\"a\"# b\"##; /* c /* d */ e */ let y = 'a'; let z: &'static str = \"s\\\"t\"; // end\n\
+            br#\"q\"# c\"w\" b'\\n' '\\u{1F600}' x/y /z//k\n*/ r #x r#\"u\"#y '\xc3\xa9' 'ab \t\n}\n";
+        let pieces: [&[u8]; 18] = [b"", b" ", b"\n", b"x", b"_y9", b"\"", b"'", b"/*", b"*/", b"//", b"#", b"r#", b"r\"", b"b'", b"\\", b"\"a b\" c", b"r##########", b"#########\""];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let mut texts = vec![base.to_vec()];
+        let mut big = Vec::new();
+        while big.len() < 5000 {
+            big.extend_from_slice(base);
+        }
+        texts.push(big);
+        for old in &texts {
+            let old_toks = tokenize_text(old);
+            for _ in 0..3000 {
+                let n_edits = 1 + rnd(6);
+                let mut at: Vec<usize> = (0..n_edits * 2).map(|_| rnd(old.len() + 1)).collect();
+                at.sort();
+                let mut edits = vec![];
+                let mut new = vec![];
+                let mut last = 0;
+                for e in at.chunks(2) {
+                    let (a, b) = (e[0], if rnd(3) == 0 { e[0] } else { e[1] });
+                    let rep: Vec<u8> = (0..rnd(3)).flat_map(|_| pieces[rnd(pieces.len())].to_vec()).collect();
+                    new.extend_from_slice(&old[last..a]);
+                    new.extend_from_slice(&rep);
+                    edits.push((a, b, rep.len()));
+                    last = b;
+                }
+                new.extend_from_slice(&old[last..]);
+                assert!(edits_rewrite(old, &new, &edits));
+                assert_eq!(retokenize(old, &old_toks, &new, &edits), tokenize_text(&new), "{edits:?} {:?}", String::from_utf8_lossy(&new));
+            }
+        }
+        // (a raw string's prefix `r` and more `#`s than RELEX_LOOK, the quote after them written by the edit)
+        let old = b"let a = r##########x b \"##########; c";
+        let at = old.iter().position(|&c| c == b'x').unwrap();
+        let mut new = old.to_vec();
+        new[at] = b'"';
+        assert_eq!(retokenize(old, &tokenize_text(old), &new, &[(at, at + 1, 1)]), tokenize_text(&new));
+        assert!(!edits_rewrite(b"abc", b"abd", &[(0, 1, 1)]));
+        assert!(!edits_rewrite(b"abc", b"xbc", &[(1, 1, 0), (0, 1, 1)]));
+        assert!(edits_rewrite(b"abc", b"xbc", &[(0, 1, 1)]));
+    }
+
     /// The byte tables and the word-at-a-time scans answer what the byte-by-byte definitions do
     #[test]
     fn byte_scans_match_their_definitions() {
@@ -891,6 +954,9 @@ mod tests {
             b"".to_vec(), b"\n".to_vec(), b"abc".to_vec(), b"a\nb\n\nc".to_vec(), vec![b'\n'; 37],
             (0..300u32).map(|i| if i % 7 == 3 { b'\n' } else { (i % 251) as u8 }).collect(),
             (0..64u32).map(|i| [0x0a, 0x8a, 0x0b, 0x09, 0xff, 0x00][(i % 6) as usize]).collect(),
+            // (more than the 255 words a byte of count_newlines's sum counts, all newlines and some)
+            vec![b'\n'; 8 * 300 + 5],
+            (0..20_011u32).map(|i| if i % 3 == 0 || i % 11 == 5 { b'\n' } else { (i % 256) as u8 }).collect(),
         ];
         for t in &texts {
             assert_eq!(count_newlines(t), t.iter().filter(|&&b| b == b'\n').count());
@@ -2495,7 +2561,7 @@ fn qualify_crate_std_aliases_with_spans(
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
@@ -2611,8 +2677,9 @@ fn qualify_crate_std_aliases_with_spans(
     if reps.is_empty() {
         return None;
     }
+    let edits: Vec<(usize, usize, usize)> = reps.iter().map(|&(start, end, text)| (start, end, text.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|&(start, end, text)| (start, end, text.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 8);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
@@ -2627,6 +2694,7 @@ fn qualify_crate_std_aliases_with_spans(
         last = b;
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -2648,7 +2716,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
@@ -2973,8 +3041,9 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     }
     let mut at: Vec<(usize, &[u8])> = path_of.into_iter().map(|(token, path)| (toks[ident_start(token)].1, path)).collect();
     at.sort_by_key(|x| x.0);
+    let edits: Vec<(usize, usize, usize)> = at.iter().map(|&(start, path)| (start, start, path.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(at.iter().map(|&(start, path)| (start, start, path.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + at.len() * 16);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
@@ -2989,6 +3058,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
         last = p;
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -3001,7 +3071,7 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
 
 pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
     let raw_at = |k: usize| -> Option<(usize, &[u8])> {
         let (r, h, n) = (toks.get(k)?, toks.get(k + 1)?, toks.get(k + 2)?);
@@ -3034,9 +3104,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
                 out.push_str("__rmod_");
             }
             out.push_str(std::str::from_utf8(n).unwrap_or_default());
-            if spans.is_some() {
-                edits.push((toks[k].1, end, out.len() - at));
-            }
+            edits.push((toks[k].1, end, out.len() - at));
             last = end;
             k += 3;
             continue;
@@ -3044,6 +3112,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
         k += 1;
     }
     out.push_str(&src[last..]);
+    note_rewrite(s, out.as_bytes(), &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }
@@ -3093,7 +3162,7 @@ fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet
 thread_local! {
     /// The last large texts tokenized and their tokens (tokenize): the preparation's passes read the same text one
     /// after another, each tokenizing it again when the one before changed nothing
-    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Vec<(u8, usize, usize)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Rc<Vec<(u8, usize, usize)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
@@ -3104,6 +3173,14 @@ const TOKENIZED_KEEP: usize = 2;
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     if s.len() < TOKENIZED_MIN {
         return tokenize_text(s);
+    }
+    Vec::clone(&tokenize_shared(s))
+}
+
+/// tokenize, the kept tokens of a large text shared, not copied (the preparation's passes, which read whole texts)
+pub(crate) fn tokenize_shared(s: &[u8]) -> Rc<Vec<(u8, usize, usize)>> {
+    if s.len() < TOKENIZED_MIN {
+        return Rc::new(tokenize_text(s));
     }
     let hit = TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
@@ -3116,15 +3193,17 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     if let Some(toks) = hit {
         return toks;
     }
-    let toks = tokenize_text(s);
-    TOKENIZED.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= TOKENIZED_KEEP {
-            m.remove(0);
-        }
-        m.push((s.to_vec(), toks.clone()));
-    });
+    if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+        eprintln!("tok: read {} bytes ({:?})", s.len(), std::thread::current().name());
+    }
+    let toks = Rc::new(tokenize_text(s));
+    keep_tokens(s, toks.clone());
     toks
+}
+
+/// Whether a pass that rewrites a text of this length lists its edits for note_rewrite (when no spans need them)
+pub(crate) fn tracks_tokens(len: usize) -> bool {
+    len >= TOKENIZED_MIN
 }
 
 /// Moves a rewrite's line, line start and column shift over the newlines of out[*scanned..] (each newline: the next
@@ -3167,73 +3246,225 @@ pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
     let mut toks: Vec<(u8, usize, usize)> = Vec::with_capacity(n / 4 + 8);
     let mut i = 0;
     while i < n {
-        let c = s[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            while i < n && s[i].is_ascii_whitespace() { i += 1; }
-            continue;
+        let (next, tok) = lex_step(s, i);
+        if let Some(t) = tok {
+            toks.push(t);
         }
-        if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
-            i = newline_from(s, i);
-            continue;
-        }
-        if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
-            let mut d = 0;
-            while i < n {
-                if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
-                    d += 1;
-                    i += 2;
-                } else if s[i] == b'*' && i + 1 < n && s[i + 1] == b'/' {
-                    d -= 1;
-                    i += 2;
-                    if d == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if let Some(end) = string_lit_at(s, i) {
-            toks.push((2, i, end));
-            i = end;
-            continue;
-        }
-        if is_ident_start(c) {
-            let st = i;
-            i += 1;
-            while i < n && is_ident_cont(s[i]) {
-                i += 1;
-            }
-            toks.push((0, st, i));
-            continue;
-        }
-        if c == b'\'' {
-            // 文字リテラル (ライフタイムは識別子の続きとして読む)
-            let st = i;
-            if i + 1 < n && s[i + 1] == b'\\' {
-                i += 2;
-                while i < n && s[i] != b'\'' {
-                    i += 1;
-                }
-                i += 1;
-                toks.push((2, st, i.min(n)));
-                continue;
-            }
-            let l = utf8_len(s.get(i + 1).copied().unwrap_or(0));
-            if i + 1 + l < n && s[i + 1 + l] == b'\'' {
-                i += 2 + l;
-                toks.push((2, st, i));
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        toks.push((1, i, i + 1));
-        i += 1;
+        i = next;
     }
     toks
+}
+
+/// One step of tokenize_text at i (i < s.len(), where a token, a run of whitespace or a comment may start): where the
+/// next step starts, and the token read, which starts at i. What it reads is s[i..], never a byte before i, and no
+/// further than the token's end and RELEX_LOOK bytes after it (see token_reach), or the whitespace's or comment's end
+#[inline(always)]
+fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
+    let n = s.len();
+    let c = s[i];
+    if c.is_ascii_whitespace() {
+        i += 1;
+        while i < n && s[i].is_ascii_whitespace() { i += 1; }
+        return (i, None);
+    }
+    if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
+        return (newline_from(s, i), None);
+    }
+    if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
+        let mut d = 0;
+        while i < n {
+            if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
+                d += 1;
+                i += 2;
+            } else if s[i] == b'*' && i + 1 < n && s[i + 1] == b'/' {
+                d -= 1;
+                i += 2;
+                if d == 0 {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return (i, None);
+    }
+    if let Some(end) = string_lit_at(s, i) {
+        return (end, Some((2, i, end)));
+    }
+    if is_ident_start(c) {
+        let st = i;
+        i += 1;
+        while i < n && is_ident_cont(s[i]) {
+            i += 1;
+        }
+        return (i, Some((0, st, i)));
+    }
+    if c == b'\'' {
+        // 文字リテラル (ライフタイムは識別子の続きとして読む)
+        let st = i;
+        if i + 1 < n && s[i + 1] == b'\\' {
+            i += 2;
+            while i < n && s[i] != b'\'' {
+                i += 1;
+            }
+            i += 1;
+            return (i, Some((2, st, i.min(n))));
+        }
+        let l = utf8_len(s.get(i + 1).copied().unwrap_or(0));
+        if i + 1 + l < n && s[i + 1 + l] == b'\'' {
+            i += 2 + l;
+            return (i, Some((2, st, i)));
+        }
+        return (i + 1, None);
+    }
+    (i + 1, Some((1, i, i + 1)))
+}
+
+/// How far past a token's end reading it (and what tokenize_text read since the token before) may have looked
+/// (token_reach): an identifier's or a `/`'s next byte, a lifetime's quote's few, with room to spare
+const RELEX_LOOK: usize = 8;
+
+/// The end of what reading token t of s looked at, but for RELEX_LOOK: its end, or for `r` / `br` / `cr` before `#`s
+/// (a raw string's prefix, string_lit tried), past the `#`s and the byte after them
+fn token_reach(s: &[u8], t: (u8, usize, usize)) -> usize {
+    let mut end = t.2;
+    if t.0 == 0 && s.get(end) == Some(&b'#') && matches!(&s[t.1..t.2], b"r" | b"br" | b"cr") {
+        while end < s.len() && s[end] == b'#' {
+            end += 1;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// tokenize_text(new), from the tokens of old (old_toks: tokenize_text(old)), which edits (ascending, apart: (start,
+/// end, length in new) of old's ranges) rewrite to new: old's tokens, moved, but near an edit, where new is read again
+/// from an earlier token's end until a token of it starts where one of old's does, past the edits before it, with what
+/// follows read alike in both texts (lex_step reads nothing before where it starts)
+fn retokenize(old: &[u8], old_toks: &[(u8, usize, usize)], new: &[u8], edits: &[(usize, usize, usize)]) -> Vec<(u8, usize, usize)> {
+    let n = new.len();
+    let mut out: Vec<(u8, usize, usize)> = Vec::with_capacity(old_toks.len() + old_toks.len() / 16 + 8);
+    // (the next edit not passed, and new - old for the positions between the one before it and it)
+    let mut ei = 0;
+    let mut delta: isize = 0;
+    // (the next old token, and where reading new goes on)
+    let mut oi = 0;
+    let mut i = 0;
+    // (an old token is read the same in new when what it reached ends RELEX_LOOK before the next edit)
+    let kept = |t: (u8, usize, usize), ei: usize| edits.get(ei).is_none_or(|e| token_reach(old, t) + RELEX_LOOK <= e.0);
+    loop {
+        // (the old tokens kept, from oi: those that end RELEX_LOOK before the edit (their ends ascend), but a raw
+        // string's prefix that the `#`s ending them follow, and those `#`s: it reached past them. (A prefix before
+        // other tokens reached less far than they end))
+        let mut end = match edits.get(ei) {
+            None => old_toks.len(),
+            Some(e) => oi + old_toks[oi..].partition_point(|t| t.2 + RELEX_LOOK <= e.0),
+        };
+        let mut j = end;
+        while j > oi && old_toks[j - 1].0 == 1 && old[old_toks[j - 1].1] == b'#' && (j == end || old_toks[j].1 == old_toks[j - 1].2) {
+            j -= 1;
+        }
+        if j > oi && !kept(old_toks[j - 1], ei) {
+            end = j - 1;
+        }
+        if end > oi {
+            let d = delta as usize;
+            out.extend(old_toks[oi..end].iter().map(|&(k, a, b)| (k, a.wrapping_add(d), b.wrapping_add(d))));
+            i = old_toks[end - 1].2.wrapping_add(d);
+            oi = end;
+        }
+        if ei == edits.len() {
+            // (the rest of old's tokens, all moved: no edit after them)
+            debug_assert_eq!(oi, old_toks.len());
+            break;
+        }
+        let mut synced = false;
+        while i < n {
+            let (next, tok) = lex_step(new, i);
+            if let Some(t) = tok {
+                // (the edits that end where t starts or before)
+                while let Some(&(a, b, len)) = edits.get(ei) {
+                    if (a as isize + delta) as usize + len > t.1 {
+                        break;
+                    }
+                    delta += len as isize - (b - a) as isize;
+                    ei += 1;
+                }
+                if edits.get(ei).is_none_or(|e| t.1 < (e.0 as isize + delta) as usize) {
+                    let at = (t.1 as isize - delta) as usize;
+                    while oi < old_toks.len() && old_toks[oi].1 < at {
+                        oi += 1;
+                    }
+                    if oi < old_toks.len() && old_toks[oi].1 == at && kept(old_toks[oi], ei) {
+                        synced = true;
+                        break;
+                    }
+                }
+                out.push(t);
+            }
+            i = next;
+        }
+        if !synced {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether edits (old ranges, see retokenize) rewrite old to new: in order and apart, and what is between them the
+/// same in both
+fn edits_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize)]) -> bool {
+    let (mut last, mut at) = (0usize, 0usize);
+    for &(a, b, len) in edits {
+        if a < last || b < a || b > old.len() || at + (a - last) + len > new.len() || old[last..a] != new[at..at + (a - last)] {
+            return false;
+        }
+        at += a - last + len;
+        last = b;
+    }
+    new.len() - at == old.len() - last && old[last..] == new[at..]
+}
+
+/// A rewrite of a large text by a preparation pass (old to new by edits, see retokenize): when old's tokens are kept
+/// (tokenize), new's, worked out from them, are kept too, for the next pass that reads new
+#[track_caller]
+pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize)]) {
+    if new.len() < TOKENIZED_MIN || old.len() < TOKENIZED_MIN {
+        return;
+    }
+    let toks = TOKENIZED.with(|m| {
+        let m = m.borrow();
+        let e = m.iter().rev().find(|e| e.0.as_slice() == old)?;
+        edits_rewrite(old, new, edits).then(|| retokenize(old, &e.1, new, edits))
+    });
+    let Some(toks) = toks else {
+        if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+            eprintln!("tok: no rewrite of {} bytes to {} ({} edits{}, {})", old.len(), new.len(), edits.len(),
+                if edits_rewrite(old, new, edits) { "" } else { ", which do not rewrite it" }, std::panic::Location::caller());
+        }
+        return;
+    };
+    if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+        eprintln!("tok: {} bytes to {} by {} edits ({})", old.len(), new.len(), edits.len(), std::panic::Location::caller());
+    }
+    if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && toks != tokenize_text(new) {
+        panic!("internal: the tokens worked out from a rewrite's edits ({}) are not the text's", edits.len());
+    }
+    keep_tokens(new, Rc::new(toks));
+}
+
+/// Keeps the tokens of a large text (tokenize), the oldest kept dropped
+fn keep_tokens(s: &[u8], toks: Rc<Vec<(u8, usize, usize)>>) {
+    TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(i) = m.iter().position(|e| e.0.as_slice() == s) {
+            m.remove(i);
+        }
+        if m.len() >= TOKENIZED_KEEP {
+            m.remove(0);
+        }
+        m.push((s.to_vec(), toks));
+    });
 }
 
 /// The name a prelude item defines, from its identifiers (`idents`, ranges of src): a fn's, struct's, enum's, static's or
@@ -4724,7 +4955,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     // (記号のトークンは 1 byte)
     let is_sym = |k: usize, c: &[u8]| toks[k].0 == 1 && s[toks[k].1] == c[0];
@@ -5602,6 +5833,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::new();
+        let track = spans.is_some() || tracks_tokens(s.len());
         for &(k, ri) in &at {
             let t = toks[k];
             while let Some(&(a, b, cri)) = captures.get(next_capture).filter(|c| c.0 < t.1) {
@@ -5612,7 +5844,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 out.extend_from_slice(&s[last..a]);
                 out.extend_from_slice(&renames[cri].3);
                 last = b;
-                if spans.is_some() {
+                if track {
                     edits.push((a, b, renames[cri].3.len()));
                 }
             }
@@ -5621,7 +5853,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 let attr = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2));
                 out.extend_from_slice(attr.as_bytes());
                 last = toks[st].1;
-                if spans.is_some() {
+                if track {
                     edits.push((last, last, attr.len()));
                 }
             }
@@ -5632,14 +5864,14 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 out.extend_from_slice(tok(k));
                 out.extend_from_slice(b": ");
                 last = toks[first].1;
-                if spans.is_some() {
+                if track {
                     edits.push((last, last, tok(k).len() + 2));
                 }
             }
             out.extend_from_slice(&s[last..t.1]);
             out.extend_from_slice(&renames[ri].3);
             last = t.2;
-            if spans.is_some() {
+            if track {
                 edits.push((t.1, t.2, renames[ri].3.len()));
             }
         }
@@ -5650,7 +5882,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             out.extend_from_slice(&s[last..a]);
             out.extend_from_slice(&renames[cri].3);
             last = b;
-            if spans.is_some() {
+            if track {
                 edits.push((a, b, renames[cri].3.len()));
             }
         }
@@ -5663,6 +5895,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         if owner_names.is_none() && (renamed.as_str() == src || redo >= 8) {
             return hoist_plain(s, &moves, |a| anon_moves.get(&a).and_then(|open| anon_traits.get(open).map(Vec::as_slice)));
         }
+        note_rewrite(s, renamed.as_bytes(), &edits);
         if let Some(spans) = spans.as_deref_mut() {
             spans.rewrite(edits);
         }
@@ -5697,7 +5930,27 @@ fn hoist_plain<'a>(s: &[u8], moves: &[(usize, usize)], scope: impl Fn(usize) -> 
             }
         }
     }
+    note_blanking(s, &out, moves.to_vec());
     Some((String::from_utf8(out).ok()?, parts))
+}
+
+/// note_rewrite for a text whose ranges (any order, overlapping) were blanked in place
+fn note_blanking(old: &[u8], new: &[u8], mut ranges: Vec<(usize, usize)>) {
+    if !tracks_tokens(old.len()) {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut edits: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match edits.last_mut() {
+            Some(e) if a <= e.1 => {
+                e.1 = e.1.max(b);
+                e.2 = e.1 - e.0;
+            }
+            _ => edits.push((a, b, b - a)),
+        }
+    }
+    note_rewrite(old, new, &edits);
 }
 
 /// `thread_local! { static N: T = init; }` を、スレッドごとの値 (`__exr_tls_slot`、遅延初期化) を指す鍵と `N.with(|v| ..)` を持つ unit struct にする
@@ -5712,7 +5965,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     // (the tokens a..b; none when b <= a: `thread_local! { static X: ]` has no type before its end)
     let text = |a: usize, b: usize| -> String { if b <= a { String::new() } else { String::from_utf8_lossy(&s[toks[a].1..toks[b - 1].2]).into_owned() } };
@@ -5720,6 +5973,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
     let mut last = 0;
     let mut k = 0;
     let mut edits = Vec::new();
+    let mut tok_edits = Vec::new();
     while k < toks.len() {
         let is_tl = toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"thread_local".as_slice() && is_sym(k + 1, b'!');
         if !is_tl || !(is_sym(k + 2, b'{') || is_sym(k + 2, b'(')) {
@@ -5870,6 +6124,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         for _ in 0..s[a..end].iter().filter(|&&c| c == b'\n').count() {
             out.push('\n');
         }
+        tok_edits.push((a, end, out.len() - at));
         if let Some(spans) = spans.as_deref() {
             origins.insert(0, (0, spans.at(a)));
             edits.push((a, end, out.len() - at, origins));
@@ -5881,6 +6136,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         return None;
     }
     out.push_str(&src[last..]);
+    note_rewrite(s, out.as_bytes(), &tok_edits);
     if let Some(spans) = spans {
         for (start, end, len, origins) in edits.into_iter().rev() {
             spans.replace(start, end - start, len, origins);
@@ -7512,8 +7768,8 @@ fn rename_module_collisions_pass(
                 && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
-    let mut toks = tokenize(s);
-    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
+    let mut toks = tokenize_shared(s);
+    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, Rc::make_mut(&mut toks)) } else { LSet::default() };
     // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
     let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -9819,6 +10075,7 @@ fn rename_module_collisions_pass(
     let mut out = Vec::with_capacity(s.len() + repl.len() * 8);
     let mut last = 0;
     let mut edits = Vec::new();
+    let track = spans.is_some() || tracks_tokens(s.len());
     // (桁のずれ: 今の行と、その行の行頭の out の位置、ずれの合計)
     let (mut line, mut line_start, mut cum, mut scanned) = (1u32, 0usize, 0i32, 0usize);
     // (行頭からの文字数: 前に数えた所から数え足す)
@@ -9831,7 +10088,7 @@ fn rename_module_collisions_pass(
         out.extend_from_slice(&s[last..st]);
         out.extend_from_slice(t);
         last = en;
-        if spans.is_some() {
+        if track {
             edits.push((st, en, t.len()));
         }
         advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
@@ -9850,6 +10107,7 @@ fn rename_module_collisions_pass(
         }
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }
@@ -9894,7 +10152,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let is_id = |k: usize| k < toks.len() && toks[k].0 == 0;
@@ -10121,8 +10379,9 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     // (the innermost `use` of a name wins: `use crate::b::m;` in a function over the module's `use crate::a::m;`)
     reps.sort_by_key(|r| (r.0, r.2));
     reps.dedup_by_key(|r| r.0);
+    let edits: Vec<(usize, usize, usize)> = reps.iter().map(|(token, text, _)| (toks[*token].1, toks[*token].2, text.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|(token, text, _)| (toks[*token].1, toks[*token].2, text.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 16);
     let mut at = 0;
@@ -10132,6 +10391,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         at = toks[t].2;
     }
     out.extend_from_slice(&s[at..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -10153,7 +10413,7 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     // 対応する閉じ括弧のトークン位置
     let matching = |k: usize| -> Option<usize> {
@@ -10187,6 +10447,7 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         }
     };
     let mut changed = false;
+    let mut blanked = vec![];
     let mut k = 0;
     while k + 2 < toks.len() {
         if !(toks[k].0 == 0 && tok(k) == b"mod" && toks[k + 1].0 == 0 && tok(k + 2) == b"{") {
@@ -10245,12 +10506,18 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         changed = true;
         if is_test {
             blank(&mut out, toks[st].1, toks[close].2);
+            blanked.push((toks[st].1, toks[close].2));
             k = close + 1;
         } else {
             blank(&mut out, toks[st].1, toks[k + 2].2);
             blank(&mut out, toks[close].1, toks[close].2);
+            blanked.push((toks[st].1, toks[k + 2].2));
+            blanked.push((toks[close].1, toks[close].2));
             k += 3;
         }
+    }
+    if changed {
+        note_blanking(s, &out, blanked);
     }
     changed.then(|| String::from_utf8(out).unwrap_or_default())
 }

@@ -3,8 +3,6 @@
 //! The rewriting is done within the same line and does not change the line numbers after it.
 //! It depends on no external crates (only the lexer's tokenizing), so zustc itself can compile it too.
 
-use crate::lexer::tokenize;
-
 /// Element counts of tuple variants / tuple structs read from definitions: (enum name (empty for a struct), name, element count)
 fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>) -> Vec<(String, String, usize)> {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -152,7 +150,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     if !quick {
         return None;
     }
-    let toks = tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut defs = vec![];
@@ -505,8 +503,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     if repl.is_empty() {
         return None;
     }
+    let edits: Vec<(usize, usize, usize)> = repl.iter().map(|(start, end, text)| (*start, *end, text.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(repl.iter().map(|(start, end, text)| (*start, *end, text.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = String::with_capacity(src.len() + repl.len() * 16);
     let mut at = 0;
@@ -516,6 +515,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         at = *b;
     }
     out.push_str(&src[at..]);
+    crate::lexer::note_rewrite(s, out.as_bytes(), &edits);
     Some(out)
 }
 

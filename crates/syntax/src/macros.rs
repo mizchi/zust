@@ -6826,7 +6826,7 @@ pub fn lower_std_macro_aliases_with_spans(
         return None;
     }
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let (close, _) = brackets(s, &toks);
     let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
     let id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
@@ -6865,15 +6865,14 @@ pub fn lower_std_macro_aliases_with_spans(
             out.extend(src[toks[start].1..toks[i].1].chars().filter(|&c| c == '\n'));
             out.push_str(target);
             at = toks[i].2;
-            if spans.is_some() {
-                edits.push((toks[start].1, at, out.len() - out_start));
-            }
+            edits.push((toks[start].1, at, out.len() - out_start));
         }
     }
     if at == 0 {
         return None;
     }
     out.push_str(&src[at..]);
+    crate::lexer::note_rewrite(s, out.as_bytes(), &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }

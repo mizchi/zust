@@ -218,6 +218,8 @@ pub(crate) fn prep_full_with_spans(
             let mut line = 0;
             let (mut piece, mut piece_line) = (0, first_appended_line);
             let before_move = spans.as_deref().cloned();
+            // (the text before the items are appended: its tokens give the whole's, read again only past it)
+            let blanked = body.len();
             for (pos, item) in parts {
                 line += count_nl(&body.as_bytes()[at..pos]);
                 at = pos;
@@ -240,6 +242,7 @@ pub(crate) fn prep_full_with_spans(
                 }
                 body.push_str(&item);
             }
+            lexer::note_rewrite(&body.as_bytes()[..blanked], body.as_bytes(), &[(blanked, blanked, body.len() - blanked)]);
             if !nested { break; }
             let Some((next, children)) = lexer::hoist_nested_items_parts_in(&body, crates, spans.as_deref_mut()) else { break };
             multiple_layers |= !children.is_empty();
@@ -247,7 +250,9 @@ pub(crate) fn prep_full_with_spans(
             parts = children;
         }
         if !info.is_empty() {
+            let unended = body.len();
             body.push('\n');
+            lexer::note_rewrite(&body.as_bytes()[..unended], body.as_bytes(), &[(unended, unended, 1)]);
             if multiple_layers {
                 // The incremental path joins chunks in input order. Keep children with the
                 // chunk they came from, including when several items start on the same line.
@@ -273,6 +278,7 @@ pub(crate) fn prep_full_with_spans(
                     info.push((line, count));
                 }
                 ordered.push('\n');
+                lexer::note_rewrite(body.as_bytes(), ordered.as_bytes(), &[(sep, body.len(), ordered.len() - sep)]);
                 body = ordered;
             }
             moved = Some(info);
