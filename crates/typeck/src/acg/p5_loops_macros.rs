@@ -5645,11 +5645,10 @@ impl Cx<'_> {
         Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
-    /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
-    /// the trait arguments are needed to select even a single constant of that name.
+    /// Select a constant for an impl indexed under a synthetic type name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
-        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
+    fn unnamed_owner_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
+        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_)) {
             return None;
         }
         let candidates = self.prog.const_by_last.get(name)?;
@@ -5738,7 +5737,7 @@ impl Cx<'_> {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
                 let qualifier = p.segs.len().checked_sub(2).map(|i| &p.segs[i]);
-                if let Some(ci) = self.collection_const(t0, n, qualifier, None) {
+                if let Some(ci) = self.unnamed_owner_const(t0, n, qualifier, None) {
                     return Some(ci);
                 }
                 let mut t = t0;
@@ -5782,8 +5781,8 @@ impl Cx<'_> {
             } else {
                 alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
             };
-            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
-                && let Some(ci) = self.collection_const(t, &n, None, bounds)
+            if let Some(t) = ty
+                && let Some(ci) = self.unnamed_owner_const(t, &n, None, bounds)
             {
                 return Some(ci);
             }

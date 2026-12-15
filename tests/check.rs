@@ -161,6 +161,53 @@ fn main() {
 }
 
 #[test]
+fn associated_constants_of_callable_trait_objects_resolve_through_bounds() {
+    let source = r#"
+use std::marker::PhantomData;
+trait Callback { const MUTABLE: bool; }
+impl<A, R> Callback for dyn Fn(A) -> R { const MUTABLE: bool = false; }
+impl<A, R> Callback for dyn FnMut(A) -> R { const MUTABLE: bool = true; }
+trait Describe { fn describe() -> bool; }
+struct Wrapper<T: ?Sized, const POLL: bool>(PhantomData<T>);
+impl<T, const POLL: bool> Describe for Wrapper<T, POLL>
+where
+    T: Callback + ?Sized,
+{
+    fn describe() -> bool { T::MUTABLE }
+}
+fn main() {
+    let _: bool = <dyn FnMut(usize) -> u32 as Callback>::MUTABLE;
+    assert!(Wrapper::<dyn FnMut(usize) -> u32, true>::describe());
+    assert!(!Wrapper::<dyn Fn(usize) -> u32, false>::describe());
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn static_trait_methods_resolve_for_concrete_callable_objects() {
+    let source = r#"
+trait Describe { fn describe() -> u32; }
+impl<A, R> Describe for dyn Fn(A) -> R + '_ {
+    fn describe() -> u32 { 9 }
+}
+impl<A, R> Describe for dyn FnMut(A) -> R + '_ {
+    fn describe() -> u32 { 42 }
+}
+impl<T: Describe + ?Sized> Describe for &mut T {
+    fn describe() -> u32 { T::describe() }
+}
+fn main() {
+    assert_eq!(<&mut dyn FnMut(usize) -> u32 as Describe>::describe(), 42);
+    assert_eq!(<&mut dyn Fn(usize) -> u32 as Describe>::describe(), 9);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {

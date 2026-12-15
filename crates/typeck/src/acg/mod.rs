@@ -6579,7 +6579,15 @@ impl Cx<'_> {
                 }
                 // Box impls share the `Box::m` index. Retain the full Box type when matching the impl below.
                 let boxed = matches!(t, Ty::Box(_));
-                let key = if boxed { format!("Box::{m}") } else { format!("{}::{m}", self.ty_key(t)) };
+                let key = match t {
+                    Ty::Box(_) => format!("Box::{m}"),
+                    Ty::Dyn(bound) => {
+                        // The impl is indexed by the principal rather than the object's full signature.
+                        let principal = bound.split(['(', '<', '+']).next()?.trim().rsplit("::").next()?;
+                        format!("__dyn_{principal}::{m}")
+                    }
+                    _ => format!("{}::{m}", self.ty_key(t)),
+                };
                 let multi = self.prog.overloads.contains_key(&key);
                 // (and among impls of the trait with other arguments, `<Z0 as ToInt<i16>>::to_int` beside `ToInt<i8>`'s:
                 // the one whose trait arguments the path writes)
@@ -6600,7 +6608,7 @@ impl Cx<'_> {
                         && (!boxed || self.prog.impl_sized_args_fit(c, &sol))
                 };
                 // (an array's of the impl for its length: `<[(); 0] as Foo>::foo` is not `impl Foo for [(); 1]`'s)
-                let candidate = if boxed {
+                let candidate = if boxed || matches!(t, Ty::Dyn(_)) {
                     self.trait_candidate_where(&key, tr, own)
                 } else {
                     multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()

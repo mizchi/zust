@@ -5222,7 +5222,10 @@ impl Program {
                     r => r.map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?,
                 };
                 if let Some(hs) = header {
-                    if matches!(hs.impl_self.as_deref(), Some("__slice" | "__array")) && hs.impl_trait.is_some() {
+                    if hs.impl_trait.is_some()
+                        && (matches!(hs.impl_self.as_deref(), Some("__slice" | "__array"))
+                            || matches!(hs.impl_self_ty, Some(TySyn::Dyn(_))))
+                    {
                         let info = p.const_impl_info(items, sums, ii, hs, &gn);
                         p.const_impls.insert(k as u32, info);
                     }
