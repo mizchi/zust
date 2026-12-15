@@ -16787,7 +16787,7 @@ impl Cx<'_> {
                     args.iter().all(|arg| matches!(arg, crate::types::TySyn::Named(name)
                         if name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')))
                 });
-                !name.contains(['\'', '(']) && simple_type_arguments
+                !name.contains('\'') && !argumentless.contains('(') && simple_type_arguments
                     && !self.prog.trait_lt_supers.get(argumentless).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
                     && !self.prog.trait_self_outlives.get(argumentless).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
             }
