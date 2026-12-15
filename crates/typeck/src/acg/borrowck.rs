@@ -5617,7 +5617,17 @@ impl Cx<'_> {
                 if names.is_empty() { return false; }
                 let (place, method) = match strip_paren(e) {
                     Expr::Call(..) => return self.call_moves_capture(e, n),
-                    Expr::MethodCall(recv, m, ..) => (&**recv, Some(m)),
+                    Expr::MethodCall(recv, m, _, args, _) => {
+                        // Method arguments, unlike the receiver, consume owned
+                        // non-Copy values without an implicit borrow.
+                        if args.iter().any(|arg| self.bk_rooted_at(arg, n).is_some_and(|(place, ty)| {
+                            place.proj.iter().all(|p| matches!(p, Proj::Field(_)))
+                                && ty.is_some_and(|ty| prog.moved_by_name(ty))
+                        })) {
+                            return true;
+                        }
+                        (&**recv, Some(m))
+                    }
                     place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
                     // (`for x in v`: the loop's `into_iter(v)` takes the iterable by value)
                     Expr::For(_, _, it, _) if matches!(strip_paren(it), Expr::Path(..) | Expr::Field(..)) => (strip_paren(it), None),
