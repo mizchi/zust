@@ -49,7 +49,8 @@ impl Session {
         // (at least 16 per child; ZUSTC_BUILD_PAR_MIN for tests: 1 splits nearly every wave)
         let per_job = std::env::var("ZUSTC_BUILD_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).max(1);
         let jobs = self.opts.jobs.min(ids.len() / per_job).max(1);
-        if cfg!(target_arch = "wasm32") || jobs <= 1 {
+        // (forked only from a process of one thread (single_threaded))
+        if cfg!(target_arch = "wasm32") || jobs <= 1 || !single_threaded() {
             let mut out = vec![];
             for &id in ids {
                 out.push(compile_id(a, insts, id)?);
@@ -3840,7 +3841,9 @@ impl Session {
                 .collect();
             let mut checked: Vec<Option<Vec<String>>> = vec![None; crates.len()];
             let par = self.opts.jobs.min(todo.len()).max(1);
-            if par > 1 && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty() {
+            // (not in a process of more threads than this one: a lock another holds, an interner's, would stay held in
+            // the children (single_threaded))
+            if par > 1 && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty() && single_threaded() {
                 let inner = (self.opts.jobs / par).max(1);
                 for batch in todo.chunks(par) {
                     let mut kids: Vec<(usize, i32, i32)> = vec![];
@@ -3930,7 +3933,8 @@ impl Session {
         }
         let par = self.opts.jobs.min(stale.len()).max(1);
         let mut results: Vec<Option<R<(BuildReport, bool, u64)>>> = vec![None; stale.len()];
-        if par > 1 {
+        // (forked only from a process of one thread (single_threaded))
+        if par > 1 && single_threaded() {
             let inner = (self.opts.jobs / par).max(1);
             let mut k0 = 0;
             while k0 < stale.len() {
