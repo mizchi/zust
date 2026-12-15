@@ -4473,7 +4473,11 @@ impl Cx<'_> {
             self.check_alias_self(&sig, alias, p.pos)?;
         }
         // An externally defined C function uses the same aggregate classification for either kind of call.
+        // Wasm can also pass its function table index as an opaque address.
+        let wasm_address = self.prog.target.is_wasm()
+            && matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized());
         if sig.is_extern != sig.foreign_abi
+            && !wasm_address
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
