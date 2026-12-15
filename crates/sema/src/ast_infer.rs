@@ -2299,6 +2299,33 @@ impl Inf<'_> {
         }
     }
 
+    /// The error in a Result, including the standard Poll residual wrappers.
+    fn try_return_error(&mut self, result: u32, result_base: u32) -> Option<u32> {
+        let nominal = |this: &mut Self, variable| {
+            let root = this.find(variable);
+            match this.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(id))) => Some(this.prog.base_of(id)),
+                Some(Shape::Adt(base, ..)) => Some(base),
+                _ => None,
+            }
+        };
+        let standard = |this: &Self, base, name| {
+            this.prog.structs[base as usize].name == name
+                && this.prog.struct_item.get(base as usize).is_some_and(|&item| item >= this.prog.std_items_from)
+        };
+        let mut value = result;
+        let base = nominal(self, value)?;
+        if standard(self, base, "Poll") {
+            value = *self.adt_view(value, base).first()?;
+            let payload = nominal(self, value)?;
+            if standard(self, payload, "Option") {
+                value = *self.adt_view(value, payload).first()?;
+            }
+        }
+        (nominal(self, value) == Some(result_base)).then_some(())?;
+        self.adt_view(value, result_base).get(1).copied()
+    }
+
     fn finish_try_errs(&mut self) {
         for (error, result_error) in std::mem::take(&mut self.try_errs) {
             let root = self.find(error) as usize;
@@ -4064,17 +4091,8 @@ impl Inf<'_> {
                             let ret = self.ret;
                             let rv = self.adt_view(ret, b);
                             self.try_ret_defaults.push((rv[1], vars[1]));
-                        } else {
-                            let ret_err = match self.shape[r as usize] {
-                                Some(Shape::Adt(rb, st, len)) if rb == b => Some(self.adt_vars_of(st, len)[1]),
-                                Some(Shape::Known(Ty::Struct(rs))) if self.prog.base_of(rs) == b => {
-                                    self.prog.structs[rs as usize].args.get(1).copied().map(|t| self.known(t))
-                                }
-                                _ => None,
-                            };
-                            if let Some(re) = ret_err {
-                                self.try_errs.push((vars[1], re));
-                            }
+                        } else if let Some(error) = self.try_return_error(ret0, b) {
+                            self.try_errs.push((vars[1], error));
                         }
                         self.inherit_path_payload(operand, vars[0], PathWrapper::Result);
                         vars[0]
