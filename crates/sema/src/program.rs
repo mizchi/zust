@@ -2344,6 +2344,7 @@ struct BlanketImportRange {
     bytes: std::ops::Range<usize>,
     lines: std::ops::Range<u32>,
     visible: Vec<usize>,
+    source_key: OnceLock<Key>,
     scope_key: OnceLock<Key>,
     scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
 }
@@ -11111,6 +11112,7 @@ impl Program {
             bytes: start_of(*start)..start_of(*end),
             lines: *start..*end,
             visible: visible.clone(),
+            source_key: OnceLock::new(),
             scope_key: OnceLock::new(),
             scopes: OnceLock::new(),
         }).collect();
@@ -11140,7 +11142,12 @@ impl Program {
             hash.add(&input.crates);
             hash.add(&input.traits);
             for &dependency in &range.visible {
-                hash.add(&input.source[input.ranges[dependency].bytes.clone()]);
+                let dependency = &input.ranges[dependency];
+                hash.add(dependency.source_key.get_or_init(|| {
+                    let mut hash = KeyHasher::new();
+                    hash.add(&input.source[dependency.bytes.clone()]);
+                    hash.finish()
+                }));
             }
             hash.finish()
         }))
@@ -11159,7 +11166,7 @@ impl Program {
 
     /// Whether the blanket impl's method id applies to the receiver type: its trait implemented, with the trait's
     /// supertraits and the impl's bounds
-    pub(crate) fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
+    fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
         let sig = &self.sigs[id as usize];
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();
