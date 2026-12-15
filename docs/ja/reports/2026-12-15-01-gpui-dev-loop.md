@@ -229,7 +229,8 @@ zago は 4.7 GiB、ターゲットディレクトリーは 1.7 GiB。直す前�
 ## 残っていること
 
 - zago: 上の 94 クレート、一番多く止めているものから (ash の extern fn のポインター、x11rb-protocol の生成された
-  列挙型、num-complex のパス)、グラフ全体が check を通るまで。それからビルド。
+  列挙型、num-complex のパス)、グラフ全体が check を通るまで。それからビルド。エラーごとの一覧は
+  mizchi/zust#2066。
 - cargo の下での大きな gpui アプリの編集のループは、zust がなくそうとしている二つで占められている: 型を編集した後の
   クレート全体の作り直しと、0.6-2 GB のバイナリーのリンク。zago が gpui をビルドできるようになれば、このベンチ
   マーク (`python3 bench/gpui_bench.py --tools cargo,zago`) がどこまで行くかを示す。

@@ -226,7 +226,8 @@ edit loop with zago cannot be timed until the graph builds.
 ## What is left
 
 - zago: the 94 crates above, from the ones that hold back the most (ash's extern fn pointers, x11rb-protocol's
-  generated enums, num-complex's paths), until the whole graph checks; then the build.
+  generated enums, num-complex's paths), until the whole graph checks; then the build. The list, by error, is
+  mizchi/zust#2066.
 - The edit loop of a large gpui app under cargo is dominated by two things zust is meant to remove: rebuilding the
   whole crate after an edit of a type, and linking a binary of 0.6-2 GB. Once zago builds gpui, this benchmark
   (`python3 bench/gpui_bench.py --tools cargo,zago`) shows how far it gets.
