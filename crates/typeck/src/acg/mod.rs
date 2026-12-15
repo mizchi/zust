@@ -6560,9 +6560,9 @@ impl Cx<'_> {
                         return Some((id, &self.prog.sigs[id as usize]));
                     }
                 }
-                // (among impls of the trait for instances of one type, `<Box<[f32]> as FromWasmAbi>::from_abi` beside
-                // Box<[u8]>'s: the one for the type itself)
-                let key = format!("{}::{m}", self.ty_key(t));
+                // Box impls share the `Box::m` index. Retain the full Box type when matching the impl below.
+                let boxed = matches!(t, Ty::Box(_));
+                let key = if boxed { format!("Box::{m}") } else { format!("{}::{m}", self.ty_key(t)) };
                 let multi = self.prog.overloads.contains_key(&key);
                 // (and among impls of the trait with other arguments, `<Z0 as ToInt<i16>>::to_int` beside `ToInt<i8>`'s:
                 // the one whose trait arguments the path writes)
@@ -6580,11 +6580,16 @@ impl Cx<'_> {
                             (Some(a), Some(ta)) => a.len() == ta.len() && ta.iter().zip(a).all(|(&x, &y)| self.prog.match_ty_exact(x, y, &mut sol)),
                             _ => true,
                         }
+                        && (!boxed || self.prog.impl_sized_args_fit(c, &sol))
                 };
                 // (an array's of the impl for its length: `<[(); 0] as Foo>::foo` is not `impl Foo for [(); 1]`'s)
-                if let Some(i) = multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()
-                    .or_else(|| if matches!(t, Ty::Array(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
-                {
+                let candidate = if boxed {
+                    self.trait_candidate_where(&key, tr, own)
+                } else {
+                    multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()
+                        .or_else(|| if matches!(t, Ty::Array(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
+                };
+                if let Some(i) = candidate {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
                 // (the trait's default, where no impl's fn is found below: not before the fns of an impl for the
