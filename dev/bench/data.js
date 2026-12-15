@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797344988191,
+  "lastUpdate": 1797344997884,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -315940,6 +315940,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 299.402,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "49556c5263b421c90e3dbf0e7d1ec60987b19fd3",
+          "message": "gpui benchmark: the first build and edit loop under cargo, and four fixes zago needed to check gpui (#2079)\n\n* gpui benchmark: generated apps of N views, and three fixes zago needed on the way\n\nbench/gpui_gen.py writes a gpui 0.3.0 app of N views (one file each, optionally\nsplit into K library crates); bench/gpui_bench.py times its first build and the\nedit loop (body, child, field, view, error, fix, check) with cargo and zago, with\nlean debug info or mold as options, and checks each binary under Xvfb.\ncratebench/gpui pins the graph (gpui + gpui_platform with x11 and wayland).\n\nFixes found while checking gpui's graph with zago:\n- zago runs the toolchain's own rustc (<sysroot>/bin/rustc) instead of the\n  rustup proxy, which picked convert_case's rust-toolchain.toml (1.83.0) in its\n  package directory and could not read the other rlibs (E0514)\n- a module-local macro_rules! with a standard macro's name (rustc-demangle's\n  `write` in `mod v0`) is scoped to that module; calls outside it stay std's\n- an `$f:expr` fragment that starts with a closure of several parameters\n  (`|s, d| s * d`, tiny-skia's blend_fn!) no longer ends at their commas\n- p4_methods: an Option without a Some variant is an error, not a panic\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* macros: pass both tokens of `||` where an expr fragment's operand starts\n\nThe closure-parameter skip of the previous commit stepped over the first `|`\nof `||` and took the second for the start of a parameter list, which it then\nclosed at the next closure's first `|`: libm 0.2's\n`select_once! { init: || { .. }, call: |fn_ptr: Func| .. }` matched no rule,\nand every crate on libm (num-traits, naga, wgpu, gpui) went unchecked.\nThe probe now has that shape.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* docs: draft of the gpui dev-loop report (zago section pending its check)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* cfg_select!: arms that are expressions, `pred => expr,`\n\ngpui_platform 0.3 picks the platform with\n`cfg_select! { target_os = \"macos\" => Rc::new(..), .. }`: arms without braces,\nwhich rustc 1.100 takes. zustc read only `pred => { .. }` arms, so\ngpui_platform and every crate on it went unchecked. An arm's expression runs\nto the next `,` outside groups; one of more than one token is put in a block\nwhere the call's delimiters were, so it stays one expression\n(`2 * cfg_select! { _ => 1 + 2 }` is 6, as in rustc).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* tests/expected: outputs of the three new probes (rustc's)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* docs: gpui report, zago's check of the whole graph after the four fixes\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* docs: gpui report, zago build from nothing (fails at sha1_smol after 843 s)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* docs: gpui report links the tracking issue (#2066)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9f4FLwg3p1SojEB1Sj\n\n* Refresh the report translation manifest\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T23:14:36+09:00",
+          "tree_id": "0c332a7171afa0da29a04443205751f88733b05a",
+          "url": "https://github.com/mizchi/zust/commit/49556c5263b421c90e3dbf0e7d1ec60987b19fd3"
+        },
+        "date": 1797344996722,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.168,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.768,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.448,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 50.926,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.27,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.9,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.873,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 519.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 301.535,
             "unit": "MiB"
           }
         ]
