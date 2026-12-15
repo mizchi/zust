@@ -613,6 +613,9 @@ pub fn infer_opaque_return(
     expected: Option<Ty>,
     root: u32,
 ) -> Option<Ty> {
+    // Callers from other modules can request an instance. Infer its body
+    // with the private fields and trait methods in its defining scope.
+    let _scope = prog.scope_guard(root);
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),

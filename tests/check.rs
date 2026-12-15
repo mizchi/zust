@@ -48,6 +48,39 @@ fn main() { let _ = consume(); }
 }
 
 #[test]
+fn generic_opaque_return_uses_its_defining_module() {
+    let source = r#"
+mod transport {
+    pub struct Client<T> { connector: T }
+
+    impl<T: Clone> Client<T> {
+        pub fn new(connector: T) -> Self { Self { connector } }
+
+        pub fn connect(&self) -> impl Iterator<Item = T> + use<T> {
+            std::iter::once(self.connector.clone())
+        }
+    }
+}
+
+mod application {
+    pub fn read() -> String {
+        let client = super::transport::Client::new(String::from("socket"));
+        client.connect().next().unwrap()
+    }
+}
+
+fn main() { assert_eq!(application::read(), "socket"); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let invalid = source.replace("client.connect().next().unwrap()", "client.connector");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("private")), "{diagnostics:?}");
+}
+
+#[test]
 fn future_output_equality_rejects_conflicting_branches() {
     let source = include_str!("acg/future_result_branch_outputs.rs");
     let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
