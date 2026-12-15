@@ -120,7 +120,71 @@ impl DefinitionSite {
     }
 }
 
-type MacroRules = HashMap<String, std::rc::Rc<[Rule]>>;
+/// The macros by name (and dependency_macro_key), their rules read when first asked for where they are a
+/// dependency's (after DEP_MACROS_MARKER, checked by the dependency's own build): a call reads the macros it uses,
+/// not every exported one of every dependency
+#[derive(Default)]
+struct MacroRules(HashMap<String, Rules>);
+
+impl MacroRules {
+    fn get(&self, key: &str) -> Option<&std::rc::Rc<[Rule]>> {
+        self.0.get(key).map(Rules::get)
+    }
+
+    fn insert(&mut self, key: String, rules: Rules) {
+        self.0.insert(key, rules);
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+}
+
+/// A macro's rules, or the definition's text to read them from when first asked for
+#[derive(Clone)]
+struct Rules(std::rc::Rc<RulesCell>);
+
+struct RulesCell {
+    rules: std::cell::OnceCell<std::rc::Rc<[Rule]>>,
+    later: Option<(Box<str>, u16, bool, Option<std::rc::Rc<DefinitionSite>>)>,
+}
+
+impl Rules {
+    fn now(rules: std::rc::Rc<[Rule]>) -> Self {
+        Rules(std::rc::Rc::new(RulesCell { rules: rules.into(), later: None }))
+    }
+
+    fn later(inner: &str, edition: u16, external: bool, site: Option<std::rc::Rc<DefinitionSite>>) -> Self {
+        Rules(std::rc::Rc::new(RulesCell { rules: std::cell::OnceCell::new(), later: Some((inner.into(), edition, external, site)) }))
+    }
+
+    fn get(&self) -> &std::rc::Rc<[Rule]> {
+        self.0.rules.get_or_init(|| {
+            let (inner, edition, external, site) = self.0.later.as_ref().expect("a macro's rules or its text");
+            match parse_rules(inner, *edition, *external, None) {
+                Ok(mut rules) => {
+                    for rule in &mut rules {
+                        rule.site = site.clone();
+                    }
+                    rules.into()
+                }
+                // (a text that is no token stream: no rules, rustc's error at the definition then)
+                Err(_) => {
+                    BAD_DEF.with(|c| c.set(true));
+                    Vec::new().into()
+                }
+            }
+        })
+    }
+}
 
 /// Public aliases of an exported macro in a directly depended-on crate.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -3396,6 +3460,7 @@ fn collect_defs(
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut cut: Vec<(usize, usize)> = vec![];
+        let dependencies_from = memchr::memmem::find(b, DEP_MACROS_MARKER.as_bytes()).unwrap_or(usize::MAX);
         // (the `#[macro_export]` ones defined here: two of one name are E0428, as both are at the crate's root)
         let mut exported_here: Vec<String> = vec![];
         let lint_scopes = usage.is_some().then(|| unused::Scope::all(b, &toks, &close));
@@ -3425,15 +3490,20 @@ fn collect_defs(
             let (deny_macro, deny_rules) = lint_scopes.as_ref().filter(|_| !external && dependency.is_none())
                 .map_or((false, false), |scopes| unused::Scope::denied(scopes, i));
             let mut lint_sites = Vec::new();
-            let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
             // (a dependency's macro is reported at its calls, as rustc reports an external macro)
-            if let Some(site_at) = site_at.filter(|_| !external) {
-                let site = std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1));
-                for rule in &mut rules {
-                    rule.site = Some(site.clone());
+            let site = site_at.filter(|_| !external).map(|site_at| std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1)));
+            // (a dependency's, after the marker: read when a call asks for it)
+            let rules = if toks[i].1 > dependencies_from && !deny_macro && !deny_rules {
+                Rules::later(&text[body_start..toks[ge].1], edition, external, site)
+            } else {
+                let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
+                if let Some(site) = site {
+                    for rule in &mut rules {
+                        rule.site = Some(site.clone());
+                    }
                 }
-            }
-            let rules: std::rc::Rc<[Rule]> = rules.into();
+                Rules::now(rules.into())
+            };
             if let Some(start) = dependency {
                 macros.insert(dependency_macro_key(start, &name), rules.clone());
             }
@@ -3465,7 +3535,7 @@ fn collect_defs(
                 }
             }
             if !exported && (deny_macro || deny_rules) && let Some((usage, location)) = &mut usage {
-                usage.add(&rules, &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
+                usage.add(rules.get(), &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
             if dependency.is_none() {
@@ -3513,11 +3583,11 @@ struct LocalMacro {
     range: std::ops::Range<usize>,
     edit_count: usize,
     key: String,
-    rules: std::rc::Rc<[Rule]>,
+    rules: Rules,
 }
 
 impl LocalMacros {
-    fn add(&mut self, name: &str, range: std::ops::Range<usize>, edit_count: usize, rules: std::rc::Rc<[Rule]>) {
+    fn add(&mut self, name: &str, range: std::ops::Range<usize>, edit_count: usize, rules: Rules) {
         let id = self.definitions.len();
         if let Some(indices) = self.names.get_mut(name) {
             indices.push(id);
@@ -3565,7 +3635,7 @@ impl LocalMacros {
 
     fn get(&self, key: &str) -> Option<&std::rc::Rc<[Rule]>> {
         let id = key.strip_prefix('\0')?.parse::<usize>().ok()?;
-        Some(&self.definitions.get(id)?.rules)
+        Some(self.definitions.get(id)?.rules.get())
     }
 
     fn rules<'a>(&'a self, key: &str, macros: &'a MacroRules) -> Option<&'a std::rc::Rc<[Rule]>> {
@@ -6231,7 +6301,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     }
                 }
                 let name = name.to_string();
-                let rules: std::rc::Rc<[Rule]> = rules.into();
+                let rules = Rules::now(rules.into());
                 // `#[macro_export]` などの属性も消す
                 let mut st = toks[i].span().byte_range().start;
                 local.add(&name, st..scope_end, edit_count, rules.clone());
