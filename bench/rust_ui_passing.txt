@@ -486,6 +486,7 @@ check-pass	associated-types/wf-cycle-2.rs
 check-pass	associated-types/wf-cycle.rs
 check-pass	async-await/argument-patterns.rs
 check-pass	async-await/async-assoc-fn-anon-lifetimes.rs
+compile-fail	async-await/async-await-let-else.rs
 compile-fail	async-await/async-block-control-flow-static-semantics.rs
 compile-fail	async-await/async-borrowck-escaping-block-error.rs
 compile-fail	async-await/async-borrowck-escaping-closure-error.rs
@@ -582,10 +583,12 @@ check-pass	async-await/in-trait/issue-102138.rs
 check-pass	async-await/in-trait/issue-102310.rs
 check-pass	async-await/in-trait/issue-104678.rs
 compile-fail	async-await/in-trait/lifetime-mismatch.rs
+compile-fail	async-await/in-trait/missing-send-bound.rs
 check-pass	async-await/in-trait/nested-rpit.rs
 compile-fail	async-await/in-trait/return-not-existing-pair.rs
 compile-fail	async-await/in-trait/return-not-existing-type-wrapping-rpitit.rs
 check-pass	async-await/in-trait/returning-possibly-unsized-self.rs
+compile-fail	async-await/in-trait/send-on-async-fn-in-trait.rs
 compile-fail	async-await/in-trait/unconstrained-impl-region.rs
 compile-fail	async-await/incorrect-move-async-order-issue-79694.rs
 compile-fail	async-await/inference_var_self_argument.rs
@@ -602,11 +605,14 @@ check-pass	async-await/issue-64130-4-async-move.rs
 check-pass	async-await/issue-64391.rs
 compile-fail	async-await/issue-66312.rs
 compile-fail	async-await/issue-66387-if-without-else.rs
+compile-fail	async-await/issue-67252-unnamed-future.rs
 compile-fail	async-await/issue-67651.rs
 compile-fail	async-await/issue-67765-async-diagnostic.rs
+compile-fail	async-await/issue-68112.rs
 compile-fail	async-await/issue-68523.rs
 compile-fail	async-await/issue-69446-fnmut-capture.rs
 compile-fail	async-await/issue-70594.rs
+compile-fail	async-await/issue-70818.rs
 compile-fail	async-await/issue-72590-type-error-sized.rs
 check-pass	async-await/issue-73050.rs
 run-pass	async-await/issue-73137.rs
@@ -623,6 +629,7 @@ compile-fail	async-await/issue-76547.rs
 compile-fail	async-await/issue-77993-2.rs
 check-pass	async-await/issue-78115.rs
 compile-fail	async-await/issue-84841.rs
+compile-fail	async-await/issue-86507.rs
 build-pass	async-await/issue-93648.rs
 compile-fail	async-await/issues/issue-102206.rs
 compile-fail	async-await/issues/issue-107280.rs

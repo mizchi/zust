@@ -1387,6 +1387,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         ret_from: ret_from(sig),
         opaque_static: match &sig.ret {
             Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
+            // (`-> &'a impl Trait` with no lifetime bound: Program::opaque_ref_captures, which its callers' region
+            // checks read too)
+            Some(PTy::Ref(Some(_), _, inner)) if matches!(&**inner, PTy::Impl(bs) if !bs.iter().any(|b| matches!(b, Bound::Lifetime(_)))) => 3,
             _ => 0,
         },
         regions: {
