@@ -3829,6 +3829,9 @@ impl Session {
         if let Some(e) = opaque_identity_error(&prog, &src, &items) {
             return Err(e);
         }
+        if let Some(e) = unconstrained_try_error(&prog, &src, &items) {
+            return Err(e);
+        }
         // (a const initializer that reads a const two traits give a type, by a path naming neither (E0034): where the
         // program has modules, one of the traits may be out of scope)
         if !prog.has_mods && let Some(err) = prog.ambiguous_const_initializer(&items, &sums, user) {
@@ -6375,7 +6378,9 @@ fn opaque_auto_trait_cycle(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
 /// arms have incompatible types", at the arm), an array's elements, a local's assignment, and against a written type
 /// at a `let`'s annotation, a fn's written result (its tail or a `return`) and an argument of a program's fn whose
 /// parameter's written type names none of its type parameters ("mismatched types", at the value) (suggestions/
-/// opaque-type-error.rs)
+/// opaque-type-error.rs). An `async` block is a type of its own too (by its position), against another or a result
+/// at the same places; and the arguments of a fn's parameters written as one type parameter (`fun<T>(x: T, y: T)`)
+/// and a `vec![..]`'s elements are values that must have one type (async-await/coroutine-desc.rs)
 fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
     if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
@@ -6412,7 +6417,12 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
         };
         ops.insert(prog.names[id as usize].as_str(), (id, text, bounds));
     }
-    if ops.is_empty() {
+    // (an item that writes `async`: its `async` blocks are each a type of their own too. Only where the prelude has
+    // `async`'s items, which it takes for a program that writes the word, and then the program's text once)
+    let user_end = items[..(prog.prelude_from as usize).min(items.len())].last().map_or(0, |it| it.end);
+    let any_async = prog.index.contains_key("__exr_async") && src.get(..user_end).is_some_and(|t| memchr::memmem::find(t.as_bytes(), b"async").is_some());
+    let writes_async = |it: &SrcItem| any_async && src.get(it.start..it.end).is_some_and(|t| t.contains("async"));
+    if ops.is_empty() && !any_async {
         return None;
     }
     let result_names: FxSet<_> = ops.keys().filter_map(|name| name.rsplit("::").next()).collect();
@@ -6420,6 +6430,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
     enum K {
         // (the result of the fn with this id)
         Opaque(u32),
+        // (an `async` block, by its position)
+        Async(crate::parse::Pos),
         // (a literal, of this type)
         Lit(String),
     }
@@ -6441,7 +6453,22 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
         fn shown(&self, k: &K) -> String {
             match k {
                 K::Opaque(id) => self.ops.values().find(|o| o.0 == *id).map(|o| o.1.clone()).unwrap_or_default(),
+                K::Async(_) => "async block".into(),
                 K::Lit(t) => t.clone(),
+            }
+        }
+        // (rustc's words for two values of different types where one is wanted: an `async` block is "found a
+        // different `async` block")
+        fn mismatch(&self, a: &K, b: &K) -> String {
+            match (a, b) {
+                (K::Async(_), K::Async(_)) => "mismatched types: expected `async` block, found a different `async` block (E0308)".into(),
+                _ => {
+                    let side = |k: &K| match k {
+                        K::Async(_) => "`async` block".to_string(),
+                        k => format!("`{}`", self.shown(k)),
+                    };
+                    format!("mismatched types: expected {}, found {} (E0308)", side(a), side(b))
+                }
             }
         }
         fn kind(&self, e: &Expr, depth: u32) -> Option<K> {
@@ -6449,12 +6476,19 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                 return None;
             }
             match e {
-                Expr::Call(c, _) => {
+                Expr::Call(c, args) => {
                     let Expr::Path(None, p) = &**c else { return None };
                     if p.segs.iter().any(|s| !s.args.is_empty()) {
                         return None;
                     }
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    // (`async { .. }`, which parses as `__exr_async(|| { .. })`)
+                    if name == "__exr_async" {
+                        return match args.as_slice() {
+                            [Expr::Closure(.., at)] => Some(K::Async(*at)),
+                            _ => None,
+                        };
+                    }
                     if self.shadow.contains(&name.as_str()) {
                         return None;
                     }
@@ -6533,6 +6567,17 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
             let ps: Vec<String> = self.prog.sigs[*id as usize].params.iter().map(|&t| self.prog.tn(t)).collect();
             Some(format!("mismatched types: expected fn pointer `{}`, found fn item `fn({}) -> {text} {{{}}}` (E0308)", crate::parse::ty_text(t), ps.join(", "), s.name))
         }
+        // (an array's or a `vec!`'s elements, which have one type: the first's)
+        fn elements(&mut self, xs: &[Expr]) {
+            let first = self.kind(&xs[0], 0);
+            if let Some(k0) = first.clone() && let Some((x, k)) = xs[1..].iter().find_map(|x| {
+                let k = self.kind(x, 0);
+                self.differ(&first, &k).then(|| (x, k.unwrap()))
+            }) {
+                let m = self.mismatch(&k0, &k);
+                self.report(x, m);
+            }
+        }
         fn report(&mut self, e: &Expr, message: String) {
             if self.found.is_none() {
                 self.found = Some((crate::parse::expr_pos(e), message));
@@ -6540,7 +6585,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
         }
         // (two values that must have one type: the second's place when only one is a result, or they are two results)
         fn differ(&self, a: &Option<K>, b: &Option<K>) -> bool {
-            matches!((a, b), (Some(x), Some(y)) if x != y && (matches!(x, K::Opaque(_)) || matches!(y, K::Opaque(_))))
+            matches!((a, b), (Some(x), Some(y)) if x != y && (matches!(x, K::Opaque(_) | K::Async(_)) || matches!(y, K::Opaque(_) | K::Async(_))))
         }
         fn tail(b: &crate::parse::Block) -> Option<&Expr> {
             match b.stmts.last() {
@@ -6612,14 +6657,16 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
             match e {
                 Expr::If(c, t, x) => {
                     self.expr(c, true, depth + 1);
-                    // (the branches of an `if` / `else if` chain)
+                    // (the branches of an `if` / `else if` chain, and its `else if` expressions)
                     let mut branches: Vec<&crate::parse::Block> = vec![t];
+                    let mut elifs: Vec<&Expr> = vec![];
                     let mut rest = x.as_deref();
                     let mut complete = false;
                     while let Some(r) = rest {
                         match r {
                             Expr::If(c2, t2, x2) if !matches!(&**c2, Expr::Let(..)) => {
                                 branches.push(t2);
+                                elifs.push(r);
                                 rest = x2.as_deref();
                             }
                             Expr::Block(None, false, b) => {
@@ -6630,15 +6677,20 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                             _ => rest = None,
                         }
                     }
-                    if value && complete && !matches!(&**c, Expr::Let(..)) {
-                        let first = Self::tail(t).and_then(|e| self.kind(e, 0));
-                        if first.is_some() {
-                            for b in &branches[1..] {
-                                if let Some(te) = Self::tail(b) && self.differ(&first, &self.kind(te, 0)) {
-                                    self.report(te, "`if` and `else` have incompatible types (E0308)".into());
-                                    break;
+                    // (rustc checks an `else if`'s own `if` first: from the last branch out, each branch against the
+                    // value of the `else` after it, at the last branch's tail or at the `else if` expression)
+                    if value && complete && !matches!(&**c, Expr::Let(..)) && let Some((last, firsts)) = branches.split_last() {
+                        let mut after = Self::tail(last).and_then(|e| self.kind(e, 0));
+                        for (k, b) in firsts.iter().enumerate().rev() {
+                            let here = Self::tail(b).and_then(|e| self.kind(e, 0));
+                            if self.differ(&here, &after) {
+                                let at = if k + 2 == branches.len() { Self::tail(last) } else { Some(elifs[k]) };
+                                if let Some(at) = at {
+                                    self.report(at, "`if` and `else` have incompatible types (E0308)".into());
                                 }
+                                break;
                             }
+                            after = here;
                         }
                     }
                     if let Expr::Let(p, v) = &**c && Self::shaped(p) && let Some(k @ K::Opaque(_)) = self.kind(v, 0) {
@@ -6780,11 +6832,11 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         self.report(e, m);
                     }
                 }
-                Expr::Array(xs) if xs.len() > 1 => {
-                    let first = self.kind(&xs[0], 0);
-                    if first.is_some() && let Some(x) = xs[1..].iter().find(|x| self.differ(&first, &self.kind(x, 0))) {
-                        let m = format!("mismatched types: expected `{}`, found `{}` (E0308)", self.shown(first.as_ref().unwrap()), self.kind(x, 0).map(|k| self.shown(&k)).unwrap_or_default());
-                        self.report(x, m);
+                Expr::Array(xs) if xs.len() > 1 => self.elements(xs),
+                // (`vec![a, b]`, not `vec![x; n]`)
+                Expr::Macro(p, g, sp) if p.segs.last().is_some_and(|s| s.name == "vec") && !g.text.contains(';') => {
+                    if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) && xs.len() > 1 {
+                        self.elements(&xs);
                     }
                 }
                 Expr::Assign(l, r, _) => {
@@ -6793,15 +6845,15 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         && let Some(Some(k)) = self.env.get(&p.segs[0].name).cloned()
                     {
                         let rk = self.kind(r, 0);
-                        if self.differ(&Some(k.clone()), &rk) {
-                            let m = format!("mismatched types: expected `{}`, found `{}` (E0308)", self.shown(&k), rk.map(|k| self.shown(&k)).unwrap_or_default());
+                        if self.differ(&Some(k.clone()), &rk) && let Some(rk) = rk {
+                            let m = self.mismatch(&k, &rk);
                             self.report(r, m);
                         }
                     }
                 }
                 Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())))
+                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())))
                         && !pattern_shadows(self.f, &name)
                         && let Some(&g) = self.prog.index.get(name.as_str())
                         && let Some(sig) = self.prog.sigs.get(g as usize)
@@ -6813,8 +6865,25 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                             GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
                             GParam::Lifetime(_) => None,
                         }).collect();
+                        // (the arguments of parameters written as one type parameter, `fn fun<T>(x: T, y: T)`, have
+                        // one type: the first's, when the call does not write the type arguments)
+                        let mut by_param: Vec<(String, Option<K>)> = vec![];
+                        let turbofish = p.segs.iter().any(|s| !s.args.is_empty());
                         for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
                             let text = crate::parse::ty_text(pt);
+                            if !turbofish && tps.contains(&text.as_str()) {
+                                let k = self.kind(a, 0);
+                                match by_param.iter().find(|(n, _)| *n == text) {
+                                    Some((_, k0)) if self.differ(k0, &k) && let (Some(k0), Some(k)) = (k0, &k) => {
+                                        let m = self.mismatch(k0, k);
+                                        self.report(a, m);
+                                        break;
+                                    }
+                                    Some(_) => {}
+                                    None => by_param.push((text, k)),
+                                }
+                                continue;
+                            }
                             let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
                             if text.contains("impl") || text.contains('_') && words.contains(&"_") || words.iter().any(|w| tps.contains(w) || *w == "Self") {
                                 continue;
@@ -6839,8 +6908,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
     }
     for id in 0..prog.sigs.len() {
         let Some(it) = prog.item_of.get(id).copied().flatten().filter(|&ii| ii < prog.prelude_from).and_then(|ii| items.get(ii as usize)) else { continue };
-        // (only a body that names one of the results)
-        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) {
+        // (only a body that names one of the results or writes `async`)
+        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) && !writes_async(it) {
             continue;
         }
         let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
@@ -6862,6 +6931,200 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
             // (an item hoisted out of a fn body: at the line it was written on)
             let line = it.line + p.line as usize - 1;
             return Some(format!("{}:{}: {m}", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
+        }
+    }
+    None
+}
+
+/// rustc's E0282 "type annotations needed" at the first `Ok(..)` (a `return`'s, or the tail) of a closure or an
+/// `async` block whose result's error type nothing gives: `?` converts an error with `From`, which does not choose
+/// the type it converts into (inference/cannot-infer-closure.rs, cannot-infer-async.rs). Read: a `let` binds the
+/// closure (its result not written) or the block to a name with no annotation, and the rest of the block names it
+/// nowhere (but `let _ = x;`); its body's tail is `Ok(..)`, each `return` in it returns `Ok(..)`, and it applies `?`
+/// (not in a closure or block of its own) to values of a known error type only: `Err(..)` and calls of the program's
+/// non-generic fns written `-> Result<..>`
+fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
+    use crate::parse::{Block, Expr, GParam, Pat, Stmt};
+    // (`Ok(..)`, by that path alone)
+    fn ok_call(e: &Expr) -> bool {
+        matches!(e, Expr::Call(c, a) if a.len() == 1 && matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == "Ok" && p.segs[0].args.is_empty()))
+    }
+    // (the expression names n: a path, or a word of a macro's arguments)
+    fn names(e: &Expr, n: &str) -> bool {
+        match e {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => return true,
+            Expr::Macro(_, g, _) if g.text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || names(x, n));
+        found
+    }
+    fn stmt_names(st: &Stmt, n: &str) -> bool {
+        match st {
+            Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(|e| names(e, n)) || els.as_ref().is_some_and(|b| b.stmts.iter().any(|s| stmt_names(s, n))),
+            Stmt::Expr(e, _) => names(e, n),
+            Stmt::Item(_) => false,
+        }
+    }
+    struct C<'a> {
+        prog: &'a Program,
+        src: &'a str,
+        items: &'a [SrcItem],
+        f: &'a ItemFn,
+    }
+    impl C<'_> {
+        // (a value `?` applies to whose error type is known)
+        fn known(&self, e: &Expr) -> bool {
+            let Expr::Call(c, _) = e else { return false };
+            let Expr::Path(None, p) = &**c else { return false };
+            if p.segs.iter().any(|s| !s.args.is_empty()) {
+                return false;
+            }
+            if p.segs.len() == 1 && p.segs[0].name == "Err" {
+                return true;
+            }
+            let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+            if pattern_shadows(self.f, &name) {
+                return false;
+            }
+            let Some(&g) = self.prog.index.get(name.as_str()) else { return false };
+            let Some(sig) = self.prog.sigs.get(g as usize) else { return false };
+            if sig.impl_of.is_some() || sig.self_ty.is_some() {
+                return false;
+            }
+            let Some(it) = self.prog.item_of.get(g as usize).copied().flatten().filter(|&ii| ii < self.prog.prelude_from).and_then(|ii| self.items.get(ii as usize)) else { return false };
+            let Some(callee) = parse_fn(self.src, it).ok().flatten() else { return false };
+            !callee.sig.generics.params.iter().any(|g| !matches!(g, GParam::Lifetime(_)))
+                && callee.sig.ret.as_ref().is_some_and(|r| crate::parse::ty_text(r).starts_with("Result<"))
+        }
+        // (the body's own `?`s and `return`s, not those of a closure or block of its own: (`?`s, all known and
+        // every `return` `Ok(..)`))
+        fn scan(&self, e: &Expr, tries: &mut u32, ok: &mut bool, first: &mut Option<crate::parse::Pos>) {
+            if !*ok {
+                return;
+            }
+            match e {
+                Expr::Closure(..) => return,
+                Expr::Try(x) => {
+                    if self.known(x) {
+                        *tries += 1;
+                    } else {
+                        *ok = false;
+                        return;
+                    }
+                }
+                Expr::Return(v, _) => match v.as_deref() {
+                    Some(v) if ok_call(v) => {
+                        first.get_or_insert(crate::parse::expr_pos(v));
+                    }
+                    _ => {
+                        *ok = false;
+                        return;
+                    }
+                },
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |x| self.scan(x, tries, ok, first));
+        }
+        // (where the error is: the tail of a closure or block a `let` of b binds)
+        fn block(&self, b: &Block, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 64 {
+                return None;
+            }
+            for (j, st) in b.stmts.iter().enumerate() {
+                let init = match st {
+                    Stmt::Let(_, _, Some(e), els, _) => {
+                        if let Some(p) = self.expr(e, depth + 1).or_else(|| els.as_ref().and_then(|b| self.block(b, depth + 1))) {
+                            return Some(p);
+                        }
+                        e
+                    }
+                    Stmt::Expr(e, _) => {
+                        if let Some(p) = self.expr(e, depth + 1) {
+                            return Some(p);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Stmt::Let(Pat::Ident(_, _, name, None), None, _, None, _) = st else { continue };
+                // (a closure with no written result, or an `async` block)
+                let body = match init {
+                    Expr::Closure(_, _, None, body, _) => &**body,
+                    Expr::Call(c, a) if matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "__exr_async") => match a.as_slice() {
+                        [Expr::Closure(_, _, None, body, _)] => &**body,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let tail = match body {
+                    Expr::Block(None, false, bb) => match bb.stmts.last() {
+                        Some(Stmt::Expr(t, false)) => t,
+                        _ => continue,
+                    },
+                    t => t,
+                };
+                if !ok_call(tail) {
+                    continue;
+                }
+                let used = b.stmts[j + 1..].iter().any(|s| match s {
+                    Stmt::Let(Pat::Wild, None, Some(Expr::Path(None, p)), None, _) if p.segs.len() == 1 && p.segs[0].name == *name => false,
+                    s => stmt_names(s, name),
+                });
+                if used {
+                    continue;
+                }
+                let (mut tries, mut ok, mut first) = (0, true, None);
+                self.scan(body, &mut tries, &mut ok, &mut first);
+                // (at the first `Ok(..)`: a `return`'s, or the tail)
+                if ok && tries > 0 {
+                    return Some(first.unwrap_or(crate::parse::expr_pos(tail)));
+                }
+            }
+            None
+        }
+        fn expr(&self, e: &Expr, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 64 {
+                return None;
+            }
+            match e {
+                Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b, depth + 1),
+                Expr::While(_, c, b) | Expr::For(_, _, c, b) => return self.expr(c, depth + 1).or_else(|| self.block(b, depth + 1)),
+                Expr::If(c, t, x) => return self.expr(c, depth + 1).or_else(|| self.block(t, depth + 1)).or_else(|| x.as_deref().and_then(|x| self.expr(x, depth + 1))),
+                _ => {}
+            }
+            let mut found = None;
+            crate::ast_closure::each_child_pub(e, &mut |x| {
+                if found.is_none() {
+                    found = self.expr(x, depth + 1);
+                }
+            });
+            found
+        }
+    }
+    // (the program's text first, once: a `?`, and a closure after `= ` or `= move `, or `= async` where the prelude
+    // has `async`'s items)
+    let user_end = items[..(prog.prelude_from as usize).min(items.len())].last().map_or(0, |it| it.end);
+    let user = src.get(..user_end).unwrap_or_default().as_bytes();
+    if memchr::memchr(b'?', user).is_none() {
+        return None;
+    }
+    let closure = memchr::memchr_iter(b'|', user).any(|at| user[..at].ends_with(b"= ") || user[..at].ends_with(b"= move "));
+    if !closure && !(prog.index.contains_key("__exr_async") && memchr::memmem::find(user, b"= async").is_some()) {
+        return None;
+    }
+    let bound = |t: &str| t.contains("= |") || t.contains("= move |") || t.contains("= async");
+    for it in items.iter().take(prog.prelude_from as usize) {
+        let Some(t) = src.get(it.start..it.end) else { continue };
+        if !(t.contains('?') && t.contains("Ok(") && bound(t)) {
+            continue;
+        }
+        let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
+        let c = C { prog, src, items, f: &f };
+        if let Some(p) = c.block(&f.block, 0) {
+            let line = it.line + p.line as usize - 1;
+            return Some(format!("{}:{}: type annotations needed (E0282)", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
         }
     }
     None

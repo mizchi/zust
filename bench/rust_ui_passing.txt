@@ -538,6 +538,7 @@ check-pass	async-await/bound-normalization.rs
 compile-fail	async-await/clone-suggestion.rs
 compile-fail	async-await/const-async-fn-in-main.rs
 run-pass	async-await/context-is-sorta-unwindsafe.rs
+compile-fail	async-await/coroutine-desc.rs
 build-pass	async-await/default-struct-update.rs
 compile-fail	async-await/dont-ice-for-type-mismatch-in-closure-in-async.rs
 compile-fail	async-await/dont-print-desugared-async.rs
@@ -4585,7 +4586,9 @@ compile-fail	inference/array-len-mismatch.rs
 run-pass	inference/auto-instantiate.rs
 check-pass	inference/bitwise-integer-inference-68951.rs
 run-pass	inference/bivariant-param.rs
+compile-fail	inference/cannot-infer-async.rs
 compile-fail	inference/cannot-infer-closure-circular.rs
+compile-fail	inference/cannot-infer-closure.rs
 compile-fail	inference/cannot-infer-iterator-sum-return-type.rs
 compile-fail	inference/char-as-str-multi.rs
 compile-fail	inference/char-as-str-single.rs
