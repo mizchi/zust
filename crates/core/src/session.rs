@@ -1937,7 +1937,10 @@ impl Session {
         }
         if src0.contains("await") {
             let user_items = &items[..user_src];
-            if let Some(e) = recursive_async_call(&src, user_items).or_else(|| recursive_async_method(&src, user_items)) {
+            // (the dependencies' items, as ext_items below has them)
+            let ol = self.ctx.own_lines as usize;
+            let ext: Vec<bool> = user_items.iter().map(|it| ol > 0 && !own_line(&marks, ol, it.line)).collect();
+            if let Some(e) = recursive_async_call(&src, user_items, &ext).or_else(|| recursive_async_method(&src, user_items, &ext)) {
                 return Err(e);
             }
         }
@@ -2274,7 +2277,7 @@ impl Session {
         // (E0207 of an impl's lifetime parameter that an implementing method's result captures where the trait's
         // declaration has an `impl Trait`: only for an impl with a lifetime nothing constrains)
         if sums[..user].iter().any(|s| s.impl_trait.is_some() && s.hdr_regions.as_deref().is_some_and(|r| !r.free.is_empty())) {
-            if let Some(e) = first_rpitit_unconstrained(&src, src0, &items[..user], &sums[..user]) {
+            if let Some(e) = first_rpitit_unconstrained(&src, src0, &items[..user], &sums[..user], &ext_items) {
                 return Err(e);
             }
         }
@@ -2505,10 +2508,11 @@ impl Session {
         // as is one std has no type of. Only those impls are read again)
         {
             let short = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+            // (the crate's own impls: its dependencies' builds checked theirs)
             let cands: Vec<usize> = (0..user_src)
                 .filter(|&i| {
                     let sm = &sums[i];
-                    sm.impl_trait.as_deref().is_some_and(|t| {
+                    ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
                         sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
                     })
                 })
@@ -4307,7 +4311,7 @@ impl Session {
         if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user) {
+        if let Some(e) = global_clause_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
@@ -4354,6 +4358,8 @@ impl Session {
         // (the impls with a where clause on another type than a parameter, `where Box<[T]>: IntoWasmAbi`: the
         // supertrait check below does not assume it)
         let mut where_other: FxSet<usize> = FxSet::default();
+        // (added to the impls' clauses at once after the loop, which reads none of them: TraitDb::add_wheres)
+        let mut wheres: Vec<(usize, Vec<crate::traits::Pred>, bool)> = vec![];
         for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
             if sm.impl_self_ty.is_none() || !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
                 continue;
@@ -4426,9 +4432,10 @@ impl Session {
             if !extra.is_empty() || !all {
                 where_other.insert(ii);
             }
-            prog.tdb.add_where(ii, extra, all);
+            wheres.push((ii, extra, all));
             where_all.insert(ii, all);
         }
+        prog.tdb.add_wheres(wheres);
         prog.finish_const_callable_layouts()?;
         prog.finish_layout_projections()?;
         let read_all = |ii: usize| -> bool { where_all.get(&ii).copied().unwrap_or(true) };
@@ -8093,8 +8100,12 @@ fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums
 /// `type Out = &'a ();` would be (`fn test() -> &'a ()` for `fn test() -> impl Sized;`: unconstrained-lt). Lifetimes
 /// only the methods' other types name are fine. At the lifetime in the impl's header
 #[cold]
-fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+fn first_rpitit_unconstrained(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     for (h, it) in items.iter().enumerate() {
+        // (the crate's own impls: its dependencies' builds checked theirs)
+        if ext.get(h) == Some(&true) {
+            continue;
+        }
         let Some(free) = sums[h].hdr_regions.as_deref().map(|r| &r.free).filter(|f| !f.is_empty() && matches!(it.kind, ItemKind::ImplHeader)) else { continue };
         let Some(tr) = sums[h].impl_trait.as_deref() else { continue };
         let Some(th) = (0..items.len()).find(|&k| matches!(items[k].kind, ItemKind::TraitHeader) && sums[k].trait_decl.as_deref() == Some(tr)) else { continue };
@@ -18958,7 +18969,9 @@ fn async_fn_body(b: &Block) -> &[Stmt] {
 /// edge to a function's only statement keeps unreachable awaits and futures
 /// stored behind indirection out of the graph.
 #[cold]
-fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
+/// Of the crate's own fns, not its dependencies' (`ext`): a cycle of a dependency's was its build's error, and its fns
+/// call none of the crate's
+fn recursive_async_call(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     struct AsyncFn<'a> {
         item: &'a SrcItem,
         keyword: usize,
@@ -18968,7 +18981,7 @@ fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
 
     let mut functions = Vec::new();
     let mut by_name = FxMap::default();
-    for item in items.iter().filter(|item| item.kind == ItemKind::Normal) {
+    for item in items.iter().enumerate().filter(|&(i, item)| item.kind == ItemKind::Normal && ext.get(i) != Some(&true)).map(|(_, item)| item) {
         let text = &src[item.start..item.end];
         if !item_text(text).starts_with("async") {
             continue;
@@ -19023,9 +19036,10 @@ fn recursive_async_call(src: &str, items: &[SrcItem]) -> Option<String> {
     None
 }
 
-/// A directly awaited call to the same impl method also stores its future inline.
+/// A directly awaited call to the same impl method also stores its future inline. Of the crate's own methods (`ext`,
+/// as recursive_async_call)
 #[cold]
-fn recursive_async_method(src: &str, items: &[SrcItem]) -> Option<String> {
+fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     fn simple_value(expr: &Expr) -> bool {
         match acg::strip_paren(expr) {
             Expr::Lit(..) | Expr::Path(None, _) => true,
@@ -19066,7 +19080,7 @@ fn recursive_async_method(src: &str, items: &[SrcItem]) -> Option<String> {
         }
     }
 
-    for item in items.iter().filter(|item| matches!(item.kind, ItemKind::ImplMember(_))) {
+    for item in items.iter().enumerate().filter(|&(i, item)| matches!(item.kind, ItemKind::ImplMember(_)) && ext.get(i) != Some(&true)).map(|(_, item)| item) {
         let body = &src[item.start..item.end];
         let text = item_text(body);
         if !text.split_whitespace().next().is_some_and(|word| word == "async") {
@@ -24096,6 +24110,20 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize, ext: &[bool]) ->
     if named.is_empty() {
         return None;
     }
+    // (the errors are of the crate's own structs and enums that write a qualified path or name one of the type aliases
+    // that write one: without one, the impls are not read)
+    let alias_names: Vec<&str> = (0..n)
+        .filter(|&i| items[i].kind == crate::lexer::ItemKind::Normal)
+        .filter_map(|i| text(i).filter(|t| head(t).starts_with("type ") && qualified(t)))
+        .map(|t| { let h = &head(t)[5..]; let h = h.trim_start(); &h[..h.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(h.len())] })
+        .filter(|a| !a.is_empty())
+        .collect();
+    let candidate = (0..n).any(|i| items[i].kind == crate::lexer::ItemKind::Normal && !dep(i) && text(i).is_some_and(|t| {
+        adt_like(t) && !head(t).starts_with("type ") && (qualified(t) || alias_names.iter().any(|a| t.contains(a)))
+    }));
+    if !candidate {
+        return None;
+    }
     // (the traits whose one impl is a blanket impl `impl<'a, T> Tr<'a> for T` that bounds T by some of its lifetime
     // arguments: by the trait's name, the positions of those arguments)
     let mut impls: crate::fxhash::FxMap<String, Option<Vec<usize>>> = crate::fxhash::FxMap::default();
@@ -25282,10 +25310,12 @@ fn link_elided(t: &mut crate::parse::Ty, n: &mut usize) {
 /// BufferUdpStateContext<&'a ()>`) that the trait solver finds does not hold (the blanket impl's `B: BufferMut` of
 /// `&'a ()`): rustc proves it where the trait bounds a type parameter (`C: StackContext`), or where an impl is of the
 /// struct (higher-ranked/trait-bounds/normalize-under-binder/issue-89118.rs). Of the program's traits as the clause's
-/// bound, at the first such use
-fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// bound, at the first such use. The owners and their uses are the crate's own items, not its dependencies' (`ext`),
+/// which their own builds checked; the impls are any
+fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::parse::{Bound, GParam, ItemKind, Ty as PTy};
     let user_items = &items[..user.min(items.len())];
+    let own = |i: usize| ext.get(i) != Some(&true);
     // (the trait's impls are none, or each asks of a type parameter one of the program's traits that no impl gives
     // (`impl<B: BufferMut, C> BufferUdpStateContext<B> for C` with no impl of BufferMut): no type meets the clause)
     let impl_heads = |tr: &str| -> Vec<String> {
@@ -25309,7 +25339,10 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
     };
     // (the owners with such a clause: (name, a trait's, the clause's text), by the headers that write `where`)
     let mut owners: Vec<(String, bool, String)> = vec![];
-    for (it, sm) in user_items.iter().zip(sums) {
+    for (i, (it, sm)) in user_items.iter().zip(sums).enumerate() {
+        if !own(i) {
+            continue;
+        }
         let is_trait = sm.trait_decl.is_some();
         let adt = sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone()));
         if !is_trait && adt.is_none() {
@@ -25380,7 +25413,10 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
         return None;
     }
     // (the first use: a bound of a fn's or an impl's type parameter by the trait, or an impl of the struct)
-    for (it, sm) in user_items.iter().zip(sums) {
+    for (i, (it, sm)) in user_items.iter().zip(sums).enumerate() {
+        if !own(i) {
+            continue;
+        }
         let text = src.get(it.start..it.end).unwrap_or("");
         let head = text.split('{').next().unwrap_or(text);
         for (name, is_trait, clause) in &owners {
