@@ -3898,6 +3898,12 @@ impl Session {
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
         if src[..user_end].contains("async") && src[..user_end].contains("Send")
+            && items[..user].iter().zip(&sums).any(|(item, summary)| {
+                !summary.fns.is_empty()
+                    && item.idents.iter().any(|&(start, end)| {
+                        end - start == 5 && sb.get(start as usize..end as usize) == Some(b"async")
+                    })
+            })
             && let Some(e) = future_send_error(&prog, &src, &items)
         {
             return Err(e);
