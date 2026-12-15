@@ -138,7 +138,7 @@ impl BuildCache {
         Some(&self.data[s..e])
     }
 
-    /// Writes the entries (to a temporary file, then rename). The number of bytes written
+    /// Writes the entries (to a temporary file, then rename, after the old file is removed). The number of bytes written
     /// (the temporary file's name is per process: if another zustc saving to the same output at the same time kept writing to the file after it was renamed,
     ///  the reader could accept a mix of the two writes; formal/tla/CacheSave.tla)
     pub fn save(path: &std::path::Path, entries: &[(Key, &[u8])]) -> Result<usize, String> {
@@ -150,10 +150,13 @@ impl BuildCache {
         }
         // SAFETY: getpid takes no arguments and does not fail
         let tmp = format!("{}.{}.tmp", path.display(), unsafe { c_getpid() });
-        if let Err(e) = std::fs::write(&tmp, &out) {
+        if let Err(e) = crate::fsw::write(&tmp, &out) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{tmp}: {e}"));
         }
+        // (the old file removed first: a rename onto a file that has data waits for the disk on ext4 (crate::fsw); a
+        // reader between the two finds no cache)
+        let _ = std::fs::remove_file(path);
         let a = format!("{tmp}\0");
         let b = format!("{}\0", path.display());
         // SAFETY: both are NUL-terminated strings

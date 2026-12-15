@@ -1632,7 +1632,7 @@ impl Session {
         }
         let deps = &mut self.sel.deps;
         if deps.fresh || deps.kept.keys().any(|k| !deps.used.contains(k)) {
-            let _ = std::fs::write(deps_path.as_path(), deps.to_bytes());
+            let _ = crate::fsw::write(deps_path.as_path(), deps.to_bytes());
             deps.kept.retain(|k, _| deps.used.contains(k));
             deps.fresh = false;
         }
@@ -1653,9 +1653,7 @@ impl Session {
     fn write_aside(&mut self, path: std::path::PathBuf, make: impl FnOnce() -> Vec<u8> + Send + 'static) {
         let write = move || {
             let tmp = std::path::PathBuf::from(format!("{}.{}", path.display(), std::process::id()));
-            if std::fs::write(tmp.as_path(), make()).is_ok() && std::fs::rename(tmp.as_path(), path.as_path()).is_err() {
-                let _ = std::fs::remove_file(tmp.as_path());
-            }
+            let _ = crate::fsw::replace(tmp.as_path(), path.as_path(), make());
         };
         // (ZUSTC_SYNC_WRITES: here)
         if std::env::var_os("ZUSTC_SYNC_WRITES").is_some() {
@@ -4216,8 +4214,17 @@ impl Session {
             if sm.impl_self_ty.is_none() || !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
                 continue;
             }
-            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
-            let head = text.split('{').next().unwrap_or("");
+            // (the header, up to the first `{` out of a comment: the whole impl's comments blanked only when a `/` comes
+            // before its first `{`, as no comment starts before it otherwise)
+            let raw = src.get(items[ii].start..items[ii].end).unwrap_or("");
+            let end = raw.find('{').unwrap_or(raw.len());
+            let blanked;
+            let head = if raw[..end].contains('/') {
+                blanked = blank_comments(raw);
+                blanked.split('{').next().unwrap_or("")
+            } else {
+                &raw[..end]
+            };
             let Some(preds) = where_preds(head) else { continue };
             let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
             let mut all = true;
@@ -19911,7 +19918,7 @@ impl Session {
         if let Some(p) = &chk_path {
             match &self.chk {
                 Some(m) => {
-                    let _ = std::fs::write(p.as_path(), m.to_bytes(self.chk_file_key()));
+                    let _ = crate::fsw::write(p.as_path(), m.to_bytes(self.chk_file_key()));
                 }
                 None => {
                     let _ = std::fs::remove_file(p.as_path());

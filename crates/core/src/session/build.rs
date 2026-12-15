@@ -377,7 +377,7 @@ impl Session {
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {
-                std::fs::write(output, &obj).map_err(|e| format!("{}: {e}", output.display()))?;
+                crate::fsw::write(output, &obj).map_err(|e| format!("{}: {e}", output.display()))?;
                 rep.linked = true;
             }
             if self.opts.time {
@@ -422,7 +422,7 @@ impl Session {
         if same {
             tm.lap("link", "skipped (object unchanged)".to_string());
         } else {
-            std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
+            crate::fsw::write(&obj_path, &obj).map_err(|e| e.to_string())?;
             let res = if a.archive {
                 write_archive(&obj_path, output).map(|()| "ar".to_string())
             } else {
@@ -447,7 +447,7 @@ impl Session {
             if !self.opts.keep_obj {
                 let _ = std::fs::remove_file(&obj_path);
             } else if !std::fs::read(&obj_path).is_ok_and(|old| old == obj) {
-                std::fs::write(&obj_path, &obj).map_err(|e| e.to_string())?;
+                crate::fsw::write(&obj_path, &obj).map_err(|e| e.to_string())?;
             }
         }
         if self.opts.time {
@@ -521,6 +521,8 @@ fn write_archive(obj: &std::path::Path, output: &std::path::Path) -> R<()> {
         if !status.success() {
             return Err(format!("ar failed: {status}"));
         }
+        // (the old archive removed first: crate::fsw)
+        let _ = std::fs::remove_file(&output);
         std::fs::rename(&temp, &output).map_err(|e| format!("{}: {e}", output.display()))
     })();
     let _ = std::fs::remove_file(&temp);
@@ -1943,7 +1945,7 @@ impl Session {
             }
             None => {
                 let text = make()?;
-                let _ = std::fs::write(p.as_path(), format!("{key}\n{text}"));
+                let _ = crate::fsw::write(p.as_path(), format!("{key}\n{text}"));
                 Some(text)
             }
         }
@@ -1973,7 +1975,7 @@ impl Session {
             None => {
                 let items = crate::stub::items(text);
                 if let Some(enc) = crate::stub::encode_items(&items) {
-                    let _ = std::fs::write(p.as_path(), format!("{key}\n{enc}"));
+                    let _ = crate::fsw::write(p.as_path(), format!("{key}\n{enc}"));
                 }
                 (items, true)
             }
@@ -2729,7 +2731,7 @@ fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[us
         let mark = if reach.part.is_some() && !in_part.contains(&(j, k)) { " -" } else { "" };
         let _ = writeln!(out, "{at} {k} {hash:x}{mark}");
     }
-    let _ = std::fs::write(path, out);
+    let _ = crate::fsw::write(path, out);
 }
 
 /// Creates a directory (and its parents) (in place of std::fs::create_dir_all: zustc's std does not have it)
@@ -2898,7 +2900,7 @@ impl WorkspaceInputs {
             text.push_str(k);
         }
         text.push('\n');
-        let _ = std::fs::write(path, text);
+        let _ = crate::fsw::write(path, text);
     }
 }
 
@@ -3016,9 +3018,7 @@ impl Session {
         out.extend_from_slice(&payload);
         // (written whole, then put in place: another build reads either the old one or this)
         let temp = std::path::PathBuf::from(format!("{}.{}", path.display(), std::process::id()));
-        if std::fs::write(temp.as_path(), &out).is_ok() && std::fs::rename(temp.as_path(), path).is_err() {
-            let _ = std::fs::remove_file(temp.as_path());
-        }
+        let _ = crate::fsw::replace(temp.as_path(), path, &out);
     }
 
     /// Writes the workspace stamp for what this build loaded (`loaded_at`: when the loading started; a file changed
@@ -3346,7 +3346,7 @@ impl Session {
             if let (false, Some(r)) = (self.opts.no_cache, &out[j]) {
                 let mut b = key.to_vec();
                 b.extend_from_slice(&r.to_bytes());
-                let _ = std::fs::write(path.as_path(), b);
+                let _ = crate::fsw::write(path.as_path(), b);
             }
         }
         Ok(out)
@@ -3570,7 +3570,7 @@ impl Session {
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
-            std::fs::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+            crate::fsw::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
             if let (Some(mut rec), Some(old)) = (self.ctx.body_record.take(), &record) {
                 rec.settle(old, &needed);
                 rec.write(bp.as_path());
@@ -3583,7 +3583,7 @@ impl Session {
         }
         let mut changed = false;
         if !std::fs::read(op.as_path()).is_ok_and(|old| old == obj) {
-            std::fs::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
+            crate::fsw::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
             changed = true;
         }
         crate::session::drop_aside(std::mem::take(&mut self.ctx));
@@ -3837,7 +3837,7 @@ impl Session {
                 Some(v) => v,
                 None => {
                     let v = interface_hash(text);
-                    let _ = std::fs::write(ip.as_path(), format!("{raw} {}", key_hex(v)));
+                    let _ = crate::fsw::write(ip.as_path(), format!("{raw} {}", key_hex(v)));
                     v
                 }
             };
@@ -3924,7 +3924,7 @@ impl Session {
             // (a crate of a registry package another project built: its object and its expansion from the store)
             if let Some(st) = self.opts.store.as_ref().filter(|_| c.shared && c.proc_macro.is_none() && !self.opts.no_cache && self.ws_diags.is_none()) {
                 if disabled_items.iter().all(|d| d.error().is_none()) && st.restore(&store_key(&fp), out_dir, &c.name) {
-                    let _ = std::fs::write(fp_path.as_path(), &fp);
+                    let _ = crate::fsw::write(fp_path.as_path(), &fp);
                     let _ = std::fs::remove_file(out_dir.join(format!("{}.fp2", c.name).as_str()));
                     if self.opts.time {
                         eprintln!("  {:<12} from the store", c.name);
@@ -4453,9 +4453,9 @@ impl Session {
                     }
                     let stub_text = stub.as_ref().map_or("", |(text, _)| text.as_str());
                     file.extend_from_slice(format!("{}\n{}\n{exp}{stub_text}{generated_exports}", exp.len(), generated_exports.len()).as_bytes());
-                    let _ = std::fs::write(pp.as_path(), file);
+                    let _ = crate::fsw::write(pp.as_path(), file);
                     if can_splice {
-                        let _ = std::fs::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
+                        let _ = crate::fsw::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
                     }
                 }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
@@ -4574,14 +4574,14 @@ impl Session {
                 // (a check: one an earlier check found nothing in, with this same used interface (<name>.chk2, as
                 // the .fp2 of a build), finds nothing now. Its .chk takes the fingerprint it has now)
                 if checked_before && std::fs::read_to_string(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path()).is_ok_and(|old| old == fp2) {
-                    let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()), &fp);
+                    let _ = crate::fsw::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()), &fp);
                     if self.opts.time {
                         eprintln!("  {:<12} fresh (checked, used interface unchanged)", crates[i].name);
                     }
                     continue;
                 }
                 if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(p2.as_path()).is_ok_and(|old| old == fp2) {
-                    let _ = std::fs::write(out_dir.join(format!("{}.fp", crates[i].name).as_str()), &fp);
+                    let _ = crate::fsw::write(out_dir.join(format!("{}.fp", crates[i].name).as_str()), &fp);
                     if self.opts.time {
                         eprintln!("  {:<12} fresh (used interface unchanged)", crates[i].name);
                     }
@@ -4708,9 +4708,9 @@ impl Session {
                     };
                     // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
-                        let _ = std::fs::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
+                        let _ = crate::fsw::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
                         if let Some((_, fp2)) = fp2s.iter().find(|(j, _)| *j == i) {
-                            let _ = std::fs::write(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path(), fp2);
+                            let _ = crate::fsw::write(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path(), fp2);
                         }
                     }
                     d.retain(|e| seen.insert(e.clone()));
@@ -4823,7 +4823,7 @@ impl Session {
             let (r, ch, ns) = r?;
             if !self.opts.no_cache {
                 if let Some((_, f2)) = fp2s.iter().find(|x| x.0 == i) {
-                    let _ = std::fs::write(out_dir.join(format!("{}.fp2", crates[i].name).as_str()), f2);
+                    let _ = crate::fsw::write(out_dir.join(format!("{}.fp2", crates[i].name).as_str()), f2);
                 }
             }
             changed[i] = ch;
@@ -4894,14 +4894,14 @@ impl Session {
                     }
                     let (funcs, datas) = merge_parts(parts)?;
                     let m = w(&funcs, &datas)?;
-                    std::fs::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
+                    crate::fsw::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
                 }
                 None => {
                     let refs: Vec<_> = objs.iter().chain(archives).map(|p| p.as_path()).collect();
                     self.opts.link(&refs, exe.as_path())?;
                 }
             }
-            let _ = std::fs::write(stamp_path.as_path(), &stamp);
+            let _ = crate::fsw::write(stamp_path.as_path(), &stamp);
             rep.linked += 1;
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms  link {} objects", format!("link {}", c.name), (now_ns() - t1) as f64 / 1e6, objs.len());

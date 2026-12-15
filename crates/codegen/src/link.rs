@@ -167,6 +167,9 @@ pub fn link_many(requested: Option<&str>, objs: &[&Path], out: &Path) -> Result<
     };
     // (rust-lld is told which linker it is by its first arguments)
     let flavor: &[&str] = if linker.file_name().is_some_and(|n| n == "rust-lld") { &["-flavor", "gnu"] } else { &[] };
+    // (the last build's executable removed first: lld renames its output onto `out`, and a rename onto a file that has
+    // data waits on ext4 until the new file is on its way to the disk (fsw))
+    let _ = std::fs::remove_file(out);
     let st = Command::new(&linker)
         .args(flavor)
         .args(&args)
@@ -205,6 +208,8 @@ pub fn link_many_with(cc: &str, requested: Option<&str>, objs: &[&Path], out: &P
         };
         c.arg(format!("-fuse-ld={sel}"));
     }
+    // (the last build's output removed first, as link_many does)
+    let _ = std::fs::remove_file(out);
     let st = c.status().map_err(|e| format!("failed to run {cc}: {e}"))?;
     if !st.success() {
         return Err(format!("{cc} failed: {st}"));

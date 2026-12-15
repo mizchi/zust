@@ -226,9 +226,7 @@ impl BodyRecord {
             }
         }
         let tmp = p.with_extension("bodies.tmp");
-        if std::fs::write(tmp.as_path(), out).is_ok() && std::fs::rename(tmp.as_path(), p).is_err() {
-            let _ = std::fs::remove_file(tmp.as_path());
-        }
+        let _ = crate::fsw::replace(tmp.as_path(), p, out);
     }
 }
 
