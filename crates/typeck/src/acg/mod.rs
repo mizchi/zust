@@ -182,6 +182,18 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     }
     let Some(m) = e.find("mismatched types: expected `") else { return false };
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
+    // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
+    // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
+    // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,
+    // rpitit-mismatch-missing-item-name-issue-161915). Not where a coercion may go to a trait object, nor with a hole)
+    let hole = |t: &str| {
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
+            w == "_" || (w.len() > 1 && w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    if tys.len() == 2 && tys.iter().any(|t| t.contains(crate::types::RPITIT_PREFIX)) && tys.iter().all(|t| !t.contains("dyn ") && !hole(t)) {
+        return true;
+    }
     // (the placeholders named: `T#`)
     let names = |t: &str| -> Vec<String> {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).filter_map(|w| w.strip_suffix('#')).map(str::to_string).collect()
@@ -513,8 +525,8 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin
         let user = prog.item_of.get(b as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
         if user && prog.sigs[b as usize].impl_trait.is_some() {
             if let Some(d) = regionck::trait_decl_of(prog, b) {
-                if regionck::impl_sig_mismatch(prog, d, b) {
-                    return Err(format!("{}:{}: `impl` item signature doesn't match `trait` item signature (E0308)", origin.line_base + 1, origin.first_col + 1));
+                if let Some(msg) = regionck::impl_sig_mismatch(prog, d, b) {
+                    return Err(format!("{}:{}: {msg}", origin.line_base + 1, origin.first_col + 1));
                 }
             }
         }
@@ -957,6 +969,16 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
 /// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`). None for
 /// another trait, or one of the program's of the name
 fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str]> {
+    // (a closure trait's, `Fn() -> dyn Debug`: its call methods only, whatever its signature names)
+    let head = bound.trim();
+    if let Some(k) = head.find('(')
+        && let name = head[..k].trim_end()
+        && !name.contains(['<', ' '])
+        && matches!(name.rsplit("::").next(), Some("Fn" | "FnMut" | "FnOnce"))
+        && !["Fn", "FnMut", "FnOnce"].iter().any(|n| prog.tdb.user.contains(*n))
+    {
+        return Some(&["call", "call_mut", "call_once"]);
+    }
     let tr = bound.split('<').next().unwrap_or(bound).trim();
     if prog.tdb.user.contains(tr) {
         return None;
@@ -1037,10 +1059,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound, closure_param_bounds) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, closure_param_bounds) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1163,7 +1185,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.origin = origin;
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
     cx.self_sid = env.self_sid;
-    cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    // (a closure's body is in its enclosing fn's environment: rigid when the fn's is)
+    let top = std::iter::successors(Some(root), |r| prog.closures.get(r).map(|cd| cd.parent)).take(64).last().unwrap_or(root);
+    cx.env_rigid = prog.fn_preds.get(&(top as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
     cx.self_where_traits = f
         .sig
         .generics
@@ -1250,7 +1274,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
-    if recheck || recheck_static.is_some() || recheck_env {
+    if recheck || recheck_static.is_some() || recheck_env || recheck_ret {
         let kept = |e: &String| {
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
@@ -1259,6 +1283,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
+                // (a literal for a type parameter, `-> T { () }`)
+                || (recheck_ret && e.contains("mismatched types: expected `"))
                 || concrete_mismatch
                 || recheck_static == Some(false) && e.ends_with(RIGID_ASSOC_MISMATCH)
                 || e.contains(RIGID_UFCS_BOUND)
@@ -1475,6 +1501,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
+    let r = if placeholder { r.map_err(|e| cx.prog.rpitit_shown(e)) } else { r };
     let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
     let r = r.map_err(|e| if solved(&e) {
         e.replace(crate::traits::SOLVED_NO, "(E0277)")

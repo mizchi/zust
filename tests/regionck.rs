@@ -15695,7 +15695,7 @@ fn part158_impl_trait_results_of_diverging_bodies_return_sites_and_bound_names()
         ("fn f() -> impl std::fmt::Display { loop {} }\n", Some((1, "the trait bound `(): Display` is not satisfied")), None),
         ("fn f() -> impl std::fmt::Debug { panic!(\"x\") }\n", None, None),
         ("fn f() -> impl Clone + Copy { loop {} }\n", None, None),
-        ("fn f() -> impl Iterator<Item = u8> { loop {} }\n", Some((1, "the trait bound `(): Iterator<Item = u8>` is not satisfied")), Some((1, "the trait bound `!: Iterator<Item = u8>` is not satisfied"))),
+        ("fn f() -> impl Iterator<Item = u8> { loop {} }\n", Some((1, "`()` is not an iterator")), Some((1, "`!` is not an iterator"))),
         ("fn f() -> impl Default { todo!() }\n", Some((1, "this function depends on never type fallback being `()`")), Some((1, "the trait bound `!: Default` is not satisfied"))),
         ("fn f() -> impl std::ops::Add<u32> { unimplemented!() }\n", Some((1, "the trait bound `(): Add<u32>` is not satisfied")), Some((1, "the trait bound `!: Add<u32>` is not satisfied"))),
         ("fn f() -> impl Send + Sync + 'static { loop {} }\n", None, None),
@@ -15733,7 +15733,7 @@ fn part158_impl_trait_results_of_diverging_bodies_return_sites_and_bound_names()
         ("fn f(n: u32) -> impl Sized { if n == 0 { return 0u8; } f(n - 1); 1u8 }\n", None, None),
         ("fn f(n: u32) -> impl std::fmt::Debug { if n == 0 { 0u8 } else { let _ = f(n - 1); 1u8 } }\n", None, None),
         ("trait Future { type Item; type Error; }\nfn foo() -> impl Future<Item = (), Error = Box<dyn std::error::Error>> {\n    Ok(())\n}\n", Some((2, "cannot infer the `impl Trait` return type of `foo`")), Some((2, "cannot infer the `impl Trait` return type of `foo`"))),
-        ("struct Uwu<const N: u32 = 1, const M: u32 = N>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr() -> impl Trait {\n    Uwu::<10, 12>\n}\n", Some((4, "cannot infer the `impl Trait` return type of `rawr`")), Some((4, "cannot infer the `impl Trait` return type of `rawr`"))),
+        ("struct Uwu<const N: u32 = 1, const M: u32 = N>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr() -> impl Trait {\n    Uwu::<10, 12>\n}\n", Some((4, "Trait` is not satisfied")), Some((4, "Trait` is not satisfied"))),
         ("trait Tr {}\nfn f() -> impl Tr {\n    let v = Vec::new();\n    v\n}\n", Some((2, "cannot infer the `impl Trait` return type of `f`")), Some((2, "cannot infer the `impl Trait` return type of `f`"))),
         ("fn f() -> impl std::fmt::Debug {\n    let v = Vec::new();\n    v\n}\n", Some((2, "cannot infer the `impl Trait` return type of `f`")), Some((2, "cannot infer the `impl Trait` return type of `f`"))),
         ("trait Tr {}\nfn f() -> Option<impl Tr> {\n    None\n}\n", Some((3, "cannot infer the `impl Trait` return type of `f`")), Some((3, "cannot infer the `impl Trait` return type of `f`"))),
@@ -15814,5 +15814,926 @@ fn part158_nested_impl_trait_bounds_display_and_iterators_of_scalars() {
         ("fn g() { let x: Option<u8> = Some(1); for _y in x {} }\n", None, None),
         ("fn g() { let x = 'a'; for _y in x {} }\n", Some((1, "`char` is not an iterator")), Some((1, "`char` is not an iterator"))),
         ("fn g() { let n = 3usize; for _i in 0..n {} }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part159_non_defining_uses_of_impl_trait_results_in_their_own_fn() {
+    // (E0792 for a call of the fn in its own body whose result a `let` with a written type that does not name the
+    // fn's parameters takes, with other arguments than the fn's own parameters: a turbofish's type, a literal at a
+    // parameter of a parameter's type (`0` is `i32`, `"a"` is `&str`), `'static` / `'_` at a parameter's lifetime, one
+    // lifetime for two; also in a closure and a nested block. Accepted: the fn's own parameters, in another order too,
+    // a `let` without a type or with one naming a parameter, a fn without an `impl` result, another fn's call and a
+    // method's free namesake. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<u8>();\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _: u8 = bar(0u8);\n    v\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _: u8 = bar(0);\n    v\n}\n", Some((2, "expected generic type parameter, found `i32`")), Some((2, "expected generic type parameter, found `i32`"))),
+        ("fn bar<T>(v: T) -> impl Sized {\n    let _ = bar(0u8);\n    v\n}\n", None, None),
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<T>();\n}\n", None, None),
+        ("fn foo<T>() -> Option<impl Sized> {\n    let _: Option<()> = foo::<u8>();\n    None::<()>\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T, U>() -> impl Sized {\n    let _: () = foo::<U, T>();\n}\n", None, None),
+        ("fn foo<T>() -> impl Sized {\n    let _: () = foo::<Vec<T>>();\n}\n", Some((2, "expected generic type parameter, found `Vec<T>`")), Some((2, "expected generic type parameter, found `Vec<T>`"))),
+        ("fn foo<T>() -> impl Sized {\n    let f = || {\n        let _: () = foo::<u8>();\n    };\n    f();\n}\n", Some((3, "expected generic type parameter, found `u8`")), Some((3, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo(\"a\");\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `&str`")), Some((3, "expected generic type parameter, found `&str`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo(1.5f32);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `f32`")), Some((3, "expected generic type parameter, found `f32`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u32 = foo::<_>(1u8);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `u8`")), Some((3, "expected generic type parameter, found `u8`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'static>::None);\n}\n", Some((3, "expected generic lifetime parameter, found `'static`")), Some((3, "expected generic lifetime parameter, found `'static`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'_>::None);\n}\n", Some((3, "expected generic lifetime parameter, found `'_`")), Some((3, "expected generic lifetime parameter, found `'_`"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a, 'b>(_: Lt<'a>, _: Lt<'b>) -> impl Sized + 'a + 'b {\n    let _: () = foo(Lt::<'a>::None, Lt::<'a>::None);\n}\n", Some((3, "non-defining opaque type use in defining scope")), Some((3, "non-defining opaque type use in defining scope"))),
+        ("type Lt<'lt> = Option<*mut &'lt ()>;\nfn foo<'a>(_: Lt<'a>) -> impl Sized + 'a {\n    let _: () = foo(Lt::<'a>::None);\n}\n", None, None),
+        ("fn foo<T: Default>() -> impl Sized {\n    let _: () = foo::<u8>();\n    T::default()\n}\n", Some((2, "expected generic type parameter, found `u8`")), Some((2, "expected generic type parameter, found `u8`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: (u8, u8) = foo(true);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `bool`")), Some((3, "expected generic type parameter, found `bool`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u8 = foo('c');\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `char`")), Some((3, "expected generic type parameter, found `char`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: u8 = foo(-1i64);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `i64`")), Some((3, "expected generic type parameter, found `i64`"))),
+        ("fn foo<T>(x: T) -> impl Sized {\n    if false {\n        let _: T = foo(1u8);\n    }\n    x\n}\n", Some((3, "mismatched types: expected `T`, found `u8`")), Some((3, "mismatched types: expected `T`, found `u8`"))),
+        ("fn foo<T>(x: T) -> T {\n    let _: u8 = foo(1u8);\n    x\n}\n", None, None),
+        ("fn foo<T>(x: T) -> impl Sized {\n    let _: u8 = bar(1u8);\n    x\n}\nfn bar<T>(x: T) -> T { x }\n", None, None),
+        ("struct S;\nimpl S {\n    fn foo<T>(x: T) -> impl Sized {\n        let _: u8 = foo(1u8);\n        x\n    }\n}\nfn foo<T>(x: T) -> T { x }\n", None, None),
+        ("fn foo<T>(x: T) -> impl Sized {\n    for _ in 0..1 {\n        let _: i8 = foo(2i8);\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `i8`")), Some((3, "expected generic type parameter, found `i8`"))),
+        ("fn foo<T: Copy>(x: T) -> impl Sized {\n    match 1 {\n        _ => { let _: u16 = foo(3u16); }\n    }\n    x\n}\n", Some((3, "expected generic type parameter, found `u16`")), Some((3, "expected generic type parameter, found `u16`"))),
+    ]);
+}
+
+#[test]
+fn part159_closures_in_the_enclosing_fns_placeholder_environment() {
+    // (a closure's body is checked in its fn's environment: `|a| a * a` of `&T` items is E0369 as the fn's own
+    // body's would be, with no bound of the fn's giving `&T: Mul`; accepted with such a bound (`for<'x> &'x T: Mul`),
+    // by value with `T: Mul`, and the closures of the fn's bounds' methods, std's methods of `&T` and the fn's `Fn`
+    // parameter. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn func<'a, T>(a: &'a [T]) -> impl Iterator<Item = &'a T> {\n    a.iter().map(|a| a * a)\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &[T]) -> Vec<T> {\n    a.iter().map(|a| a * a).collect()\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &T) {\n    let f = |a: &T| a * a;\n}\n", Some((2, "cannot multiply `&T` by `&T`")), Some((2, "cannot multiply `&T` by `&T`"))),
+        ("fn func<T>(a: &[T]) {\n    a.iter().for_each(|x| { let _ = x + x; });\n}\n", Some((2, "cannot add `&T` to `&T`")), Some((2, "cannot add `&T` to `&T`"))),
+        ("fn func<T: std::ops::Mul<Output = T> + Copy>(a: &[T]) -> Vec<T> {\n    a.iter().map(|&a| a * a).collect()\n}\n", None, None),
+        ("fn func<T>(a: &[T]) -> Vec<T> where for<'x> &'x T: std::ops::Mul<Output = T> {\n    a.iter().map(|a| a * a).collect()\n}\n", None, None),
+        ("fn func<T: Copy + std::ops::Add<Output = T>>(a: &[T]) -> T {\n    a.iter().fold(a[0], |acc, &x| acc + x)\n}\n", None, None),
+        ("fn func<T: Clone>(a: &[T]) -> Vec<T> {\n    a.iter().map(|x| x.clone()).collect()\n}\n", None, None),
+        ("fn func<T: std::fmt::Debug>(a: &[T]) {\n    a.iter().for_each(|x| println!(\"{:?}\", x));\n}\n", None, None),
+        ("fn func<T>(a: &[T]) {\n    a.iter().for_each(|x| { let _ = x.len(); });\n}\n", Some((2, "no method named `len` found for type parameter `T` in the current scope")), Some((2, "no method named `len` found for type parameter `T` in the current scope"))),
+        ("fn func<T: AsRef<str>>(a: &[T]) -> usize {\n    a.iter().map(|x| x.as_ref().len()).sum()\n}\n", None, None),
+        ("fn func<T: PartialOrd>(a: &[T]) -> bool {\n    a.windows(2).all(|w| w[0] <= w[1])\n}\n", None, None),
+        ("fn func<T: Default>() -> T {\n    let f = || T::default();\n    f()\n}\n", None, None),
+        ("fn func<T: Into<u64> + Copy>(a: &[T]) -> u64 {\n    a.iter().map(|&x| x.into()).sum()\n}\n", None, None),
+        ("fn func<F: Fn(u8) -> u8>(f: F) -> u8 {\n    let g = |x: u8| f(x) + 1;\n    g(2)\n}\n", None, None),
+        ("fn func<T: Iterator<Item = u8>>(t: T) -> Vec<u8> {\n    t.map(|x| x * 2).collect()\n}\n", None, None),
+        ("fn func<T: std::ops::Neg<Output = T> + Copy>(a: &[T]) -> Vec<T> {\n    a.iter().map(|&x| -x).collect()\n}\n", None, None),
+        ("fn func<T>(a: Vec<T>) {\n    let _ = a.into_iter().map(|x| x * x);\n}\n", Some((2, "cannot multiply `T` by `T`")), Some((2, "cannot multiply `T` by `T`"))),
+        ("fn func<T: Ord>(mut a: Vec<T>) -> Vec<T> {\n    a.sort_by(|x, y| x.cmp(y));\n    a\n}\n", None, None),
+        ("fn func<K: std::hash::Hash + Eq, V>(m: std::collections::HashMap<K, V>) -> usize {\n    m.iter().filter(|(_, _)| true).count()\n}\n", None, None),
+        ("trait Tr { fn go(&self) -> u8; }\nfn func<T: Tr>(a: &[T]) -> Vec<u8> {\n    a.iter().map(|x| x.go()).collect()\n}\n", None, None),
+        ("trait Tr { fn go(&self) -> u8; }\nfn func<T>(a: &[T]) -> Vec<u8> {\n    a.iter().map(|x| x.go()).collect()\n}\n", Some((3, "no method named `go` found for type parameter `T` in the current scope")), Some((3, "no method named `go` found for type parameter `T` in the current scope"))),
+        ("fn func<T>(a: &[T]) -> Vec<String> {\n    a.iter().map(|x| x.to_string()).collect()\n}\n", Some((2, "no method named `to_string` found for type parameter `T` in the current scope")), Some((2, "no method named `to_string` found for type parameter `T` in the current scope"))),
+    ]);
+}
+
+#[test]
+fn part160_impl_trait_arguments_of_bounded_structs_in_fn_results() {
+    // (E0277 for an `impl Trait` given to a bounded parameter of the program's struct or enum in a fn's result, when its
+    // bounds do not imply the parameter's: `-> W<impl Clone>` of `struct W<G: Copy>` in a free fn, a trait method with
+    // or without a body and an inherent method; `-> W<impl Sized>` of `struct W<G: Send>` in a trait method without a
+    // body, through Option, Box, tuples, a reference's struct and an `impl`'s binding. Accepted: an auto trait's bound
+    // where a body gives the hidden type, bounds that imply the parameter's (Copy for Clone, Eq for PartialEq, a
+    // subtrait, `+ Send`), a trait with a blanket impl, and `impl Trait` arguments. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized> { W(1) }\n}\n", None, None),
+        ("struct W<G: Send>(G);\nfn bar() -> W<impl Sized> { W(1) }\n", None, None),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Clone>;\n}\n", Some((3, "the trait bound `impl Clone: Copy` is not satisfied")), Some((3, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Clone> { W(1) }\n}\n", Some((3, "the trait bound `impl Clone: Copy` is not satisfied")), Some((3, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nfn bar() -> W<impl Clone> { W(1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nstruct S;\nimpl S {\n    fn bar() -> W<impl Clone> { W(1) }\n}\n", Some((4, "the trait bound `impl Clone: Copy` is not satisfied")), Some((4, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\ntrait Foo {\n    fn bar() -> W<impl Copy>;\n}\n", None, None),
+        ("struct W<G: Clone>(G);\ntrait Foo {\n    fn bar() -> W<impl Copy>;\n}\n", None, None),
+        ("trait Tr {}\nstruct W<G: Tr>(G);\ntrait Foo {\n    fn bar() -> W<impl Sized>;\n}\n", Some((4, "the trait bound `impl Sized: Tr` is not satisfied")), Some((4, "the trait bound `impl Sized: Tr` is not satisfied"))),
+        ("trait Tr {}\ntrait Sub: Tr {}\nstruct W<G: Tr>(G);\ntrait Foo {\n    fn bar() -> W<impl Sub>;\n}\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> Option<W<impl Sized>>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> Box<W<impl Sized>>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> (W<impl Sized>, u8);\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Send>(G);\nstruct S;\nimpl S {\n    fn bar() -> W<impl Sized> { W(1) }\n}\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo {\n    fn bar(&self) -> W<impl Sized + Send>;\n}\n", None, None),
+        ("struct W<'a, G: Send + 'a>(&'a G);\ntrait Foo {\n    fn bar<'a>(&'a self) -> W<'a, impl Sized>;\n}\n", Some((3, "`impl Sized` cannot be sent between threads safely")), Some((3, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Sync>(G);\ntrait Foo {\n    fn bar() -> W<impl Send>;\n}\n", Some((3, "`impl Send` cannot be shared between threads safely")), Some((3, "`impl Send` cannot be shared between threads safely"))),
+        ("struct W<G: Sync>(G);\ntrait Foo {\n    fn bar() -> W<impl Send + Sync>;\n}\n", None, None),
+        ("struct W<G: std::fmt::Debug>(G);\nfn bar() -> W<impl Clone + std::fmt::Debug> { W(1) }\n", None, None),
+        ("struct W<G: PartialEq>(G);\nfn bar() -> W<impl Eq> { W(1) }\n", None, None),
+        ("struct W<G: Ord>(G);\nfn bar() -> W<impl PartialOrd> { W(1) }\n", Some((2, "the trait bound `impl PartialOrd: Ord` is not satisfied")), Some((2, "the trait bound `impl PartialOrd: Ord` is not satisfied"))),
+        ("struct W<G: Default>(G);\nfn bar() -> &'static W<impl Default> { loop {} }\n", Some((2, "cannot infer the `impl Trait` return type of `bar`")), Some((2, "cannot infer the `impl Trait` return type of `bar`"))),
+        ("struct W<G: Clone>(G);\nfn bar() -> W<impl Fn()> { W(|| ()) }\n", Some((2, "the trait bound `impl Fn(): Clone` is not satisfied")), Some((2, "the trait bound `impl Fn(): Clone` is not satisfied"))),
+        ("trait Tr {}\nimpl<T: Clone> Tr for T {}\nstruct W<G: Tr>(G);\nfn bar() -> W<impl Clone> { W(1) }\n", None, None),
+        ("struct W<T, G: Copy>(T, G);\nfn bar() -> W<String, impl Clone> { W(String::new(), 1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Copy>(G);\nfn bar() -> Vec<W<impl Clone>> { vec![W(1)] }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Send>(G);\nfn bar(x: W<impl Sized>) {}\n", Some((2, "`impl Sized` cannot be sent between threads safely")), Some((2, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<G: Copy>(G);\nfn bar(x: W<impl Clone>) {}\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("enum E<G: Copy> { A(G) }\nfn bar() -> E<impl Clone> { E::A(1) }\n", Some((2, "the trait bound `impl Clone: Copy` is not satisfied")), Some((2, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<G: Send>(G);\ntrait Foo { fn bar() -> W<impl Send>; }\nimpl Foo for () { fn bar() -> W<impl Send> { W(1) } }\n", None, None),
+        ("struct W<G: Send>(G);\ntrait Foo { fn bar() -> impl Iterator<Item = W<impl Sized>>; }\n", Some((2, "`impl Sized` cannot be sent between threads safely")), Some((2, "`impl Sized` cannot be sent between threads safely"))),
+    ]);
+}
+
+#[test]
+fn part160_refining_impl_trait_where_the_crate_denies_it() {
+    // (the refining_impl_trait lint under `#![deny(refining_impl_trait)]` or `deny(warnings)`: an impl method whose
+    // result is a written type, no result, or an `impl` with a trait the declaration's `impl` lacks. Accepted: the same
+    // bounds (an argument of them not compared), `#[allow]` / `#[expect]` on the impl or the method, the crate's
+    // allow after the deny, no deny, a method the trait's `-> impl` is not, and a nested `impl`. Each as rustc 1.97,
+    // by line)
+    part118_cases(&[
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> impl Copy {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> () {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\npub struct A;\nimpl Foo for A {\n    fn bar() -> impl Sized {}\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\nimpl Foo for u8 {\n    fn bar(&self) -> String { String::new() }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\nimpl Foo for u8 {\n    #[allow(refining_impl_trait)]\n    fn bar(&self) -> String { String::new() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl std::fmt::Display;\n}\n#[expect(refining_impl_trait)]\nimpl Foo for u8 {\n    fn bar(&self) -> String { String::new() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar(&self) -> impl Sized;\n}\nimpl Foo for u8 {\n    fn bar(&self) -> impl Sized + Send {}\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    type Item;\n    fn hello() -> impl Iterator<Item = Self::Item>;\n}\nimpl Foo for () {\n    type Item = ();\n    fn hello() -> impl Iterator<Item = ()> { [()].into_iter() }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Late {\n    fn bar<'a>(&'a self) -> impl Sized + 'a;\n}\npub struct D;\nimpl Late for D {\n    fn bar(&self) -> impl Copy + '_ {}\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\ntrait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() {}\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(warnings)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("pub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\n#![allow(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n}\nimpl Foo for () {\n    fn bar() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized;\n    fn baz() -> u8;\n}\nimpl Foo for () {\n    fn bar() -> impl Sized {}\n    fn baz() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> impl Sized { 1 }\n}\nimpl Foo for () {}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo {\n    fn bar() -> Option<impl Sized>;\n}\nimpl Foo for () {\n    fn bar() -> Option<impl Sized> { Some(1) }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait Foo<T> {\n    fn bar() -> impl Sized;\n}\nimpl Foo<u8> for () {\n    fn bar() -> u8 { 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+    ]);
+}
+
+#[test]
+fn part161_bindings_of_generic_fns_impl_trait_results() {
+    // (E0271 for a generic fn's `-> impl Tr<Assoc = X>` whose hidden type names none of the fn's parameters, when X is a
+    // type parameter (`Output = T`), a projection of one (`T::Assoc`, `<T as Trait<'a>>::Assoc`, an impl's parameter)
+    // or another type (`Output = u8`) and the hidden type's member is not it. Accepted: a bound that binds the member
+    // (`T: Trait<Assoc = ()>`, a where clause, a supertrait's binding, an impl's bound or where clause, a trait's
+    // associated type bound), hidden types that name the parameters, a member that is the binding. Each as rustc 1.97,
+    // by line)
+    part118_cases(&[
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = T::Assoc> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = T> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = T> { Foo(()) }\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait> W<T> {\n    fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n}\n", Some((8, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((8, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>(_: T) -> impl FooLike<Output = <T as Trait>::Assoc> { Foo(()) }\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait<'a> { type Assoc; }\nfn f<'a, T: Trait<'a>>() -> impl FooLike<Output = T::Assoc> {\n    Foo(())\n}\n", Some((5, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait<'a>>::Assoc`: it is `()`")), Some((5, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait<'a>>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait<Assoc = ()>>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = T::Assoc> where T: Trait<Assoc = ()> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Sub: Trait<Assoc = ()> {}\nfn f<T: Sub>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Sub: Trait where Self: Trait<Assoc = ()> {}\nfn f<T: Sub>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>(t: T) -> impl FooLike<Output = T> { Foo(t) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = ()> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>(x: T::Assoc) -> impl FooLike<Output = T::Assoc> { Foo(x) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Tr2 { type A; fn g() -> impl FooLike<Output = Self::A>; }\nimpl Tr2 for u8 { type A = (); fn g() -> impl FooLike<Output = ()> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Iterator>() -> impl Iterator<Item = T::Item> { std::iter::empty() }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Default>() -> impl FooLike<Output = T> { Foo(T::default()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait<Assoc = ()>> W<T> { fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T> W<T> where T: Trait<Assoc = ()> { fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait X { type A: Trait<Assoc = ()>; fn g() -> impl FooLike<Output = <Self::A as Trait>::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait> W<T> where T: Trait<Assoc = ()> { fn f(&self) -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = u8> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == u8`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == u8`: it is `()`"))),
+    ]);
+}
+
+#[test]
+fn part161_impl_trait_in_trait_objects_and_defining_uses_in_the_body() {
+    // (`impl` in a trait object's arguments of a fn's result (`&'static dyn Trait<impl Sized>`, `Box<dyn Iterator<Item =
+    // impl Sized>>`) is the body's type, E0282 when nothing gives it; a use of the fn's own result in its body that a
+    // written type takes gives it (`let _: &[i32] = &x` of `-> [impl Sized; 2]`, an upcast to `&dyn Trait<()>`, `x = y`,
+    // an unsized struct), but not a reference to it unsized into a trait object (`&x` for `x: &dyn Trait<impl Sized>`).
+    // Two defining uses of a generic fn's own result that differ (`let a: T = foo::<T, U>()` and `let _: T = foo::<U,
+    // T>()`). Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    if false {\n        let x = hello();\n        let _: &'static dyn Trait<()> = &x;\n    }\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `hello` is not known from its body)")), Some((3, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    if false {\n        let x = hello();\n        let _: &'static dyn Trait<()> = x;\n    }\n    todo!()\n}\n", None, None),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn bye() -> &'static dyn Trait<impl Sized> {\n    if false {\n        let mut x = bye();\n        let y: &'static (dyn Trait<()> + Send) = &();\n        x = y;\n    }\n    todo!()\n}\n", None, None),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `hello` is not known from its body)")), Some((3, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait<T> {}\nimpl Trait<u32> for u8 {}\nfn f() -> Box<dyn Trait<impl Sized>> {\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `f` is not known from its body)")), Some((3, "type annotations needed (the return type of `f` is not known from its body)"))),
+        ("fn f() -> Box<dyn Iterator<Item = impl Sized>> {\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `f` is not known from its body)")), Some((1, "type annotations needed (the return type of `f` is not known from its body)"))),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: &[i32] = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("struct Foo<T: ?Sized>(T);\nfn hello() -> Foo<[impl Sized; 2]> {\n    if false {\n        let x = hello();\n        let _: &Foo<[i32]> = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> [impl Sized; 2] {\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `hello` is not known from its body)")), Some((1, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: &[i32; 2] = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: [u8; 2] = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> Option<impl Sized> {\n    if false {\n        let x = hello();\n        let _: Option<u8> = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> (impl Sized, impl Sized) {\n    if false {\n        let x = hello();\n        let _: (u8, i32) = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> (impl Sized, impl Sized) {\n    if false {\n        let x = hello();\n        let _: (u8, _) = x;\n    }\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `hello` is not known from its body)")), Some((1, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait {}\nimpl Trait for () {}\nfn foo<T: Trait, U: Trait>() -> impl Trait {\n    let a: T = foo::<T, U>();\n    loop {}\n    let _: T = foo::<U, T>();\n}\n", Some((6, "concrete type differs from previous defining opaque type use")), Some((6, "concrete type differs from previous defining opaque type use"))),
+        ("fn f() -> Box<dyn Iterator<Item = impl Sized>> { Box::new(vec![1u8].into_iter()) }\n", None, None),
+        ("fn f<'a>(x: &'a u8) -> Box<dyn Iterator<Item = impl Sized + 'a> + 'a> { Box::new(std::iter::once(x)) }\n", None, None),
+        ("struct S;\nimpl S { fn it(&self) -> Box<dyn Iterator<Item = impl Sized>> { Box::new(vec![String::new()].into_iter()) } }\n", None, None),
+        ("trait Trait<T> {}\nimpl Trait<u32> for u8 {}\nfn f() -> Box<dyn Trait<impl Sized>> { Box::new(1u8) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part161_defining_uses_follow_lexical_bindings() {
+    const UNKNOWN: &str = "type annotations needed (the return type of `hello` is not known from its body)";
+    let unrelated = Some((1, UNKNOWN));
+    part118_cases(&[
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+    }
+    if false {
+        let _value = [1i32, 2];
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        let (_value,) = ([1i32, 2],);
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        if let Some(_value) = Some([1i32, 2]) {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        {
+            let _value = [1u16, 2];
+            let _: &[u16] = &_value;
+        }
+        {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, None, None),
+    ]);
+}
+
+#[test]
+fn part162_impl_future_of_values_that_are_not_futures() {
+    // (E0277 "`()` is not a future" for `-> impl Future` / `impl IntoFuture` (+ Send, nested in `Option<impl Future>`)
+    // of `()`, a scalar, `&str` or a reference to a scalar, and of a diverging body's `()` (`!` in 2024). Accepted:
+    // async blocks and fns, std's futures, boxed and pinned futures, a parameter bounded by Future, a trait of the
+    // program's named Future. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    1\n}\n", Some((2, "`i32` is not a future")), Some((2, "`i32` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl IntoFuture {\n    ()\n}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    \"a\"\n}\n", Some((2, "`&str` is not a future")), Some((2, "`&str` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future + Send {\n    true\n}\n", Some((2, "`bool` is not a future")), Some((2, "`bool` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> Option<impl Future> {\n    Some(())\n}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f(x: &u8) -> impl Future + '_ {\n    x\n}\n", Some((2, "`&u8` is not a future")), Some((2, "`&u8` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future<Output = u8> {\n    async { 1 }\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    std::future::ready(())\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl IntoFuture {\n    async {}\n}\n", None, None),
+        ("trait Future {}\nimpl Future for () {}\nfn f() -> impl Future {}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nasync fn g() {}\nfn f() -> impl Future {\n    g()\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> Box<dyn Future<Output = ()>> {\n    Box::new(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    Box::pin(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f<F: Future>(x: F) -> impl Future {\n    x\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> std::pin::Pin<Box<dyn Future<Output = ()>>> {\n    Box::pin(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future<Output = impl Send> {\n    async { 1u8 }\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    loop {}\n}\n", Some((2, "`()` is not a future")), Some((2, "`!` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    todo!()\n}\n", Some((2, "`()` is not a future")), Some((2, "`!` is not a future"))),
+    ]);
+}
+
+#[test]
+fn part162_calls_of_a_fn_in_its_own_body_for_other_arguments() {
+    // (A generic fn's `impl Trait` result given by a call of the fn itself whose arguments make another instance
+    // (`Some(t)`, `&t`, `(t,)`, a literal, a turbofish type, the fn's own result, another fn's `impl Trait` result):
+    // E0720 when no other value gives the hidden type, E0792 at the last value when one does. Accepted: calls that pass
+    // the parameters on (`f(n - 1, t)`, `f(t.clone())`), with or without another value. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn opaque<T>(t: T) -> impl Sized {\n    opaque(Some(t))\n}\n", Some((1, "cannot resolve opaque type (`opaque` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`opaque` returns its own result for other arguments)"))),
+        ("fn g<T>(t: T) -> impl Sized {\n    if true {\n        return g(Some(t));\n    }\n    loop {}\n}\n", Some((1, "cannot resolve opaque type (`g` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`g` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return 1;\n    }\n    f(n - 1, Some(t))\n}\n", Some((5, "expected generic type parameter, found `Option<T>`")), Some((5, "expected generic type parameter, found `Option<T>`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, Some(t));\n    }\n    1\n}\n", Some((5, "expected generic type parameter, found `Option<T>`")), Some((5, "expected generic type parameter, found `Option<T>`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, Some(t));\n    }\n    panic!()\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return f::<u8>(1, 2);\n    }\n    1\n}\n", Some((5, "expected generic type parameter, found `u8`")), Some((5, "expected generic type parameter, found `u8`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, &t);\n    }\n    1u8\n}\n", Some((5, "expected generic type parameter, found `&T`")), Some((5, "expected generic type parameter, found `&T`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, 5u8);\n    }\n    todo!()\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(t: T) -> impl Sized {\n    f((t,))\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(t: T) -> impl Sized {\n    f([t])\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return 1;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T: Clone>(n: u32, t: T) -> impl Clone {\n    if n == 0 {\n        return t;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn g<T>(t: &'static T) -> &'static impl Sized {\n    if true {\n        return g(t);\n    }\n    todo!()\n}\n", None, None),
+        ("fn f<T>(t: T) -> impl Sized {\n    f(t)\n}\n", None, None),
+        ("fn f() -> impl Sized {\n    f()\n}\n", None, None),
+        ("fn f<T: Clone>(n: u32, t: T) -> impl Clone {\n    let t = t.clone();\n    if n == 0 {\n        return t;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, t);\n    }\n    panic!()\n}\n", None, None),
+        ("fn f<T: Clone>(c: bool, t: T) -> impl Clone {\n    if c {\n        return f(false, t.clone());\n    }\n    t\n}\n", None, None),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n > 0 {\n        return f(n - 1, t);\n    }\n    (n, 1)\n}\n", None, None),
+        ("fn f<T>(t: T) -> impl Sized {\n    let g = |x: u8| {\n        return Some(x);\n    };\n    let _ = g(1);\n    f(t)\n}\n", None, None),
+        ("fn f<T, U>(t: T, u: U) -> impl Sized {\n    f::<T, U>(t, u)\n}\n", None, None),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    match n {\n        0 => return 1,\n        _ => {}\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T>(n: u32, _: T) -> impl Copy {\n    let f = |n: u32, value: u8| n as u8 + value;\n    if n == 0 {\n        return f(1, 2u8);\n    }\n    3u8\n}\n", None, None),
+        ("fn f<T>(_: T) -> impl Copy {\n    let f = |value: u8| value;\n    f(2u8)\n}\n", None, None),
+        ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    if true {\n        return x;\n    }\n    repeat(wrap(x))\n}\n", Some((8, "expected generic type parameter, found `impl Sized`")), Some((8, "expected generic type parameter, found `impl Sized`"))),
+        ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    repeat(wrap(x))\n}\n", Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)")), Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)"))),
+        ("pub fn wrap<T>(x: T) -> T {\n    x\n}\nfn repeat<T>(c: bool, x: T) -> impl Sized {\n    if c {\n        return x;\n    }\n    repeat(c, wrap(x))\n}\n", None, None),
+        ("trait T {}\nfn wrap(x: impl T) -> impl T {\n    wrap(wrap(x))\n}\n", Some((2, "cannot resolve opaque type (`wrap` returns its own result for other arguments)")), Some((2, "cannot resolve opaque type (`wrap` returns its own result for other arguments)"))),
+        ("trait T {}\nimpl T for u8 {}\nfn wrap(c: bool, x: impl T) -> impl T {\n    if c {\n        return wrap(false, x);\n    }\n    x\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part163_impl_trait_results_of_trait_methods_in_generic_bodies() {
+    // (A trait method `fn create() -> impl Clone;` called on a parameter in a generic body gives the opaque
+    // `<T as P>::__rpitit_create`, bounded by the `impl`'s bounds: `let () = t.bar()`, `let _: u8 = T::create()` and
+    // `need::<C: Copy>(T::create())` are E0308/E0277, two parameters' results are told apart ("expected `impl Clone`
+    // (type parameter `T`), found `impl Clone` (type parameter `U`)"), and an `impl Fn()` without `+ 'static` is
+    // E0310 in a `Box<dyn Fn()>`. Accepted: uses its bounds allow (clone, Iterator's methods, Deref, Into, ==,
+    // `T: 'static`), a supertrait's method, a trait's default method, and an instance with a real type. Each as
+    // rustc 1.97, by line)
+    part118_cases(&[
+        ("trait Foo { fn bar(self) -> impl Clone; }\nfn foo<T: Foo>(t: T) {\n    let () = t.bar();\n}\n", Some((3, "mismatched types: expected `impl Clone`, found `()`")), Some((3, "mismatched types: expected `impl Clone`, found `()`"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P, U: P>() {\n    let _ = match true {\n        true => T::create(),\n        false => U::create(),\n    };\n}\n", Some((5, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)")), Some((5, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let _ = match true {\n        true => T::create(),\n        false => T::create(),\n    };\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let x = T::create();\n    let _y = x.clone();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let _y: u8 = T::create();\n}\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("trait O { fn f() -> impl Fn(); }\nfn a<T: O>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", Some((3, "the associated type `impl Fn()` may not live long enough (it must outlive `'static`)")), Some((3, "the associated type `impl Fn()` may not live long enough (it must outlive `'static`)"))),
+        ("trait O { fn f() -> impl Fn(); }\nfn a<T: O + 'static>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", None, None),
+        ("trait O { fn f() -> impl Fn() + 'static; }\nfn a<T: O>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", None, None),
+        ("use std::fmt::Debug;\ntrait G { fn get(&self) -> impl Debug; }\nfn f<T: G>(t: &T) {\n    println!(\"{:?}\", t.get());\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) {\n    for x in t.it() {\n        let _: u8 = x;\n    }\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) {\n    for x in t.it() {\n        let _: u16 = x;\n    }\n}\n", Some((4, "mismatched types: expected `u16`, found `u8`")), Some((4, "mismatched types: expected `u16`, found `u8`"))),
+        ("trait P { fn create() -> impl Clone; }\nfn need<C: Clone>(_: C) {}\nfn f<T: P>() {\n    need(T::create());\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn need<C: Copy>(_: C) {}\nfn f<T: P>() {\n    need(T::create());\n}\n", Some((4, "the trait bound `impl Clone: Copy` is not satisfied")), Some((4, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("use std::ops::Deref;\ntrait N { fn name(&self) -> impl Deref<Target = str>; }\nfn f<T: N>(t: &T) -> usize {\n    let s: &str = &*t.name();\n    s.len()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; fn dup(&self) { let a = Self::create(); let _b = a.clone(); } }\n", None, None),
+        ("trait P { fn create() -> impl Into<u8>; }\nfn f<T: P>() -> u8 {\n    T::create().into()\n}\n", None, None),
+        ("trait P { fn create() -> impl PartialEq; }\nfn f<T: P>() -> bool {\n    T::create() == T::create()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P, U: P>() {\n    let _v = vec![T::create(), U::create()];\n}\n", Some((3, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)")), Some((3, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() -> impl Clone {\n    T::create()\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) -> u8 {\n    t.it().map(|x| x + 1).sum::<u8>()\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) -> u8 {\n    t.it().next().unwrap()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\ntrait Q: P {}\nfn f<T: Q>() {\n    let x = T::create();\n    let _y = x.clone();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T>() where T: P {\n    let _: () = T::create();\n}\n", Some((3, "mismatched types: expected `()`, found `impl Clone`")), Some((3, "mismatched types: expected `()`, found `impl Clone`"))),
+        ("trait P { fn create() -> impl Sized; }\nfn f<T: P>() {\n    let _ = T::create();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let a = T::create();\n    let _b = a;\n    let _c = a;\n}\n", Some((5, "use of moved value: `a` (moved at 4:14)")), Some((5, "use of moved value: `a` (moved at 4:14)"))),
+        ("trait P { fn create() -> impl Copy; }\nfn f<T: P>() {\n    let a = T::create();\n    let _b = a;\n    let _c = a;\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() -> u8 {\n    T::create()\n}\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("trait P { fn create() -> impl Clone; }\nstruct S;\nimpl P for S { fn create() -> impl Clone { 1u8 } }\nfn f<T: P>() { let _x = T::create(); }\nfn g() { f::<S>(); }\n", None, None),
+        ("use std::fmt::Display;\ntrait P { fn create() -> impl Display; }\nfn f<T: P>() -> String {\n    format!(\"{}\", T::create())\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part164_trait_path_calls_and_impl_trait_results_under_references() {
+    // (`T::f(&x)` of a trait of the program's whose method takes `&self`: `Self` is x's type, with no autoderef, so
+    // without an impl for it the call is E0277 at the argument (`&S: T`, `&dyn T: T`, `&&S: T`), and an `impl Trait`
+    // result's body ending so reports it there, not as an inference error at the fn (impl-trait/in-trait/
+    // issue-102140.rs). A generic fn's `-> &'a impl Trait` captures its type parameters: a call's type arguments
+    // outlive the call's 'a, so returning it as `&'t impl Trait` needs `T: 't` (E0309,
+    // impl-trait/unactionable_diagnostic.rs), and its result borrows for 'a (E0515 of a local passed). A body's
+    // `let d: &dyn Tr = &o;` infers the object's lifetime apart from the reference's, so `d.m()` of `impl dyn Tr`
+    // is accepted; `&'a dyn Tr` keeps 'a. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nfn g(s: &S) -> u8 { T::f(s) }\n", Some((3, "the trait bound `S: T` is not satisfied")), Some((3, "the trait bound `S: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nimpl T for S { fn f(&self) -> u8 { 1 } }\nfn g(s: &S) -> u8 { T::f(&s) }\n", Some((4, "the trait bound `&S: T` is not satisfied")), Some((4, "the trait bound `&S: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nimpl dyn T { fn other(&self) -> u8 { T::f(&self) } }\n", Some((2, "the trait bound `&dyn T: T` is not satisfied")), Some((2, "the trait bound `&dyn T: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nfn g(s: &dyn T) -> u8 { T::f(&s) }\n", Some((2, "the trait bound `&dyn T: T` is not satisfied")), Some((2, "the trait bound `&dyn T: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nimpl T for S { fn f(&self) -> u8 { 1 } }\nfn g(s: &S) -> u8 { T::f(s) }\nfn h(s: &dyn T) -> u8 { T::f(s) }\nfn k(s: &Box<dyn T>) -> u8 { T::f(&**s) }\n", None, None),
+        ("trait T { fn f(&self) -> u8; }\nimpl<X: T + ?Sized> T for &X { fn f(&self) -> u8 { 2 } }\nfn h(s: &dyn T) -> u8 { T::f(&s) }\n", None, None),
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nimpl T for S { fn f(&self) -> u8 { 1 } }\nfn g(s: &S) -> u8 { T::f(&&s) }\n", Some((4, "the trait bound `&&S: T` is not satisfied")), Some((4, "the trait bound `&&S: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nimpl T for S { fn f(&self) -> u8 { 1 } }\nimpl T for &S { fn f(&self) -> u8 { 2 } }\nfn g(s: &S) -> u8 { T::f(&s) }\n", None, None),
+        ("trait T { fn f(&self) -> u8; }\ntrait U { fn f(&self) -> u8; }\nstruct S;\nimpl U for S { fn f(&self) -> u8 { 1 } }\nfn g(s: &S) -> u8 { T::f(s) }\n", Some((5, "the trait bound `S: T` is not satisfied")), Some((5, "the trait bound `S: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8; }\nstruct S;\nimpl T for S { fn f(&self) -> u8 { 1 } }\nfn g(v: &Vec<S>) -> u8 { T::f(&v[0]) + T::f(v.first().unwrap()) }\nfn h(v: &[S]) -> u8 { T::f(&v) }\n", Some((5, "the trait bound `&[S]: T` is not satisfied")), Some((5, "the trait bound `&[S]: T` is not satisfied"))),
+        ("trait T { fn f(&self) -> u8 { 0 } }\nimpl T for u8 {}\nimpl T for str {}\nfn g(s: &str, n: u8) -> u8 { T::f(s) + T::f(&n) + T::f(&3u8) }\nfn h(s: &String) -> u8 { T::f(s) }\n", Some((5, "the trait bound `String: T` is not satisfied")), Some((5, "the trait bound `String: T` is not satisfied"))),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\npub fn bar<'t, T>(post: T, x: &'t Foo) -> &'t impl Trait { foo(post, x) }\n", Some((5, "the parameter type `T` may not live long enough (it must outlive `'t`)")), Some((5, "the parameter type `T` may not live long enough (it must outlive `'t`)"))),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\npub fn bar<'t, T: 't>(post: T, x: &'t Foo) -> &'t impl Trait { foo(post, x) }\n", None, None),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\npub fn bar<'t, T>(post: T, x: &'t Foo) { let _ = foo(post, x); }\n", None, None),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\npub fn bar<'t>(post: String, x: &'t Foo) -> &'t impl Trait { foo(post, x) }\npub fn baz<'t, T>(post: &T, x: &'t Foo) -> &'t impl Trait { foo(post, x) }\n", Some((6, "lifetime may not live long enough (`'_` must outlive `'t`)")), Some((6, "lifetime may not live long enough (`'_` must outlive `'t`)"))),
+        ("use std::fmt::Debug;\nfn id<'a, T: Debug>(x: &'a T) -> &'a impl Debug { x }\nfn c<'a, T: Debug>(x: &'a T) -> &'a impl Debug { id(x) }\nfn use_it() { let s = String::new(); let r = id(&s); println!(\"{:?}\", r); println!(\"{:?}\", c(&s)); }\n", None, None),
+        ("use std::fmt::Debug;\nstruct W<T>(T);\nimpl<T: Debug> W<T> { fn get<'a>(&'a self) -> &'a impl Debug { &self.0 } }\nfn f<'a, T: Debug>(w: &'a W<T>) -> &'a impl Debug { w.get() }\nfn use_it() { let w = W(3); println!(\"{:?}\", f(&w)); }\n", None, None),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn mk<'a, F: Fn()>(_f: F, x: &'a Foo) -> &'a impl Trait { x }\nfn use_<'a>(x: &'a Foo) -> &'a impl Trait { let n = 1; mk(move || { let _ = n; }, x) }\nfn use_it() { let f = Foo; let _ = use_(&f); }\n", None, None),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn mk<'a, F: Fn()>(_f: F, x: &'a Foo) -> &'a impl Trait { x }\nfn use_<'a>(x: &'a Foo) -> &'a impl Trait { let n = 1; mk(|| { let _ = &n; }, x) }\nfn use_it() { let f = Foo; let _ = use_(&f); }\n", Some((5, "cannot return value referencing local variable `n`")), Some((5, "cannot return value referencing local variable `n`"))),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\nfn bar<'t>(x: &'t Foo) -> &'t impl Trait { let s = 5; foo(&s, x) }\n", Some((5, "cannot return value referencing local variable `s`")), Some((5, "cannot return value referencing local variable `s`"))),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\nfn bar<'t>(x: &'t Foo) -> &'t Foo { let f: &'t Foo = x; let _ = foo(1, f); f }\nfn ret_local<P>(p: P) -> bool { let f = Foo; let r = foo(p, &f); let _ = r; true }\nfn use_it() { let _ = ret_local(3); }\n", None, None),
+        ("pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn foo<'x, P>(_post: P, x: &'x Foo) -> &'x impl Trait { x }\nfn bad<'t, P>(p: P) -> &'t impl Trait { let f = Foo; foo(p, &f) }\n", Some((5, "the parameter type `P` may not live long enough (it must outlive `'t`)")), Some((5, "the parameter type `P` may not live long enough (it must outlive `'t`)"))),
+        ("trait Marker {}\nimpl Marker for u32 {}\ntrait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl MyTrait for &dyn MyTrait { fn foo(&self) -> u32 { 1 } }\nimpl dyn MyTrait {\n    fn other(&self) -> impl Marker { MyTrait::foo(&self) }\n}\nfn use_it() { let o = Outer; let d: &dyn MyTrait = &o; let _ = d.other(); }\n", None, None),
+        ("trait Marker {}\nimpl Marker for u32 {}\ntrait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl Outer {\n    fn other(&self) -> impl Marker { MyTrait::foo(self) }\n    fn other2(&self) -> impl Marker { MyTrait::foo(&self) }\n}\nfn use_it() { let o = Outer; let _ = o.other(); let _ = o.other2(); }\n", Some((8, "the trait bound `&Outer: MyTrait` is not satisfied")), Some((8, "the trait bound `&Outer: MyTrait` is not satisfied"))),
+        ("trait Marker {}\nimpl Marker for u32 {}\ntrait MyTrait {\n    fn foo(&self) -> impl Marker where Self: Sized;\n}\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> impl Marker { 42 } }\nimpl dyn MyTrait {\n    fn other(&self) -> u32 { 1 }\n}\nimpl Outer { fn o(&self) -> impl Marker { MyTrait::foo(&self) } }\n", Some((11, "the trait bound `&Outer: MyTrait` is not satisfied")), Some((11, "the trait bound `&Outer: MyTrait` is not satisfied"))),
+        ("trait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl dyn MyTrait {\n    fn other(&self) -> u32 { 1 }\n}\nfn use_it() { let o = Outer; let d: &dyn MyTrait = &o; let _ = d.other(); }\n", None, None),
+        ("trait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl dyn MyTrait {\n    fn other(&self) -> u32 { 1 }\n}\nfn a() { let o = Outer; let d = &o as &dyn MyTrait; let _ = d.other(); }\nfn b() { let o = Outer; (&o as &dyn MyTrait).other(); }\nfn c(d: &dyn MyTrait) { d.other(); }\n", Some((9, "lifetime may not live long enough (`'_` must outlive `'static`)")), Some((9, "lifetime may not live long enough (`'_` must outlive `'static`)"))),
+        ("trait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl dyn MyTrait { fn other(&self) -> u32 { 1 } }\nfn f<'a>(o: &'a Outer) { let d: &'a dyn MyTrait = o; d.other(); }\nfn g<'a>(o: &'a Outer) { let d: &dyn MyTrait = o; d.other(); }\nfn h() { let o = Outer; let d: &dyn MyTrait = &o; d.other(); }\nfn i() { let o = Outer; let d: Box<dyn MyTrait> = Box::new(Outer); d.other(); let _ = o; }\nfn j<'a>(o: &'a Outer) { let d: &'_ dyn MyTrait = o; d.other(); }\nfn k() { let o = Outer; let d: (&dyn MyTrait, u8) = (&o, 1); d.0.other(); }\nfn l() { let o = Outer; let d: Option<&dyn MyTrait> = Some(&o); d.unwrap().other(); }\nfn m() { let o = Outer; let d: &dyn MyTrait; d = &o; d.other(); }\n", Some((5, "lifetime may not live long enough (`'a` must outlive `'static`)")), Some((5, "lifetime may not live long enough (`'a` must outlive `'static`)"))),
+        ("trait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl dyn MyTrait { fn other(&self) -> u32 { 1 } }\nfn k1() { let o = Outer; let d: (&dyn MyTrait, u8) = (&o, 1); let e = d.0; e.other(); }\nfn k2() { let o = Outer; let d: (&dyn MyTrait, u8) = (&o, 1); let _ = d; }\nfn k3() { let o = Outer; let d: (&dyn MyTrait,) = (&o,); d.0.other(); }\nfn k4() { let o = Outer; let x: &dyn MyTrait = &o; let d: (&dyn MyTrait, u8) = (x, 1); d.0.other(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
+    // (An impl's GAT `where 'a: 'x` of its own lifetime and one of the impl's is E0276 unless the trait's GAT has such
+    // a predicate (`'a: 't`) or the impl's implies it (`'x: 'a`, `Self: 'a` with Self = `&'x _`), and `'a: 'static`
+    // likewise (impl-trait/in-trait/bad-item-bound-within-rpitit.rs). A trait method's early-bound lifetimes (those
+    // with bounds) are its impl's by position: an impl with as many and the same bounds must use them as the trait does,
+    // so `fn foo<'a: 'static>(&'a self)` for `fn foo<'a: 'static, 'late>(&'late self)` is E0308 "method not compatible
+    // with trait" at the impl's fn, `impl Trait` results too (impl-trait/in-trait/do-not-imply-from-trait-impl.rs), and
+    // two early-bound lifetimes used the other way round E0623 "lifetime mismatch". A GAT predicate on a type that names
+    // its lifetime (`&'a (): 'static`) and an outlives that only a projection's well-formedness gives (`<&'a &'b () as
+    // P>::X`) are not compared. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where 'x: 'b; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where 'a: 't; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where Self: 'a; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a> = &'a u8 where 'a: 'static; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s: 'static> Tr for S<'s> { type X<'a> = &'a u8 where 'a: 's; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a> = &'a u8 where 's: 'a, Self: 'a; }\n", None, None),
+        ("trait Tr { type X<'a, T> where Self: 'a, T: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a, T> = &'a T where T: 'a, 'a: 's; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; fn f(&self) -> Self::X<'_>; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> {\n    type X<'a> = &'a u8\n    where\n        'a: 's;\n    fn f(&self) -> Self::X<'_> { self.0 }\n}\n", Some((6, "impl has stricter requirements than trait")), Some((6, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nimpl<'a, I: 'a + Iterable> Iterable for &'a I {\n    type Item<'b> = I::Item<'a>\n    where\n        'b: 'a;\n}\n", Some((9, "impl has stricter requirements than trait")), Some((9, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nstruct S<'x>(&'x u8);\nimpl<'x> Iterable for S<'x> {\n    type Item<'b> = &'b u8\n    where\n        'b: 'x;\n}\n", Some((10, "impl has stricter requirements than trait")), Some((10, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nimpl<'a> Iterable for &'a u8 {\n    type Item<'b> = &'b u8\n    where\n        'b: 'a;\n}\n", Some((9, "impl has stricter requirements than trait")), Some((9, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where Self: 'b; }\n", None, None),
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where 'x: 'b, Self: 'b; }\n", None, None),
+        ("trait Tr { type X<'a, 'b> where 'a: 'b; }\nstruct S;\nimpl Tr for S { type X<'a, 'b> = &'a &'b u8 where 'b: 'a; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a, 'b> where 'a: 'b; }\nstruct S;\nimpl Tr for S { type X<'a, 'b> = &'b &'a u8 where 'a: 'b; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where 'a: 't, Self: 'a; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", None, None),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n    fn first(&self) -> Option<Self::Item<'_>>;\n}\nimpl<T> Iterable for Vec<T> {\n    type Item<'a> = &'a T where T: 'a;\n    fn first(&self) -> Option<&T> { self.get(0) }\n}\nfn f<I: Iterable>(i: &I) -> bool { i.first().is_some() }\n", None, None),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nstruct W<'w, T>(&'w T);\nimpl<'w, T> Iterable for W<'w, T> {\n    type Item<'a> = &'a T\n    where\n        'a: 'w,\n        T: 'a;\n}\n", Some((10, "impl has stricter requirements than trait")), Some((10, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a>: Copy where Self: 'a; }\nimpl<'x> Tr for &'x str { type X<'b> = &'b str where 'b: 'x, 'x: 'b; }\n", Some((2, "impl has stricter requirements than trait")), Some((2, "impl has stricter requirements than trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> u8;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> u8 {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self, x: &'a u8) -> u8 {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> impl Sized;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> impl Sized {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait MkStatic { fn mk_static(self) -> &'static str; }\nimpl MkStatic for &'static str { fn mk_static(self) -> &'static str { self } }\ntrait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> impl MkStatic;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> impl MkStatic + 'static {\n        self\n    }\n}\n", Some((7, "method not compatible with trait")), Some((7, "method not compatible with trait"))),
+        ("trait Foo { fn foo<'a: 'static>(&'a self) -> u8; }\nimpl Foo for str { fn foo<'a: 'static>(&'a self) -> u8 { 0 } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8; }\nimpl Foo for str { fn foo<'a: 'static, 'l>(&'l self, x: &'a u8) -> u8 { *x } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'a u8; }\nstruct S;\nimpl F for S { fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'x u8 { x } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'a u8; }\nstruct S;\nimpl F for S { fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'y u8 { y } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'b u8; }\nstruct S;\nimpl F for S {\n    fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'x u8 { x }\n}\n", Some((4, "lifetime mismatch")), Some((4, "lifetime mismatch"))),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> u8; }\nstruct S;\nimpl F for S {\n    fn f<'x, 'y: 'x>(&self, x: &'y u8, y: &'x u8) -> u8 { *x + *y }\n}\n", Some((4, "lifetime mismatch")), Some((4, "lifetime mismatch"))),
+        ("trait Foo { fn foo<'a>(&'a self) -> u8 where 'a: 'static; }\nimpl Foo for str { fn foo<'a>(&'a self) -> u8 where 'a: 'static { 0 } }\n", None, None),
+        ("trait Foo { fn foo<'a, 'late>(&'late self, x: &'a u8) -> u8 where 'a: 'static; }\nimpl Foo for str {\n    fn foo<'a>(&'a self, x: &'a u8) -> u8 where 'a: 'static { *x }\n}\n", Some((3, "method not compatible with trait")), Some((3, "method not compatible with trait"))),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static, 'l>(&'l self) -> impl Sized { 0 } }\nfn g(s: &str) { let _ = s.foo(); }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized + 'static { *x } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> u8; }\nstruct S<'s>(&'s u8);\nimpl<'s> Foo for S<'s> { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x + *self.0 } }\n", None, None),
+        ("trait Tr {\n    type X<'a> where &'a (): 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where &'a (): 'static, 'a: 'x;\n}\n", None, None),
+        ("trait Tr {\n    type X<'a> where std::marker::PhantomData<&'a ()>: 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where std::marker::PhantomData<&'a ()>: 'static, 'a: 'x;\n}\n", None, None),
+        ("trait P { type X; }\nimpl<T> P for T { type X = (); }\ntrait F {\n    fn f<'a, 'b>(x: &'a u8, y: &'b u8)\n        -> <&'a &'b () as P>::X;\n}\nimpl F for () {\n    fn f<'x, 'y>(x: &'y u8, y: &'x u8)\n        -> <&'x &'y () as P>::X { () }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part166_impl_trait_results_of_unit_closure_calls_slice_into_iter_and_diverging_self_uses() {
+    // (A `-> impl Trait` whose tail calls a closure with no value, `(|| {})()`, has `()` for its hidden type, and one
+    // whose tail is an iterator call (`v.into_iter()` as the block's last value) has the iterator library in its
+    // prelude. `into_iter` of a slice reference is the slice's `Iter` / `IterMut`, so `-> impl Iterator<Item = &u8>`
+    // of `v.into_iter()` on `&[u8]` is inferred. A body that only diverges after a typed `let` of its own call, `let _:
+    // () = foo(); loop {}`, has that type for its hidden type when it names no region or the call names the fn's own
+    // lifetimes in order (`bar::<'a>()`, impl-trait/defining-use-uncaptured-non-universal-region.rs); another (`let _:
+    // &'a u8 = foo(x);`, `foo::<'static>()`) is rustc's "concrete type differs from previous defining opaque type
+    // use" at that `let`. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u32> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl DoubleEndedIterator<Item = u32> { v.into_iter() }\n", None, None),
+        ("pub fn f<T>(v: Vec<T>) -> impl ExactSizeIterator<Item = T> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: &[u8]) -> impl Iterator<Item = &u8> + '_ { v.iter() }\n", None, None),
+        ("pub fn f(v: &mut Vec<u8>) -> impl Iterator<Item = &mut u8> + '_ { v.iter_mut() }\n", None, None),
+        ("pub fn f<'a>(v: &'a [(u8, &'a str)]) -> impl DoubleEndedIterator<Item = &'a (u8, &'a str)> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u32> {\n    v.into_iter()\n}\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u32`")), Some((1, "to be an iterator that yields `u8`, but it yields `u32`"))),
+        ("pub fn f() -> impl Sized { (|| {})() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| {})() }\n", None, None),
+        ("pub fn f() -> impl std::fmt::Debug { (|| ())() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| { let _x = 1; })() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| 1u8)() }\n", None, None),
+        ("pub fn f() -> impl Clone { (|| String::new())() }\n", None, None),
+        ("pub fn f() -> Result<impl std::fmt::Display, ()> { (|| { return Ok(42u32); })() }\n", None, None),
+        ("pub fn foo<'a>() -> impl Sized + 'a {\n    let _: () = foo::<'a>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: () = foo();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: u8 = foo();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: u8 = foo();\n    panic!()\n}\n", None, None),
+        ("pub fn foo() -> impl Copy {\n    let _: String = foo();\n    loop {}\n}\n", Some((1, "the trait bound `String: Copy` is not satisfied")), Some((1, "the trait bound `String: Copy` is not satisfied"))),
+        ("pub fn foo<'a>(x: &'a u8) -> impl Sized + 'a {\n    let _: &'a u8 = foo(x);\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = &'a u8> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: &mut [u8]) -> impl Iterator<Item = &mut u8> + '_ { v.into_iter() }\n", None, None),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = &'a u8> { let i = v.into_iter(); i }\n", None, None),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = u8> + 'a { v.into_iter().map(|x| *x) }\n", None, None),
+        ("pub fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("pub fn f(v: &[u8]) -> u32 { let mut s = 0; for x in v.into_iter() { s += *x as u32; } s }\n", None, None),
+        ("pub fn f(v: &mut [u8]) { for x in v.into_iter() { *x += 1; } }\n", None, None),
+        ("pub fn f(v: &[u8]) { for x in v.into_iter() { *x += 1; } }\n", Some((1, "cannot assign to `*x`, which is behind a `&` reference")), Some((1, "cannot assign to `*x`, which is behind a `&` reference"))),
+        ("pub fn bar<'a: 'a>() -> impl Sized + 'a {\n    let _: *mut &'a () = bar::<'a>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo<'a: 'a>() -> impl Sized + 'a {\n    let _: &'a u8 = foo::<'static>();\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn foo<'a, 'b>() -> impl Sized + 'a + 'b {\n    let _: (&'a u8, &'b u8) = foo::<'a, 'b>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo<'a, 'b>() -> impl Sized + 'a + 'b {\n    let _: (&'a u8, &'b u8) = foo::<'b, 'a>();\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn foo<'a>(x: &'a u8) -> impl Sized + 'a {\n    let _: &'a u8 = foo::<'a>(x);\n    loop {}\n}\n", Some((2, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")), Some((2, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present"))),
+    ]);
+}
+
+#[test]
+fn part166_methods_of_closure_bounded_parameters_and_literal_tails_of_generic_results() {
+    // (A type parameter bounded only by a closure trait, `F: Fn()` or `impl FnMut(u8)`, has the call methods alone: a
+    // method of the program's trait that no impl gives every such type, `impl Tr for fn() {}`, is E0599 "no method
+    // named `m` found for type parameter" (suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs), as is one of
+    // no trait; a blanket impl over the closure bound or a bound naming the trait gives it. A generic fn whose result
+    // is its type parameter and whose tail is a literal (`()`, `true`, `0`, a string) is E0308 "expected `T`, found
+    // `()`" even when no call instantiates it with another type (return/return-impl-trait.rs). Each as rustc 1.97, by
+    // line)
+    part118_cases(&[
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: impl Fn()) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("pub fn t<F: Fn()>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("pub fn t<F: FnOnce() -> u8>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for u8 {}\npub fn t<F: FnMut(u8)>(f: F) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `F` in the current scope")), Some((3, "no method named `m` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: impl Fn() -> dyn std::fmt::Debug) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t<F: Fn() + Copy>(f: F) { f(); f.m(); }\n", Some((3, "no method named `m` found for type parameter `F` in the current scope")), Some((3, "no method named `m` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn(u8) -> u8 {}\npub fn t(f: impl Fn(u8) -> u8) -> u8 { f.m(); f(1) }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("pub fn t<F: std::ops::Fn()>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl<F: Fn()> Tr for F {}\npub fn t(f: impl Fn()) { f.m(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t<F: Fn() + Tr>(f: F) { f.m(); f(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl<T> Tr for T {}\npub fn t<F: FnMut(u8) -> u32>(f: F) { f.m(); }\n", None, None),
+        ("pub fn t<F: Fn() + Clone>(f: F) { let g = f.clone(); g(); let _ = f.to_owned(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: fn()) { f.m(); }\n", None, None),
+        ("trait Tr { fn m(&self) -> u8 { 0 } }\nimpl<F: Fn() -> u8> Tr for F {}\npub fn t<F: Fn() -> u8>(f: F) -> u8 { f.m() + f() }\n", None, None),
+        ("use std::any::Any;\npub fn t<F: Fn() + 'static>(f: F) { let _ = f.type_id(); let _: Box<dyn Fn()> = Box::new(f); }\n", None, None),
+        ("pub fn t<F: Fn() -> u8>(f: F) -> u8 { let g = &f; g() + (f)() }\n", None, None),
+        ("pub fn t<F: Fn(&str) -> String>(f: F) -> String { f(\"a\").to_uppercase() }\n", None, None),
+        ("pub fn bar<T: std::marker::Sync>() -> T { () }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T>() -> T where T: Send { () }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Default>() -> T { 0 }\n", Some((1, "mismatched types: expected `T`, found `i32`")), Some((1, "mismatched types: expected `T`, found `i32`"))),
+        ("pub fn bar<T>() -> T {\n    ()  // a comment\n}\n", Some((2, "mismatched types: expected `T`, found `()`")), Some((2, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Clone>() -> T { \"s\" }\n", Some((1, "mismatched types: expected `T`, found `&str`")), Some((1, "mismatched types: expected `T`, found `&str`"))),
+        ("pub fn bar<T>() -> T { true }\n", Some((1, "mismatched types: expected `T`, found `bool`")), Some((1, "mismatched types: expected `T`, found `bool`"))),
+        ("pub fn bar<T: Copy>() -> T { () }\npub fn g() { let _: () = bar(); }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Copy>() -> T { () }\npub fn g() { bar::<()>(); }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("trait Tr {}\nimpl Tr for () {}\npub fn bar<T: Tr>() -> T where Vec<usize>: Clone { () }\npub fn g() { bar::<()>(); }\n", Some((3, "mismatched types: expected `T`, found `()`")), Some((3, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Default>() -> T { T::default() }\npub fn g() { let _: u8 = bar(); }\n", None, None),
+        ("pub fn bar<T: From<u8>>() -> T { 0.into() }\npub fn g() { let _: u32 = bar(); }\n", None, None),
+        ("pub fn bar<T: From<u8>>() -> T { T::from(0) }\npub fn g() { let _: u32 = bar(); }\n", None, None),
+        ("pub fn bar() -> impl Sized { () }\npub fn g() { bar(); }\n", None, None),
+        ("pub fn bar<T>(t: T) -> T { t }\npub fn g() { bar(()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part166_impl_iterator_item_bindings_against_the_hidden_type() {
+    // (`-> impl Iterator<Item = X>` whose hidden type yields another type is E0271 "expected `I` to be an iterator
+    // that yields `X`, but it yields `Y`" at the signature (iterators/rpit-method-chain-no-ice.rs,
+    // iterators/invalid-iterator-chain-in-return-position.rs). Only for item types written of primitives, references,
+    // slices, arrays, tuples and named types over them, and, for the hidden type's, no `i32` / `f64`: a literal's
+    // integer type is inferred from the bound (`-> impl Iterator<Item = u8> { 0..3 }`), and a closure, trait object or
+    // fn pointer item may stand behind a coercion. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn f() -> impl Iterator<Item = u8> { 0u32..3 }\n", Some((1, "mismatched types: expected `Range<u8>`, found `Range<u32>`")), Some((1, "mismatched types: expected `Range<u8>`, found `Range<u32>`"))),
+        ("fn f(v: Vec<u16>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u16`")), Some((1, "to be an iterator that yields `u8`, but it yields `u16`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = u8> + '_ { s.chars() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `char`")), Some((1, "to be an iterator that yields `u8`, but it yields `char`"))),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = &'static str> { v.into_iter() }\n", Some((1, "to be an iterator that yields `&str`, but it yields `String`")), Some((1, "to be an iterator that yields `&str`, but it yields `String`"))),
+        ("fn f(v: &[String]) -> impl Iterator<Item = &str> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `&str`, but it yields `&String`")), Some((1, "to be an iterator that yields `&str`, but it yields `&String`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = &u16> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `&u16`, but it yields `&u8`")), Some((1, "to be an iterator that yields `&u16`, but it yields `&u8`"))),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } fn f() -> impl Iterator<Item = u16> { S }\n", Some((1, "to be an iterator that yields `u16`, but it yields `u8`")), Some((1, "to be an iterator that yields `u16`, but it yields `u8`"))),
+        ("struct S; trait O { type Item; } impl O for S { type Item = u16; } fn f() -> impl Iterator<Item = u8> { S }\n", Some((1, "`S` is not an iterator")), Some((1, "`S` is not an iterator"))),
+        ("struct S; trait O { type Item; } impl O for S { type Item = u16; } impl Iterator for S { type Item = u32; fn next(&mut self) -> Option<u32> { None } } fn f() -> impl Iterator<Item = u8> { S }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u32`")), Some((1, "to be an iterator that yields `u8`, but it yields `u32`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| x) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = String> + '_ { v.iter().map(|x| x.to_string()).enumerate() }\n", Some((1, "to be an iterator that yields `String`, but it yields `(usize, String)`")), Some((1, "to be an iterator that yields `String`, but it yields `(usize, String)`"))),
+        ("fn f(v: Vec<(u8, u8)>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `(u8, u8)`")), Some((1, "to be an iterator that yields `u8`, but it yields `(u8, u8)`"))),
+        ("fn f(v: Vec<Option<u8>>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `Option<u8>`")), Some((1, "to be an iterator that yields `u8`, but it yields `Option<u8>`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = char> + '_ { s.bytes() }\n", Some((1, "to be an iterator that yields `char`, but it yields `u8`")), Some((1, "to be an iterator that yields `char`, but it yields `u8`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = String> + '_ { s.split(',') }\n", Some((1, "to be an iterator that yields `String`, but it yields `&str`")), Some((1, "to be an iterator that yields `String`, but it yields `&str`"))),
+        ("fn f(v: &mut [u8]) -> impl Iterator<Item = &u8> + '_ { v.iter_mut() }\n", Some((1, "to be an iterator that yields `&u8`, but it yields `&mut u8`")), Some((1, "to be an iterator that yields `&u8`, but it yields `&mut u8`"))),
+        ("fn f() -> impl Iterator<Item = bool> { std::iter::once(1u8) }\n", Some((1, "to be an iterator that yields `bool`, but it yields `u8`")), Some((1, "to be an iterator that yields `bool`, but it yields `u8`"))),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { v.into_iter().enumerate() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `(usize, u8)`")), Some((1, "to be an iterator that yields `u8`, but it yields `(usize, u8)`"))),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { v.into_iter().map(|x| x as u16) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u16`")), Some((1, "to be an iterator that yields `u8`, but it yields `u16`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = ()> + '_ { v.iter().map(|x| x) }\n", Some((1, "to be an iterator that yields `()`, but it yields `&u8`")), Some((1, "to be an iterator that yields `()`, but it yields `&u8`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|_| ()) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `()`")), Some((1, "to be an iterator that yields `u8`, but it yields `()`"))),
+        ("fn f() -> impl Iterator<Item = u8> { 0..3 }\n", None, None),
+        ("fn f() -> impl Iterator<Item = usize> { (0..10).map(|x| x * 2) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { [1, 2, 3].into_iter() }\n", None, None),
+        ("fn f() -> impl Iterator<Item = &'static str> { [\"a\", \"b\"].into_iter() }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u32> { std::iter::empty() }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u16> + '_ { v.iter().map(|&x| x.into()) }\n", None, None),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } fn f() -> impl Iterator<Item = u8> { S }\n", None, None),
+        ("struct W<T>(T); impl<T: Copy> Iterator for W<T> { type Item = T; fn next(&mut self) -> Option<T> { Some(self.0) } } fn f() -> impl Iterator<Item = u8> { W(1u8) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = &u8> { v.into_iter() }\n", None, None),
+        ("fn f(v: &mut Vec<u8>) -> impl Iterator<Item = &mut u8> { v.into_iter() }\n", None, None),
+        ("fn f(v: &[String]) -> impl Iterator<Item = &str> { v.iter().map(|s| -> &str { s }) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { Box::new(0u8..3) as Box<dyn Iterator<Item = u8>> }\n", None, None),
+        ("fn f(x: bool) -> impl Iterator<Item = u8> { if x { Some(1u8) } else { None }.into_iter() }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = ()> + '_ { v.iter().map(|_| {}) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| match x { 0 => 1, _ => *x }) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| if *x > 0 { 1 } else { 0 }) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { vec![1, 2].into_iter() }\n", None, None),
+        ("fn f(n: u8) -> impl Iterator<Item = u8> { (0..).take(n as usize) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|&x| x).chain(std::iter::once(0)) }\n", None, None),
+        ("trait T { fn it(&self) -> impl Iterator<Item = u8>; } struct S; impl T for S { fn it(&self) -> impl Iterator<Item = u8> { 0..3u8 } }\n", None, None),
+        ("type B = u8; fn f() -> impl Iterator<Item = B> { 0u8..3 }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { std::iter::from_fn(|| None) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { None.into_iter() }\n", None, None),
+        ("struct Tw<I>(I); impl<I: Iterator> Iterator for Tw<I> where I::Item: Copy { type Item = (I::Item, I::Item); fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|x| (x, x)) } } fn f() -> impl Iterator<Item = (u8, u8)> { Tw(0u8..3) }\n", None, None),
+        ("struct Wr<'a>(&'a [u8]); impl<'a> Iterator for Wr<'a> { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } } fn f(v: &[u8]) -> impl Iterator<Item = &u8> { Wr(v) }\n", None, None),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } trait O { type Item; } impl O for S { type Item = u16; } fn f() -> impl Iterator<Item = u8> { S }\n", None, None),
+        ("trait O { type Item; } impl O for std::ops::Range<u8> { type Item = String; } fn f() -> impl Iterator<Item = u8> { 0u8..3 }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> { v.iter().copied().collect::<Vec<_>>().into_iter() }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { return v.into_iter(); }\n", None, None),
+        ("fn f(v: Vec<u8>, b: bool) -> impl Iterator<Item = u8> { if b { return v.into_iter(); } Vec::new().into_iter() }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { let it: std::vec::IntoIter<u8> = v.into_iter(); it }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Option<String>> { v.into_iter().map(Some) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Box<String>> { v.into_iter().map(Box::new) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Result<String, ()>> { v.into_iter().map(Ok) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = (String,)> { v.into_iter().map(|s| (s,)) }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = [u8; 1]> { v.into_iter().map(|s| [s]) }\n", None, None),
+        ("struct N(u8); fn f(v: Vec<u8>) -> impl Iterator<Item = N> { v.into_iter().map(N) }\n", None, None),
+        ("enum E { A(u8), B } fn f(v: Vec<u8>) -> impl Iterator<Item = E> { v.into_iter().map(E::A).chain(std::iter::once(E::B)) }\n", None, None),
+        ("struct G<T>(T); fn f(v: Vec<u8>) -> impl Iterator<Item = G<u8>> { v.into_iter().map(G) }\n", None, None),
+        ("fn f(v: &[(u8, u8)]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|(a, b)| a + b) }\n", None, None),
+        ("fn f(s: &str) -> impl Iterator<Item = u8> + '_ { s.split(',').map(|x| x.parse().unwrap()) }\n", None, None),
+        ("fn f(v: &[i64]) -> impl Iterator<Item = i64> + '_ { v.iter().map(|x| -x) }\n", None, None),
+        ("fn f(s: &str) -> impl Iterator<Item = Result<u8, std::num::ParseIntError>> + '_ { s.split(',').map(|x| x.parse::<u8>()) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = (char, u8)> { \"ab\".chars().zip(0u8..) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part167_refining_impl_trait_lint_levels_and_binding_positions() {
+    // (The refining_impl_trait lint is off for an impl method under `#[allow]` / `#[expect]` / `#[warn]` of the lint or
+    // of its `_reachable` / `_internal` halves, on the method, the impl or as an inner attribute of either, but not for the
+    // lint's name in a string, a comment or another lint's attribute, and an attribute's `{` (`#[doc = "{"]`) is not the
+    // body's. A bound the trait's does not have is reported at the bound, and one whose only refinement is an associated
+    // type binding the trait's bound does not give (`-> impl Iterator<Item = u8>` for `-> impl Iterator`) at that binding.
+    // Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[allow(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\n#[allow(refining_impl_trait)]\nimpl T for () {\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[expect(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[warn(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[doc = \"{\"]\n    #[allow(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[allow(refining_impl_trait_reachable)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #![allow(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    fn f() -> u8 { #![allow(refining_impl_trait)] 0 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[allow(dead_code)]\n    fn f() -> u8 { 0 }\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[deny(refining_impl_trait)]\n    fn f() -> u8 { 0 }\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    fn f() -> u8 { let _ = \"refining_impl_trait\"; 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    // refining_impl_trait\n    fn f() -> u8 { 0 }\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    #[doc = \"{\"]\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    #[doc = \"{\"]\n    fn f() -> u8 { 0 }\n}\n", Some((8, "impl trait in impl method signature does not match trait method signature")), Some((8, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub struct W<const N: usize>;\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    fn f() -> W<{ 1 + 1 }> { W }\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub struct W<const N: usize>;\npub trait T {\n    fn f() -> impl Sized;\n}\nimpl T for () {\n    fn f() -> impl Sized { W::<{ 2 }> }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Iterator;\n}\nimpl T for () {\n    fn f() -> impl Iterator<Item = u8> { 0u8..1 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Iterator<Item = u8>;\n}\nimpl T for () {\n    fn f() -> impl Iterator<Item = u8> { 0u8..1 }\n}\n", None, None),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl IntoIterator<Item = u8>;\n}\nimpl T for () {\n    fn f() -> impl IntoIterator<Item = u8, IntoIter = std::vec::IntoIter<u8>> { vec![1u8] }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Iterator<Item = u8>;\n}\nimpl T for () {\n    fn f() -> impl Iterator<Item = u8> + Send { 0u8..1 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    fn f() -> impl Iterator;\n}\nimpl T for () {\n    fn f() -> impl Iterator<\n        Item = u8,\n    > { 0u8..1 }\n}\n", Some((7, "impl trait in impl method signature does not match trait method signature")), Some((7, "impl trait in impl method signature does not match trait method signature"))),
+        ("#![deny(refining_impl_trait)]\npub trait T {\n    type A;\n    fn f() -> impl Iterator<Item = Self::A>;\n}\nimpl T for () {\n    type A = u8;\n    fn f() -> impl Iterator<Item = u8> { 0u8..1 }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part167_impl_trait_given_to_bounds_with_arguments_and_impls_for_references() {
+    // (An `impl Trait` given to a parameter of the program's struct or enum bounded by a trait with arguments
+    // (`struct W<T: Mark<u8>>`, also in a where clause) is E0277 unless the opaque's bounds give that trait with the same
+    // arguments or one of its subtraits; an impl for `&T` does not hold for every type, and `impl PartialEq<u8>` is not
+    // `PartialEq<Self>`. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("trait Mark<X> {}\nstruct W<T: Mark<u8>>(T);\ntrait Tr {\n    fn f() -> W<impl Mark<u16>>;\n}\n", Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied")), Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied"))),
+        ("trait Mark<X> {}\nstruct W<T: Mark<u8>>(T);\ntrait Tr {\n    fn f() -> W<impl Mark<u8>>;\n}\n", None, None),
+        ("trait Mark<X> {}\ntrait Sub: Mark<u8> {}\nstruct W<T: Mark<u8>>(T);\ntrait Tr {\n    fn f() -> W<impl Sub>;\n}\n", None, None),
+        ("trait Mark<X> {}\nstruct W<T>(T) where T: Mark<u8>;\ntrait Tr {\n    fn f() -> W<impl Mark<u16>>;\n}\n", Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied")), Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied"))),
+        ("trait Mark<X> {}\nimpl<T> Mark<u8> for T {}\nstruct W<T: Mark<u8>>(T);\ntrait Tr {\n    fn f() -> W<impl Sized>;\n}\n", None, None),
+        ("trait Mark<X> {}\nstruct S;\nimpl Mark<u8> for S {}\nimpl Mark<u16> for S {}\nstruct W<T: Mark<u8>>(T);\nfn f() -> W<impl Mark<u16>> { W(S) }\n", Some((6, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied")), Some((6, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied"))),
+        ("trait Mark<X> {}\nstruct W<T: Mark<U>, U>(T, U);\ntrait Tr {\n    fn f() -> W<impl Mark<u8>, u8>;\n}\n", None, None),
+        ("trait Mark<X> {}\nstruct W<T: Mark<u8> + Clone>(T);\ntrait Tr {\n    fn f() -> W<impl Mark<u8> + Clone>;\n}\n", None, None),
+        ("trait Mark<X> {}\nstruct W<T: Mark<Vec<u8>>>(T);\ntrait Tr {\n    fn f() -> W<impl Mark<Vec<u8>>>;\n}\n", None, None),
+        ("trait Mark<X> {}\nstruct W<T: Mark<u8>>(T);\ntrait Tr {\n    fn f() -> Option<W<impl Mark<u16>>>;\n}\n", Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied")), Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied"))),
+        ("trait Mark<X> {}\nenum E<T: Mark<u8>> { A(T) }\ntrait Tr {\n    fn f() -> E<impl Mark<u16>>;\n}\n", Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied")), Some((4, "the trait bound `impl Mark<u16>: Mark<u8>` is not satisfied"))),
+        ("trait Need {}\nimpl<T> Need for &T {}\nstruct W<T: Need>(T);\ntrait Tr {\n    fn f() -> W<impl Sized>;\n}\n", Some((5, "the trait bound `impl Sized: Need` is not satisfied")), Some((5, "the trait bound `impl Sized: Need` is not satisfied"))),
+        ("trait Need {}\nimpl<T> Need for T {}\nstruct W<T: Need>(T);\ntrait Tr {\n    fn f() -> W<impl Sized>;\n}\n", None, None),
+        ("trait Need {}\nimpl<T> Need for &T {}\nstruct W<T: Need>(T);\ntrait Tr {\n    fn f() -> W<&'static impl Sized>;\n}\n", None, None),
+        ("struct W<T: PartialEq>(T);\ntrait Tr {\n    fn f() -> W<impl PartialEq<u8>>;\n}\n", Some((3, "can't compare `impl PartialEq<u8>` with `impl PartialEq<u8>`")), Some((3, "can't compare `impl PartialEq<u8>` with `impl PartialEq<u8>`"))),
+        ("struct W<T: PartialEq>(T);\ntrait Tr {\n    fn f() -> W<impl PartialEq>;\n}\n", None, None),
+        ("struct W<T: PartialEq>(T);\ntrait Tr {\n    fn f() -> W<impl Eq>;\n}\n", None, None),
+        ("struct W<T: PartialOrd>(T);\ntrait Tr {\n    fn f() -> W<impl PartialOrd<u8>>;\n}\n", Some((3, "can't compare `impl PartialOrd<u8>` with `impl PartialOrd<u8>`")), Some((3, "can't compare `impl PartialOrd<u8>` with `impl PartialOrd<u8>`"))),
+        ("struct W<T: PartialEq>(T);\ntrait Tr {\n    fn f() -> W<impl PartialEq<u8> + Ord>;\n}\n", None, None),
+        ("struct W<T: Eq>(T);\ntrait Tr {\n    fn f() -> W<impl PartialEq<u8>>;\n}\n", Some((3, "the trait bound `impl PartialEq<u8>: Eq` is not satisfied")), Some((3, "the trait bound `impl PartialEq<u8>: Eq` is not satisfied"))),
+        ("#[doc = \"{\"]\nstruct W<T: Copy>(T);\ntrait Tr {\n    #[doc = \"{\"]\n    fn f() -> W<impl Clone>;\n}\n", Some((5, "the trait bound `impl Clone: Copy` is not satisfied")), Some((5, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("struct W<T: Send>(T);\ntrait Tr {\n    #[doc = \"{\"]\n    fn f() -> W<impl Sized>;\n}\n", Some((4, "`impl Sized` cannot be sent between threads safely")), Some((4, "`impl Sized` cannot be sent between threads safely"))),
+        ("struct W<T: Send>(T);\n#[doc = \"{\"]\nfn f() -> W<impl Sized> { W(1u8) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part167_unit_structs_and_tuple_structs_with_written_const_arguments() {
+    // (A unit struct written with its arguments, `Uwu::<3>` or `Builder::<false, true>`, is that instance as a value, so
+    // an `-> impl Trait` of it is inferred and its methods are those of that instance's impls; a `bool` argument, which
+    // the parser reads as a type's path, is the constant. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr<const N: u32>() -> impl Trait { Uwu::<N> }\nfn g() { rawr::<3>(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr() -> impl Trait { Uwu::<3> }\nfn g() { rawr(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr() -> impl Trait { let u = Uwu::<3>; u }\nfn g() { rawr(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl Trait for Uwu<4> {}\nfn rawr() -> impl Trait { Uwu::<3> }\n", Some((4, "the trait bound `Uwu<")), Some((4, "the trait bound `Uwu<"))),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl Trait for Uwu<3> {}\nfn rawr() -> impl Trait { Uwu::<3> }\n", None, None),
+        ("struct Uwu<const N: u32>;\nimpl<const N: u32> Uwu<N> { fn get(&self) -> u32 { N } }\nfn rawr() -> impl Sized { Uwu::<3> }\nfn g() -> u32 { let x = Uwu::<3>; x.get() }\n", None, None),
+        ("struct Uwu<const N: usize, const M: usize = 2>;\ntrait Trait {}\nimpl<const N: usize> Trait for Uwu<N> {}\nfn rawr() -> impl Trait { Uwu::<3> }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr<const N: u32>() -> impl Trait { let x: Uwu<N> = Uwu; x }\nfn g() { rawr::<3>(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr<const N: u32>() -> Uwu<N> { Uwu::<N> }\nfn g() { rawr::<3>(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr<const N: u32>() -> impl Trait { Uwu::<N> }\nfn g() { }\n", None, None),
+        ("struct Uwu<const N: u32>(u8);\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr<const N: u32>() -> impl Trait { Uwu::<N>(1) }\nfn g() { rawr::<3>(); }\n", None, None),
+        ("struct Uwu<const N: u32>;\nimpl<const N: u32> Uwu<N> { fn get(&self) -> u32 { N } }\nfn g() { let x = Uwu::<3>; let _y: u32 = x.get(); let z: Uwu<4> = Uwu; let _w: u8 = z.get(); }\n", Some((3, "mismatched types: expected `u8`, found `u32`")), Some((3, "mismatched types: expected `u8`, found `u32`"))),
+        ("struct Uwu<const N: u32>;\ntrait Trait {}\nimpl<const N: u32> Trait for Uwu<N> {}\nfn rawr() -> impl Trait { Uwu::<3> as Uwu<3> }\nfn rawr2() -> impl Trait { let u = Uwu::<3>; u }\nfn g() { rawr(); rawr2(); }\n", None, None),
+        ("struct Builder<const A: bool, const B: bool>;\nfn g() { let b = Builder::<false, false>; let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Builder<")), Some((2, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct Builder<const A: bool, const B: bool>;\nimpl<const A: bool> Builder<A, false> {\n    fn cast(self) -> Builder<A, true> { Builder }\n}\nimpl Builder<true, true> { fn build(self) {} }\nfn g() { let b: Builder<false, false> = Builder; b.cast().build(); }\n", Some((6, "no method named `build` found for struct `Builder<")), Some((6, "no method named `build` found for struct `Builder<"))),
+        ("struct Builder<const A: u8>;\nfn g() { let b = Builder::<3>; let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Builder<")), Some((2, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct B;\nfn g() { let b = B; let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `B`")), Some((2, "mismatched types: expected `u8`, found `B`"))),
+        ("struct Builder<const A: u8>;\nfn g() { let b: Builder<3> = Builder; let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Builder<")), Some((2, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct P<T>(std::marker::PhantomData<T>);\nfn g() { let b = P::<u8>(std::marker::PhantomData); let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `P<u8>`")), Some((2, "mismatched types: expected `u8`, found `P<u8>`"))),
+        ("struct Builder<const A: u8>;\nfn g() { let _: u8 = Builder::<3>; }\n", Some((2, "mismatched types: expected `u8`, found `Builder<")), Some((2, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct Q<const N: u8>(u8);\nfn g() { let b = Q::<3>(1); let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Q<")), Some((2, "mismatched types: expected `u8`, found `Q<"))),
+        ("struct Q<T>(T);\nfn g() { let b = Q::<u16>(1); let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Q<u16>`")), Some((2, "mismatched types: expected `u8`, found `Q<u16>`"))),
+        ("struct Builder<const A: bool, const B: bool>;\nimpl<const A: bool> Builder<A, false> {\n    fn cast(self) -> Builder<A, true> { Builder }\n}\nimpl Builder<true, true> { fn build(self) {} }\nfn g() { let b = Builder::<false, false>; let c = b.cast(); let _: u8 = c; }\n", Some((6, "mismatched types: expected `u8`, found `Builder<")), Some((6, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct Builder<const A: bool, const B: bool>;\nimpl<const A: bool> Builder<A, false> {\n    fn cast(self) -> Builder<A, true> { Builder }\n}\nimpl Builder<true, true> { fn build(self) {} }\nfn g() { Builder::<false, false>.cast().build(); }\n", Some((6, "no method named `build` found for struct `Builder<")), Some((6, "no method named `build` found for struct `Builder<"))),
+        ("struct Builder<const A: bool, const B: bool>;\nimpl<const A: bool> Builder<A, false> {\n    fn cast(self) -> Builder<A, true> { Builder }\n}\nimpl Builder<true, true> { fn build(self) {} }\nfn g() { let b = Builder::<false, false>; let _: u8 = b; b.cast().build(); }\n", Some((6, "mismatched types: expected `u8`, found `Builder<")), Some((6, "mismatched types: expected `u8`, found `Builder<"))),
+        ("struct Q<const A: bool, const B: bool>(u8);\nimpl<const A: bool> Q<A, false> { fn cast(self) -> Q<A, true> { Q(0) } }\nimpl Q<true, true> { fn build(self) {} }\nfn g() { let b = Q::<false, false>(1); b.cast().build(); }\n", Some((4, "no method named `build` found for struct `Q<")), Some((4, "no method named `build` found for struct `Q<"))),
+        ("struct Q<const A: bool, const B: bool>(u8);\nfn g() { let b = Q::<false, false>(1); let _: u8 = b; }\n", Some((2, "mismatched types: expected `u8`, found `Q<")), Some((2, "mismatched types: expected `u8`, found `Q<"))),
+    ]);
+}
+
+#[test]
+fn part167_methods_of_generic_fns_impl_trait_results_by_their_bounds_in_generic_callers() {
+    // (A method of an impl, for the hidden type of a generic fn's `impl Trait` result, of a trait the result's bounds
+    // name holds for the result in a generic caller by that bound: `opaque::<T>().get()` with `fn opaque<T>() -> impl
+    // Project2 { PhantomData::<T> }` and `impl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T>` is accepted in
+    // `fn check<T: Project1>()`, where `<T as Project1>::Assoc1` is not normalized (layout/normalization-failure.rs
+    // without its transmute). Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { PhantomData::<T> }\nfn check<T: Project1>() { opaque::<T>().get(); }\n", None, None),
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { PhantomData::<T> }\nfn check<T: Project1>() { let x = opaque::<T>(); let _y = x.get(); }\nfn g() { check::<u8>(); }\n", None, None),
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { let p: PhantomData<T> = PhantomData; p }\nfn check<T: Project1>() { opaque::<T>().get(); }\n", None, None),
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { PhantomData::<T> }\nfn check<T>() { opaque::<T>().get(); }\n", None, None),
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 + Copy { PhantomData::<T> }\nfn check<T: Project1>() { opaque::<T>().get(); }\n", None, None),
+        ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { PhantomData::<T> }\nfn check<T: Project1>() { let _: u8 = opaque::<T>().get(); }\n", Some((7, "mismatched types: expected `u8`")), Some((7, "mismatched types: expected `u8`"))),
+    ]);
+}
+
+#[test]
+fn part168_auto_traits_of_other_fns_impl_trait_results_in_cycles() {
+    // (An auto trait (`Send`, `Sync`, ...) of another fn's `impl Trait` result that a body needs leaks the hidden type,
+    // so rustc type-checks that fn's body first: two fns whose bodies need it of each other's results, directly or
+    // through a hidden type that is another result, are E0391 "cycle detected when computing type of opaque" at the
+    // `impl` of the first result rustc reaches again, in item order; a body that needs it of its own fn's result is
+    // E0283 "type annotations needed" at the argument (impl-trait/auto-trait-leakage/auto-trait-leak.rs). 20 error
+    // cases and 3 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::rc::Rc;\nfn send<T: Send>(_: T) {}\nfn f() -> impl Clone {\n    send(f().clone());\n    Rc::new(1)\n}\n", Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let _ = cycle1();\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    cycle3()\n}\nfn cycle3() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\nfn m0() { send(cycle1()); }\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn m0() { send(cycle2()); }\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\n", Some((3, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((3, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let _ = cycle2();\n    send(cycle3());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle3().clone());\n    6u8\n}\nfn cycle3() -> impl Clone {\n    send(cycle2().clone());\n    6u8\n}\n", Some((11, "cycle detected when computing type of opaque `cycle3::{opaque#0}`")), Some((11, "cycle detected when computing type of opaque `cycle3::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let f = || send(cycle1());\n    f();\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2::<u8>());\n    5u8\n}\nfn cycle2<T>() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone + Send {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let x = cycle2();\n    send(&x);\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let y = cycle1();\n    send(y);\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send((cycle2(), 1));\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(Some(cycle1()));\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send(_: impl Send) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1);\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    cycle1()\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(&cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone + Send {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let _ = || send(cycle1());\n    5u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let x = cycle1();\n    send(x);\n    5u8\n}\n", Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("use std::rc::Rc;\nfn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    Rc::new(5u8)\n}\nfn cycle2() -> impl Clone {\n    6u8\n}\nfn cycle3() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((11, "the trait bound `Rc<u8>: Send` is not satisfied (for `T`)")), Some((11, "the trait bound `Rc<u8>: Send` is not satisfied (for `T`)"))),
+        ("fn send<T: Send>(_: T) {}\nfn f<T>() -> impl Clone {\n    send(f::<T>());\n    5u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn f() -> impl Clone + Send {\n    send(f());\n    5u8\n}\nfn g() -> impl Clone {\n    let x = Some(g());\n    send(&x);\n    5u8\n}\n", Some((8, "type annotations needed: cannot satisfy `impl Clone: Sync`")), Some((8, "type annotations needed: cannot satisfy `impl Clone: Sync`"))),
+        ("fn send<T: Send>(_: T) {}\nfn f() -> impl Clone {\n    send(g());\n    5u8\n}\nfn g() -> impl Clone {\n    f()\n}\nfn h() -> impl Clone {\n    send(g());\n    6u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+    ]);
+}
+
+#[test]
+fn part168_impl_trait_results_are_types_of_their_own() {
+    // (Outside its fn's body, an `impl Trait` result is a type of its own, whatever its hidden type: another fn's result
+    // or a literal at `if` / `else` branches, `match` arms, an array's elements or a local's assignment, and a written
+    // type at a `let`, a fn's result or a parameter, is E0308 (suggestions/opaque-type-error.rs, where both results are
+    // `impl Future`s of one `async fn`'s future). Results of one fn, `.clone()` of one, and uses in the fn's own body
+    // are accepted. 23 error cases and 24 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a(c: bool) { let _ = if c { one() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn b(c: bool) { let _ = match c { true => one(), false => two() }; }\n", Some((3, "`match` arms have incompatible types")), Some((3, "`match` arms have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn d() { let mut x = one(); x = two(); let _ = x; }\n", Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`")), Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn e() { let _ = [one(), two()]; }\n", Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`")), Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn g(c: bool) { let _ = if c { one() } else { 1u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn h() { let _: u8 = one(); }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn i() -> u8 { one() }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn i2(c: bool) -> u8 { if c { return one(); } 3 }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn take(_: u8) {}\nfn t() { take(one()); }\n", Some((4, "mismatched types: expected `u8`, found `impl Clone`")), Some((4, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a3(c: bool) { let x = one(); let y = two(); let _ = if c { x } else { y }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a4(c: bool, d: bool) { let _ = if c { one() } else if d { one() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a5(c: bool) { let _ = if c { one().clone() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a6(c: u8) { let _ = match c { 0 => one(), 1 => one(), _ => 5u8 }; }\n", Some((3, "`match` arms have incompatible types")), Some((3, "`match` arms have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn u() { one() }\n", Some((3, "mismatched types: expected `()`, found `impl Clone`")), Some((3, "mismatched types: expected `()`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a7(c: bool) -> impl Clone { if c { one() } else { two() } }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn m(c: bool) { let _ = if c { 1u8 } else { one() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn k() { let mut x = 1u8; x = one(); let _ = x; }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f(c: bool) { let _ = if c { one() } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f2(c: bool) { let x = one(); let _ = if c { x } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f3(c: bool) { let _ = if c { one() } else { panic!() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f4() -> impl Clone { one() }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f5<T: Clone>(_: T) {}\nfn f6() { f5(one()); }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f7(c: bool) { let x = one(); { let x = 5u8; let _ = x; } let _ = if c { x } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f8(c: bool) { let x = one(); let _ = match 1u8 { x => if c { x } else { 2u8 } }; let _ = x; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f9(c: bool) { if c { one(); } else { two(); } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f10() { let mut x = one(); x = one(); let _ = x; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f11() { let _ = [one(), one().clone()]; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f12() { let c = || one(); let _ = c(); }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f13() -> Box<dyn std::any::Any> { Box::new(one()) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f14() { let v: Vec<_> = vec![one()]; let _ = v; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f15(c: bool) { let _ = if c { Some(one()) } else { None }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f16() { let _: Box<dyn Fn() -> u8> = Box::new(|| 1); }\n", None, None),
+        ("fn own(c: bool) -> impl Clone { if c { own(false) } else { 1u8 } }\n", None, None),
+        ("fn own2() -> impl Clone { let x: u8 = 3; if false { return own2(); } x }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn w(c: bool) { for one in [1u8] { let _ = if c { one } else { 2u8 }; } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { b() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { c() } else { d() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { c() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() -> u8 { a() }\n", Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`")), Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() { let _: u8 = c(); }\n", Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`")), Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { c() } else { d() }.await }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { a() }; }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { a().await } else { b().await } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { c().await } else { 5 } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() -> impl Future<Output = u8> { c() }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x() -> u8 { let f = a(); f.await }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() { let v = vec![a()]; let _ = v; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part168_values_of_impl_trait_results_have_only_their_bounds() {
+    // (A value of an `impl Trait` result whose bounds are std traits with known methods has only those: another
+    // method (E0599), an operator its bounds do not give (E0369, E0368, E0600, E0614), a field (E0609), an index (E0608),
+    // a call (E0618) and a pattern of another type (E0308) are errors. A bound of another trait, or a method of the
+    // program's (which a blanket impl may give), is not read. 15 error cases and 12 accepted, each as
+    // rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn c() { let _ = g().to_string(); }\n", Some((5, "no method named `to_string` found for opaque type `impl Clone` in the current scope")), Some((5, "no method named `to_string` found for opaque type `impl Clone` in the current scope"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn d() { let x = g(); let _ = x.0; }\n", Some((5, "no field `0` on type `impl Clone`")), Some((5, "no field `0` on type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn e() { let _ = g()[0]; }\n", Some((5, "cannot index into a value of type `impl Clone`")), Some((5, "cannot index into a value of type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn h() { let x = g(); x(); }\n", Some((5, "expected function, found `impl Clone`")), Some((5, "expected function, found `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn i() { let _ = -g(); }\n", Some((5, "cannot apply unary operator `-` to type `impl Clone`")), Some((5, "cannot apply unary operator `-` to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn j() { let _ = *g(); }\n", Some((5, "type `impl Clone` cannot be dereferenced")), Some((5, "type `impl Clone` cannot be dereferenced"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn k() { let mut x = g(); x += 1; }\n", Some((5, "binary assignment operation `+=` cannot be applied to type `impl Clone`")), Some((5, "binary assignment operation `+=` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn l() { let _ = g() < g(); }\n", Some((5, "binary operation `<` cannot be applied to type `impl Clone`")), Some((5, "binary operation `<` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn n() { match g() { 1 => {}, _ => {} } }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn o() { if let Some(_) = g() {} }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn p() { let _ = g().into_iter(); }\n", Some((5, "no method `into_iter` on type `u8`")), Some((5, "no method `into_iter` on type `u8`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn q() { let _ = g().max(g()); }\n", Some((5, "no method named `max` found for opaque type `impl Clone` in the current scope")), Some((5, "no method named `max` found for opaque type `impl Clone` in the current scope"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn r() { let () = g(); }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn s() { let _ = g() + 1; }\n", Some((5, "binary operation `+` cannot be applied to type `impl Clone`")), Some((5, "binary operation `+` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a1() { let _ = g().clone(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a2() { let _ = o2() < o2(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a3() { let _ = o2().max(o2()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a4() { let _ = format!(\"{:?}\", f()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a5() { let x = g(); let _y = x.clone().clone(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a6() { let _: Box<dyn Debug> = Box::new(f()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a7() { let x = g(); let _ = &x; let _ = std::mem::size_of_val(&x); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a8() { match g() { x => { let _ = x; } } }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a9() { let (a, b) = (g(), g()); let _ = (a, b); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b1() { let _ = o2() == o2(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b2() { let x: Option<_> = Some(g()); let _ = x; }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b3() { let x = g(); let _ = x.into(); }\n", Some((5, "no method `into` on type `u8`")), Some((5, "no method `into` on type `u8`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\ntrait Ext { fn ext(&self) {} }\nimpl<T> Ext for T {}\nfn b5() { g().ext(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part168_impl_trait_results_and_locals_of_the_same_name() {
+    // (A call `one()` where a parameter, a `let`, a closure's parameter, a `for`, an `if let` or a `match` arm of the
+    // fn binds `one` is the local's: it is not read as the program's fn `one` with an `impl Trait` result, neither for
+    // the result's type nor for the auto traits a cycle asks of it. An error in a fn written in another fn's body is at
+    // the line it was written on. 6 error cases and 19 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn one() -> impl Clone { 1u8 }\nmod m { pub fn one() -> u8 { 1 } pub fn g(b: bool) -> u8 { if b { one() } else { 3u8 } } }\npub fn h() -> u8 { m::g(true) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) -> u8 { let one = || 2u8; if b { one() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(one: fn() -> u8, b: bool) -> u8 { if b { one() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) -> u8 { fn one() -> u8 { 2 } if b { one() } else { 3u8 } }\n", None, None),
+        ("mod m { fn one() -> impl Clone { 1u8 } pub fn g(b: bool) { let _ = if b { one() } else { 3u8 }; } }\npub fn h() { m::g(true) }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nmod m { pub fn two() -> u8 { 1 } }\nuse m::two as one2;\npub fn f(b: bool) -> u8 { if b { one2() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f() -> u8 { let one = || 2u8; one() + 1 }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(one: fn() -> u8) -> u8 { one().pow(2) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f() -> u8 { let g = |one: fn() -> u8| if true { one() } else { 3u8 }; g(|| 1) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(o: Option<fn() -> u8>) -> u8 { match o { Some(one) => if true { one() } else { 3u8 }, None => 0 } }\n", None, None),
+        ("fn one() -> impl Clone { std::rc::Rc::new(1u8) }\nfn send<T: Send>(_: T) {}\npub fn f() { let one = || 1u8; send(one()); }\n", None, None),
+        ("fn one() -> impl Clone { std::rc::Rc::new(1u8) }\nmod m { fn send<T: Send>(_: T) {} pub fn one() -> u8 { 1 } pub fn f() { send(one()); } }\npub fn g() { m::f() }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(v: Vec<fn() -> u8>) -> u8 { let mut s = 0; for one in v { s += if true { one() } else { 3u8 }; } s }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(o: Option<fn() -> u8>) -> u8 { if let Some(one) = o { if true { one() } else { 3u8 } } else { 0 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) { fn g(b: bool) { let _ = if b { one() } else { 3u8 }; } g(b) }\n", Some((2, "`if` and `else` have incompatible types")), Some((2, "`if` and `else` have incompatible types"))),
+        ("mod m { pub fn one() -> impl Clone { 1u8 } }\nfn one() -> u8 { 1 }\npub fn f(b: bool) -> u8 { let _ = m::one(); if b { one() } else { 3u8 } }\n", None, None),
+        ("mod m { pub fn one() -> impl Clone { 1u8 } }\nuse m::one;\npub fn f(b: bool) { let _ = if b { one() } else { 3u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let two = || 1u8; send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", Some((2, "cycle detected when computing type of opaque `one::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `one::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn one(two: fn() -> u8) -> impl Clone { send(two()); 1u8 }\nfn two() -> impl Clone { send(one(|| 1)); 2u8 }\n", None, None),
+        ("mod a { pub fn one() -> impl Clone { 1u8 } }\nmod b { pub fn one() -> u8 { 1 } pub fn g(x: bool) -> u8 { if x { one() } else { 2u8 } } }\npub fn h() -> u8 { let _ = a::one(); b::g(true) }\n", None, None),
+        ("mod a { pub fn one() -> impl Clone { 1u8 } }\nuse a::*;\npub fn h(x: bool) { let _ = if x { one() } else { 2u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let one = || 1u8; send(one()); 1u8 }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) {\n    fn g(b: bool) {\n        let _ = if b { one() } else { 3u8 };\n    }\n    g(b)\n}\n", Some((4, "`if` and `else` have incompatible types")), Some((4, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let send = |_x| (); send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", None, None),
     ]);
 }

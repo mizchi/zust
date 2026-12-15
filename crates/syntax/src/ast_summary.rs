@@ -7,7 +7,7 @@ use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
 use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
-    AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
+    AdtFieldBounds, AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
 
 pub type R<T> = Result<T, String>;
@@ -521,6 +521,28 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
         }
     }
     v
+}
+
+fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn>) -> Option<Box<AdtFieldBounds>> {
+    fn has_projection(ty: &TySyn) -> bool {
+        match ty {
+            TySyn::Assoc(base, member) => {
+                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':']) || has_projection(base)
+            }
+            TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+                has_projection(inner)
+            }
+            TySyn::App(_, types) | TySyn::Tuple(types) | TySyn::FnPtr(types, _) => types.iter().any(has_projection),
+            _ => false,
+        }
+    }
+    if g.params.is_empty() || !fields.any(has_projection) {
+        return None;
+    }
+    let mut params = Vec::new();
+    collect_generics(g, &mut params, None).ok()?;
+    params.retain(|(_, bounds)| !bounds.is_empty());
+    (!params.is_empty()).then(|| Box::new(AdtFieldBounds { params }))
 }
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
@@ -4505,6 +4527,8 @@ fn nested_impl(t: &PTy) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_impl(i),
         PTy::Tuple(v) => v.iter().any(nested_impl),
         PTy::Fn(v, r, _) => v.iter().any(nested_impl) || nested_impl(r),
+        // (`&'static dyn Trait<impl Sized>` / `Box<dyn Iterator<Item = impl Sized>>`: a trait object's arguments)
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if nested_impl(&PTy::Path(None, p.clone())))),
         _ => false,
     }
 }
@@ -4559,6 +4583,13 @@ fn impl_as_infer(t: &PTy) -> PTy {
         PTy::Array(i, n) => PTy::Array(b(i), n.clone()),
         PTy::Tuple(v) => PTy::Tuple(v.iter().map(impl_as_infer).collect()),
         PTy::Fn(v, r, foreign_abi) => PTy::Fn(v.iter().map(impl_as_infer).collect(), b(r), *foreign_abi),
+        PTy::Dyn(bs) => PTy::Dyn(bs.iter().map(|bd| match bd {
+            Bound::Trait(m, p) => match impl_as_infer(&PTy::Path(None, p.clone())) {
+                PTy::Path(_, p) => Bound::Trait(*m, p),
+                _ => bd.clone(),
+            },
+            _ => bd.clone(),
+        }).collect()),
         t => t.clone(),
     }
 }
@@ -5436,7 +5467,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // the lifetimes its self type and trait write (nll/normalization-bounds-error.rs), whatever its value)
     let hdr_outlives = ow.regions.as_deref().is_some_and(|r| !r.outlives.is_empty());
     let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.as_slice(), r.self_slots.as_slice())).unwrap_or_default();
-    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
+    let has_object_default = crate::regions::dyn_default_owned(t, 0);
+    if !ow.is_trait && (crate::regions::names_lt(t) || has_object_default || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
             let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
@@ -5444,7 +5476,7 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
             // its codes have the mark R_UNKNOWN, so that no tree is made of them)
-            if (s.any && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
+            if ((s.any || has_object_default) && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
                 sm.assoc_regions.push((sm.assocs.len() as u64, v));
             }
         }
@@ -6699,6 +6731,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         let is_default = item.enum_default == Some(vs.len());
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
+    sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
     let d = derive_names(&item.attrs);
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
@@ -6815,6 +6848,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
     }
+    sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
 }
@@ -7005,8 +7039,30 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 sig.has_body = body.is_some();
                 // (`fn f(&self) -> impl Tr;` in a trait: each impl's method has its own type from its body; the
                 // declaration's type is a placeholder (calls through a type parameter do not know it))
+                let mut hidden = None;
                 if sig.ret == TySyn::Named(IMPL_RET.into()) && body.is_none() {
                     sig.ret = TySyn::Prim(Ty::Unit);
+                    // (a method of no lifetime or type parameters of its own, of a trait of none either, `fn create() ->
+                    // impl Form;`: its result through a type parameter is a hidden associated type of the trait,
+                    // `<T as Tr>::__rpitit_create`, with the bounds the `impl` writes (issue-102571). A call on a type
+                    // gives its impl's method's type, as before)
+                    if let Some(PTy::Impl(bs)) = &fs.ret
+                        && fs.generics.params.is_empty()
+                        && ow.generics.iter().all(|g| g.0 == "Self")
+                        && let Ok(mut names) = bound_names(bs)
+                    {
+                        // (`+ 'static`: the type outlives every lifetime; and Sized unless written `?Sized`, last, so
+                        // that Program::rpitit_shown shows the bounds as written)
+                        if bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'static")) {
+                            names.push("'static".to_owned());
+                        }
+                        if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
+                            names.push("Sized".to_owned());
+                        }
+                        let n = format!("{}{}", crate::types::RPITIT_PREFIX, fs.name);
+                        sig.ret = TySyn::Assoc(Box::new(ow.self_ty.clone()), n.clone());
+                        hidden = Some((n, names));
+                    }
                 }
                 // (a default method `fn bar() -> impl Sized { .. }`: the type is its body's, as for a free fn)
                 if sig.ret == TySyn::Named(IMPL_RET.into()) {
@@ -7019,6 +7075,9 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 // `panic::catch_unwind(|| Self::from_str(src))`))
                 if let Some(body) = body {
                     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
+                }
+                if let Some((n, names)) = hidden {
+                    sm.assoc_bounds.push((ow.base.clone(), n, names));
                 }
                 sm.fns.push((name, sig));
                 mark_track_caller(item, &mut sm);

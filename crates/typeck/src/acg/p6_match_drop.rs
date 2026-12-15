@@ -223,6 +223,7 @@ impl Cx<'_> {
         let Expr::Match(scrut, arms) = m else {
             return err(SP, "internal: match_ on a non-match expression");
         };
+        let expected = self.future_branch_expected(m, expected);
         if self.user_code && !self.prog.has_mods {
             for arm in arms {
                 if let Some(kind) = self.shadowed_pattern_item(&arm.pat) {
@@ -2994,10 +2995,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn zero(&mut self, dst: Value, t: Ty) {
-        let (size, _) = self.prog.size_align(t);
-        let z = self.b.ins().iconst(types::I8, 0);
-        for i in 0..size {
-            self.b.ins().store(mf(), z, dst, i as i32);
+        let (size, align) = self.prog.size_align(t);
+        // The address of a packed field may have less alignment than its type.
+        let align = if self.prog.packed.is_empty() { align } else { 1 };
+        let mut offset = 0;
+        for (width, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
+            if width > align || size - offset < width {
+                continue;
+            }
+            let zero = self.b.ins().iconst(ty, 0);
+            while size - offset >= width {
+                self.b.ins().store(mf(), zero, dst, offset as i32);
+                offset += width;
+            }
         }
     }
 

@@ -1939,6 +1939,11 @@ impl RgSt {
                         && !prog.trait_self_outlives.is_empty()
                         && bound_self_static(prog, &mut self.self_static, crate::types::dyn_autos(name).0) => STATIC,
                     R_DYN_DEFAULT => match parent {
+                        // (`&dyn Tr` of a body's annotation or cast with the reference's lifetime elided: the object's
+                        // lifetime is inferred as well, not the reference's, which its uses may want shorter (`let d:
+                        // &dyn Tr = &o; d.m()` with `impl dyn Tr { fn m(&self) }`, whose `dyn Tr` is `+ 'static`).
+                        // Not `&'a dyn Tr`: 'a is its default then)
+                        Some(_) if self.dyn_infer && c.codes.is_some_and(|x| c.pos >= 2 && x.get(c.pos - 2) == Some(&R_ELIDED)) => self.var(),
                         Some(r) => r,
                         None if self.dyn_infer => self.var(),
                         None => STATIC,
@@ -3066,6 +3071,17 @@ impl Cx<'_> {
         };
         let gret = if generic { gsig.ret } else { ret_t };
         let ret = rg.instantiate(prog, gret, codes(params.len()), &lts, &targs, &mut el);
+        // (`-> &'a impl Trait` (Program::opaque_ref_captures): the hidden type's reference is of 'a, what else it
+        // holds not followed)
+        let ret = match (ret, codes(params.len())) {
+            (None, Some(&[c, R_UNKNOWN])) if matches!(ret_t, Ty::Ref(..)) && prog.opaque_ref_captures.contains(&rg.base) => {
+                match (lts.get(c as usize), count(prog, ret_t, 0)) {
+                    (Some(&v), Some(k)) if k > 0 => Some(std::iter::once(v).chain((1..k).map(|_| rg.var())).collect()),
+                    _ => None,
+                }
+            }
+            (r, _) => r,
+        };
         rg.implied_partial = trees.iter().any(|t| t.is_none()) || ret.is_none();
         rg.ret = ret.filter(|_| !bad);
         // (an `impl Trait` result with no region among the parameters: its hidden type's regions are 'static)
@@ -6163,6 +6179,25 @@ impl Cx<'_> {
             (false, false, Some(v), _) | (false, false, None, Some(v)) => v,
             _ => me.var(),
         });
+        // (a generic fn's `-> &'a impl Trait`, whose hidden type each instance's body gives (Program::opaque_generic):
+        // the reference is of the call's 'a, and the opaque type captures the type parameters, so each type argument
+        // outlives 'a for the result's type to be well formed (Program::opaque_ref_captures: `foo(post, x)` of
+        // `fn foo<'x, P>(_: P, x: &'x Foo) -> &'x impl Trait` returned as `&'t impl Trait` needs `T: 't` (E0309),
+        // impl-trait/unactionable_diagnostic.rs))
+        let rtr = match rtr {
+            None if !prelude && matches!(ret, Ty::Ref(..)) && prog.opaque_ref_captures.contains(&id) => (|| {
+                let &[c, R_UNKNOWN] = rs.as_deref()?.slots.get(n)?.as_slice() else { return None };
+                let &v = lts.get(c as usize)?;
+                let k = count(prog, ret, 0).filter(|&k| k > 0)?;
+                for &x in targs.iter().flatten().flatten() {
+                    rg.edge(x, v, sp);
+                }
+                let mut t = vec![v];
+                t.extend((1..k).map(|_| rg.var()));
+                Some(t)
+            })(),
+            r => r,
+        };
         // (an `impl Trait` result that captures no lifetime of the caller's (Program::opaque_static): its regions are
         // 'static, as the callee's body is checked to give them (rg_begin), not the arguments' by elision. Not those of
         // a fn pointer's signature in it (fn_ptr_slots), which are left as they were)
@@ -7682,7 +7717,7 @@ impl Cx<'_> {
         match self.rg.check() {
             // (a placeholder's type by its parameter's name: `T`, `<T as Tr>::Out`, not `T#`)
             // (and a name the program shares with the prelude's, kept apart as `__u_Iter`, as written)
-            Some((sp, m)) => Err(self.at(sp, if self.rg.ph.is_empty() { m } else { m.replace("#`", "`").replace("#>", ">").replace("__u_", "") })),
+            Some((sp, m)) => Err(self.at(sp, if self.rg.ph.is_empty() { m } else { self.prog.rpitit_shown(m).replace("#`", "`").replace("#>", ">").replace("__u_", "") })),
             None => Ok(()),
         }
     }
@@ -7725,10 +7760,12 @@ fn header_targs(prog: &Program, ms: &crate::program::FnSig, mr: Option<&RSigSyn>
     Some((st, e.1.clone()))
 }
 
-pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
+/// Whether an impl's method is less general in its regions than its trait's declaration: rustc's error for it, or
+/// None
+pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> Option<&'static str> {
     let (ds, ms) = (&prog.sigs[decl as usize], &prog.sigs[imp as usize]);
     if ds.params.len() != ms.params.len() || ds.has_self != ms.has_self {
-        return false;
+        return None;
     }
     let (dr, mr) = (ds.regions.as_deref(), ms.regions.as_deref());
     // (the trait's type parameters as the impl's header gives them: `To` of `fn get_relation(&self) -> To` is the
@@ -7753,13 +7790,45 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         && !ds.params.iter().zip(&ms.params).any(|(&d, &m)| different_object_regions(d, m))
         && !different_object_regions(ds.ret, ms.ret)
     {
-        return false;
+        return None;
     }
-    if !ds.comparable_method_regions() || !ms.comparable_method_regions() {
-        return false;
+    let bounded = !ds.comparable_method_regions() || !ms.comparable_method_regions();
+    if bounded && (!ds.comparable_method_regions_bounded(false) || !ms.comparable_method_regions_bounded(false)) {
+        return None;
     }
     fn codes(r: Option<&RSigSyn>, i: usize) -> Option<&[u8]> {
         r.map(|r| r.slots.get(i).map(|c| c.as_slice()).unwrap_or(&[]))
+    }
+    // (lifetimes bounded by one another or by 'static are early-bound: the impl's are the declaration's by their
+    // places among them, which E0195 compares, with the same bounds (`fn foo<'a: 'static>(&'a self)` for `fn foo<'a:
+    // 'static, 'late>(&'late self)`: the declaration's `&'late Self` does not outlive the impl's `&'static Self`,
+    // impl-trait/in-trait/do-not-imply-from-trait-impl.rs). Not compared with other bounds. An outlives that only the
+    // well-formedness of a projection's self type gives (`#wf`: `'b: 'a` of `<&'a &'b () as P>::X`) does not make its
+    // lifetimes early-bound (RSigSyn::bounds_lifetime), and is left out)
+    fn declared(r: &RSigSyn) -> impl Iterator<Item = (u8, u8)> + '_ {
+        r.outlives.iter().copied().filter(|&(a, b)| !r.derived.iter().any(|d| d.0 == "#wf" && d.1 == a && d.2 == b))
+    }
+    let early = |r: Option<&RSigSyn>| -> Vec<u8> {
+        let mut v: Vec<u8> = r.map(|r| declared(r).flat_map(|(a, b)| [a, b]).filter(|&c| c != R_STATIC).collect()).unwrap_or_default();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (de, me) = (early(dr), early(mr));
+    if de.len() != me.len() || (bounded && de.is_empty()) {
+        return None;
+    }
+    if !de.is_empty() {
+        let to_d = |c: u8| if c == R_STATIC { Some(R_STATIC) } else { me.iter().position(|&x| x == c).map(|k| de[k]) };
+        let mut mo: Vec<(u8, u8)> = mr.map(|r| declared(r).filter_map(|(a, b)| Some((to_d(a)?, to_d(b)?))).collect()).unwrap_or_default();
+        let mut d_o: Vec<(u8, u8)> = dr.map(|r| declared(r).collect()).unwrap_or_default();
+        mo.sort_unstable();
+        mo.dedup();
+        d_o.sort_unstable();
+        d_o.dedup();
+        if mo != d_o {
+            return None;
+        }
     }
     let mut rg = RgSt::default();
     // (`Self` and the trait's type parameters (Param(0), Param(1), ..): their regions are the impl's, universal, each
@@ -7782,7 +7851,17 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         rg.univ.push((v, l.clone()));
         v
     }).collect();
-    let ml: Vec<u32> = mr.map(|r| r.lts.as_slice()).unwrap_or(&[]).iter().map(|_| rg.var()).collect();
+    for &(a, b) in dr.map(|r| r.outlives.as_slice()).unwrap_or(&[]) {
+        if let (Some(&x), Some(y)) = (dl.get(a as usize), if b == R_STATIC { Some(STATIC) } else { dl.get(b as usize).copied() }) {
+            rg.known.push((x, y));
+        }
+    }
+    let ml: Vec<u32> = (0..mr.map_or(0, |r| r.lts.len()))
+        .map(|i| match me.iter().position(|&x| x as usize == i) {
+            Some(k) => dl.get(de[k] as usize).copied().unwrap_or(STATIC),
+            None => rg.var(),
+        })
+        .collect();
     let sp = super::SP;
     // The object region is in its tree. Its trait arguments remain in the type
     // name and are invariant, so add their equalities to the same region graph.
@@ -7830,11 +7909,11 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
             me.univ.push((v, "'_".to_string()));
             v
         }) else {
-            return false;
+            return None;
         };
-        let Some(mtr) = rg.instantiate(prog, mt, codes(mr, i), &ml, &[], &mut |me| me.var()) else { return false };
+        let Some(mtr) = rg.instantiate(prog, mt, codes(mr, i), &ml, &[], &mut |me| me.var()) else { return None };
         if dtr.len() != mtr.len() || count(prog, mt, 0) != Some(mtr.len()) {
-            return false;
+            return None;
         }
         if i == 0 && ds.has_self && matches!(dt, Ty::Ref(..)) && matches!(mt, Ty::Ref(..)) {
             d_self = dtr.first().copied();
@@ -7867,13 +7946,31 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> bool {
         bad = true;
         STATIC
     }));
-    let (Some(dret), Some(mret)) = (dret, mret) else { return false };
-    if bad || dret.len() != mret.len() || count(prog, ms.ret, 0) != Some(mret.len()) {
-        return false;
+    // (results whose regions are not followed (`-> impl MkStatic` against `-> impl MkStatic + 'static`): the
+    // parameters alone, whose constraints are some of all, and fail only where all would)
+    match (dret, mret) {
+        (Some(dret), Some(mret)) if !bad && dret.len() == mret.len() && count(prog, ms.ret, 0) == Some(mret.len()) => {
+            rg.relate(prog, ms.ret, &mret, &dret, sp);
+            dyn_args(&mut rg, n, ds.ret, ms.ret, d_el, m_el);
+        }
+        _ if !de.is_empty() => {}
+        _ => return None,
     }
-    rg.relate(prog, ms.ret, &mret, &dret, sp);
-    dyn_args(&mut rg, n, ds.ret, ms.ret, d_el, m_el);
-    rg.check().is_some()
+    // (rustc's words: with no early-bound lifetimes, "`impl` item signature doesn't match `trait` item signature";
+    // with some, E0623 "lifetime mismatch" when the region that must outlive another and that other are both early-bound
+    // lifetimes of the method's (`fn f<'x, 'y: 'x>(..) -> &'x u8` for `-> &'b u8`), else "method not compatible with
+    // trait")
+    let early_names: Vec<&str> = dr.map(|r| de.iter().filter_map(|&c| r.lts.get(c as usize)).map(String::as_str).collect()).unwrap_or_default();
+    rg.check().map(|(_, msg)| {
+        let names: Vec<&str> = msg.split('`').collect();
+        if de.is_empty() {
+            "`impl` item signature doesn't match `trait` item signature (E0308)"
+        } else if matches!(names.as_slice(), [_, a, " must outlive ", b, ..] if early_names.contains(a) && early_names.contains(b)) {
+            "lifetime mismatch (E0623)"
+        } else {
+            "method not compatible with trait (E0308)"
+        }
+    })
 }
 
 /// t holds a fn pointer type (`Option<fn()>`, `&fn(&u8)`)

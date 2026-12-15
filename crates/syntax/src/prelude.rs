@@ -100,6 +100,11 @@ fn iter_chain(src: &str) -> bool {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
+            // (a block's value, `-> impl DoubleEndedIterator<Item = T> { v.into_iter() }`: the iterator is what the fn
+            // returns, and its type is only the library's)
+            if j < b.len() && b[j] == b'}' {
+                return true;
+            }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
                 // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
@@ -1961,9 +1966,17 @@ impl ByteIdx {
             .filter(|(_, b)| indexed_byte(**b))
             .min_by_key(|(_, b)| self.start[**b as usize + 1] - self.start[**b as usize])?;
         let ps = &self.pos[self.start[*b as usize] as usize..self.start[*b as usize + 1] as usize];
+        let check_offset = if j == 0 { pat.len() - 1 } else { 0 };
         Some(ps.iter().any(|&p| {
             let p = p as usize;
-            p >= j && src.len() - (p - j) >= pat.len() && &src[p - j..p - j + pat.len()] == pat && accept(p - j)
+            if p < j {
+                return false;
+            }
+            let start = p - j;
+            src.len() - start >= pat.len()
+                && src[start + check_offset] == pat[check_offset]
+                && &src[start..start + pat.len()] == pat
+                && accept(start)
         }))
     }
 }
@@ -2260,6 +2273,39 @@ fn imports_unix_prelude(src: &str) -> bool {
     false
 }
 
+/// Whether an import alias or macro expansion might call the I/O error constructor.
+fn has_io_error_other(src: &str) -> bool {
+    // Most occurrences of "other" are bindings. Only tokenize if one could
+    // follow a path separator, allowing whitespace, comments and raw names.
+    if !src.match_indices("other").any(|(at, name)| {
+        if src[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            return false;
+        }
+        let before = &src[..at];
+        let before = before.strip_suffix("r#").unwrap_or(before);
+        let prefix = before.trim_end();
+        prefix.ends_with(':') || prefix.ends_with("*/")
+            || before[prefix.len()..].contains('\n')
+                && prefix.rsplit('\n').next().is_some_and(|line| line.contains("//"))
+    }) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let word = |i| tokens.get(i).map_or(&b""[..], |&(_, a, b)| &bytes[a..b]);
+    (2..tokens.len()).any(|i| word(i - 2) == b":" && word(i - 1) == b":"
+        && (word(i) == b"other" || word(i) == b"r" && word(i + 1) == b"#" && word(i + 2) == b"other"))
+}
+
+#[test]
+fn io_error_other_prefilter_keeps_spaced_and_raw_paths() {
+    assert!(has_io_error_other("ErrAlias::other(payload)"));
+    assert!(has_io_error_other("ErrAlias  ::  r#other(payload)"));
+    assert!(has_io_error_other("ErrAlias:: /* payload */ other(payload)"));
+    assert!(has_io_error_other("ErrAlias:: // payload\n other(payload)"));
+    assert!(!has_io_error_other("let other = ErrAlias::from(payload); other"));
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -2515,9 +2561,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("__result_from_iter");
     }
     let user_kind = need.contains("kind");
-    // (`io::Error::new(kind, e)` names an ErrorKind, or takes one from another error's `kind()`; `Error::other(e)` its
-    // own name)
-    let user_io_new = need.contains("ErrorKind") || need.contains("other") || user_kind;
+    // ErrorKind and kind can supply the argument of Error::new. Also recognize
+    // Error::other through an import alias or a macro expansion.
+    let user_io_new = need.contains("ErrorKind") || user_kind
+        || (need.contains("other") || need.contains("r#other"))
+            && sc.any_pre("io_error_other", &["::"], &has_io_error_other);
     let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
@@ -2691,8 +2739,6 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
         .any(|n| need.contains(n))
-        // (`io::Error::new` / `other`, which format their payload's Display and Debug)
-        || user_io_new && need.contains("IoError")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         // (and by a path, `ToString::to_string(&x)` / `.map(u8::to_string)`: a method call `x.to_string()` there too)
         || sc.has("::to_string")
@@ -3853,7 +3899,11 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if adapter_len_only {
         need.insert("ExactSizeIterator");
     }
-    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error")) {
+    // Socket address resolution also constructs a custom error.
+    let socket_error_payload = need.contains("ToSocketAddrs");
+    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error"))
+        || user_io_new && need.contains("IoError") || socket_error_payload
+    {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
     }
     // (`x.fmt(f)` / `fmt::Debug::fmt(s, f)` of a value with no fmt of its own (a number, a str, a derive): `{}` / `{:?}`
@@ -4061,8 +4111,19 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("next");
     }
     // `Box<dyn Error>` and `impl Error for E {}`, `fn main() -> Result<..>`
-    if sc.has("dyn Error") || sc.has("error::Error") || sc.has("Error for") {
-        need.extend(["__StrError", "__exr_box", "__exr_str_error", "__err_mark", "String", "format", "Display", "Debug"]);
+    let io_error_payload = user_io_new && need.contains("IoError") || socket_error_payload;
+    if io_error_payload {
+        need.insert("Error");
+    }
+    let explicit_error = sc.has("dyn Error") || sc.has("error::Error") || sc.has("Error for");
+    if explicit_error || io_error_payload {
+        need.extend(["__StrError", "__exr_box", "__exr_str_error", "__exr_string_error", "__err_mark", "String", "Display", "Debug"]);
+    }
+    if explicit_error {
+        need.insert("format");
+    }
+    // An owned error can dispatch its payload's formatter from the prelude.
+    if explicit_error || io_error_payload {
         need.extend(FMT_NAMES.iter().copied());
     }
     if (need.contains("Result") || need.contains("__p_Result"))

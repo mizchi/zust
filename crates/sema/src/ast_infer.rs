@@ -1472,6 +1472,13 @@ impl Inf<'_> {
         let mut ts = vec![];
         for a in &args.args {
             match a {
+                // (`Builder::<false, true>`: the parser reads a bool argument as a type's path)
+                GArg::Ty(crate::parse::Ty::Path(None, tp))
+                    if !tp.global && matches!(tp.segs.as_slice(), [s] if s.args.is_empty() && (s.name == "true" || s.name == "false")) =>
+                {
+                    let syn = crate::types::TySyn::Array(Box::new(crate::types::TySyn::Prim(Ty::Unit)), crate::types::ArrLen::Lit((tp.segs[0].name == "true") as u64));
+                    ts.push(self.prog.resolve_env_edition(&syn, self.env, self.edition).ok()?);
+                }
                 GArg::Ty(t) => ts.push(self.parse_ty(t)?),
                 // (a const argument, `OppOrder::<3, u32>`: `[(); 3]`, a const argument's form)
                 GArg::Const(e) => {
@@ -4311,14 +4318,18 @@ impl Inf<'_> {
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if ident(p).is_some_and(|id| crate::program::const_generic_value(self.env, id).is_some()) => self.known(Ty::Usize),
-                // (a unit struct as a value: `T`)
-                None if self.struct_by(p).is_some_and(|sid| {
+                // (a unit struct as a value: `T`, or with its arguments written, `Uwu::<N>`: that instance)
+                None if self.struct_by(p).or_else(|| self.struct_by_turbofish(p)).is_some_and(|sid| {
                     let sd = &self.prog.structs[sid as usize];
                     !sd.is_enum && sd.fields.is_empty() && self.fn_by(p).is_none()
                 }) =>
                 {
-                    let sid = self.struct_by(p).unwrap();
-                    self.adt_ctor(sid, None, vec![])
+                    let plain = self.struct_by(p);
+                    let sid = plain.or_else(|| self.struct_by_turbofish(p)).unwrap();
+                    match plain.is_none().then(|| self.variant_turbofish(p, sid)).flatten() {
+                        Some(t) => self.known(t),
+                        None => self.adt_ctor(sid, None, vec![]),
+                    }
                 }
                 None => self.fn_path_value(p),
             },
@@ -7753,10 +7764,12 @@ impl Inf<'_> {
             self.turbofish = None;
             return res;
         }
+        let prog = self.prog;
+        let default_method = |sid| prog.infer_self_default_method(sid, n);
         let mut callee = sid.and_then(|sid| {
-            self.prog.self_method_at(sid, n, wrap).map(|id| {
-                io_position.and_then(|position| self.prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
-            }).or_else(|| self.prog.self_default_method(sid, n))
+            prog.self_method_at(sid, n, wrap).map(|id| {
+                io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
+            }).or_else(|| default_method(sid))
         });
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
@@ -7851,7 +7864,7 @@ impl Inf<'_> {
                     Some(Shape::Adt(b, _, _)) => Some(b),
                     _ => None,
                 };
-                callee = sid.and_then(|sid| self.prog.self_method(sid, n).or_else(|| self.prog.self_default_method(sid, n)));
+                callee = sid.and_then(|sid| self.prog.self_method(sid, n).or_else(|| default_method(sid)));
             } else {
                 break;
             }
@@ -8664,6 +8677,14 @@ impl Inf<'_> {
                     .collect();
                 let base = self.prog.tuple_base(2);
                 self.adt(base, halves)
+            }
+            // (a slice reference's, `<&[T] as IntoIterator>::into_iter`: its `iter`, `iter_mut` of a `&mut [T]`, as of a
+            // fn's tail for its `impl Iterator<Item = &T>` result)
+            "into_iter" if avs.is_empty() && let Some(Ty::Ref(m, Ty::Slice(_))) = self.resolve(r) => {
+                match self.prog.struct_index.get(if m { "IterMut" } else { "Iter" }) {
+                    Some(&b) => self.adt(b, vec![el]),
+                    None => self.var(),
+                }
             }
             "iter" | "iter_mut" => {
                 let name = if n == "iter" { "Iter" } else { "IterMut" };

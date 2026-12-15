@@ -91,5 +91,36 @@ class RatchetTests(unittest.TestCase):
             self.assertIn("name[std] 1.0.0: errors", output.getvalue())
 
 
+class IssueRuleTests(unittest.TestCase):
+    def rules(self, text):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        path = Path(work.name) / "issues.tsv"
+        path.write_text(text)
+        self.enterContext(patch.object(survey, "ISSUES", str(path)))
+        survey.issue_rules.cache_clear()
+        self.addCleanup(survey.issue_rules.cache_clear)
+
+    def test_a_closed_issue_names_the_fix_without_tracking_it(self):
+        self.rules("# a comment\nopen one\t28\tan open fix\nclosed one\t(256)\ta closed fix\nnone yet\t\ta fix to file\n")
+        self.assertEqual(survey.fix_of("the open one", None, {}), ("an open fix", 28, None))
+        self.assertEqual(survey.fix_of("the closed one", None, {}), ("a closed fix", None, 256))
+        self.assertEqual(survey.fix_of("none yet here", None, {}), ("a fix to file", None, None))
+        self.assertEqual(survey.issue_cell(dict(issue=28, closed=None)), "#28")
+        self.assertEqual(survey.issue_cell(dict(issue=None, closed=256)), "— (closed #256)")
+        self.assertEqual(survey.issue_cell(dict(issue=None, closed=256), "u/", "none yet"), "none yet (closed [#256](u/256))")
+        self.assertEqual(survey.issue_cell(dict(issue=None, closed=None), "u/", "none yet"), "none yet")
+
+    def test_an_issue_column_must_be_a_number_a_closed_number_or_empty(self):
+        self.rules("bad\t#12\ta fix\n")
+        with self.assertRaises(ValueError):
+            survey.issue_rules()
+
+    def test_the_repository_file_parses(self):
+        survey.issue_rules.cache_clear()
+        self.addCleanup(survey.issue_rules.cache_clear)
+        self.assertTrue(survey.issue_rules())
+
+
 if __name__ == "__main__":
     unittest.main()

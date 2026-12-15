@@ -2012,6 +2012,7 @@ compile-fail	const-generics/defaults/mismatch.rs
 compile-fail	const-generics/defaults/mismatched_ty_const_in_trait_impl.rs
 compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
 run-pass	const-generics/defaults/repr-c-issue-82792.rs
+run-pass	const-generics/defaults/rp_impl_trait.rs
 compile-fail	const-generics/defaults/self-referential.rs
 run-pass	const-generics/defaults/simple-defaults.rs
 run-pass	const-generics/defaults/trait_objects.rs
@@ -2114,6 +2115,7 @@ run-pass	const-generics/min_const_generics/inferred_const.rs
 compile-fail	const-generics/min_const_generics/invalid-patterns.rs
 compile-fail	const-generics/min_const_generics/macro-fail-const.rs
 compile-fail	const-generics/min_const_generics/macro-fail.rs
+run-pass	const-generics/min_const_generics/macro.rs
 compile-fail	const-generics/min_const_generics/self-ty-in-const-1.rs
 compile-fail	const-generics/min_const_generics/self-ty-in-const-2.rs
 run-pass	const-generics/min_const_generics/type_and_const_defaults.rs
@@ -4095,10 +4097,13 @@ run-pass	impl-header-lifetime-elision/trait-underscore.rs
 compile-fail	impl-trait/apit/arg-position-impl-trait-too-long.rs
 compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
 compile-fail	impl-trait/associated-type-cycle.rs
+compile-fail	impl-trait/auto-trait-leakage/auto-trait-contains-err.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
+compile-fail	impl-trait/auto-trait-leakage/auto-trait-leak.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
 check-pass	impl-trait/bivariant-lifetime-liveness.rs
+compile-fail	impl-trait/bound-normalization-fail.rs
 run-pass	impl-trait/bounds_regression.rs
 compile-fail	impl-trait/captured-invalid-lifetime.rs
 check-pass	impl-trait/closure-calling-parent-fn.rs
@@ -4108,6 +4113,7 @@ compile-fail	impl-trait/confusing-lifetime-error-issue-79033.rs
 compile-fail	impl-trait/cross-return-site-inference.rs
 build-pass	impl-trait/defined-by-trait-resolution.rs
 check-pass	impl-trait/defining-use-uncaptured-non-universal-region-2.rs
+check-pass	impl-trait/defining-use-uncaptured-non-universal-region.rs
 compile-fail	impl-trait/diagnostics/fully-qualified-path-impl-trait.rs
 check-pass	impl-trait/different_where_bounds.rs
 check-pass	impl-trait/divergence.rs
@@ -4141,14 +4147,17 @@ check-pass	impl-trait/in-ctfe/match-arm-exhaustive.rs
 check-pass	impl-trait/in-trait/assumed-wf-bounds-in-impl.rs
 compile-fail	impl-trait/in-trait/async-and-ret-ref.rs
 compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
+compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
+compile-fail	impl-trait/in-trait/check-wf-on-non-defaulted-rpitit.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
 compile-fail	impl-trait/in-trait/deep-match.rs
 compile-fail	impl-trait/in-trait/default-body-type-err-2.rs
 check-pass	impl-trait/in-trait/default-body.rs
 check-pass	impl-trait/in-trait/default-method-binder-shifting.rs
 check-pass	impl-trait/in-trait/default-method-constraint.rs
+compile-fail	impl-trait/in-trait/do-not-imply-from-trait-impl.rs
 compile-fail	impl-trait/in-trait/doesnt-satisfy.rs
 compile-fail	impl-trait/in-trait/dont-consider-unconstrained-rpitits.rs
 compile-fail	impl-trait/in-trait/dont-probe-missing-item-name-2.rs
@@ -4162,11 +4171,14 @@ compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 compile-fail	impl-trait/in-trait/gat-outlives.rs
 compile-fail	impl-trait/in-trait/generics-mismatch.rs
+compile-fail	impl-trait/in-trait/issue-102140.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
+compile-fail	impl-trait/in-trait/issue-102571.rs
 check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
 compile-fail	impl-trait/in-trait/mismatched-where-clauses.rs
 compile-fail	impl-trait/in-trait/missing-lt-outlives-in-rpitit-114274.rs
+compile-fail	impl-trait/in-trait/missing-static-bound-from-impl.rs
 check-pass	impl-trait/in-trait/nested-rpitit.rs
 compile-fail	impl-trait/in-trait/not-inferred-generic.rs
 compile-fail	impl-trait/in-trait/opaque-and-lifetime-mismatch.rs
@@ -4176,6 +4188,7 @@ check-pass	impl-trait/in-trait/outlives-in-nested-rpit.rs
 compile-fail	impl-trait/in-trait/refine-captures.rs
 compile-fail	impl-trait/in-trait/refine-err.rs
 compile-fail	impl-trait/in-trait/refine-resolution-errors.rs
+compile-fail	impl-trait/in-trait/refine.rs
 compile-fail	impl-trait/in-trait/return-dont-satisfy-bounds.rs
 check-pass	impl-trait/in-trait/reveal.rs
 check-pass	impl-trait/in-trait/rpitit-cycle-in-generics-of.rs
@@ -4183,6 +4196,7 @@ compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn-with-nested.rs
 compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf-via-param.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf.rs
+compile-fail	impl-trait/in-trait/rpitit-mismatch-missing-item-name-issue-161915.rs
 compile-fail	impl-trait/in-trait/rpitit-shadowed-by-missing-adt.rs
 check-pass	impl-trait/in-trait/shorthand-projection-in-rpitit-bound.rs
 compile-fail	impl-trait/in-trait/sibling-function-constraint.rs
@@ -4197,6 +4211,7 @@ check-pass	impl-trait/in-trait/variances-of-gat.rs
 compile-fail	impl-trait/in-trait/wf-bounds.rs
 check-pass	impl-trait/in-trait/where-clause.rs
 check-pass	impl-trait/inside-item-nested-in-anon-const.rs
+compile-fail	impl-trait/issues/fuzzer-ice-issue-112201.rs
 compile-fail	impl-trait/issues/infinite-impl-trait-issue-38064.rs
 compile-fail	impl-trait/issues/issue-100075-2.rs
 check-pass	impl-trait/issues/issue-100187.rs
@@ -4205,6 +4220,7 @@ compile-fail	impl-trait/issues/issue-103181-2.rs
 compile-fail	impl-trait/issues/issue-103599.rs
 check-pass	impl-trait/issues/issue-104815.rs
 compile-fail	impl-trait/issues/issue-21659-show-relevant-trait-impls-3.rs
+compile-fail	impl-trait/issues/issue-35668.rs
 check-pass	impl-trait/issues/issue-42479.rs
 check-pass	impl-trait/issues/issue-46959.rs
 check-pass	impl-trait/issues/issue-49376.rs
@@ -4248,6 +4264,7 @@ check-pass	impl-trait/mapping-duplicated-lifetimes-issue-114597.rs
 check-pass	impl-trait/member-constraints/incomplete-constraint.rs
 check-pass	impl-trait/member-constraints/min-choice.rs
 check-pass	impl-trait/member-constraints/placeholders_lift_to_static.rs
+compile-fail	impl-trait/multiple-defining-usages-in-body.rs
 check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unrelated.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs
@@ -4306,9 +4323,13 @@ check-pass	impl-trait/recursive-parent-trait-method-call.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant-closure.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant.rs
 compile-fail	impl-trait/region-escape-via-bound.rs
+check-pass	impl-trait/rpit-assoc-pair-with-lifetime.rs
 compile-fail	impl-trait/rpit-not-sized.rs
 compile-fail	impl-trait/rpit/early_bound.rs
+check-pass	impl-trait/rpit/equal-lifetime-params-ok.rs
 check-pass	impl-trait/rpit/inherits-lifetime.rs
+compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
+compile-fail	impl-trait/rpit/non-defining-use.rs
 check-pass	impl-trait/rpit/unit-impl-default-36379.rs
 compile-fail	impl-trait/stashed-diag-issue-121504.rs
 compile-fail	impl-trait/static-return-lifetime-infered.rs
@@ -4317,10 +4338,13 @@ check-pass	impl-trait/struct-field-fragment-in-name.rs
 compile-fail	impl-trait/suggest-calling-rpit-closure.rs
 check-pass	impl-trait/trait_resolution.rs
 compile-fail	impl-trait/trait_type.rs
+check-pass	impl-trait/trait_upcasting.rs
+compile-fail	impl-trait/trait_upcasting_reference_mismatch.rs
 check-pass	impl-trait/transmute/in-defining-scope.rs
 check-pass	impl-trait/transmute/outside-of-defining-scope.rs
 compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
 compile-fail	impl-trait/type_parameters_captured.rs
+compile-fail	impl-trait/unactionable_diagnostic.rs
 compile-fail	impl-trait/universal-mismatched-type.rs
 compile-fail	impl-trait/universal-two-impl-traits.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
@@ -4331,6 +4355,8 @@ run-pass	impl-trait/universal_in_trait_defn_parameters.rs
 run-pass	impl-trait/universal_multiple_bounds.rs
 compile-fail	impl-trait/universal_wrong_bounds.rs
 compile-fail	impl-trait/universal_wrong_hrtb.rs
+check-pass	impl-trait/unsize_adt.rs
+check-pass	impl-trait/unsize_slice.rs
 compile-fail	impl-trait/upvar_captures.rs
 check-pass	impl-trait/wf-eval-order.rs
 compile-fail	impl-trait/where-allowed-2.rs
@@ -4668,6 +4694,7 @@ compile-fail	iterators/integral.rs
 run-pass	iterators/into-iterator-type-inference-shift.rs
 compile-fail	iterators/into_iter-when-iter-was-intended.rs
 compile-fail	iterators/invalid-iterator-chain-fixable.rs
+compile-fail	iterators/invalid-iterator-chain-in-return-position.rs
 compile-fail	iterators/invalid-iterator-chain-with-int-infer.rs
 compile-fail	iterators/invalid-iterator-chain.rs
 compile-fail	iterators/issue-28098.rs
@@ -4679,6 +4706,7 @@ compile-fail	iterators/iterator-does-not-need-into-iter.rs
 compile-fail	iterators/iterator-scope-collect-suggestion-81584.rs
 run-pass	iterators/iterator-type-inference-sum-15673.rs
 compile-fail	iterators/ranges.rs
+compile-fail	iterators/rpit-method-chain-no-ice.rs
 check-pass	iterators/rsplit-clone.rs
 compile-fail	iterators/string.rs
 compile-fail	iterators/vec-on-unimplemented.rs
@@ -5115,6 +5143,7 @@ check-pass	lint/issue-103317.rs
 compile-fail	lint/issue-103435-extra-parentheses.rs
 compile-fail	lint/issue-104392.rs
 compile-fail	lint/issue-104897.rs
+compile-fail	lint/issue-106991.rs
 check-pass	lint/issue-108155.rs
 check-pass	lint/issue-110573.rs
 check-pass	lint/issue-121070-let-range.rs
@@ -8170,6 +8199,7 @@ compile-fail	return/return-disjoint-regions.rs
 compile-fail	return/return-from-diverging.rs
 compile-fail	return/return-from-residual-sugg-issue-125997.rs
 compile-fail	return/return-impl-trait-bad.rs
+compile-fail	return/return-impl-trait.rs
 compile-fail	return/return-match-array-const.rs
 run-pass	return/return-nil.rs
 compile-fail	return/return-struct.rs
@@ -8923,6 +8953,7 @@ compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound-needing-mo
 compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound.rs
 compile-fail	suggestions/impl-trait-return-trailing-semicolon.rs
 compile-fail	suggestions/impl-trait-with-missing-bounds.rs
+compile-fail	suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs
 compile-fail	suggestions/import-trait-for-method-call.rs
 compile-fail	suggestions/import-visible-path-39175.rs
 compile-fail	suggestions/incompatible-types-in-try-expression-59756.rs
@@ -9053,6 +9084,7 @@ compile-fail	suggestions/non_ascii_ident.rs
 compile-fail	suggestions/non_copy_move_out_of_tuple.rs
 compile-fail	suggestions/only-replace-intended-coma-not-all-in-pattern.rs
 compile-fail	suggestions/only-suggest-removal-of-conversion-method-calls.rs
+compile-fail	suggestions/opaque-type-error.rs
 compile-fail	suggestions/option-content-move-from-tuple-match.rs
 compile-fail	suggestions/option-content-move.rs
 compile-fail	suggestions/option-content-move2.rs

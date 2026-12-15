@@ -621,6 +621,8 @@ pub struct Summary {
     /// The plain trait bounds on those parameters (`struct S<T: Tr>`: ("T", ["Tr"])), only the parameters that have
     /// some: a static's type is checked against them
     pub adt_bounds: Vec<(String, Vec<String>)>,
+    /// Full parameter bounds for declarations with projections in their field types.
+    pub adt_field_bounds: Option<Box<AdtFieldBounds>>,
     /// Those parameters declared `?Sized` (`struct Foo<T: ?Sized>`): only they may be an unsized type, in the last
     /// field
     pub adt_unsized: Vec<String>,
@@ -695,6 +697,11 @@ pub struct Summary {
     /// The std marker traits (ast_summary::MARKER_TRAITS, one bit each) the item writes right before a `<`, in a fn's
     /// signature or any other item's text (`T: Copy<U>`, `?Sized<i32>`): read only where one is (E0107 in session)
     pub marker_args: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdtFieldBounds {
+    pub params: Vec<(String, Vec<String>)>,
 }
 
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of
@@ -793,6 +800,9 @@ pub const CONST_GENERIC: &str = "__const";
 pub const CONST_LEN_BASE: u32 = 0xFFFF_FF00;
 /// The placeholder type name of an `impl Trait` in return position
 pub const IMPL_RET: &str = "impl Trait";
+/// The name of the hidden associated type of a trait's method `fn f() -> impl Tr;` (its result through a type
+/// parameter), before the method's name
+pub const RPITIT_PREFIX: &str = "__rpitit_";
 /// A return value of `impl Trait` that is not a closure (`-> impl Iterator<Item = u32>`): decided by the body's type inference
 /// SigSyn::ret_from's mark for a result `impl Trait`
 pub const OPAQUE_FROM: u64 = 1 << 62;

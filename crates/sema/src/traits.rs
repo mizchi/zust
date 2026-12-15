@@ -757,6 +757,7 @@ pub fn not_held(t: &str, tr: &str) -> String {
         "Sync" => format!("`{t}` cannot be shared between threads safely"),
         "Unpin" => format!("`{t}` cannot be unpinned"),
         "Iterator" => format!("`{t}` is not an iterator"),
+        "Future" | "IntoFuture" => format!("`{t}` is not a future"),
         "Sized" => format!("the size for values of type `{t}` cannot be known at compilation time"),
         "Display" | "Debug" => format!("`{t}` doesn't implement `{tr}`"),
         // (std's on_unimplemented of the comparison traits: `Rhs` defaults to Self)
@@ -804,6 +805,7 @@ struct Search<'a> {
     cycle_cuts: u32,
     rigid_parameters: Option<&'a Substitution<'a>>,
     expand_trait_defaults: bool,
+    region_free: bool,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -814,6 +816,7 @@ impl TraitDb {
     /// `header`: an item's impl header when the item is an impl's members (their associated types are the impl's)
     pub fn build(p: &Program, sums: &[Summary], user: usize, header: &dyn Fn(usize) -> Option<usize>) -> TraitDb {
         let mut db = TraitDb::default();
+        let layout_markers = p.has_layout_projections();
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom"));
@@ -865,7 +868,9 @@ impl TraitDb {
             // (`impl a::Tr<u8> for S`: the trait's own name)
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.path_tail().unwrap_or(tr).to_string();
-            if !matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom") && !db.user.contains(&tr) {
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom")
+                || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr))
+            {
                 continue;
             }
             // (nor one for a type of a length zustc cannot hold, which would wrap onto another's: syn_long_len)
@@ -888,7 +893,9 @@ impl TraitDb {
             let mut std_eqs = false;
             for (i, (_, bs)) in s.impl_generics.iter().enumerate() {
                 for b in bs {
-                    if let Some(pr) = pred_of(p, Ty::Param(i as u8), b, &gn) {
+                    if let Some(pr) = pred_with_resolved_types(Ty::Param(i as u8), b, |ty| {
+                        p.resolve_impl_bound_ty(ty, &gn, &s.impl_generics, s.impl_self_ty.as_ref()).ok()
+                    }) {
                         // (an associated type's binding of std's trait (`Iterator<Item = u8>`) is left out, and of one
                         // of the program's that was not read; arguments not read)
                         let user_trait = db.user.contains(&pr.tr);
@@ -936,7 +943,7 @@ impl TraitDb {
                 }
                 let agn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
                 if agn == gn {
-                    if let Ok(v) = p.resolve_g(&a.value, &gn) {
+                    if let Ok(v) = p.resolve_impl_bound_ty(&a.value, &gn, &s.impl_generics, s.impl_self_ty.as_ref()) {
                         assocs.push((a.name.clone(), v));
                     }
                 }
@@ -1139,6 +1146,19 @@ impl TraitDb {
     pub(crate) fn normalize_with_args(&self, p: &Program, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
         let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize(t, name, tr, args)
+    }
+
+    pub(crate) fn normalize_open_projection(&self, p: &Program, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if !self.lt_traits.contains(tr) {
+            return self.normalize_with_args(p, t, name, Some(tr), args);
+        }
+        self.normalize_layout_projection(p, t, name, tr, args)
+    }
+
+    pub(crate) fn normalize_layout_projection(&self, p: &Program, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        let search = Search { region_free: true, ..Search::default() };
+        let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.normalize(t, name, Some(tr), args)
     }
 
     /// Resolve an associated type binding for inference, including one declared by a supertrait.
@@ -2312,7 +2332,13 @@ impl TraitDb {
         let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
         let callables = self.nominal_callable_bounds.get(tr).and_then(|by_item| by_item.get(&clause.item))
             .map(Vec::as_slice).unwrap_or(&[]);
-        (clause.exact && clause.where_ok).then_some((clause.body.as_slice(), callables))
+        // A built-in associated binding may be left for later checking while
+        // the unique impl's callable signature still constrains its input.
+        if !clause.where_ok || !clause.exact && (!clause.loose || callables.is_empty()) {
+            return None;
+        }
+        let predicates = if clause.exact { clause.body.as_slice() } else { &[] };
+        Some((predicates, callables))
     }
 
     /// The signature of a unique callable blanket impl whose trait arguments
@@ -2439,7 +2465,8 @@ impl TraitDb {
         self.infer_bound_args_in(p, subject, name, args, None)
     }
 
-    pub(crate) fn infer_bound_args_in(
+    /// Infer arguments with an additional trait reference proved in the caller.
+    pub fn infer_bound_args_in(
         &self, p: &Program, subject: Ty, name: &str, args: &[Ty], assumed_trait: Option<(Ty, &str, &[Ty])>,
     ) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
@@ -3460,7 +3487,7 @@ impl Cx<'_> {
 
     /// Use signatures and built-in projections to solve parameters used only in impl predicates.
     #[cold]
-    fn infer_builtin_bound(&self, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
+    fn infer_builtin_bound(&self, trait_name: &str, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
         if pred.hr.is_some() || pred.raw.contains('\'') || self.db.user.contains(&pred.tr) {
             return Ans::Overflow;
         }
@@ -3484,6 +3511,33 @@ impl Cx<'_> {
                 formal.params.iter().copied().zip(actual.params.iter().copied()).chain([(formal.ret, actual.ret)]),
                 sol,
             );
+        }
+        // For a nominal adapter, a separate impl parameter is the callback. Its concrete
+        // signature can determine a request type that is absent from the impl's self type.
+        if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce")
+            && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
+            && let Ty::Param(parameter) = pred.ty
+            && let Some(bounds) = self.db.nominal_callable_bounds.get(trait_name).and_then(|items| items.get(&clause.item))
+        {
+            let mut signatures = bounds.iter().filter(|(index, _)| *index == parameter);
+            let (Some((_, formal)), None) = (signatures.next(), signatures.next()) else { return Ans::Overflow };
+            let call_trait_known = match subject {
+                Ty::Fn(actual) => actual.implements_call_traits(),
+                Ty::Struct(id) => self.p.closure_of_struct.get(&self.p.base_of(id))
+                    .is_some_and(|closure| self.p.closures[closure].captures.is_empty()),
+                _ => false,
+            };
+            if !call_trait_known {
+                return Ans::Overflow;
+            }
+            let Some((params, ret)) = self.p.callable_sig(subject) else { return Ans::Overflow };
+            if formal.params.len() != params.len() {
+                return Ans::No;
+            }
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+                return Ans::Overflow;
+            }
+            return self.infer_builtin_types(formal.params.iter().copied().zip(params).chain([(formal.ret, ret)]), sol);
         }
         if pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
             && let [(name, formal)] = pred.eqs.as_slice()
@@ -3601,6 +3655,7 @@ impl Cx<'_> {
                 return Err(());
             }
 
+            self.infer_projection_parameters(clause, &mut sol);
             let mut excluded = false;
             let mut discharged = Vec::new();
             let mut builtin = false;
@@ -3609,7 +3664,7 @@ impl Cx<'_> {
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
                 if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce" | "Future") {
-                    match self.infer_builtin_bound(clause, pred, subject, &mut sol) {
+                    match self.infer_builtin_bound(name, clause, pred, subject, &mut sol) {
                         Ans::Yes => {
                             builtin = true;
                             if pred.tr != "Future" && async_no_suspend
@@ -3634,9 +3689,18 @@ impl Cx<'_> {
                     .collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
                 if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
-                    if assumed_trait == Some((subject, pred.tr.as_str(), actual.as_slice())) {
-                        discharged.push(index);
-                        continue;
+                    if let Some((given_subject, given_trait, given_args)) = assumed_trait
+                        && given_subject == subject && given_trait == pred.tr
+                        && given_args.len() == formals.len()
+                        && given_args.iter().all(|&ty| ground(self.p, ty, 0))
+                        && actual.iter().zip(given_args).all(|(&wanted, &given)| wanted == given || self.p.fits_holes(wanted, given, 0))
+                    {
+                        let mut inferred = sol.clone();
+                        if formals.iter().zip(given_args).all(|(&formal, &given)| mtch(self.p, formal, given, &mut inferred, false, 0)) {
+                            sol = inferred;
+                            discharged.push(index);
+                            continue;
+                        }
                     }
                     if self.db.has_callable_signatures()
                         && let Some(inferred) = self.forwarded_callable_args(subject, &pred.tr, &actual)
@@ -3712,6 +3776,7 @@ impl Cx<'_> {
                     continue;
                 }
             }
+            self.infer_projection_parameters(clause, &mut sol);
             let concrete = head.iter().map(|&t| self.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>().ok_or(())?;
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
@@ -3786,7 +3851,40 @@ impl Cx<'_> {
         if let Some(query) = borrow_query && (t == query || standard_borrows(self.p, t, query)) {
             return Ans::Yes;
         }
-        if borrow_query.is_none() && !explicit_as_ref && !self.db.user.contains(tr) {
+        let layout_marker = self.search.region_free && matches!(tr, "Clone" | "Default") && !self.db.user.contains(tr)
+            && args.is_none_or(<[Ty]>::is_empty);
+        if layout_marker && tr == "Clone" && let Ty::Array(item, _) = t {
+            return self.solve(fuel - 1, *item, tr, tr, Some(&[]));
+        }
+        if layout_marker && tr == "Clone" && let Ty::Struct(sid) = t
+            && let [inner] = self.p.structs[sid as usize].args.as_slice()
+        {
+            match prelude_struct_name(self.p, sid) {
+                "Arc" | "Rc" => return Ans::Yes,
+                "Option" | "Vec" => return self.solve(fuel - 1, *inner, tr, tr, Some(&[])),
+                _ => {}
+            }
+        }
+        if layout_marker && tr == "Clone" && let Ty::Struct(sid) = t
+            && let Some(derives) = self.p.derived.get(&self.p.base_of(sid))
+            && derives.iter().any(|derive| derive == "Clone")
+        {
+            let program = self.p;
+            let shape = &program.structs[sid as usize];
+            let definition = &program.structs[program.base_of(sid) as usize];
+            let members = definition.fields.iter().chain(definition.variants.iter().flat_map(|variant| &variant.fields));
+            let mut answer = Ans::Yes;
+            for ty in shape.args.iter().copied().chain(members.map(|field| program.subst(field.1, &shape.args))) {
+                answer = answer.and(self.solve(fuel - 1, ty, tr, tr, Some(&[])));
+                if answer == Ans::No {
+                    break;
+                }
+            }
+            return answer;
+        }
+        let explicit_layout_marker = layout_marker && self.db.clauses.contains_key(tr)
+            && matches!(t, Ty::Struct(sid) if !self.p.structs[sid as usize].args.is_empty());
+        if borrow_query.is_none() && !explicit_as_ref && !explicit_layout_marker && !self.db.user.contains(tr) {
             if self.strict && matches!(tr, "From" | "Into") && let Some([other]) = args {
                 let (source, target) = if tr == "Into" { (t, *other) } else { (*other, t) };
                 if !self.db.user.contains("From") && self.standard_from(fuel - 1, source, target) {
@@ -3843,12 +3941,12 @@ impl Cx<'_> {
                         };
                     }
                     rigid |= !(self.rigid_env && bs.iter().all(|b| {
-                        self.known(b) || self.known_associated_bindings(t, b)
+                        self.known(b) || self.known_associated_bindings(t, b) || self.closure_bound_for_user_trait(b, tr)
                     }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
                 } else {
-                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b)));
+                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b) || self.closure_bound_for_user_trait(b, tr)));
                 }
             }
         }
@@ -3986,6 +4084,9 @@ impl Cx<'_> {
 
     /// The where clauses of a candidate under what matching its head found
     fn body(&mut self, fuel: u32, c: &Clause, sol: &[Option<Ty>]) -> Ans {
+        if self.search.region_free && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
+            return Ans::Overflow;
+        }
         let mut r = Ans::Yes;
         for w in &c.body {
             // (the where clause under what the head bound, its associated types normalized: not ground when it names
@@ -4356,13 +4457,46 @@ impl Cx<'_> {
                 return None;
             }
             let rigid_parameters = self.search.rigid_parameters;
-            let search = Search { rigid_parameters, expand_trait_defaults: self.search.expand_trait_defaults, ..Search::default() };
+            let search = Search { rigid_parameters, expand_trait_defaults: self.search.expand_trait_defaults, region_free: self.search.region_free, ..Search::default() };
             let mut sub = Cx { db: self.db, p: self.p, search, steps: 0, strict: true, rigid_env: rigid_parameters.is_some(), norm_depth: self.norm_depth + 1 };
             if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
                 return None;
             }
+            let mut proven = Vec::new();
+            if sol.contains(&None)
+                && let Some(tr) = tr
+                && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item))
+            {
+                let mut impossible = false;
+                for (index, pred) in c.body.iter().enumerate() {
+                    if !matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                        continue;
+                    }
+                    let Some(subject) = sub.isubst(pred.ty, &sol, 0) else { continue };
+                    match sub.infer_builtin_bound(tr, c, pred, subject, &mut sol) {
+                        Ans::Yes => proven.push(index),
+                        Ans::No => {
+                            impossible = true;
+                            break;
+                        }
+                        Ans::Overflow => {}
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+            }
             sub.infer_projection_parameters(c, &mut sol);
-            match sub.body(FUEL, c, &sol) {
+            let answer = if proven.is_empty() {
+                sub.body(FUEL, c, &sol)
+            } else {
+                let mut remaining = c.clone();
+                for index in proven.into_iter().rev() {
+                    remaining.body.remove(index);
+                }
+                sub.body(FUEL, &remaining, &sol)
+            };
+            match answer {
                 Ans::Yes => {}
                 Ans::No => continue,
                 Ans::Overflow => return None,
@@ -4385,7 +4519,7 @@ impl Cx<'_> {
         while open > 0 {
             for pred in &clause.body {
                 if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'')
-                    || self.search.rigid_parameters.is_none() && self.db.lt_traits.contains(&pred.tr)
+                    || self.search.rigid_parameters.is_none() && !self.search.region_free && self.db.lt_traits.contains(&pred.tr)
                 {
                     continue;
                 }
@@ -4533,6 +4667,17 @@ impl Cx<'_> {
         let b = b.trim();
         !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b)
             || matches!(b, "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" | "?Sized"))
+    }
+
+    /// A closure trait's bound (`Fn ()`, `FnMut (u8) -> u32`), for a goal of one of the program's traits: its
+    /// supertraits are std's closure traits, so only the goal trait's impls can give the goal
+    /// (suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs, `f.method()` of `f: impl Fn()` with `impl Trait
+    /// for fn()`)
+    fn closure_bound_for_user_trait(&self, b: &str, tr: &str) -> bool {
+        let b = b.trim();
+        self.db.user.contains(tr)
+            && !["Fn", "FnMut", "FnOnce"].iter().any(|n| self.db.user.contains(*n))
+            && b.find('(').is_some_and(|k| matches!(b[..k].trim_end(), "Fn" | "FnMut" | "FnOnce"))
     }
 
     fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
@@ -4753,6 +4898,15 @@ impl Cx<'_> {
         if matches!(tr, "Iterator" | "IntoIterator") && raw.trim() == tr && !self.db.user.contains(tr) {
             let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str);
             if scalar(t) || matches!(t, Ty::Ref(_, i) if scalar(*i)) {
+                return Ans::No;
+            }
+        }
+        // (`()`, a scalar, `str`, or a reference to one: never a future (std's impls of Future are for its own futures,
+        // `&mut F`, `Pin<P>` and `Box<F>`), nor IntoFuture (which only a future is of these): `-> impl Future {}`
+        // (E0277, "`()` is not a future", impl-trait/auto-trait-leakage/auto-trait-contains-err.rs)
+        if matches!(tr, "Future" | "IntoFuture") && raw.trim() == tr && !self.db.user.contains(tr) {
+            let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
+            if plain(t) || matches!(t, Ty::Ref(_, i) if plain(*i)) {
                 return Ans::No;
             }
         }
