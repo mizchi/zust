@@ -3057,58 +3057,7 @@ impl Session {
     /// The key of a crate's cached loading (out_dir/<name>.load): the compiler, the crate as specified and as configured
     /// for its loading, and the state of every file and variable the loading read
     fn load_key(&self, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
-        let mut h = KeyHasher::new();
-        h.add("crate load 1");
-        h.add(&self.cid);
-        h.add(&format!("{c:?}"));
-        h.add(&format!("{cfg:?}"));
-        inputs.hash_into(&mut h);
-        h.finish()
-    }
-
-    /// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now), when
-    /// nothing it read has changed (load_key). None otherwise, and the crate is loaded again
-    /// (with `wrap`, the text comes in `pub mod <wrap> { .. }`, made in the buffer it was read into: a dependency's
-    ///  megabytes are copied once, not again to decode them and to wrap them)
-    fn cached_load(
-        &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, wrap: Option<&str>,
-    ) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)> {
-        let mut bytes = std::fs::read(path).ok()?;
-        let nl = bytes.iter().position(|&b| b == b'\n')?;
-        let head = std::str::from_utf8(&bytes[..nl]).ok()?;
-        let mut words = head.split(' ');
-        let (Some("zload1"), Some(key), Some(len), None) = (words.next(), words.next(), words.next(), words.next()) else { return None };
-        let len: usize = len.parse().ok()?;
-        let listing = std::str::from_utf8(bytes.get(nl + 1..nl + 1 + len)?).ok()?;
-        let mut inputs = WorkspaceInputs::default();
-        for l in listing.lines() {
-            match l.split_once(' ') {
-                Some(("f", p)) => inputs.files.push(p.into()),
-                Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
-                _ => return None,
-            }
-        }
-        if key_hex(self.load_key(c, cfg, &inputs)) != key {
-            return None;
-        }
-        let base = nl + 1 + len;
-        let (text, map) = crate::srcmap::SrcMap::decode_in(&bytes[base..])?;
-        let (a, e) = (base + text.start, base + text.end);
-        bytes.truncate(e);
-        match wrap {
-            Some(name) => {
-                let open = format!("pub mod {name} {{ ");
-                if open.len() <= a {
-                    bytes[a - open.len()..a].copy_from_slice(open.as_bytes());
-                    bytes.drain(..a - open.len());
-                } else {
-                    bytes.splice(..a, open.bytes());
-                }
-                bytes.extend_from_slice(b"\n}\n");
-            }
-            None => drop(bytes.drain(..a)),
-        }
-        Some((String::from_utf8(bytes).ok()?, map, inputs.env))
+        load_key(self.cid, c, cfg, inputs)
     }
 
     /// Keeps a crate's loading for the next build (cached_load): not one whose file changed while it was read
@@ -3253,6 +3202,17 @@ impl Session {
         self.finish_writes();
         self.last_map = Some(map);
         r
+    }
+
+    /// The cache at `path`: as read beside the preparation (ws_cache_reads), or read here
+    fn open_cache(&mut self, path: std::path::PathBuf) -> crate::build_cache::BuildCache {
+        if let Some(k) = self.ws_cache_reads.iter().position(|(p, _)| *p == path) {
+            let (_, h) = self.ws_cache_reads.swap_remove(k);
+            if let Ok(c) = h.join() {
+                return c;
+            }
+        }
+        crate::build_cache::BuildCache::open(path.as_path())
     }
 
     /// A crate's source as build_one compiles it: its own (expanded) text, then the dependency crates' interfaces
@@ -3513,8 +3473,8 @@ impl Session {
         // (zago check, once per process: the marks of an earlier check too. Not for an editor, whose Session keeps them)
         let marks = (!self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.check-cache", crates[i].name).as_str()));
         if !self.opts.no_cache {
-            self.disk = crate::build_cache::BuildCache::open(out_dir.join(format!("{}.cache", crates[i].name).as_str()).as_path());
-            self.disk_check = marks.as_ref().map(|p| crate::build_cache::BuildCache::open(p.as_path())).unwrap_or_else(crate::build_cache::BuildCache::empty);
+            self.disk = self.open_cache(out_dir.join(format!("{}.cache", crates[i].name).as_str()));
+            self.disk_check = marks.clone().map(|p| self.open_cache(p)).unwrap_or_else(crate::build_cache::BuildCache::empty);
         }
         // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
         // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
@@ -3897,14 +3857,54 @@ impl Session {
         let loaded_at = std::time::SystemTime::now();
         // (the variables a crate's cached loading read, as they are now: the stamp covers them as the loading's)
         let mut cached_env: Vec<(String, Option<String>)> = vec![];
+        // (each crate's configuration and where its loading is kept)
+        // Older workspace files have no edition metadata and historically skipped the loader's token checks.
+        let cfgs: Vec<crate::cfg::CfgSet> = crates.iter().map(|c| crate::cfg::CfgSet { edition: c.edition.unwrap_or(0), ..workspace_cfg(&self.opts, c) }).collect();
+        let caches: Vec<Option<std::path::PathBuf>> = crates.iter()
+            .map(|c| (!self.opts.no_cache && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.load", c.name).as_str())))
+            .collect();
+        // (the kept loadings read beside each other, a few crates to a thread by their files' sizes: a dependency's are
+        // megabytes, read, decoded and checked against its files' stamps. Those not kept are loaded below)
+        let mut kept: Vec<Option<Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)>>> = vec![None; crates.len()];
+        if !cfg!(target_arch = "wasm32") && caches.iter().filter(|p| p.is_some()).count() > 1 {
+            let size = |i: usize| caches[i].as_ref().and_then(|p| std::fs::metadata(p.as_path()).ok()).map_or(0, |m| m.len());
+            let mut by_size: Vec<(u64, usize)> = (0..crates.len()).filter(|&i| caches[i].is_some()).map(|i| (size(i), i)).collect();
+            by_size.sort_unstable_by(|a, b| b.cmp(a));
+            let n = self.opts.jobs.clamp(1, 4).min(by_size.len());
+            // (the largest first, each to the thread with the least so far)
+            let mut parts: Vec<(u64, Vec<usize>)> = vec![(0, vec![]); n];
+            for (sz, i) in by_size {
+                let p = parts.iter_mut().min_by_key(|p| p.0).unwrap();
+                p.0 += sz;
+                p.1.push(i);
+            }
+            let cid = self.cid;
+            let (cfgs, caches) = (&cfgs, &caches);
+            let got: Vec<Vec<(usize, Option<_>)>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = parts.into_iter().map(|(_, is)| sc.spawn(move || {
+                    is.into_iter().map(|i| {
+                        let c = &crates[i];
+                        let wrap = (c.lib && !c.test).then_some(c.name.as_str());
+                        (i, caches[i].as_ref().and_then(|p| cached_load(cid, p.as_path(), c, &cfgs[i], wrap)))
+                    }).collect()
+                })).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for (i, x) in got.into_iter().flatten() {
+                kept[i] = Some(x);
+            }
+        }
         let (load, mut env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
         for &i in &order {
             let c = &crates[i];
-            // Older workspace files have no edition metadata and historically skipped the loader's token checks.
-            let cfg = crate::cfg::CfgSet { edition: c.edition.unwrap_or(0), ..workspace_cfg(&self.opts, c) };
-            let cache = (!self.opts.no_cache && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.load", c.name).as_str()));
+            let cfg = &cfgs[i];
+            let cache = &caches[i];
             let wrap = (c.lib && !c.test).then_some(c.name.as_str());
-            if let Some((text, map, env)) = cache.as_ref().and_then(|p| self.cached_load(p, c, &cfg, wrap)) {
+            let hit = match kept[i].take() {
+                Some(x) => x,
+                None => cache.as_ref().and_then(|p| cached_load(self.cid, p.as_path(), c, cfg, wrap)),
+            };
+            if let Some((text, map, env)) = hit {
                 cached_env.extend(env);
                 let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
                 let text = if c.lib && c.test { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
@@ -4093,6 +4093,15 @@ impl Session {
         let wanted_v: Vec<bool> = crates.iter().map(|c| self.ws_only.as_ref().is_none_or(|o| o.contains(&c.name))).collect();
         let wanted = |i: usize| wanted_v[i];
         stale.retain(|&(i, _)| wanted(i));
+        // (a zago check of one crate (check_one's marks): its caches read beside its preparation. Not of more, which
+        // forks only from a process of one thread (single_threaded))
+        if !cfg!(target_arch = "wasm32") && checking && stale.len() == 1 && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty() {
+            let name = &crates[stale[0].0].name;
+            for p in [out_dir.join(format!("{name}.cache").as_str()), out_dir.join(format!("{name}.check-cache").as_str())] {
+                let q = p.clone();
+                self.ws_cache_reads.push((p, std::thread::spawn(move || crate::build_cache::BuildCache::open(q.as_path()))));
+            }
+        }
         // The sources a stale crate uses: for itself, its expansion with only the dependency crates' macros attached; for the dependency crates,
         // their expansion with the bodies of non-generic fns removed (stub::interface_text). Both are made only once per crate
         // (re-expanding and re-analyzing the whole source of the dependency crates on the user's side would, with many dependencies, scale with the size of the transitive dependencies)
@@ -4917,6 +4926,17 @@ impl Session {
                     w.push(r);
                 }
             }
+            // (the caches read for a check that did not take them)
+            for (_, h) in self.ws_cache_reads.drain(..) {
+                let _ = h.join();
+            }
+            // (the crates' texts and items: freed on a thread of their own, or by the exit that follows)
+            let held = (loaded, own_v, dep_v, dep_items_all, reach_of);
+            if self.opts.exits_after {
+                std::mem::forget(held);
+            } else {
+                crate::session::drop_aside(held);
+            }
             return Ok(rep);
         }
         let par = self.opts.jobs.min(stale.len()).max(1);
@@ -5153,4 +5173,61 @@ fn native_libs(src: &str, items: &[SrcItem], dirs: &[std::path::PathBuf]) -> Vec
         }
     }
     out
+}
+
+/// The key of a crate's loading (`<crate>.load`): the compiler's (`cid`), the crate's, its configuration and what it
+/// read (cached_load)
+fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("crate load 1");
+    h.add(&cid);
+    h.add(&format!("{c:?}"));
+    h.add(&format!("{cfg:?}"));
+    inputs.hash_into(&mut h);
+    h.finish()
+}
+
+/// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now), when
+/// nothing it read has changed (load_key). None otherwise, and the crate is loaded again
+/// (with `wrap`, the text comes in `pub mod <wrap> { .. }`, made in the buffer it was read into: a dependency's
+///  megabytes are copied once, not again to decode them and to wrap them)
+fn cached_load(
+    cid: Key, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, wrap: Option<&str>,
+) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)> {
+    let mut bytes = std::fs::read(path).ok()?;
+    let nl = bytes.iter().position(|&b| b == b'\n')?;
+    let head = std::str::from_utf8(&bytes[..nl]).ok()?;
+    let mut words = head.split(' ');
+    let (Some("zload1"), Some(key), Some(len), None) = (words.next(), words.next(), words.next(), words.next()) else { return None };
+    let len: usize = len.parse().ok()?;
+    let listing = std::str::from_utf8(bytes.get(nl + 1..nl + 1 + len)?).ok()?;
+    let mut inputs = WorkspaceInputs::default();
+    for l in listing.lines() {
+        match l.split_once(' ') {
+            Some(("f", p)) => inputs.files.push(p.into()),
+            Some(("e", k)) => inputs.env.push((k.to_string(), std::env::var(k).ok())),
+            _ => return None,
+        }
+    }
+    if key_hex(load_key(cid, c, cfg, &inputs)) != key {
+        return None;
+    }
+    let base = nl + 1 + len;
+    let (text, map) = crate::srcmap::SrcMap::decode_in(&bytes[base..])?;
+    let (a, e) = (base + text.start, base + text.end);
+    bytes.truncate(e);
+    match wrap {
+        Some(name) => {
+            let open = format!("pub mod {name} {{ ");
+            if open.len() <= a {
+                bytes[a - open.len()..a].copy_from_slice(open.as_bytes());
+                bytes.drain(..a - open.len());
+            } else {
+                bytes.splice(..a, open.bytes());
+            }
+            bytes.extend_from_slice(b"\n}\n");
+        }
+        None => drop(bytes.drain(..a)),
+    }
+    Some((String::from_utf8(bytes).ok()?, map, inputs.env))
 }

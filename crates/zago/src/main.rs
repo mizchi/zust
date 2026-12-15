@@ -155,6 +155,7 @@ fn main() {
         }
         "check" | "c" => {
             let t0 = std::time::Instant::now();
+            o.exits_after = true;
             let checks = compile::check(&g, &o).unwrap_or_else(|e| die(&e));
             let n: usize = checks.iter().map(|c| c.errors.len()).sum();
             for c in &checks {

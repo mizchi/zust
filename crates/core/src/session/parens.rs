@@ -289,7 +289,7 @@ pub(super) fn apply(at: &mut Levels, level: u8, names: u8) {
 }
 
 /// A lint attribute's source position and the interval it governs, in original source bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct ScopedLevel {
     attr: usize,
     start: usize,
@@ -522,6 +522,17 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
 
 /// levels_around for the lint of a group
 pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str, group: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
+    levels_around_from(src0, offset, lint_name, group, require_known_scope, true)
+}
+
+/// levels_around of a part of a source past its head (its first item's start or later, outside every block): as the
+/// whole's scan reads that part
+pub(super) fn levels_around_past_head(part: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
+    levels_around_from(part, offset, lint_name, "unused", require_known_scope, false)
+}
+
+/// levels_around_in_group, from the source's start (in_head) or from a place past its head
+fn levels_around_from(src0: &str, offset: usize, lint_name: &str, group: &str, require_known_scope: bool, in_head: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let skip = |i: usize| skip_space(b, i);
@@ -530,8 +541,8 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
     let (mut open, mut waiting, mut out) = (vec![], vec![], vec![]);
     let mut statements = Vec::new();
     // (in the crate's head, before its first item: its inner attributes are the crate's levels (crate_levels))
-    let mut head = true;
-    let mut i = head_start(b);
+    let mut head = in_head;
+    let mut i = if in_head { head_start(b) } else { 0 };
     while i < b.len() {
         // (past the head, only a literal's or a comment's start, a brace or an attribute's `#` acts)
         if !head && !matches!(b[i], b'r' | b'"' | b'\'' | b'/' | b'{' | b'}' | b'#') {

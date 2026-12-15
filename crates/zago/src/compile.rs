@@ -44,6 +44,9 @@ pub struct BuildOpts {
     /// `zago test --lib` / `--bin x` / `--test x` ..: only the test crates whose label contains one of these
     /// (`(lib)`, `(bin x)`, `(test x)`; empty: every one)
     pub test_targets: Vec<String>,
+    /// The process exits after the call (zago's own commands): its session's memory is left to the exit
+    /// (Options::exits_after)
+    pub exits_after: bool,
 }
 
 pub struct Built {
@@ -1135,7 +1138,7 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
 fn session_opts(o: &BuildOpts) -> R<Options> {
     // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
-    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), ..Options::default() };
+    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), exits_after: o.exits_after, ..Options::default() };
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }
@@ -1163,7 +1166,10 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
     let mut errs = vec![];
     let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
-    Session::new(session_opts(o)?).check_workspace(&crates, &out, errs)
+    let mut s = Session::new(session_opts(o)?);
+    let r = s.check_workspace(&crates, &out, errs);
+    s.finish();
+    r
 }
 
 pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {

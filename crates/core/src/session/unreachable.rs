@@ -34,7 +34,28 @@ pub(super) fn first_error(
     let own_end = if own_lines == 0 { src.len() } else {
         items.iter().filter(|item| own_line(marks, own_lines, item.line)).map(|item| item.end).max().unwrap_or(0).min(src.len())
     };
-    let local = parens::levels_around(&src[..own_end], 0, LINT, false).unwrap_or_default();
+    // (the crate's lines, and the items hoisted from them past the dependencies' interfaces (prep's hoisting appends
+    // the crate's first), each read alone: between them, the interfaces are blocks of their own, `pub mod dep { .. }`,
+    // none around a place of the crate's. A whole of megabytes)
+    let split = (own_lines != 0).then(|| {
+        let own = || items.iter().filter(|item| own_line(marks, own_lines, item.line));
+        let hoisted = |item: &&SrcItem| crate::prep::hoisted_at(marks, item.line).is_some();
+        let body_end = own().filter(|item| !hoisted(item)).map(|item| item.end).max().unwrap_or(0);
+        let tail_start = own().filter(hoisted).map(|item| item.start).min()?;
+        (body_end < tail_start && tail_start <= own_end).then_some((body_end, tail_start))
+    }).flatten();
+    let local = match split {
+        Some((body_end, tail_start)) => parens::levels_around(&src[..body_end], 0, LINT, false).and_then(|mut levels| {
+            levels.extend(parens::levels_around_past_head(&src[tail_start..own_end], tail_start, LINT, false)?);
+            Some(levels)
+        }),
+        None => parens::levels_around(&src[..own_end], 0, LINT, false),
+    }.unwrap_or_default();
+    if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && split.is_some()
+        && local != parens::levels_around(&src[..own_end], 0, LINT, false).unwrap_or_default()
+    {
+        panic!("internal: the crate's unreachable_code levels by part differ from the whole's");
+    }
     let written_lines: Vec<_> = crate::session::line_starts(written);
     // A crate can define its own `process::exit` with an ordinary return type.
     let user_process = original.match_indices("process").any(|(at, _)| {

@@ -1037,6 +1037,9 @@ pub struct Options {
     pub cfgs: Vec<(String, Option<String>)>,
     /// `--test`: build the crate's `#[test]` functions with a harness for its `main` (crate::test_harness)
     pub test: bool,
+    /// The process exits after the session's one call (zago's check): what the call holds at its end, and the session
+    /// at Session::finish, is not freed (a large workspace's texts and items: a few ms), the exit frees it
+    pub exits_after: bool,
 }
 
 /// Writes the output from the functions and data build.rs lays out (in place of the ELF object)
@@ -1044,7 +1047,7 @@ pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
 
@@ -1308,6 +1311,10 @@ pub struct Session {
     /// and its dependencies all such, its source is not expanded again (PrepMemo::expanded)
     #[cfg(feature = "build")]
     ws_expanded: Vec<bool>,
+    /// The caches (`<crate>.cache`, `<crate>.check-cache`) of the one crate a zago check checks, read on threads of
+    /// their own while it is prepared: check_one takes them (open_cache)
+    #[cfg(feature = "build")]
+    ws_cache_reads: Vec<(std::path::PathBuf, std::thread::JoinHandle<crate::build_cache::BuildCache>)>,
     /// (keep_for_edits) The last analysis's item summaries by their cache key (as the cache's bytes decode: a summary
     /// encodes every field): the next analysis takes those of its items from here instead of decoding each (and
     /// dropping them after)
@@ -1353,7 +1360,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1611,8 +1618,12 @@ impl Session {
             self.sel.deps.read(&b);
         }
         let memo = &mut self.sel.prep;
-        if memo.spec_record.is_none() {
-            memo.spec_record = std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b));
+        if memo.spec_record.is_none() && memo.spec_record_load.is_none() {
+            // (read and decoded beside the front, which reaches the preparation after the standard paths' renames)
+            let path = path.clone();
+            memo.spec_record_load = Some(std::thread::spawn(move || {
+                std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b))
+            }));
         }
         memo.spec_keep = true;
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
@@ -1639,6 +1650,12 @@ impl Session {
         }
         self.sel.prep.spec_keep = false;
         self.sel.prep.spec_record = None;
+        // (one the preparation did not take: waited for, as the fork of a later analysis counts the threads)
+        if let Some(h) = self.sel.prep.spec_record_load.take()
+            && let Ok(x) = h.join()
+        {
+            drop_aside(x);
+        }
         if let Some(rec) = self.sel.prep.spec_new.take() {
             self.write_aside(path, move || rec.to_bytes());
         }
@@ -1694,6 +1711,14 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// The end of a session: its writes finished, and what it holds freed, or, for a process that exits after it
+    /// (Options::exits_after), left to the exit
+    pub fn finish(mut self) {
+        self.finish_writes();
+        if self.opts.exits_after {
+            std::mem::forget(self);
+        }
+    }
 
     /// The summaries of the keys at `path` (a list of 16-byte little-endian keys, written by the last analysis), decoded
     /// from this session's caches on a thread (and a few more for many): sum_prefetch
@@ -7493,15 +7518,8 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
     for &h in &hoisted {
         let it = &items[h];
-        let f = match parse_fn(src, it) {
-            Ok(Some(f)) => Some(f),
-            _ => None,
-        };
-        let (values, layout_uses) = if f.is_none() { const_values(it) } else { (vec![], vec![]) };
-        if f.is_none() && values.is_empty() {
-            continue;
-        }
-        // (the locals of the fns it is written in)
+        // (the locals of the fns it is written in, before it is read: most hoisted items are in none, as a derive's
+        // `const _: () = { impl .. }`; `scoped`, those of the fns whose lets are known, for a constant's layout uses)
         let line = starts[h];
         let mut outer: Vec<String> = vec![];
         let mut scoped = Vec::new();
@@ -7534,14 +7552,20 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         crate::ast_closure::pat_idents(p, &mut outer);
                     }
                     outer.extend(lets);
-                    if !layout_uses.is_empty() {
-                        scoped.extend_from_slice(&outer[start..]);
-                    }
+                    scoped.extend_from_slice(&outer[start..]);
                 }
                 None => locals_of(&gf.sig, &gf.block, &mut outer),
             }
         }
         if outer.is_empty() {
+            continue;
+        }
+        let f = match parse_fn(src, it) {
+            Ok(Some(f)) => Some(f),
+            _ => None,
+        };
+        let (values, layout_uses) = if f.is_none() { const_values(it) } else { (vec![], vec![]) };
+        if f.is_none() && values.is_empty() {
             continue;
         }
         // (a constant's value: the first local it names, with `self` (which the walk does not give) where it is written)

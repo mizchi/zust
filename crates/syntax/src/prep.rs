@@ -855,6 +855,8 @@ pub struct PrepMemo {
     /// The last build's record of this crate's full preparation, which the next preparation predicts its result from
     /// (prep_spec), set by the session that keeps it
     pub spec_record: Option<crate::prep_spec::PrepRecord>,
+    /// The record being read and decoded beside the analysis's start (taken instead of spec_record when that is None)
+    pub spec_record_load: Option<std::thread::JoinHandle<Option<crate::prep_spec::PrepRecord>>>,
     /// Whether to keep the record of the full preparation (spec_new): the session will write it for the next build
     pub spec_keep: bool,
     /// The record to keep, of the last preparation
@@ -882,9 +884,10 @@ impl PrepMemo {
     fn forget(&mut self) {
         let rmeta = std::mem::take(&mut self.rmeta);
         let (spec_record, spec_new, spec, spec_real) = (self.spec_record.take(), self.spec_new.take(), self.spec.take(), self.spec_real.take());
+        let spec_record_load = self.spec_record_load.take();
         *self = PrepMemo {
             calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
-            spec_record, spec_keep: self.spec_keep, spec_new, spec, spec_real, ..PrepMemo::default()
+            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, ..PrepMemo::default()
         };
     }
 
@@ -933,7 +936,7 @@ fn spec_prep(
     }
     let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
-    let record = memo.spec_record.take();
+    let record = memo.spec_record.take().or_else(|| memo.spec_record_load.take().and_then(|h| h.join().ok().flatten()));
     if memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none()
         && let Some(rec) = &record
         && let Some(predicted) = crate::prep_spec::predict(rec, key, src, spans_in.as_ref())
