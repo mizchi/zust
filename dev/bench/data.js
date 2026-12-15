@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797373533401,
+  "lastUpdate": 1797373544542,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -318904,6 +318904,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 301.883,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "63396115cbf232c457393c4d2efaf573c9e285d0",
+          "message": "Protect native macro workers and top-crate consumer paths (#2096)\n\n* Exercise uncovered catalog proc macros in the crate ratchet\n\n* Resolve qualified associated functions on Box\n\n* Keep match guard borrows out of the result\n\n* Preserve the standard socket address trait projection\n\n* Keep HashMap index value types for Quote repetition\n\n* Resolve partial collection types through FromIterator\n\n* Require native compilation for catalog proc macro consumers\n\n* Reject a different trait for a qualified Box function",
+          "timestamp": "2026-12-16T07:07:23+09:00",
+          "tree_id": "221189e4a3595d606dd5dffbe396823cc219c44d",
+          "url": "https://github.com/mizchi/zust/commit/63396115cbf232c457393c4d2efaf573c9e285d0"
+        },
+        "date": 1797373542968,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.365,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.916,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.361,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 58.654,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.522,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.016,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 21.062,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 637.866,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 303.988,
             "unit": "MiB"
           }
         ]
