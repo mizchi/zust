@@ -9167,7 +9167,8 @@ impl Cx<'_> {
     /// Fill explicit holes and omitted arguments from the selected impl, through
     /// any forwarding predicates, using already known associated projections.
     #[cold]
-    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], expressions: Option<(&[&Expr], usize)>) {
+    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], expressions: Option<(&[&Expr], usize)>) -> bool {
+        let mut learned = false;
         let declaration = std::cell::OnceCell::new();
         let names = std::cell::OnceCell::new();
         for (subject, (_, bounds)) in sig.generics.iter().enumerate() {
@@ -9221,10 +9222,12 @@ impl Cx<'_> {
                 let Some(inferred) = inferred else { continue };
                 let mut inferred_sol = sol.to_vec();
                 if formals.iter().zip(inferred).all(|(&formal, actual)| self.prog.match_ty_exact(formal, actual, &mut inferred_sol)) {
+                    learned |= sol != inferred_sol.as_slice();
                     sol.copy_from_slice(&inferred_sol);
                 }
             }
         }
+        learned
     }
 
     /// Recover the receiver's type in the caller's generic declaration.
@@ -9802,7 +9805,11 @@ impl Cx<'_> {
             self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
-            self.args_from_partial_bounds(&sig, &mut sol, expressions.map(|(args, skip, _)| (args, skip)));
+            if self.args_from_partial_bounds(&sig, &mut sol, expressions.map(|(args, skip, _)| (args, skip)))
+                && sol.iter().any(|slot| slot.is_none_or(|ty| has_hole(self.prog, ty)))
+            {
+                self.solve_assoc_bounds(&sig, &mut sol);
+            }
             // A trait method's receiver can supply a callable whose Fn bound
             // names a parameter left unsolved by the method's arguments and result.
             let callable_receiver = match sig.self_ty {

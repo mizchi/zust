@@ -4404,8 +4404,41 @@ impl Cx<'_> {
             if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
                 return None;
             }
+            let mut proven = Vec::new();
+            if sol.contains(&None)
+                && let Some(tr) = tr
+                && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item))
+            {
+                let mut impossible = false;
+                for (index, pred) in c.body.iter().enumerate() {
+                    if !matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                        continue;
+                    }
+                    let Some(subject) = sub.isubst(pred.ty, &sol, 0) else { continue };
+                    match sub.infer_builtin_bound(tr, c, pred, subject, &mut sol) {
+                        Ans::Yes => proven.push(index),
+                        Ans::No => {
+                            impossible = true;
+                            break;
+                        }
+                        Ans::Overflow => {}
+                    }
+                }
+                if impossible {
+                    continue;
+                }
+            }
             sub.infer_projection_parameters(c, &mut sol);
-            match sub.body(FUEL, c, &sol) {
+            let answer = if proven.is_empty() {
+                sub.body(FUEL, c, &sol)
+            } else {
+                let mut remaining = c.clone();
+                for index in proven.into_iter().rev() {
+                    remaining.body.remove(index);
+                }
+                sub.body(FUEL, &remaining, &sol)
+            };
+            match answer {
                 Ans::Yes => {}
                 Ans::No => continue,
                 Ans::Overflow => return None,
