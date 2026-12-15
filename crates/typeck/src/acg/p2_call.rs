@@ -325,7 +325,7 @@ impl Cx<'_> {
         };
         if debug {
             let x = self.debug_lacking(arg, false, 0)?;
-            return Some(format!("`{}` doesn't implement `Debug` (E0277)", p.tn(x)));
+            return Some(self.debug_lacking_error(x));
         }
         let x = self.default_lacking(arg, 0)?;
         Some(format!("the trait bound `{}: Default` is not satisfied (E0277)", p.tn(x)))
@@ -10130,7 +10130,42 @@ impl Cx<'_> {
                 return err(span, e);
             }
             if !kinds.is_empty() {
-                self.insts.lock().unwrap().kind_want.extend(kinds);
+                // (a closure of this body that is not what an argument's closure returns, `mk(|| c)` with `let c = move
+                // || { drop(s); 0u8 };`: its body gave its kind, which must be the bound's, E0525 at the closure, here for
+                // one made already and where it is made for one in another closure's body (`let f = || move || { n += 1;
+                // };` of `both(f, f)`, `mk(|| { let c = move || ..; c })`, Insts::kind_made). One an argument's closure
+                // returns as written (`mk(|| move || ..)`), which rustc deduces the kind of from the bound, is made as
+                // the bound's kind, Insts::kind_want)
+                let in_args: Option<Vec<u32>> = expressions.map(|(es, ..)| {
+                    let mut out = vec![];
+                    for e in es {
+                        returned_closures(e, &mut out);
+                    }
+                    out.into_iter().filter_map(|e| self.closure_ix.get(&format!("@{}", e as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(e))).copied()).collect()
+                });
+                let made: Vec<bool> = kinds
+                    .iter()
+                    .map(|k| in_args.as_ref().is_some_and(|ks| self.prog.closures.get(&k.0).is_some_and(|cd| cd.parent == self.root && !ks.contains(&cd.k))))
+                    .collect();
+                for (&(_, want, t), &made) in kinds.iter().zip(&made) {
+                    if !made {
+                        continue;
+                    }
+                    let has = if self.bk.fnonce.contains(&t) {
+                        "FnOnce"
+                    } else if want == "Fn" && self.bk.fnmut.contains(&t) {
+                        "FnMut"
+                    } else {
+                        continue;
+                    };
+                    if let Some(at) = self.bk.clo_at.iter().find(|c| c.0 == t).map(|c| c.1) {
+                        return Err(self.at(at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{has}` (E0525)")));
+                    }
+                }
+                let mut g = self.insts.lock().unwrap();
+                for ((cid, want, _), made) in kinds.into_iter().zip(made) {
+                    g.want_kind(cid, want, made);
+                }
             }
         }
         // Check the lookup's Borrow goal with the selected Q and the caller's where clauses.
@@ -17381,10 +17416,10 @@ impl Cx<'_> {
     /// another's Fn bound returns), checked against its own one Fn bound: E0631 for a parameter annotated with another
     /// type, E0308 for another result. Only types with no reference, trait object, `!`, fn pointer, box or closure in
     /// them, which a coercion or the closure's own inference cannot make the bound's. The bound's kind, `Fn` or
-    /// `FnMut`, goes in kinds by the closure's fn id (Insts::kind_want)
+    /// `FnMut`, goes in kinds with the closure's fn id (Insts::kind_want) and its type
     #[cold]
     #[inline(never)]
-    fn nested_closure_bound_error(&self, sig: &FnSig, args: &[Ty], kinds: &mut Vec<(u32, &'static str)>) -> Option<String> {
+    fn nested_closure_bound_error(&self, sig: &FnSig, args: &[Ty], kinds: &mut Vec<(u32, &'static str, Ty)>) -> Option<String> {
         fn plain(prog: &crate::program::Program, t: Ty, d: u32) -> bool {
             match t {
                 Ty::Ref(..) | Ty::Ptr(..) | Ty::Dyn(_) | Ty::Fn(_) | Ty::Never | Ty::Param(_) | Ty::Assoc(_) | Ty::Box(_) | Ty::Slice(_) | Ty::Str | Ty::ConstArg(_) => false,
@@ -17409,8 +17444,8 @@ impl Cx<'_> {
             let mut fbs = bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b));
             let (Some((kind, bps, bret)), None) = (fbs.next(), fbs.next()) else { continue };
             match kind.as_str() {
-                "Fn" => kinds.push((cid, "Fn")),
-                "FnMut" => kinds.push((cid, "FnMut")),
+                "Fn" => kinds.push((cid, "Fn", Ty::Struct(cs))),
+                "FnMut" => kinds.push((cid, "FnMut", Ty::Struct(cs))),
                 _ => {}
             }
             let (np, nc) = self.prog.closures.get(&cid).map_or((0, 0), |cd| (cd.n_parent, cd.captures.len()));
@@ -17686,6 +17721,36 @@ fn mut_refs_in(prog: &Program, t: Ty, out: &mut Vec<Ty>, depth: u32) {
                 for &a in &sd.args {
                     mut_refs_in(prog, a, out, depth + 1);
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The closures a call's argument e is, and those such a closure returns as its value (its body, a block's tail, an
+/// `if`'s or a `match`'s branches), in which rustc's closures take their kind from the bound of the call's parameter
+fn returned_closures<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match strip_paren(e) {
+        c @ Expr::Closure(_, _, _, body, _) => {
+            out.push(c);
+            returned_closures(body, out);
+        }
+        Expr::Block(_, _, b) => {
+            if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                returned_closures(t, out);
+            }
+        }
+        Expr::If(_, b, els) => {
+            if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                returned_closures(t, out);
+            }
+            if let Some(x) = els {
+                returned_closures(x, out);
+            }
+        }
+        Expr::Match(_, arms) => {
+            for a in arms {
+                returned_closures(&a.body, out);
             }
         }
         _ => {}

@@ -8913,6 +8913,7 @@ compile-fail	suggestions/borrow-cast-or-binexpr-with-parens.rs
 compile-fail	suggestions/borrow-for-loop-head.rs
 compile-fail	suggestions/borrow-from-overloaded-deref-assign-issue-154826.rs
 compile-fail	suggestions/borrow-from-overloaded-deref-issue-154826.rs
+compile-fail	suggestions/bound-suggestions.rs
 compile-fail	suggestions/box-future-wrong-output.rs
 compile-fail	suggestions/boxed-variant-field.rs
 compile-fail	suggestions/call-boxed.rs

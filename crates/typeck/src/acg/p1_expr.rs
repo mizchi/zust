@@ -4911,7 +4911,13 @@ impl Cx<'_> {
         };
         // (one a call's type parameter is, by another closure's result, with an `Fn` / `FnMut` bound: that kind,
         // which rustc deduces from the bound (Insts::kind_want))
-        let want_kind = if self.user_code && self.bk_on() { self.insts.lock().unwrap().kind_want.get(&cid).copied() } else { None };
+        let (want_kind, need_kind) = if self.user_code && self.bk_on() {
+            let g = self.insts.lock().unwrap();
+            let w = g.kind_want.get(&cid).copied();
+            if g.kind_made.contains(&cid) { (None, w) } else { (w, None) }
+        } else {
+            (None, None)
+        };
         fn_only |= want_kind == Some("Fn");
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
@@ -5521,6 +5527,20 @@ impl Cx<'_> {
             let mut g = self.insts.lock().unwrap();
             if g.fnonce_clo.insert(cid) {
                 g.fx_log.push(cid);
+            }
+        }
+        // (one made inside a closure made before the call whose bound names it, Insts::kind_made: its body gave its
+        // kind, which must be the bound's)
+        if let (Some(want), Expr::Closure(.., csp)) = (need_kind, c) {
+            let has = if self.bk.fnonce_sure.contains(&(c as *const Expr as usize)) {
+                Some("FnOnce")
+            } else if want == "Fn" && self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) {
+                Some("FnMut")
+            } else {
+                None
+            };
+            if let Some(has) = has {
+                return Err(self.at(*csp, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{has}` (E0525)")));
             }
         }
         // (a closure that mutates its captures is `FnMut`; one that holds a `&mut` of them is not `Copy`)

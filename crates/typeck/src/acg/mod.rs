@@ -132,6 +132,9 @@ const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_CALLABLE: &str = "(E0618, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
+/// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
+/// its bounds alone (fmt_placeholder_lacking): rustc's E0277 at the generic body, whatever the parameter is
+pub(crate) const RIGID_FMT_BOUND: &str = "(E0277, format bound)";
 const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
@@ -1343,6 +1346,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_OPERATOR)
                 || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
+                // (a formatting trait a type parameter surely lacks: whatever the parameter is)
+                || e.ends_with(RIGID_FMT_BOUND)
                 || e.ends_with("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
@@ -1373,7 +1378,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             if e.ends_with("(E0320)") {
                 return Err(e.replace('#', ""));
             }
-            return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
+            return Err(e.replace("#`", "`").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
@@ -1538,6 +1543,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
+        || e.ends_with(RIGID_FMT_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
@@ -1575,6 +1581,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
+            .replace(RIGID_FMT_BOUND, "(E0277)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")
     } else {
         e

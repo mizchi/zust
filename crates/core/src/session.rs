@@ -23180,6 +23180,7 @@ impl Session {
                             let bo = g.body_of(id);
                             let clo_facts = if g.kind_free.contains(&bo) || g.fnonce_clo.contains(&bo) || g.closure_rg.contains_key(&bo)
                                 || g.closure_param_bounds.contains_key(&bo)
+                                || g.kind_want.contains_key(&bo)
                             {
                                 g.facts_of(bo)
                             } else {
