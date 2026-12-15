@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797327364895,
+  "lastUpdate": 1797327373115,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -510998,6 +510998,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c293a34c896b9e7b4aa6d07b16a95386653a86d2"
         },
         "date": 1797324278086,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1687,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.42,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6531,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "327fe7997b2d6ce01dda4047ba7f13fb4f2a9ba3",
+          "message": "Preserve default object lifetimes and owned I/O error payloads (#2070)\n\n* Preserve default object lifetimes in associated return types\n\n* Preserve ownership of custom I/O error payloads\n\n* Avoid scanning formatting imports for I/O error payload fields\n\n* Skip I/O constructor tokenization for unrelated other bindings\n\n* Use aligned word stores when clearing moved values\n\n* Reuse inexpensive path-tail lookup for trait methods",
+          "timestamp": "2026-12-15T18:22:52+09:00",
+          "tree_id": "9aa97d5c949cb32a7170265fc9d34134a048ac37",
+          "url": "https://github.com/mizchi/zust/commit/327fe7997b2d6ce01dda4047ba7f13fb4f2a9ba3"
+        },
+        "date": 1797327372015,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
