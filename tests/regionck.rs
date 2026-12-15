@@ -16838,6 +16838,8 @@ fn part169_futures_of_results_and_trait_methods_written_with_send() {
     // be sent between threads safely" when it is the argument itself (in-trait/send-on-async-fn-in-trait.rs). 8
     // error cases and 27 accepted, each as rustc 1.97, by line)
     part118_cases(&[
+        ("use std::future::Future;\ntrait Body { type Data; }\npub fn handshake<T, B: Body>(io: T) -> impl Future<Output = T>\nwhere B::Data: Send { async move { io } }\n", None, None),
+        ("use std::future::Future;\nuse std::rc::Rc;\npub fn make(io: Rc<u8>) -> impl Future<Output = Box<dyn Send>> {\n    async move { drop(io); Box::new(1u8) as Box<dyn Send> }\n}\n", None, None),
         ("use std::future::Future;\npub fn f<T: Send, U>(t: T, u: U) -> impl Future<Output = (T, U)> + Send {\n    async { (t, u) }\n}\n", Some((2, "future cannot be sent between threads safely")), Some((2, "future cannot be sent between threads safely"))),
         ("use std::future::Future;\npub fn f<T: Send, U: Send>(t: T, u: U) -> impl Future<Output = (T, U)> + Send {\n    async { (t, u) }\n}\n", None, None),
         ("use std::future::Future;\nuse std::rc::Rc;\nasync fn tick() {}\npub fn f() -> impl Future<Output = ()> + Send {\n    async { let r = Rc::new(1); tick().await; drop(r); }\n}\n", Some((4, "future cannot be sent between threads safely")), Some((4, "future cannot be sent between threads safely"))),

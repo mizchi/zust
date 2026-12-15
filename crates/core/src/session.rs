@@ -3897,7 +3897,9 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if let Some(e) = future_send_error(&prog, &src, &items) {
+        if src[..user_end].contains("async") && src[..user_end].contains("Send")
+            && let Some(e) = future_send_error(&prog, &src, &items)
+        {
             return Err(e);
         }
         // (a field or an impl's self type that names a struct of the program's whose parameter's bound does not hold:
@@ -6848,11 +6850,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
 /// value or by reference, as the block uses it) is taken to fail only when its type is neither Send nor Sync. A
 /// local of a pattern other than a name and a name bound twice in the body are not looked into
 fn future_send_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
-    use crate::parse::{Block, Expr, Pat, Pos, Stmt};
+    use crate::parse::{Block, Bound, Expr, GArg, Pat, Pos, Stmt, TokKind, Ty as WrittenTy};
     use std::rc::Rc;
-    if !src.contains("async") || !src.contains("Send") {
-        return None;
-    }
     let user_item = |id: u32| prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from).map(|ii| ii as usize);
     // (the program's free fns by name, and the parameters of each whose type is a type parameter bounded by Send)
     let mut free: FxMap<&str, u32> = FxMap::default();
@@ -6894,12 +6893,55 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<Str
         rpitit.insert((tn, name), format!("impl Future<Output = {out}>"));
     }
     // (the fns that may ask Send of a future: a call of one of `sends`, or a result written with Send)
-    let ret_send = |text: &str| {
+    // Only bounds on the written return type constrain its hidden future.
+    let ret_send = |text: &str| -> Option<(usize, bool)> {
         let head = &text[..head_end(text)];
-        head.rfind("->").is_some_and(|a| {
-            let r = &head[a..];
-            r.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Send") && (r.contains("impl ") || r.contains("dyn Future"))
-        })
+        if !head.contains("Send") || !(head.contains("impl") || head.contains("dyn")) {
+            return None;
+        }
+        let tokens = crate::parse::tokenize(head).ok()?;
+        let (mut groups, mut angles) = (0usize, 0usize);
+        let mut arrow = None;
+        let mut end = head.len();
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind {
+                TokKind::Open => groups += 1,
+                TokKind::Close => groups = groups.saturating_sub(1),
+                _ if groups > 0 => {}
+                _ if token.text == "<" => angles += 1,
+                _ if token.text == ">" && i > 0 && tokens[i - 1].text == "-" && tokens[i - 1].joint => {}
+                _ if token.text == ">" => angles = angles.saturating_sub(1),
+                _ if angles == 0 && token.text == "-" && token.joint
+                    && tokens.get(i + 1).is_some_and(|next| next.text == ">") =>
+                {
+                    arrow = Some(token.lo as usize);
+                }
+                _ if angles == 0 && token.text == "where" && !token.joint => {
+                    end = token.lo as usize;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let arrow = arrow?;
+        let parsed = crate::parse::parse_file(&format!("type __Return = {};", &head[arrow + 2..end])).ok()?;
+        let crate::parse::ItemKind::Type(_, _, _, Some(mut ty)) = parsed.items.into_iter().next()?.kind else { return None };
+        let has_bound = |bounds: &[Bound], name: &str| bounds.iter().any(|bound| {
+            matches!(bound, Bound::Trait(false, path) if path.segs.last().is_some_and(|seg| seg.name == name))
+        });
+        if let WrittenTy::Impl(bounds) = &ty {
+            return has_bound(bounds, "Send").then_some((arrow, false));
+        }
+        while let WrittenTy::Path(None, path) = ty {
+            let last = path.segs.into_iter().last()?;
+            if !matches!(last.name.as_str(), "Pin" | "Box") || last.args.len() != 1 {
+                return None;
+            }
+            let GArg::Ty(inner) = last.args.into_iter().next()? else { return None };
+            ty = inner;
+        }
+        let WrittenTy::Dyn(bounds) = ty else { return None };
+        (has_bound(&bounds, "Future") && has_bound(&bounds, "Send")).then_some((arrow, true))
     };
     let mut sites_in: Vec<(u32, usize)> = vec![];
     for id in 0..prog.sigs.len() as u32 {
@@ -7483,20 +7525,18 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<Str
         let Some(b) = cx.body(id) else { continue };
         let mut found: Option<(Pos, String)> = None;
         // (the tail of a fn whose result is written with Send, at the result's line; one of `Box::pin(..)` there)
-        if ret_send(text) && let Some(Stmt::Expr(tail, false)) = b.f.block.stmts.last() {
+        if let Some((a, dynamic)) = ret_send(text) && let Some(Stmt::Expr(tail, false)) = b.f.block.stmts.last() {
             let boxed = match strip(tail) {
                 Expr::Call(callee, args) if args.len() == 1 && matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "pin" | "new")) => Some(&args[0]),
                 _ => None,
             };
-            let head = &text[..head_end(text)];
             if let Some(x) = boxed {
-                if head.contains("dyn Future") && let Some(m) = cx.not_send(id, &b, x) {
+                if dynamic && let Some(m) = cx.not_send(id, &b, x) {
                     found = Some((crate::parse::expr_pos(tail), m));
                 }
-            } else if !head.contains("dyn Future") && let Some(m) = cx.not_send(id, &b, tail) {
-                let a = head.rfind("->").unwrap_or(0);
-                let line = head[..a].matches('\n').count() as u32 + 1;
-                let col = head[..a].rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32 + 3;
+            } else if !dynamic && let Some(m) = cx.not_send(id, &b, tail) {
+                let line = text[..a].matches('\n').count() as u32 + 1;
+                let col = text[..a].rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32 + 3;
                 found = Some((Pos { line, col }, m));
             }
         }
