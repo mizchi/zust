@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797300311235,
+  "lastUpdate": 1797300322475,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -311608,6 +311608,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 290.02,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "27178a3edfd67b835c80b314171cddee9615125b",
+          "message": "Preserve receiver and conversion bounds in Reqwest's dependencies (#2058)\n\n* Lower str methods after resolving Deref targets\n\n* Preserve referent borrows in pinned object calls\n\n* Support reflexive TryFrom in qualified calls\n\n* Keep qualified conversion errors tied to their declared bounds\n\n* Select applicable methods for boxed trait objects",
+          "timestamp": "2026-12-15T10:46:41+09:00",
+          "tree_id": "41fa875b9c79753c3d73e9a73fc4ace2ed9916aa",
+          "url": "https://github.com/mizchi/zust/commit/27178a3edfd67b835c80b314171cddee9615125b"
+        },
+        "date": 1797300321249,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.319,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.697,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.771,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 64.086,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 40.805,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.792,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 41.954,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 581.059,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 292.57,
             "unit": "MiB"
           }
         ]
