@@ -2622,8 +2622,7 @@ impl Cx<'_> {
                 if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
                     && let Some(call) = self.bound_method_call(recv, method, gargs, margs, true)
                 {
-                    let call = self.keep_expr(call);
-                    return self.expr(call, expected);
+                    return self.lower_bound_method_call(call, expected);
                 }
                 // A trait method on a reference to the wrapper may match before Deref's target is reached.
                 if matches!(receiver_ty, Ty::Ref(..)) && let Some(result) = self.prim_trait_method(e, expected)? {
@@ -2705,8 +2704,7 @@ impl Cx<'_> {
             }
         }
         if let Some(ne) = self.bound_method_call(recv, method, gargs, margs, false) {
-            let ne: &Expr = self.keep_expr(ne);
-            return self.expr(ne, expected);
+            return self.lower_bound_method_call(ne, expected);
         }
         // An inferred callback input can still be a type parameter. Its
         // concrete instance's inherent numeric method is not a candidate.
@@ -11161,6 +11159,13 @@ impl Cx<'_> {
             self.bk_push(Some(ev));
         }
         // (and the arguments' implicit `&mut` reborrows, the same way)
+        let method_loan = self.bk.method_autoref.and_then(|place| match args.first().map(|argument| strip_paren(argument)) {
+            Some(Expr::Ref(true, receiver)) if &**receiver as *const Expr as usize == place =>
+                self.bk.loan_of.get(&place).copied(),
+            _ => None,
+        });
+        let returns_receiver = method_loan.is_some() && self.bk_ret_from(id, 0)
+            && r.as_ref().is_ok_and(|&(_, ty)| self.bk_ty(ty).1);
         for (ev, tid) in arg_acts {
             if self.bk_on() {
                 self.bk_ev(borrowck::Ev::Acc(borrowck::BPlace { local: tid, proj: vec![] }, borrowck::Acc::Read, SP));
@@ -11168,6 +11173,11 @@ impl Cx<'_> {
                 if let Some(t) = self.bk.call_temps.iter_mut().rev().find(|t| **t == tid) {
                     *t = u32::MAX;
                 }
+            }
+            if returns_receiver && let borrowck::Ev::Acc(_, borrowck::Acc::Borrow(id), _) = &ev
+                && Some(*id) == method_loan
+            {
+                self.bk.src(borrowck::Src::Loan(*id));
             }
             self.bk_push(Some(ev));
         }
@@ -15142,6 +15152,23 @@ impl Cx<'_> {
         path.segs.last_mut()?.args = gargs.to_vec();
         let args = std::iter::once(recv.clone()).chain(margs.iter().cloned()).collect();
         Some(Expr::Call(Box::new(Expr::Path(q, path)), args))
+    }
+
+    /// Keep the method receiver's implicit mutable borrow two-phase when the
+    /// selected bound is lowered to a qualified call.
+    fn lower_bound_method_call(&mut self, call: Expr, expected: Option<Ty>) -> R<V> {
+        let call: &Expr = self.keep_expr(call);
+        let auto = match call {
+            Expr::Call(_, args) if args.len() > 1 => match args.first() {
+                Some(Expr::Ref(true, receiver)) => Some(&**receiver as *const Expr as usize),
+                _ => None,
+            },
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.bk.method_autoref, auto);
+        let result = self.expr(call, expected);
+        self.bk.method_autoref = previous;
+        result
     }
 
     fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr], sequence_wrapper: bool) -> Option<Expr> {

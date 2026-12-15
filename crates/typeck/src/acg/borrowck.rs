@@ -293,6 +293,8 @@ pub struct Bk {
     /// of their reservations: two-phase borrows (rustc's), taken once the arguments are evaluated (call_fn). `f(x, *x)`
     /// reads `*x` while it is reserved; `f(x, &*x)` conflicts when it is taken (E0502)
     pub arg_acts: Vec<(Ev, u32)>,
+    /// The receiver place of an implicit autoref spelled out by method lowering.
+    pub method_autoref: Option<usize>,
     /// The call being lowered takes its `&mut self` once its arguments are evaluated (activate): what the arguments
     /// borrow, shared loans too, is held until then (`s.take(s.get())`: E0502)
     pub hold_args: bool,
@@ -4054,9 +4056,17 @@ impl Cx<'_> {
         let inherits = self.bk.locals[l as usize].refs
             && (quiet || !self.bk_owned_field_without_references(&p, t))
             && !self.bk.static_rooted(&p);
-        self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
-        if !quiet {
-            self.bk.src(Src::Loan(ln));
+        let event = Ev::Acc(p, Acc::Borrow(ln), sp);
+        if m && self.bk.method_autoref == Some(e as *const Expr as usize)
+            && let Some(reservation) = self.reserve_method_receiver(&event)
+        {
+            self.bk.add_activation(ln);
+            self.bk.arg_acts.push((event, reservation));
+        } else {
+            self.bk_ev(event);
+            if !quiet {
+                self.bk.src(Src::Loan(ln));
+            }
         }
         // (reborrowing through a reference also carries the loans the reference holds)
         if inherits {

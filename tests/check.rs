@@ -82,6 +82,40 @@ fn main() {
 }
 
 #[test]
+fn trait_bound_method_borrows_its_receiver_after_the_argument() {
+    let source = r#"
+struct Counter(u32);
+trait Update {
+    fn count(&self) -> u32;
+    fn add(&mut self, delta: u32) -> &mut u32;
+}
+impl Update for Counter {
+    fn count(&self) -> u32 { self.0 }
+    fn add(&mut self, delta: u32) -> &mut u32 {
+        self.0 += delta;
+        &mut self.0
+    }
+}
+fn twice<T: Update>(mut value: T) -> u32 {
+    let result = value.add(value.count());
+    *result
+}
+fn main() { assert_eq!(twice(Counter(21)), 42); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let explicit = source.replace("value.add(value.count())", "T::add(&mut value, value.count())");
+    let diagnostics = check(&explicit);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+
+    let still_borrowed = source.replace("*result", "value.count(); *result");
+    let diagnostics = check(&still_borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
