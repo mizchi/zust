@@ -2291,6 +2291,10 @@ pub struct Insts {
     /// of one, in any body, takes the entry that owns its environment (the function that makes the closure knows
     /// this from its borrow check; another closure's body that calls it reads it here)
     pub fnonce_clo: FxSet<u32>,
+    /// Closures (by their fn id) that a call's type parameter is, whose `Fn` / `FnMut` bound no parameter's type
+    /// names: the closure another closure returns (`B` of `F: Fn() -> B, B: Fn() -> U`). The body that makes it
+    /// checks it as that kind (acg's closure_value), as rustc deduces its kind from the bound
+    pub kind_want: FxMap<u32, &'static str>,
     /// The closures' bodies kind_free, fnonce_clo or closure_rg was given a fact for, in order: what a function's lowering told
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
@@ -2497,6 +2501,7 @@ impl Insts {
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
             fnonce_clo: FxSet::default(),
+            kind_want: FxMap::default(),
             fx_log: vec![],
             opaque_hidden: FxMap::default(),
         }

@@ -17223,3 +17223,91 @@ fn part172_formatting_macros_in_returned_closures_take_their_arguments_by_refere
         ("pub struct W(pub String);\nimpl W {\n    pub fn s(&self) -> impl Fn() -> String + '_ { || format!(\"{}\", self.0) }\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part173_type_parameters_only_a_returned_closure_gives_are_solved_from_it() {
+    // A type parameter that only the Fn bound of another names, where that one is the closure an argument returns
+    // (`mk(|x| move |_| Some(x))` of `fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>`): U is what the
+    // inner closure returns, solved from B's bound (sema's fn_bound_waits after the call's closures are inferred, and
+    // acg's solve_from_fn_bounds, to a fixpoint for a chain of them). A closure that returns another of the wrong type
+    // or takes another parameter type is E0308 / E0631 at the call, not in the callee's body
+    part118_cases(&[
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<bool> { mk(|x| move |_: i32| Some(x > 4)) }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> bool { mk(|x| move |_: i32| Some(x > 4)).is_some() }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn atom<T>(x: T) -> impl FnMut(i32) -> Option<T> {\n    let mut x = Some(x);\n    move |_| x.take()\n}\npub fn t() -> bool { mk(|x| atom(x > 4)).unwrap() }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn a(x: u8) -> impl FnMut(i32) -> Option<bool> { move |_| Some(x > 4) }\npub fn t() -> Option<bool> { mk(a) }\n", None, None),
+        ("pub fn mk<U, B: Fn(i32) -> U, F: Fn(u8) -> B>(f: F) -> U { f(1)(2) }\npub fn t(s: String) -> String { mk(|x| { let s = s.clone(); move |y: i32| format!(\"{s}{x}{y}\") }) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> usize { run(|| || vec![1u8]).len() }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> u8 { let z = run(|| || 5u8); z + 1 }\n", None, None),
+        ("pub fn run3<U, H: Fn() -> U, G: Fn() -> H, F: Fn() -> G>(f: F) -> U { f()()() }\npub fn t() -> String { run3(|| || || String::from(\"x\")) }\n", None, None),
+        ("pub fn pair<U, V, B: Fn(u8) -> (U, V), F: Fn() -> B>(f: F) -> (U, V) { f()(1) }\npub fn t() -> (u8, bool) { pair(|| |x| (x, x > 1)) }\n", None, None),
+        ("pub struct State;\npub fn bind<T, U, A, B, F>(mut a: A, mut f: F) -> impl FnMut(&mut State) -> Result<U, ()>\nwhere F: FnMut(T) -> B, A: FnMut(&mut State) -> Result<T, ()>, B: FnMut(&mut State) -> Result<U, ()>\n{\n    move |state| { let r = a(state)?; f(r)(state) }\n}\npub fn atom<T>(x: T) -> impl FnMut(&mut State) -> Result<T, ()> {\n    let mut x = Some(x);\n    move |_| x.take().map_or(Err(()), Ok)\n}\npub fn t() -> Result<bool, ()> { bind(atom(5), |x| atom(x > 4))(&mut State) }\n", None, None),
+        ("pub fn mk<U, B: FnOnce() -> Option<U>, F: FnOnce() -> B>(f: F) -> Option<U> { f()() }\npub fn t() -> Option<Vec<u8>> { mk(|| || Some(vec![1])) }\n", None, None),
+        ("pub fn mk<U: std::fmt::Debug, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> String { format!(\"{:?}\", f()()) }\npub fn t() -> String { mk(|| || [1u8, 2]) }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<u8> { mk(|x| move |_: i32| x) }\n", Some((2, "mismatched types: expected `Option<u8>`, found `u8`")), Some((2, "mismatched types: expected `Option<u8>`, found `u8`"))),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<u8> { mk(|x| move |_: i32| Some(x == 1)) }\n", Some((2, "mismatched types: expected `Option<u8>`, found `Option<bool>`")), Some((2, "mismatched types: expected `Option<u8>`, found `Option<bool>`"))),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> String { run(|| || 5u8) }\n", Some((2, "mismatched types: expected `String`, found `u8`")), Some((2, "mismatched types: expected `String`, found `u8`"))),
+        ("pub fn run<U: Copy, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> String { run(|| || String::new()) }\n", Some((2, "the trait bound `String: Copy` is not satisfied (for `U`)")), Some((2, "the trait bound `String: Copy` is not satisfied (for `U`)"))),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t() -> Vec<u8> { let mut v = vec![]; run(|| || { v.push(1); 0 }); v }\n", Some((2, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure")), Some((2, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<bool> { mk(|x| move |y: u8| Some(x > y)) }\n", Some((2, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `i32`")), Some((2, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `i32`"))),
+    ]);
+}
+
+#[test]
+fn part173_returned_closures_against_their_bound_keep_coercions_and_defaults() {
+    // Of the closure another returns, only plain types are compared with its bound (no reference, trait object, `!`,
+    // fn pointer, box or closure): integer literals take the bound's type, `None` / `Ok(1)` its arguments, and a
+    // parameter of the call that is the closure itself is the call's own (`two(move || c, c)`)
+    part118_cases(&[
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<i32> { mk(|x| move |y: i32| Some(x as i32 + y)) }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<u64> { mk(|_x| move |_: i32| Some(1)) }\n", None, None),
+        ("pub fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(mut f: F) -> Option<U> { f(1)(2) }\npub fn t() -> Option<u64> { mk(|_x| move |_| Some(1)) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> i64 { run(|| || 5) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() { run(|| || ()) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> u8 { run(|| || panic!()) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> Box<dyn Fn() -> u8> { run(|| || Box::new(|| 1)) }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> &'static str { run(|| || \"a\") }\n", None, None),
+        ("pub fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t<T: Clone>(v: T) -> T { run(move || move || v.clone()) }\n", None, None),
+        ("pub fn ap<U, B: Fn(U) -> U, F: Fn() -> B>(f: F, u: U) -> U { f()(u) }\npub fn t() -> u8 { ap(|| |x: u8| x + 1, 3) }\n", None, None),
+        ("pub fn ap<U, B: Fn(U) -> U, F: Fn() -> B>(f: F, u: U) -> U { f()(u) }\npub fn t() -> u8 { ap(|| |x: u16| x as u8, 3u8) }\n", Some((2, "type mismatch in closure arguments: the closure takes `u16` where the bound gives `u8`")), Some((2, "type mismatch in closure arguments: the closure takes `u16` where the bound gives `u8`"))),
+        ("pub fn ap<U, B: Fn(U) -> U, F: Fn() -> B>(f: F, u: U) -> U { f()(u) }\npub fn t() -> u16 { ap(|| |x| x + 1, 3) }\n", None, None),
+        ("pub fn ao<T, F: Fn(T) -> T>(t: T, f: Option<F>) -> T { f.unwrap()(t) }\npub fn t() -> u16 { ao(1, Some(|x: u16| x)) }\n", None, None),
+        ("pub fn ao<T, F: Fn(T) -> T>(t: T, f: Option<F>) -> T { f.unwrap()(t) }\npub fn t() -> u16 { ao(1u16, Some(|x: u8| x as u16)) }\n", Some((2, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `u16`")), Some((2, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `u16`"))),
+        ("pub struct W<T>(pub T);\npub fn mk<U, B: Fn(u8) -> W<U>, F: Fn() -> B>(f: F) -> U { f()(1).0 }\npub fn t() -> u8 { mk(|| |x| W(x)) }\n", None, None),
+        ("pub struct W<T>(pub T);\npub fn mk<U, B: Fn(u8) -> W<U>, F: Fn() -> B>(f: F) -> U { f()(1).0 }\npub fn t() -> u16 { mk(|| |x| W(x)) }\n", Some((3, "mismatched types: expected `W<u16>`, found `W<u8>`")), Some((3, "mismatched types: expected `W<u16>`, found `W<u8>`"))),
+        ("pub fn mk<U, B: Fn(&u8) -> U, F: Fn() -> B>(f: F) -> U { f()(&1) }\npub fn t() -> u8 { mk(|| |x: &u8| *x) }\n", None, None),
+        ("pub fn mk<U, B: Fn(&u8) -> U, F: Fn() -> B>(f: F) -> U { f()(&1) }\npub fn t() -> u8 { mk(|| |x| *x) }\n", None, None),
+        ("pub fn two<U, B: Fn() -> U, F: Fn() -> B>(f: F, b: B) -> U { let _ = f(); b() }\npub fn t() -> u8 { let c = || 1u8; two(move || c, c) }\n", None, None),
+        ("pub struct S;\nimpl S { pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() } }\npub fn t() -> Vec<u8> { S::mk(|| || vec![1]) }\n", None, None),
+        ("pub struct S;\nimpl S { pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() } }\npub fn t() -> Vec<u8> { S::mk(|| || 1u8) }\n", Some((3, "mismatched types: expected `Vec<u8>`, found `u8`")), Some((3, "mismatched types: expected `Vec<u8>`, found `u8`"))),
+        ("pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> Option<String> { mk(|| || None) }\n", None, None),
+        ("pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> Result<u8, String> { mk(|| || Ok(1)) }\n", None, None),
+        ("pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> [u8; 2] { mk(|| || [1, 2]) }\n", None, None),
+        ("pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> (u8, bool) { mk(|| || (1, true)) }\n", None, None),
+        ("pub fn mk<U, B: FnOnce() -> U, F: FnOnce() -> B>(f: F) -> U { f()() }\npub fn t() -> (u8, bool) { mk(|| || (1, 2)) }\n", Some((2, "mismatched types: expected `(u8, bool)`, found `(i32, i32)`")), Some((2, "mismatched types: expected `(u8, bool)`, found `(i32, i32)`"))),
+    ]);
+}
+
+#[test]
+fn part173_returned_closures_are_the_kind_of_their_bound() {
+    // The closure another returns is the kind of the bound of the type parameter it is (`B: Fn() -> U`): moving out
+    // what it captures by value is E0507 under `Fn` / `FnMut`, mutating it E0596 under `Fn` (Insts::kind_want, read
+    // where the body that makes the closure makes it). Under `FnOnce`, both are fine
+    part118_cases(&[
+        ("pub fn run3<U, H: Fn() -> U, G: Fn() -> H, F: Fn() -> G>(f: F) -> U { f()()() }\npub fn t() -> usize { let r = run3(|| || || String::from(\"x\")); r.len() }\n", None, None),
+        ("pub fn run3<U, H: Fn() -> U, G: Fn() -> H, F: Fn() -> G>(f: F) -> U { f()()() }\npub fn t(s: String) -> usize { let r = run3(move || { let s = s.clone(); move || { let s = s.clone(); move || s.clone() + \"c\" } }); r.len() }\n", None, None),
+        ("pub fn run3<U, H: Fn() -> U, G: Fn() -> H, F: Fn() -> G>(f: F) -> U { f()()() }\npub fn t(s: String) -> usize { let r = run3(move || { let s = s.clone(); move || move || s.clone() }); r.len() }\n", Some((2, "cannot move out of `s`, a captured variable in an `Fn` closure")), Some((2, "cannot move out of `s`, a captured variable in an `Fn` closure"))),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { run(move || { let s = s.clone(); move || s }) }\n", Some((2, "cannot move out of `s`, a captured variable in an `Fn` closure")), Some((2, "cannot move out of `s`, a captured variable in an `Fn` closure"))),
+        ("pub fn runm<U, B: FnMut() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { runm(move || { let s = s.clone(); move || s }) }\n", Some((2, "cannot move out of `s`, a captured variable in an `FnMut` closure")), Some((2, "cannot move out of `s`, a captured variable in an `FnMut` closure"))),
+        ("pub fn runo<U, B: FnOnce() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { runo(move || { let s = s.clone(); move || s }) }\n", None, None),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { run(move || { let mut s = s.clone(); move || { s.push('a'); s.clone() } }) }\n", Some((2, "cannot borrow `s` as mutable, as it is a captured variable in a `Fn` closure")), Some((2, "cannot borrow `s` as mutable, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn runm<U, B: FnMut() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { runm(move || { let mut s = s.clone(); move || { s.push('a'); s.clone() } }) }\n", None, None),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(s: String) -> String { run(move || { let s = s.clone(); move || s.clone() }) }\n", None, None),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(v: Vec<u8>) -> usize { run(move || { let v = v.clone(); move || v.len() }) }\n", None, None),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(v: Vec<u8>) -> usize { run(move || { let v = v.clone(); move || v.into_iter().count() }) }\n", Some((2, "cannot move out of `v`, a captured variable in an `Fn` closure")), Some((2, "cannot move out of `v`, a captured variable in an `Fn` closure"))),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(v: Vec<u8>) -> usize { run(move || { let v = v.clone(); move || { let mut n = 0; for _x in v { n += 1; } n } }) }\n", Some((2, "cannot move out of `v`, a captured variable in an `Fn` closure")), Some((2, "cannot move out of `v`, a captured variable in an `Fn` closure"))),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t(n: u8) -> u8 { run(move || move || n + 1) }\n", None, None),
+        ("pub fn runm<U, B: FnMut() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t() -> u8 { runm(|| { let mut n = 0u8; move || { n += 1; n } }) }\n", None, None),
+        ("pub fn run<U, B: Fn() -> U, F: Fn() -> B>(f: F) -> U { f()() }\npub fn t() -> u8 { run(|| { let mut n = 0u8; move || { n += 1; n } }) }\n", Some((2, "cannot assign to `n`, as it is a captured variable in a `Fn` closure")), Some((2, "cannot assign to `n`, as it is a captured variable in a `Fn` closure"))),
+    ]);
+}

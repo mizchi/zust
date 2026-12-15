@@ -107,6 +107,9 @@ pub struct Solver<'p> {
     pub defer: u32,
     /// Opaque calls whose results may become known after checking deferred closure arguments.
     pub(crate) pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
+    /// A type parameter's Fn bound whose value is no callable yet: the value's variable, and the variables of the
+    /// bound's parameters and result (finish_fn_bound_waits)
+    pub(crate) fn_bound_waits: Vec<(u32, Vec<u32>, u32)>,
     /// Calls with a declared trait bound whose hidden type still needs inference.
     pub(crate) deferred_opaque: Option<Box<Vec<DeferredOpaque>>>,
     /// Unifying with a type the program writes (a turbofish): it is the type, whatever the value's arguments say
@@ -195,6 +198,7 @@ impl<'p> Solver<'p> {
             rver: 0,
             defer: 0,
             pending_opaque: vec![],
+            fn_bound_waits: vec![],
             deferred_opaque: None,
             written: 0,
             brk: vec![],
@@ -1786,26 +1790,67 @@ impl<'p> Solver<'p> {
         self.unify_range_bound_endpoints(generics, pv);
         self.int_lit_by_bounds(generics, pv);
         self.int_lit_by_borrow(generics, pv);
+        let mut waiting = vec![];
         for (g, (_, bounds)) in generics.iter().enumerate() {
             if !bounds.iter().any(|b| b.starts_with("Fn")) {
                 continue;
             }
-            let Some(v) = pv.get(g).copied().flatten() else { continue };
             let Some((_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else {
                 continue;
             };
-            let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-            let Some((cps, cr)) = self.callable(v, ps.len()) else { continue };
-            for (t, c) in ps.iter().zip(cps) {
-                if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
-                    let k = self.known_g(t, pv);
-                    self.unify(c, k);
-                }
+            let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else {
+                waiting.push((g, ps, r));
+                continue;
+            };
+            self.unify_fn_bound(generics, self_ty, pv, &ps, &r, cps, cr);
+        }
+        // (a parameter that another's bound made a callable after its turn (`fn mk<U, B: Fn(u8) -> U, F: Fn() -> B>`:
+        // B is what F returns), or that the body of a closure argument, inferred after the call, makes one (`mk(|| |x|
+        // x + 1)`: B is the inner closure only then, finish_fn_bound_waits): its bound once it is)
+        for (g, ps, r) in waiting {
+            let Some(v) = pv.get(g).copied().flatten() else { continue };
+            if let Some((cps, cr)) = self.callable(v, ps.len()) {
+                self.unify_fn_bound(generics, self_ty, pv, &ps, &r, cps, cr);
+            } else if self.defer > 0 && self.fn_bound_waits.len() < 64 {
+                let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+                let Some(ks) = ps.iter().map(|t| self.prog.resolve_callable_bound_type(t, &names, generics, self_ty).ok().map(|t| self.known_g(t, pv))).collect::<Option<Vec<u32>>>() else { continue };
+                let Ok(rt) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) else { continue };
+                let kr = self.known_g(rt, pv);
+                self.fn_bound_waits.push((v, ks, kr));
             }
-            if let Ok(t) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) {
+        }
+    }
+    /// The Fn bound (parameters ps, result r) of a type parameter whose value is a callable with parameters cps and
+    /// result cr: one with the other
+    #[allow(clippy::too_many_arguments)]
+    fn unify_fn_bound(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>, ps: &[crate::types::TySyn], r: &crate::types::TySyn, cps: Vec<u32>, cr: u32) {
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        for (t, c) in ps.iter().zip(cps) {
+            if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
                 let k = self.known_g(t, pv);
-                self.unify(cr, k);
+                self.unify(c, k);
             }
+        }
+        if let Ok(t) = self.prog.resolve_callable_bound_type(r, &names, generics, self_ty) {
+            let k = self.known_g(t, pv);
+            self.unify(cr, k);
+        }
+    }
+    /// The Fn bounds that wait for their value to be a callable (unify_fn_bounds), once the closures of a call's
+    /// arguments are inferred: those whose value is one now
+    pub fn finish_fn_bound_waits(&mut self) {
+        let mut k = 0;
+        while k < self.fn_bound_waits.len() {
+            let (v, n) = (self.fn_bound_waits[k].0, self.fn_bound_waits[k].1.len());
+            let Some((cps, cr)) = self.callable(v, n) else {
+                k += 1;
+                continue;
+            };
+            let (_, ks, kr) = self.fn_bound_waits.swap_remove(k);
+            for (c, t) in cps.into_iter().zip(ks) {
+                self.unify(c, t);
+            }
+            self.unify(cr, kr);
         }
     }
     /// A range's endpoints meet its bound before integer fallback.

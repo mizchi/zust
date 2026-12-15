@@ -4894,7 +4894,7 @@ impl Cx<'_> {
         }
         let to_prelude = std::mem::take(&mut self.closure_prelude);
         // (or the body's tail where the result is `impl Fn()`: rustc gives the closure the bound's kind)
-        let fn_only = self.closure_fn_only || self.bk.ret_fn_kind == Some("Fn") && self.bk.tail == c as *const Expr as usize;
+        let mut fn_only = self.closure_fn_only || self.bk.ret_fn_kind == Some("Fn") && self.bk.tail == c as *const Expr as usize;
         self.closure_fn_only = false;
         let Some(&k) = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c))) else {
             return err(SP, "internal: unknown closure");
@@ -4902,6 +4902,10 @@ impl Cx<'_> {
         let Some(&cid) = prog.closure_by.get(&(self.root, k)) else {
             return err(SP, "internal: unregistered closure");
         };
+        // (one a call's type parameter is, by another closure's result, with an `Fn` / `FnMut` bound: that kind,
+        // which rustc deduces from the bound (Insts::kind_want))
+        let want_kind = if self.user_code && self.bk_on() { self.insts.lock().unwrap().kind_want.get(&cid).copied() } else { None };
+        fn_only |= want_kind == Some("Fn");
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
         let sig0 = &prog.sigs[cid as usize];
@@ -5034,7 +5038,7 @@ impl Cx<'_> {
         }
         // (the body's tail where the result is `impl Fn()` / `impl FnMut()`: moving out what it captures by value is
         // E0507, at the move, as for an argument a bound wants that kind of)
-        if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk.tail == c as *const Expr as usize && self.bk_on()) {
+        if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk.tail == c as *const Expr as usize && self.bk_on()).or(want_kind) {
             self.fn_kind_move_check(c, &format!("{want}()"))?;
         }
         // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|

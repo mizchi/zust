@@ -3404,6 +3404,9 @@ impl Inf<'_> {
             self.defer -= 1;
             let deferred = self.pending.len() > mark;
             self.finish_closures(mark);
+            if deferred && !self.fn_bound_waits.is_empty() {
+                self.finish_fn_bound_waits();
+            }
             // (an associated type's bound of the call's generics, `U: __Flat<__FlatItem = B>` of `flat_map`: its U is
             // the closure's return, known only now its body is inferred. B is the call's item from here on, as rustc
             // has it before the next method's closure (`.filter(|key| !used.contains(key))`, whose `key` is a `&B`,
