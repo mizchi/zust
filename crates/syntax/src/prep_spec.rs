@@ -33,6 +33,9 @@ pub struct PrepRecord {
     /// the input and its index in lexer::STD_RENAMES; none: the input is the raw source): the next build predicts its
     /// input from its raw source by them (predict_renamed). None when not known
     pub(crate) renames: Option<Vec<(u32, u8)>>,
+    /// What the passes before the modules' flattening made of the input (prep::prep_to_flatten), as mid: the
+    /// flattening is verified beside them on its prediction
+    pub(crate) mid0: Option<Mid>,
 }
 
 /// The text, the column shifts and the spans after the passes to the modules' flattening (prep::prep_to_flattened)
@@ -43,7 +46,14 @@ pub(crate) struct Mid {
     pub(crate) spans: Option<MacroSpans>,
 }
 
-const MAGIC: &[u8] = b"zust-pspec-4\n";
+/// What a full preparation made before the modules' flattening and after it (PrepRecord::mid0, PrepRecord::mid)
+#[derive(Default)]
+pub(crate) struct Mids {
+    pub(crate) before: Option<Mid>,
+    pub(crate) flattened: Option<Mid>,
+}
+
+const MAGIC: &[u8] = b"zust-pspec-5\n";
 
 impl PrepRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -61,9 +71,6 @@ impl PrepRecord {
             }
             None => b.push(0),
         };
-        put(&mut b, self.input.as_bytes());
-        spans(&mut b, &self.spans_in);
-        put(&mut b, self.text.as_bytes());
         let fix_into = |b: &mut Vec<u8>, fix: &[(u32, u32, i32)]| {
             b.extend_from_slice(&(fix.len() as u64).to_le_bytes());
             for &(l, c, d) in fix {
@@ -72,6 +79,18 @@ impl PrepRecord {
                 b.extend_from_slice(&d.to_le_bytes());
             }
         };
+        let mid_into = |b: &mut Vec<u8>, mid: &Option<Mid>| match mid {
+            Some(mid) => {
+                b.push(1);
+                put(b, mid.text.as_bytes());
+                fix_into(b, &mid.fix);
+                spans(b, &mid.spans);
+            }
+            None => b.push(0),
+        };
+        put(&mut b, self.input.as_bytes());
+        spans(&mut b, &self.spans_in);
+        put(&mut b, self.text.as_bytes());
         fix_into(&mut b, &self.fix);
         spans(&mut b, &self.spans_out);
         match &self.scope {
@@ -90,15 +109,7 @@ impl PrepRecord {
             }
             None => b.push(0),
         }
-        match &self.mid {
-            Some(mid) => {
-                b.push(1);
-                put(&mut b, mid.text.as_bytes());
-                fix_into(&mut b, &mid.fix);
-                spans(&mut b, &mid.spans);
-            }
-            None => b.push(0),
-        }
+        mid_into(&mut b, &self.mid);
         match &self.renames {
             Some(renames) => {
                 b.push(1);
@@ -110,6 +121,7 @@ impl PrepRecord {
             }
             None => b.push(0),
         }
+        mid_into(&mut b, &self.mid0);
         b
     }
 
@@ -170,11 +182,14 @@ impl PrepRecord {
             }
             _ => return None,
         };
-        let mid = match take(&mut b, 1)?[0] {
-            0 => None,
-            1 => Some(Mid { text: text(&mut b)?, fix: fix_of(&mut b)?, spans: spans(&mut b)? }),
-            _ => return None,
+        let mid_of = |b: &mut &[u8]| -> Option<Option<Mid>> {
+            match take(b, 1)?[0] {
+                0 => Some(None),
+                1 => Some(Some(Mid { text: text(b)?, fix: fix_of(b)?, spans: spans(b)? })),
+                _ => None,
+            }
         };
+        let mid = mid_of(&mut b)?;
         let renames = match take(&mut b, 1)?[0] {
             0 => None,
             1 => {
@@ -190,13 +205,14 @@ impl PrepRecord {
             }
             _ => return None,
         };
+        let mid0 = mid_of(&mut b)?;
         // (in order, apart, each in the input)
         let len = |k: u8| crate::lexer::STD_RENAMES[usize::from(k)].2.len();
         let ok = renames.as_deref().is_none_or(|r| {
             r.windows(2).all(|w| w[0].0 as usize + len(w[0].1) <= w[1].0 as usize)
                 && r.iter().all(|&(at, k)| input.len().checked_sub(at as usize).is_some_and(|left| left >= len(k)))
         });
-        (b.is_empty() && ok).then_some(PrepRecord { key, input, spans_in, text: text_out, fix, spans_out, scope, mid, renames })
+        (b.is_empty() && ok).then_some(PrepRecord { key, input, spans_in, text: text_out, fix, spans_out, scope, mid, renames, mid0 })
     }
 }
 
@@ -218,11 +234,11 @@ pub(crate) struct Predicted {
 }
 
 /// std_renames' result predicted from a raw source (prep::guess_renamed), and the preparation of it predicted: the
-/// raw source, and the predictions of the preparation's result and of its first passes'
+/// raw source, and the prediction of the preparation's result (the record it was made from stays in PrepMemo::
+/// spec_record, for the predictions of the stages' (start_split))
 pub(crate) struct Guess {
     pub(crate) raw: String,
     pub(crate) predicted: Predicted,
-    pub(crate) mid: Option<Predicted>,
 }
 
 /// The renames to verify beside the preparation (start, start_split): the raw source, and where to send its tokens
@@ -235,6 +251,25 @@ pub(crate) struct Stage0 {
 /// std_renames' renames of the source a preparation is given: known (none when not), or to verify (Stage0)
 pub(crate) type Renames = Result<Option<Vec<(u32, u8)>>, Stage0>;
 
+/// Lowers this thread's priority (nice ZUSTC_PREP_NICE, 10 when not set; 0: as it was): the verification's threads
+/// give way to the analysis, which they need not finish before, when they are more than the cores
+pub(crate) fn behind() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            fn gettid() -> i32;
+        }
+        let nice = std::env::var("ZUSTC_PREP_NICE").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(10);
+        if nice != 0 {
+            // (PRIO_PROCESS of a thread's id: that thread only)
+            unsafe {
+                setpriority(0, gettid() as u32, nice);
+            }
+        }
+    }
+}
+
 /// The thread verifying the renames: std_renames of the raw source, and the raw source (Stage0's tokens sent)
 type Stage0Thread = std::thread::JoinHandle<(String, Option<(String, Vec<(u32, u8)>)>)>;
 
@@ -244,6 +279,7 @@ fn start_stage0(renames: Renames) -> (Option<Vec<(u32, u8)>>, Option<Stage0Threa
         Err(s0) => {
             let prof = std::env::var_os("ZUSTC_PREP_PROF").is_some();
             let h = std::thread::spawn(move || {
+                behind();
                 let t0 = prof.then(std::time::Instant::now);
                 let toks = std::cell::OnceCell::new();
                 let r = crate::prep::std_renames_edits(&s0.raw, &toks);
@@ -282,10 +318,10 @@ fn verdict_of_renamed(
         eprintln!("prep: the renames were not the prediction's");
     }
     let mut spans = spans_in.clone();
-    let (mut fix, mut mid) = (vec![], None);
-    let (p, clear) = recorded(|| crate::prep::prep_full_staged(&src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, expanded, Some(&mut mid)));
+    let (mut fix, mut mids) = (vec![], Mids::default());
+    let (p, clear) = recorded(|| crate::prep::prep_full_staged(&src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, expanded, Some(&mut mids)));
     let real = real_of(p, fix, spans);
-    verdict(false, clear, key, src, spans_in, real, mid, Some(renames))
+    verdict(false, clear, key, src, spans_in, real, mids, Some(renames))
 }
 
 pub(crate) struct Speculation {
@@ -392,6 +428,17 @@ pub(crate) fn predict_mid(rec: &PrepRecord, key: u64, src: &str, spans_in: Optio
     let r = predict_why(rec, made, key, src, spans_in);
     if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: prediction of the flattened text: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
+    }
+    r.ok()
+}
+
+/// The prediction of what the passes before the modules' flattening make of src (the record's mid0), as predict's
+pub(crate) fn predict_mid0(rec: &PrepRecord, key: u64, src: &str, spans_in: Option<&MacroSpans>) -> Option<Predicted> {
+    let mid = rec.mid0.as_ref()?;
+    let made = Made { text: &mid.text, fix: &mid.fix, spans: mid.spans.as_ref(), scope: None };
+    let r = predict_why(rec, made, key, src, spans_in);
+    if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        eprintln!("prep: prediction of the flattening's input: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
     }
     r.ok()
 }
@@ -656,13 +703,14 @@ fn same_as(real: &Real, predicted: &Predicted) -> bool {
     }
 }
 
-/// The record to keep of a full preparation of src (mid: its text after the modules' flattening), when it read
-/// nothing the session reads after it (clear)
-fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, mid: Option<Mid>, clear: bool, renames: Option<Vec<(u32, u8)>>) -> Option<PrepRecord> {
+/// The record to keep of a full preparation of src (mids: its text before the modules' flattening and after it),
+/// when it read nothing the session reads after it (clear)
+fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, mids: Mids, clear: bool, renames: Option<Vec<(u32, u8)>>) -> Option<PrepRecord> {
     match real {
         Ok((text, fix, spans, None, scope)) if clear && spans_recordable(spans.as_ref()) => Some(PrepRecord {
             key, input: src, spans_in, text: text.clone(), fix: fix.clone(), spans_out: spans.clone(), scope: scope.clone(),
-            mid: mid.filter(|m| spans_recordable(m.spans.as_ref())), renames,
+            mid: mids.flattened.filter(|m| spans_recordable(m.spans.as_ref())), renames,
+            mid0: mids.before.filter(|m| spans_recordable(m.spans.as_ref())),
         }),
         _ => None,
     }
@@ -670,13 +718,13 @@ fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, m
 
 /// The verdict on a prediction, given the full preparation's result (same: it is the prediction)
 #[allow(clippy::too_many_arguments)]
-fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<MacroSpans>, real: Real, mid: Option<Mid>, renames: Option<Vec<(u32, u8)>>) -> Verdict {
+fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<MacroSpans>, real: Real, mids: Mids, renames: Option<Vec<(u32, u8)>>) -> Verdict {
     // (ZUSTC_PREP_SPEC_MISS: every prediction taken as missed, for the tests of the analysis done again; `full` also
     // without the real result, which is then prepared again where the analysis runs)
     let forced = std::env::var("ZUSTC_PREP_SPEC_MISS").ok();
     let same = same && forced.is_none();
     let clear = clear && forced.as_deref() != Some("full");
-    let record = record_of(key, src, spans_in, &real, mid, clear, renames);
+    let record = record_of(key, src, spans_in, &real, mids, clear, renames);
     Verdict { same, real: (!same && clear).then_some(real), record }
 }
 
@@ -692,14 +740,15 @@ pub(crate) fn start(
     // (src's tokens, if this thread read them (prep::std_renames): the thread's first pass reads them, not again)
     let toks = crate::lexer::kept_tokens(src.as_bytes());
     let handle = std::thread::spawn(move || {
+        behind();
         let t0 = std::env::var_os("ZUSTC_PREP_PROF").map(|_| std::time::Instant::now());
         if let Some(toks) = toks {
             crate::lexer::keep_tokens_of(src.as_bytes(), toks);
         }
         let mut spans = spans_in.clone();
-        let (mut fix, mut mid) = (vec![], None);
+        let (mut fix, mut mids) = (vec![], Mids::default());
         let (p, clear) = recorded(|| {
-            crate::prep::prep_full_staged(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, Some(&mut mid))
+            crate::prep::prep_full_staged(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, Some(&mut mids))
         });
         let t1 = t0.map(|t| (t, t.elapsed()));
         let real = real_of(p, fix, spans);
@@ -708,7 +757,7 @@ pub(crate) fn start(
             eprintln!("prep: the full preparation {:.1} ms, compared {:.1} ms", prep.as_secs_f64() * 1e3, (t.elapsed() - prep).as_secs_f64() * 1e3);
         }
         let v = match renames_of(stage0, given, &src) {
-            Ok(renames) => verdict(same, clear, key, src, spans_in, real, mid, renames),
+            Ok(renames) => verdict(same, clear, key, src, spans_in, real, mids, renames),
             Err((src, renames)) => verdict_of_renamed(key, src, renames, &crates, cfg.as_ref(), spans_in, scope_lines, expanded),
         };
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
@@ -718,25 +767,36 @@ pub(crate) fn start(
 }
 
 /// start in two stages beside each other: on this thread the passes to the modules' flattening (prep::
-/// prep_to_flattened), compared with `mid`, their predicted result; on another the later passes on mid's text,
-/// compared with `predicted`. The full preparation is the later passes on the first ones' result (prep::
-/// prep_full_staged): both stages the same, it is the prediction. Else the first stage's result goes on to the end
-/// here, unless it is mid's, which the second stage went on from
+/// prep_to_flattened), compared with mid, their predicted result; on another the later passes on mid's text, compared
+/// with `predicted`. The full preparation is the later passes on the first ones' result (prep::prep_full_staged): both
+/// stages the same, it is the prediction. Else the first stage's result goes on to the end here, unless it is mid's,
+/// which the second stage went on from. With mid0, the prediction of the flattening's input, the first stage is two
+/// beside each other too: the passes before the flattening here (prep::prep_to_flatten), compared with mid0, and the
+/// flattening of mid0's text on a thread of its own (prep::flatten_core). mid and mid0 are predicted from the record
+/// (predict_mid, predict_mid0) on the threads that go on from them (none: the first stage goes on here)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_split(
-    predicted: Arc<Predicted>, mid: Predicted, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>,
+    predicted: Arc<Predicted>, rec: Arc<PrepRecord>, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>,
     spans_in: Option<MacroSpans>, scope_lines: Option<usize>, expanded: bool, renames: Renames,
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
     let (given, stage0) = start_stage0(renames);
-    let mid = Arc::new(mid);
     let prof = std::env::var_os("ZUSTC_PREP_PROF").is_some();
+    let (src, spans_in) = (Arc::new(src), Arc::new(spans_in));
+    // (mid and mid0 as their threads predict them, sent here when they are made)
+    let (mid_tx, mid_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
+    let (mid0_tx, mid0_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
     // (the second stage: its text marked, the column shifts it added, its spans after it, whether it read nothing the
     // session reads after it, and whether its result is the prediction's, given mid's)
     let second = {
-        let (mid, predicted, crates) = (mid.clone(), predicted.clone(), crates.clone());
+        let (rec, src, spans_in, predicted, crates) = (rec.clone(), src.clone(), spans_in.clone(), predicted.clone(), crates.clone());
         std::thread::spawn(move || {
+            behind();
             let t0 = prof.then(std::time::Instant::now);
+            let mid = predict_mid(&rec, key, &src, (*spans_in).as_ref()).map(Arc::new);
+            drop((rec, src, spans_in));
+            let _ = mid_tx.send(mid.clone());
+            let mid = mid?;
             let mut spans = mid.spans.clone();
             let mut fix = vec![];
             let mut lap = crate::prep::PassLaps::new("prep_full's second stage");
@@ -750,28 +810,90 @@ pub(crate) fn start_split(
             if let Some(t0) = t0 {
                 eprintln!("prep: the second stage {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
-            (text, fix, spans, clear, same)
+            Some((text, fix, spans, clear, same))
         })
     };
+    // (the flattening of mid0's text: what it made (its text, all the column shifts, its spans after it), and whether
+    // it read nothing the session reads after it. ZUSTC_NO_PREP_SPLIT0: none, the flattening is done after the passes
+    // before it)
+    let flattening = if std::env::var_os("ZUSTC_NO_PREP_SPLIT0").is_none() {
+        let (rec, src, spans_in, crates) = (rec.clone(), src.clone(), spans_in.clone(), crates.clone());
+        Some(std::thread::spawn(move || {
+            behind();
+            let t0 = prof.then(std::time::Instant::now);
+            let m0 = predict_mid0(&rec, key, &src, (*spans_in).as_ref()).map(Arc::new);
+            drop((rec, src, spans_in));
+            let _ = mid0_tx.send(m0.clone());
+            let m0 = m0?;
+            let mut spans = m0.spans.clone();
+            let mut fix = m0.fix.clone();
+            let mut lap = crate::prep::PassLaps::new("prep_full's flattening stage");
+            let (flat, clear) = recorded(|| crate::prep::flatten_core(&m0.text, &crates, &mut fix, spans.as_mut(), &mut lap));
+            drop(lap);
+            let text = flat.unwrap_or_else(|| m0.text.clone());
+            if let Some(t0) = t0 {
+                eprintln!("prep: the flattening stage {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Some((Mid { text, fix, spans }, clear))
+        }))
+    } else {
+        drop(mid0_tx);
+        None
+    };
+    drop(rec);
     let flag = status.clone();
     let toks = crate::lexer::kept_tokens(src.as_bytes());
     let handle = std::thread::spawn(move || {
+        behind();
         let t0 = prof.then(std::time::Instant::now);
         if let Some(toks) = toks {
             crate::lexer::keep_tokens_of(src.as_bytes(), toks);
         }
-        let mut spans = spans_in.clone();
+        let mut spans = (*spans_in).clone();
         let mut fix = vec![];
         let mut lap = crate::prep::PassLaps::new("prep_full's first stage");
+        // (the passes before the flattening, then it: on the thread of its own when they made mid0, else here, and
+        // that thread's result is not waited for)
         let (a, clear_a) = recorded(|| {
-            crate::prep::prep_to_flattened(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, &mut lap)
+            crate::prep::prep_to_flatten(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, &mut lap)
         });
+        let mut made0 = None;
+        let (a, clear_a) = match a {
+            Ok(a) => {
+                // (ZUSTC_PREP_SPLIT0_MISS: the passes before the flattening taken as not predicted, for the tests of
+                // the flattening here)
+                let mid0 = mid0_rx.recv().ok().flatten();
+                let same0 = mid0.as_ref().is_some_and(|mid0| {
+                    clear_a && a.only_text() && a.text(&src) == mid0.text && fix == mid0.fix && spans == mid0.spans
+                }) && std::env::var_os("ZUSTC_PREP_SPLIT0_MISS").is_none();
+                if let (Some(t0), Some(_)) = (t0, &mid0) {
+                    eprintln!("prep: the passes before the flattening {:.1} ms, {}", t0.elapsed().as_secs_f64() * 1e3, if same0 { "predicted" } else { "not predicted" });
+                }
+                made0 = a.mid(&src, &fix, spans.as_ref());
+                match flattening.filter(|_| same0).and_then(|h| h.join().ok().flatten()) {
+                    Some((m, clear_b)) => {
+                        fix = m.fix;
+                        spans = m.spans;
+                        (Ok(crate::prep::Flattened::of_text(m.text)), clear_a && clear_b)
+                    }
+                    None => {
+                        let (a, clear_b) = recorded(|| a.flatten(&src, &crates, &mut fix, spans.as_mut(), &mut lap));
+                        (Ok(a), clear_a && clear_b)
+                    }
+                }
+            }
+            Err(e) => (Err(e), clear_a),
+        };
+        let owned = |src: Arc<String>, spans_in: Arc<Option<MacroSpans>>| {
+            (Arc::try_unwrap(src).unwrap_or_else(|a| (*a).clone()), Arc::try_unwrap(spans_in).unwrap_or_else(|a| (*a).clone()))
+        };
         let a = match a {
             Ok(a) => a,
             Err(e) => {
                 let _ = second.join();
+                let (src, spans_in) = owned(src, spans_in);
                 let v = match renames_of(stage0, given, &src) {
-                    Ok(renames) => verdict(false, clear_a, key, src, spans_in, Err(e), None, renames),
+                    Ok(renames) => verdict(false, clear_a, key, src, spans_in, Err(e), Mids::default(), renames),
                     Err((src, renames)) => verdict_of_renamed(key, src, renames, &crates, cfg.as_ref(), spans_in, scope_lines, expanded),
                 };
                 flag.store(2, Ordering::Release);
@@ -779,13 +901,16 @@ pub(crate) fn start_split(
             }
         };
         // (ZUSTC_PREP_SPLIT_FIRST_MISS: the first stage taken as not predicted, for the tests of its going on here)
-        let first_same = clear_a && a.only_text() && a.text(&src) == mid.text && fix == mid.fix && spans == mid.spans
-            && std::env::var_os("ZUSTC_PREP_SPLIT_FIRST_MISS").is_none();
+        let mid = mid_rx.recv().ok().flatten();
+        let first_same = mid.as_ref().is_some_and(|mid| {
+            clear_a && a.only_text() && a.text(&src) == mid.text && fix == mid.fix && spans == mid.spans
+        }) && std::env::var_os("ZUSTC_PREP_SPLIT_FIRST_MISS").is_none();
+        drop(mid);
         if let Some(t0) = t0 {
             eprintln!("prep: the first stage {:.1} ms, {}", t0.elapsed().as_secs_f64() * 1e3, if first_same { "predicted" } else { "not predicted" });
         }
         let made = a.mid(&src, &fix, spans.as_ref());
-        let second = second.join().ok();
+        let second = second.join().ok().flatten();
         let (real, clear, same) = match second {
             Some((text, b_fix, b_spans, clear_b, same_b)) if first_same => {
                 drop(lap);
@@ -801,6 +926,7 @@ pub(crate) fn start_split(
                 (real, clear, same)
             }
         };
+        let (src, spans_in) = owned(src, spans_in);
         let renames = match renames_of(stage0, given, &src) {
             Ok(renames) => renames,
             Err((src, renames)) => {
@@ -809,11 +935,13 @@ pub(crate) fn start_split(
                 return v;
             }
         };
-        // (ZUSTC_PREP_SPLIT_VERIFY: the stages' result checked against the full preparation's, on this thread)
+        // (ZUSTC_PREP_SPLIT_VERIFY: the stages' result checked against the full preparation's, on this thread, and
+        // what the record keeps of the passes before the flattening and after it)
         if std::env::var_os("ZUSTC_PREP_SPLIT_VERIFY").is_some() && clear {
             let mut spans = spans_in.clone();
             let mut fix = vec![];
-            let full = crate::prep::prep_full_staged(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, None);
+            let mut mids = Mids::default();
+            let full = crate::prep::prep_full_staged(&src, &crates, &mut fix, cfg.as_ref(), spans.as_mut(), scope_lines, expanded, Some(&mut mids));
             let full = real_of(full, fix, spans);
             let ok = match (&real, &full) {
                 (Ok(x), Ok(y)) => x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3 && x.4 == y.4,
@@ -821,11 +949,12 @@ pub(crate) fn start_split(
                 _ => false,
             };
             assert!(ok, "prep: the split preparation is not the full one (first stage {first_same})");
+            assert!(mids.before == made0 && mids.flattened == made, "prep: the split preparation's mids are not the full one's");
         }
         if let Some(t0) = t0 {
             eprintln!("prep: the split preparation {:.1} ms, {}", t0.elapsed().as_secs_f64() * 1e3, if same { "the prediction" } else { "missed" });
         }
-        let v = verdict(same, clear, key, src, spans_in, real, made, renames);
+        let v = verdict(same, clear, key, src, spans_in, real, Mids { before: made0, flattened: made }, renames);
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
     });

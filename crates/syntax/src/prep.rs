@@ -148,20 +148,23 @@ pub(crate) fn prep_full_with_spans(
 }
 
 /// prep_full_with_spans: the passes to the modules' flattening (prep_to_flattened), then the others
-/// (prep_after_flattening). With `mid`, what the first made of the input, when the others read nothing of it but its
-/// text, spans and column shifts (Flattened::only_text): the record of a workspace crate's preparation keeps it, for
-/// the next build to verify its prediction in two stages beside each other (prep_spec)
+/// (prep_after_flattening). With `mids`, what the first made of the input before the flattening and after it, when
+/// the others read nothing of it but its text, spans and column shifts (Flattened::only_text): the record of a
+/// workspace crate's preparation keeps them, for the next build to verify its prediction in stages beside each other
+/// (prep_spec)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prep_full_staged(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
-    module_scope_lines: Option<usize>, input_expanded: bool, mid: Option<&mut Option<crate::prep_spec::Mid>>,
+    module_scope_lines: Option<usize>, input_expanded: bool, mids: Option<&mut crate::prep_spec::Mids>,
 ) -> R<Prep> {
     // (ZUSTC_PREP_PROF: each pass's time)
     let mut lap = PassLaps::new("prep_full");
     let from = fix.len();
-    let a = prep_to_flattened(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, &mut lap)?;
-    if let Some(mid) = mid {
-        *mid = a.mid(src, &fix[from..], spans.as_deref());
+    let a = prep_to_flatten(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, &mut lap)?;
+    let before = mids.is_some().then(|| a.mid(src, &fix[from..], spans.as_deref())).flatten();
+    let a = a.flatten(src, crates, fix, spans.as_deref_mut(), &mut lap);
+    if let Some(mids) = mids {
+        *mids = crate::prep_spec::Mids { before, flattened: a.mid(src, &fix[from..], spans.as_deref()) };
     }
     Ok(a.finish(src, crates, fix, spans, &mut lap))
 }
@@ -199,6 +202,22 @@ impl Flattened {
         self.only_text().then(|| crate::prep_spec::Mid { text: self.text(src).to_owned(), fix: fix.to_vec(), spans: spans.cloned() })
     }
 
+    /// What the passes before the modules' flattening made (prep_to_flatten), flattened (flatten_core): what
+    /// prep_to_flattened makes (src: the input they were made of, spans those they were made with)
+    pub(crate) fn flatten(mut self, src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Flattened {
+        let spans = spans.or(self.local_spans.as_mut());
+        let flat = flatten_core(Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src), crates, fix, spans, lap);
+        if flat.is_some() {
+            self.rewritten = flat;
+        }
+        self
+    }
+
+    /// A text the passes to the modules' flattening made, when the later passes read nothing else of it (only_text)
+    pub(crate) fn of_text(text: String) -> Flattened {
+        Flattened { rewritten: Some(text), thread_local: None, expanded: None, scope_source: None, local_spans: None }
+    }
+
     /// prep_full's passes after the modules' flattening on it: prep_full's result (src: the input it was made of,
     /// spans those it was made with)
     pub(crate) fn finish(mut self, src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Prep {
@@ -214,9 +233,10 @@ impl Flattened {
     }
 }
 
-/// prep_full's passes to the modules' flattening
+/// prep_full's passes before the modules' flattening (Flattened::flatten): the text they made is that of the
+/// Flattened (Flattened::text), which the flattening goes on from
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prep_to_flattened(
+pub(crate) fn prep_to_flatten(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
     module_scope_lines: Option<usize>, input_expanded: bool, lap: &mut PassLaps,
 ) -> R<Flattened> {
@@ -272,10 +292,28 @@ pub(crate) fn prep_to_flattened(
     let qualified = lexer::qualify_glob_variants_with_spans(s2, crates, fix, spans.as_deref_mut());
     let s2: &str = qualified.as_deref().unwrap_or(s2);
     lap.lap("glob variants");
-    let flat = lexer::flatten_modules_fix_with_spans(s2, crates, fix, spans.as_deref_mut());
-    lap.lap("flatten");
-    let rewritten = flat.or(qualified).or(unraw).or(aliases);
+    let paths = lexer::flatten_modules_paths_with_spans(s2, crates, fix, spans.as_deref_mut());
+    lap.lap("module paths");
+    let rewritten = paths.or(qualified).or(unraw).or(aliases);
     Ok(Flattened { rewritten, thread_local: tl, expanded, scope_source, local_spans })
+}
+
+/// prep_to_flattened: the passes before the modules' flattening (prep_to_flatten), then it
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_to_flattened(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, lap: &mut PassLaps,
+) -> R<Flattened> {
+    let a = prep_to_flatten(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, lap)?;
+    Ok(a.flatten(src, crates, fix, spans, lap))
+}
+
+/// The modules' flattening of a text (lexer::flatten_modules_core_with_spans), as prep_to_flattened does it after
+/// the passes before it: the text it made, if it rewrote it
+pub(crate) fn flatten_core(text: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Option<String> {
+    let flat = lexer::flatten_modules_core_with_spans(text, crates, fix, spans);
+    lap.lap("flatten");
+    flat
 }
 
 /// prep_full's passes after the modules' flattening, on its text s3: the text and the items moved
@@ -951,13 +989,14 @@ pub(crate) fn guess_renamed(
     let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), true);
     let (renamed, _) = crate::prep_spec::predict_renamed(rec, src)?;
     let predicted = crate::prep_spec::predict(rec, key, &renamed, Some(spans_in))?;
-    let mid = if predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none() {
-        crate::prep_spec::predict_mid(rec, key, &renamed, Some(spans_in))
-    } else {
-        None
-    };
-    memo.spec_guess = Some(crate::prep_spec::Guess { raw: src.to_string(), predicted, mid });
+    memo.spec_guess = Some(crate::prep_spec::Guess { raw: src.to_string(), predicted });
     Some(renamed)
+}
+
+/// Whether the preparation predicted is verified in stages beside each other (prep_spec::start_split): not when it
+/// has the source of module scopes, nor with ZUSTC_NO_PREP_SPLIT
+fn splits(predicted: &crate::prep_spec::Predicted) -> bool {
+    predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none()
 }
 
 /// The preparation of a workspace crate whose session keeps its record (PrepMemo::spec_keep): the result a missed
@@ -980,7 +1019,7 @@ fn spec_prep(
     let spans_in = spans.as_deref().cloned();
     // (std_renames' result predicted (guess_renamed), and the preparation of that prediction: src is it)
     if let Some(guess) = memo.spec_guess.take() {
-        drop(memo.spec_record.take());
+        let rec = memo.spec_record.take().map(std::sync::Arc::new);
         let predicted = std::sync::Arc::new(guess.predicted);
         fix.extend(predicted.fix.iter().copied());
         if let (Some(s), Some(out)) = (spans, &predicted.spans) {
@@ -992,25 +1031,20 @@ fn spec_prep(
         memo.raw_tokens = Some(rx);
         let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
-        memo.spec = Some(match guess.mid {
-            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
+        memo.spec = Some(match rec.filter(|_| splits(&predicted)) {
+            Some(rec) => crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
             None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
         });
         return Ok(text);
     }
     let renames = memo.spec_renames.take();
     let record = memo.spec_record.take().or_else(|| memo.spec_record_load.take().and_then(|h| h.join().ok().flatten()));
-    if memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none()
-        && let Some(rec) = &record
-        && let Some(predicted) = crate::prep_spec::predict(rec, key, src, spans_in.as_ref())
-    {
-        // (the text after the modules' flattening predicted too: the full preparation's two stages are verified
-        // beside each other, the second on the predicted text)
-        let mid = if predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none() {
-            crate::prep_spec::predict_mid(rec, key, src, spans_in.as_ref())
-        } else {
-            None
-        };
+    let predicted = record.as_ref().filter(|_| memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none())
+        .and_then(|rec| crate::prep_spec::predict(rec, key, src, spans_in.as_ref()));
+    if let (Some(predicted), Some(rec)) = (predicted, record) {
+        // (the text after the modules' flattening predicted too, on the thread of the second stage: the full
+        // preparation's two stages are verified beside each other, the second on the predicted text)
+        let rec = std::sync::Arc::new(rec);
         let predicted = std::sync::Arc::new(predicted);
         fix.extend(predicted.fix.iter().copied());
         if let (Some(s), Some(out)) = (spans, &predicted.spans) {
@@ -1019,16 +1053,16 @@ fn spec_prep(
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
-        memo.spec = Some(match mid {
-            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames)),
-            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames)),
+        memo.spec = Some(if splits(&predicted) {
+            crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames))
+        } else {
+            crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames))
         });
         return Ok(text);
     }
-    drop(record);
     let mut f = vec![];
-    let mut mid = None;
-    let mut p = prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mid))?;
+    let mut mids = crate::prep_spec::Mids::default();
+    let mut p = prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mids))?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     let text = marked_with_spans(p, spans.as_deref_mut());
@@ -1038,8 +1072,9 @@ fn spec_prep(
     {
         memo.spec_new = Some(crate::prep_spec::PrepRecord {
             key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
-            scope: memo.module_scope_source.clone(), mid: mid.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
-            renames,
+            scope: memo.module_scope_source.clone(),
+            mid: mids.flattened.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())), renames,
+            mid0: mids.before.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
         });
     } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: not recordable: lint source {} spans in {} out {}", memo.expanded_lint_source.is_some(),

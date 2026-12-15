@@ -9593,10 +9593,7 @@ fn rename_module_collisions_pass(
         // (nor a method's `fn find(&self ..)` in an impl / trait beside a module's `fn find`: only the item is renamed.
         // A fn nested in a body is renamed with its calls, as before)
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
-        // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
-        // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
-        let binding = assoc_binding_key_in(&toks, s, k, &angle_scopes_cell);
-        if prev_dot || prev_path || assoc_def || method_def || binding {
+        if prev_dot || prev_path || assoc_def || method_def {
             k += 1;
             continue;
         }
@@ -9608,6 +9605,12 @@ fn rename_module_collisions_pass(
         // (変える名前・取り込んだ名前でもなく、パスの先頭でもないなら何もしない。A number's suffix is no name: `0u8`
         //  beside fastrand's `fn u8` (#254))
         if j == k && (!interest.contains(&name_hash(tok(k))) || number_suffix(s, toks[k].1)) {
+            k += 1;
+            continue;
+        }
+        // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
+        // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
+        if assoc_binding_key_in(&toks, s, k, &angle_scopes_cell) {
             k += 1;
             continue;
         }
@@ -10191,13 +10194,31 @@ pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32
 pub(crate) fn flatten_modules_fix_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
+    let pre = flatten_modules_paths_with_spans(src, crates, fix, spans.as_deref_mut());
+    flatten_modules_core_with_spans(pre.as_deref().unwrap_or(src), crates, fix, spans).or(pre)
+}
+
+/// The first passes of flatten_modules_fix_with_spans: the paths through a crate's std aliases and through module
+/// aliases written in full (None: none). The others (flatten_modules_core_with_spans) are on its result
+pub(crate) fn flatten_modules_paths_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>,
+) -> Option<String> {
     // Both rewrites require a use declaration. Share its presence check before reading
     // any paths, since most source chunks contain only function bodies.
-    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix, spans); }
+    if !src.contains("use") {
+        return None;
+    }
     let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    let aliased = expand_module_aliases_with_spans(src, spans.as_deref_mut());
-    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix, spans).or(aliased).or(std_alias)
+    expand_module_aliases_with_spans(src, spans).or(std_alias)
+}
+
+/// The later passes of flatten_modules_fix_with_spans: the modules' names renamed where they collide, and the
+/// modules flattened
+pub(crate) fn flatten_modules_core_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>,
+) -> Option<String> {
+    flatten_modules_fix_in(src, crates, fix, spans)
 }
 
 /// A module imported by a `use` (`use crate::arch::generic::memchr as generic;`, `use crate::arch::{generic::packedpair}`):

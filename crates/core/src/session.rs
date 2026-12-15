@@ -1281,6 +1281,8 @@ pub struct Session {
     /// Where a workspace crate's analysis keeps the record of its preparation for the next build's prediction
     /// (prep_spec): `<name>.pspec`
     pub(crate) spec_path: Option<std::path::PathBuf>,
+    /// What the analysis at that path reads, read beside what comes before it (prefetch_for_analysis)
+    spec_prefetch: Option<Prefetch>,
     /// (a workspace crate's `zago check`) Where the check's record (ChkMemo) is kept between builds: `<name>.check-record`
     pub(crate) chk_path: Option<std::path::PathBuf>,
     /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
@@ -1365,6 +1367,16 @@ pub struct Session {
     writes: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// What a workspace crate's analysis reads of its last build's, read on threads before it starts (Session::
+/// prefetch_for_analysis): the record of its preparation (spec_path), its program (prog_prefetch), its summaries
+/// (sum_prefetch)
+struct Prefetch {
+    path: std::path::PathBuf,
+    record: Option<std::thread::JoinHandle<Option<crate::prep_spec::PrepRecord>>>,
+    prog: Option<std::thread::JoinHandle<Option<(Key, Program)>>>,
+    sums: Option<std::thread::JoinHandle<SummaryPrefetch>>,
+}
+
 /// sum_prefetch's result
 type SummaryPrefetch = (Vec<Key>, FxMap<Key, (Summary, Option<u64>)>);
 
@@ -1381,7 +1393,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1611,6 +1623,25 @@ impl Session {
     }
 
     /// 要約はアイテムのハッシュで引く
+    /// Starts reading what the analysis of a workspace crate reads of its last build's (path: the record of its
+    /// preparation, spec_path's) on threads, for it (analyze) to find it read: the analysis's caches are open
+    pub(crate) fn prefetch_for_analysis(&mut self, path: std::path::PathBuf) {
+        if let Some(old) = self.spec_prefetch.take() {
+            old.join();
+        }
+        let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
+        let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
+            .then(|| spawn_program_read(path.with_extension("prog"))).flatten();
+        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(path.with_extension("sum-keys")));
+        self.spec_prefetch = Some(Prefetch { path, record, prog, sums });
+    }
+
+    /// Whether the analysis reads the summaries of its last build's keys on threads beside the front (sum_prefetch;
+    /// ZUSTC_NO_SUM_PREFETCH: not)
+    fn sums_prefetched(&self) -> bool {
+        !self.opts.no_cache && self.sum_keep.is_none() && std::env::var_os("ZUSTC_NO_SUM_PREFETCH").is_none()
+    }
+
     /// The analysis of src0. For a workspace crate whose preparation is predicted from the last build's (spec_path,
     /// prep_spec), the analysis of the prediction stands once the full preparation that runs beside it is found to be
     /// the same; otherwise it is done again with the real one
@@ -1618,23 +1649,30 @@ impl Session {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
         let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
+        // (what was read beside what came before, if it is this one's)
+        let mut pre = self.spec_prefetch.take();
+        if let Some(p) = pre.take_if(|p| p.path != path) {
+            p.join();
+        }
+        let Prefetch { record: pre_record, prog: mut pre_prog, sums: mut pre_sums, .. } =
+            pre.unwrap_or(Prefetch { path: path.clone(), record: None, prog: None, sums: None });
         // (ZUSTC_NO_PROG_CACHE: the program is built every time)
         if !self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
             let p = path.with_extension("prog");
             // (ZUSTC_NO_PROG_PREFETCH: read where it is looked up)
             if std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none() {
-                let p = p.clone();
-                self.prog_prefetch = std::thread::Builder::new().name("prog".into()).spawn(move || decode_any_program(&p)).ok();
+                self.prog_prefetch = pre_prog.take().or_else(|| spawn_program_read(p.clone()));
             }
             self.prog_path = Some(p);
         }
         // (the summaries of the keys the last analysis read, decoded beside the front)
         let keys_path = path.with_extension("sum-keys");
-        // (ZUSTC_NO_SUM_PREFETCH: none)
-        if !self.opts.no_cache && self.sum_keep.is_none() && std::env::var_os("ZUSTC_NO_SUM_PREFETCH").is_none() {
-            self.sum_prefetch = Some(self.prefetch_summaries(keys_path.clone()));
+        if self.sums_prefetched() {
+            self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
             self.sum_keys_path = Some(keys_path);
         }
+        // (what was read and is not taken)
+        (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join();
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
         let deps_path = path.with_extension("front-deps");
         self.sel.deps.on = true;
@@ -1647,10 +1685,7 @@ impl Session {
         let memo = &mut self.sel.prep;
         if memo.spec_record.is_none() && memo.spec_record_load.is_none() {
             // (read and decoded beside the front, which reaches the preparation after the standard paths' renames)
-            let path = path.clone();
-            memo.spec_record_load = Some(std::thread::spawn(move || {
-                std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b))
-            }));
+            memo.spec_record_load = Some(pre_record.unwrap_or_else(|| spawn_record_read(path.clone())));
         }
         memo.spec_keep = true;
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
@@ -30937,6 +30972,37 @@ fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
         }
         t => t.clone(),
     }
+}
+
+/// The program a workspace crate's last analysis kept at path, decoded on a thread (prog_prefetch)
+fn spawn_program_read(path: std::path::PathBuf) -> Option<std::thread::JoinHandle<Option<(Key, Program)>>> {
+    std::thread::Builder::new().name("prog".into()).spawn(move || decode_any_program(&path)).ok()
+}
+
+impl Prefetch {
+    /// Waits for what it reads, which is not taken (the fork of a later analysis counts the threads)
+    fn join(self) {
+        if let Some(h) = self.record
+            && let Ok(x) = h.join()
+        {
+            drop_aside(x);
+        }
+        if let Some(h) = self.prog
+            && let Ok(x) = h.join()
+        {
+            drop_aside(x);
+        }
+        if let Some(h) = self.sums
+            && let Ok(x) = h.join()
+        {
+            drop_aside(x);
+        }
+    }
+}
+
+/// The record of a workspace crate's preparation at path, read and decoded on a thread (prep_spec::PrepRecord)
+fn spawn_record_read(path: std::path::PathBuf) -> std::thread::JoinHandle<Option<crate::prep_spec::PrepRecord>> {
+    std::thread::spawn(move || std::fs::read(path.as_path()).ok().and_then(|b| crate::prep_spec::PrepRecord::from_bytes(&b)))
 }
 
 /// Drops v on a thread of its own: freeing the analysis of a crate with large dependencies takes milliseconds that

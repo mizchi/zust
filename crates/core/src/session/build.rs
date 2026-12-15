@@ -3491,6 +3491,11 @@ impl Session {
             self.disk = self.open_cache(out_dir.join(format!("{}.cache", crates[i].name).as_str()));
             self.disk_check = marks.clone().map(|p| self.open_cache(p)).unwrap_or_else(crate::build_cache::BuildCache::empty);
         }
+        // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
+        // caches opened above)
+        if marks.is_some() {
+            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", crates[i].name).as_str()));
+        }
         // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
         // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
         // nothing. A diagnostic not in the crate's own lines may come of a body left out (one that only an own fn the
@@ -3647,6 +3652,11 @@ impl Session {
         let all = bodies::BodyRecord::default();
         let mut needed = bodies::BodyRecord::default();
         let mut drop = record.as_ref();
+        // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
+        // cache opened above)
+        if !self.opts.no_cache {
+            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+        }
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
