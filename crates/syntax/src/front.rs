@@ -69,6 +69,15 @@ impl DepMemo {
         Some((a, z))
     }
 
+    /// The key of the text after the dependencies' part in t (z, range's end, to t's end), when it is long enough to
+    /// be kept by its text as the part is: the items preprocessing hoists out of fn bodies, the dependencies' (whose
+    /// interfaces have many) after the crate's own. The same at the next build unless an edit changes a hoisted item
+    /// or moves the dependencies' lines (each hoisted item's mark names its line), when it is read again
+    pub(crate) fn tail_key(&self, t: &str, z: usize) -> Option<crate::key::Key> {
+        let tail = t.as_bytes().get(z..)?;
+        (tail.len() >= 1 << 14).then(|| crate::key::text_key(tail))
+    }
+
     /// The kept bytes for key, or make's (kept for the next build)
     pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
         self.used.insert(key);
@@ -215,7 +224,21 @@ fn moved(items: Vec<SrcItem>, at: usize, lines: usize, n: u32) -> impl Iterator<
 fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let (a, z) = deps.range(src)?;
     let own = lexer::split(&src[..a]).ok()?;
-    let rest = lexer::split(&src[z..]).ok()?;
+    // (the text after the part: its items kept by its text too, when it is long (DepMemo::tail_key))
+    let rest = match deps.tail_key(src, z) {
+        Some(t) => {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("front: the items after the dependency items");
+            h.add(&t);
+            let tail = &src[z..];
+            Some(deps.get_or(h.finish(), || put_items(&lexer::split(tail).ok()?))?)
+        }
+        None => None,
+    };
+    let rest = match rest {
+        Some(b) => Err(b),
+        None => Ok(lexer::split(&src[z..]).ok()?),
+    };
     let key = {
         let mut h = crate::key::KeyHasher::new();
         h.add("front: dependency items");
@@ -228,7 +251,10 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let mut out = own;
     out.extend(read_items(&bytes, a, deps.own_lines, n0)?);
     let n1 = out.len() as u32;
-    out.extend(moved(rest, z, deps.newlines, n1));
+    match rest {
+        Ok(rest) => out.extend(moved(rest, z, deps.newlines, n1)),
+        Err(b) => out.extend(read_items(&b, z, deps.newlines, n1)?),
+    }
     if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !lexer::split(src).is_ok_and(|w| same_items(&w, &out)) {
         panic!("internal: the split by part differs from the whole text's");
     }

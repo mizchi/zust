@@ -1303,7 +1303,21 @@ fn std_vec_drain_by_part(
     })?;
     let mut at: Vec<usize> = drain_paths(&src[..a]);
     at.extend(kept.chunks_exact(4).map(|c| a + u32::from_le_bytes(c.try_into().unwrap()) as usize));
-    at.extend(drain_paths(&src[z..]).into_iter().map(|x| z + x));
+    // (the text after the part: kept by its text too, when it is long (DepMemo::tail_key))
+    let tail = &src[z..];
+    match deps.tail_key(src, z) {
+        Some(t) => {
+            let kept = deps.get_or(kept_key("front: vec::Drain paths after the dependencies' part", &t, &[]), || {
+                let mut b = vec![];
+                for at in drain_paths(tail) {
+                    b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+                }
+                Some(b)
+            })?;
+            at.extend(kept.chunks_exact(4).map(|c| z + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+        }
+        None => at.extend(drain_paths(tail).into_iter().map(|x| z + x)),
+    }
     drained_at(src, &at)
 }
 
@@ -1512,7 +1526,23 @@ pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], de
     });
     let Some((names_b, constants_b)) = part else { return shadowed_defs(user_src, items) };
     let (names_a, constants_a) = shadowed_defs_in(user_src, items, 0, a);
-    let (names_c, constants_c) = shadowed_defs_in(user_src, items, z, user_src.len());
+    // (the text after the part: its names kept by its text too, when it is long (DepMemo::tail_key))
+    let tail = deps.tail_key(user_src, z).and_then(|t| {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: shadowed definitions after the dependency items");
+        h.add(&t);
+        let b = deps.get_or(h.finish(), || {
+            let (names, constants) = shadowed_defs_in(user_src, items, z, user_src.len());
+            Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+        })?;
+        let (names, constants) = std::str::from_utf8(&b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+        Some((read(names)?, read(constants)?))
+    });
+    let (names_c, constants_c) = match tail {
+        Some((n, c)) => (n.into_iter().collect(), c.into_iter().collect()),
+        None => shadowed_defs_in(user_src, items, z, user_src.len()),
+    };
     let mut defined: Vec<&str> = vec![];
     for w in names_a.into_iter().chain(names_b).chain(names_c).chain(constants_a).chain(constants_b).chain(constants_c) {
         if !defined.contains(&w) {
@@ -2167,10 +2197,23 @@ struct ScanPart<'a> {
     z: usize,
     key: crate::key::Key,
     deps: &'a mut crate::front::DepMemo,
+    /// The key of the text after the part (z to the end, DepMemo::tail_key): what is found in it kept by its text
+    /// too, when it is long
+    tail: Option<crate::key::Key>,
     /// The part's byte index, built at the first pattern none was kept for
     idx: Option<ByteIdx>,
-    /// The byte indexes of the text before the part and after it (built at the first pattern)
-    rest: Option<(ByteIdx, ByteIdx)>,
+    /// The byte indexes of the text before the part and after it (each built at the first pattern that reads it)
+    before: Option<ByteIdx>,
+    after: Option<ByteIdx>,
+}
+
+/// The key of what `what` gives for a text by its key, and extra
+fn kept_key(what: &str, text: &crate::key::Key, extra: &[u8]) -> crate::key::Key {
+    let mut h = crate::key::KeyHasher::new();
+    h.add(what);
+    h.add(text);
+    h.add(extra);
+    h.finish()
 }
 
 /// the positions of each indexed byte, in order (`start[b]..start[b + 1]` of `pos`)
@@ -2256,7 +2299,8 @@ impl<'a> PreludeScan<'a> {
             && a < z
         {
             let key = crate::key::text_key(&self.src.as_bytes()[a..z]);
-            self.part = Some(ScanPart { a, z, key, deps, idx: None, rest: None });
+            let tail = deps.tail_key(self.src, z);
+            self.part = Some(ScanPart { a, z, key, tail, deps, idx: None, before: None, after: None });
         }
         self
     }
@@ -2276,6 +2320,15 @@ impl<'a> PreludeScan<'a> {
         Some((a, z, part.deps.get_or(key, || make((a, z)))?))
     }
 
+    /// kept_for_part for the text after the dependencies' part, kept by its text when it is long (ScanPart::tail):
+    /// (z, the source's end, the bytes). None without a part or such a text
+    fn kept_for_tail(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
+        let part = self.part.as_mut()?;
+        let key = kept_key(what, part.tail.as_ref()?, extra);
+        let (z, e) = (part.z, self.src.len());
+        Some((z, e, part.deps.get_or(key, || make((z, e)))?))
+    }
+
     /// has_text by part (None without one): the text before and after the dependencies' part, and across its ends,
     /// read; the part's answer kept by its text
     fn has_text_by_part(&mut self, pat: &str) -> Option<bool> {
@@ -2286,13 +2339,28 @@ impl<'a> PreludeScan<'a> {
         }
         let (a, z, n) = (part.a, part.z, p.len() - 1);
         let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
-        let (before, after) = part.rest.get_or_insert_with(|| (ByteIdx::new(&src[..a]), ByteIdx::new(&src[z..])));
         let found_in = |idx: &ByteIdx, h: &[u8]| idx.contains(h, p).unwrap_or_else(|| found(h));
+        let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
         // (a match across an end starts within n bytes before it and ends within n after it)
-        if found_in(before, &src[..a]) || found_in(after, &src[z..])
+        if found_in(before, &src[..a])
             || found(&src[a.saturating_sub(n)..(a + n).min(src.len())])
             || found(&src[z.saturating_sub(n)..(z + n).min(src.len())])
         {
+            return Some(true);
+        }
+        // (the text after the part: what was kept for its text, when it is kept so)
+        let (deps, after) = (&mut part.deps, &mut part.after);
+        let after_has = match &part.tail {
+            Some(t) => {
+                let kept = deps.get_or(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
+                    let idx = after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
+                    Some(vec![found_in(idx, &src[z..]) as u8])
+                })?;
+                kept.first() == Some(&1)
+            }
+            None => found_in(after.get_or_insert_with(|| ByteIdx::new(&src[z..])), &src[z..]),
+        };
+        if after_has {
             return Some(true);
         }
         let key = {
@@ -2318,7 +2386,22 @@ impl<'a> PreludeScan<'a> {
         let src = self.src;
         let part = self.part.as_mut()?;
         let (a, z) = (part.a, part.z);
-        if f(&src[..a]) || f(&src[z..]) {
+        if f(&src[..a]) {
+            return Some(true);
+        }
+        // (the text after the part: f's answer kept by its text, when it is kept so)
+        let after = match &part.tail {
+            Some(t) => {
+                let kept = part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part any", t, key.as_bytes()), || Some(vec![f(&src[z..]) as u8]))?;
+                let found = kept.first() == Some(&1);
+                if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(&src[z..]) {
+                    panic!("internal: the prelude scan's kept answer for the text after the dependencies' part differs for {key:?}");
+                }
+                found
+            }
+            None => f(&src[z..]),
+        };
+        if after {
             return Some(true);
         }
         let k = {
@@ -2907,8 +2990,30 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(names);
         chain |= c;
     }
+    // (the items after the part (the hoisted ones): theirs kept by their text too, when it is long)
+    let names_in = |(a, z): (usize, usize)| {
+        let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            for n in n {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            chain |= c;
+        }
+        Some(names_bytes_with(&names, chain))
+    };
+    let tail_names = part_range.and_then(|_| sc.kept_for_tail("prelude selection: the names of the items after the dependencies' part", &[shadow_paths as u8, may_have_range as u8], names_in));
+    let tail_names_kept = tail_names.as_ref().map(|(_, _, b)| b.clone());
+    let tail_range = tail_names.as_ref().map(|&(z, e, _)| (z, e));
+    if let Some(b) = &tail_names_kept {
+        let (names, c) = names_with_of(b).unwrap_or_default();
+        need.extend(names);
+        chain |= c;
+    }
     for it in user_items {
-        if part_range.is_some_and(|(a, z)| a <= it.start && it.end <= z) {
+        if part_range.is_some_and(|(a, z)| a <= it.start && it.end <= z) || tail_range.is_some_and(|(z, e)| z <= it.start && it.end <= e) {
             continue;
         }
         if let Some(r) = old.get(&it.hash) {
@@ -2933,6 +3038,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         let (kept, kept_chain) = names_with_of(&part_names_kept).unwrap_or_default();
         if kept.into_iter().collect::<crate::fxhash::FxSet<&str>>() != whole || kept_chain != whole_chain {
             panic!("internal: the prelude selection's names by part differ from the items'");
+        }
+        if let (Some(r), Some(b)) = (tail_range, &tail_names_kept)
+            && names_in(r).as_deref() != Some(b.as_slice())
+        {
+            panic!("internal: the prelude selection's names after the dependencies' part differ from the items'");
         }
     }
     cache.associated_trait = STANDARD_ASSOC_TRAITS.iter().any(|(name, ..)| need.contains(name));
