@@ -1792,6 +1792,17 @@ impl Inf<'_> {
         for (a, p) in args.into_iter().zip(params) {
             let k = self.known_g(p, &mut pv);
             self.unify_argument(a, k);
+            if let Ty::Param(parameter) = p
+                && {
+                    let root = self.find(a) as usize;
+                    matches!(self.shape[root], Some(Shape::Adt(..)))
+                }
+                && sig.generics.get(parameter as usize).is_some_and(|(_, bounds)| {
+                    bounds.iter().any(|bound| crate::traits::trait_name(bound) == "Into")
+                })
+            {
+                self.defer_adt_conversion_bound(sig, parameter, a, &mut pv);
+            }
         }
         // (a trait's default method: the impl for the receiver's type decides integer literals among its arguments)
         let prog = self.prog;
@@ -2236,6 +2247,25 @@ impl Inf<'_> {
         }
     }
 
+    /// A method's Into bound can constrain an open type carried out of a pattern.
+    #[cold]
+    fn defer_adt_conversion_bound(&mut self, signature: &crate::program::FnSig, parameter: u8, source: u32, vars: &mut Vec<Option<u32>>) {
+        let prog = self.prog;
+        if prog.user_traits.contains("Into") || prog.user_traits.contains("From") || self.resolve(source).is_some() {
+            return;
+        }
+        let mut bounds = signature.generics[parameter as usize].1.iter()
+            .filter_map(|bound| crate::ast_summary::bound_args(bound))
+            .filter(|(name, _)| name == "Into");
+        let (Some((_, args)), None) = (bounds.next(), bounds.next()) else { return };
+        let [target] = args.as_slice() else { return };
+        let names: Vec<_> = signature.generics.iter().map(|(name, _)| name.as_str()).collect();
+        if let Ok(target) = prog.resolve_impl_bound_ty(target, &names, &signature.generics, None) {
+            let result = self.known_g(target, vars);
+            self.adt_into_conversions.push((source, result));
+        }
+    }
+
     /// `x.into()` of a struct with a parameter left open, into the same struct: where no `From` impl of the destination
     /// takes the struct (or a parameter), only `impl<T> From<T> for T` applies, and the receiver is the destination
     fn finish_adt_into_conversions(&mut self) {
@@ -2253,14 +2283,27 @@ impl Inf<'_> {
                 continue;
             }
             let prog = self.prog;
-            let takes_it = |input: Ty| matches!(input, Ty::Param(_)) || matches!(input, Ty::Struct(s) if prog.base_of(s) == base);
-            if prog.impl_targs.get("Into").into_iter().flatten().any(|(input, _, _)| takes_it(*input)) {
+            let takes_it = |input: Ty, target: Ty, generics: usize| {
+                let mut types = vec![None; generics];
+                if !prog.match_ty_exact(target, Ty::Struct(sid), &mut types) {
+                    return false;
+                }
+                let input = prog.partial_subst(input, &types);
+                matches!(input, Ty::Param(_) | Ty::Assoc(_)) || matches!(input, Ty::Struct(s) if prog.base_of(s) == base)
+            };
+            if prog.impl_targs.get("Into").into_iter().flatten().any(|(input, args, generics)| {
+                match args.as_slice() {
+                    [target] => takes_it(*input, *target, *generics),
+                    _ => true,
+                }
+            }) {
                 continue;
             }
             let name = format!("{}::from", prog.structs[base as usize].name);
             let other = prog.index.get(&name).into_iter().chain(prog.overloads.get(&name).into_iter().flatten()).any(|&id| {
                 let sig = &prog.sigs[id as usize];
-                sig.impl_trait.as_deref() == Some("From") && matches!(sig.params.as_slice(), [input] if takes_it(*input))
+                sig.impl_trait.as_deref() == Some("From")
+                    && matches!(sig.params.as_slice(), [input] if takes_it(*input, sig.ret, sig.generics.len()))
             });
             if !other {
                 self.unify(receiver, result);
