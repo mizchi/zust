@@ -564,8 +564,9 @@ def survey_work(path):
 
 
 def verify_proc_macro_consumers(rows, work):
-    """Run a consumer of the catalog's proc macros absent from the protected library build graphs."""
-    features = {"async-trait": "", "strum": "derive", "strum_macros": "", "time": "macros", "time-macros": ""}
+    """Exercise the remaining catalog proc macros and representative uses of Syn and Quote."""
+    features = {"async-trait": "", "quote": "", "strum": "derive", "strum_macros": "", "syn": "full",
+                "time": "macros", "time-macros": ""}
     defaults = {r["name"]: r for r in rows if not r["features"]}
     missing = features.keys() - defaults.keys()
     if missing:
@@ -586,7 +587,7 @@ def verify_proc_macro_consumers(rows, work):
         code, out, err, _ = sh([ZAGO, "run", "--locked"], cwd=package, env={"CARGO_TARGET_DIR": str(package / "target")})
         if code != 0:
             sys.exit(f"Proc macro consumers failed (exit {code}):\n{out}{err}")
-    print("Proc macro consumers: async-trait, strum_macros, time-macros passed.")
+    print("Macro consumers: async-trait, quote, strum_macros, syn, time-macros passed.")
 
 
 def cmd_verify(a):

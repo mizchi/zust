@@ -37,7 +37,8 @@ features are disabled. The current survey list and lockfile supply the crate ver
 profile that fails or disappears fails the job. Removing entries from the base branch's baseline
 also fails it. The `main` ruleset requires the **Crate support ratchet** check from GitHub Actions
 and requires the PR branch to be up to date before merging. The ratchet also runs a
-consumer of `async-trait`, `strum_macros`, and `time-macros` at their survey versions.
+consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed pattern parsing
+in Syn and repetition over tokens indexed from a map in Quote. It uses the survey versions.
 
 The full survey on main fails its **Crate support on main** check on regressions. Its results are
 available as a workflow artifact. Successful surveys publish the current results and add every newly
