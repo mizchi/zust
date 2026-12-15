@@ -1939,6 +1939,11 @@ impl RgSt {
                         && !prog.trait_self_outlives.is_empty()
                         && bound_self_static(prog, &mut self.self_static, crate::types::dyn_autos(name).0) => STATIC,
                     R_DYN_DEFAULT => match parent {
+                        // (`&dyn Tr` of a body's annotation or cast with the reference's lifetime elided: the object's
+                        // lifetime is inferred as well, not the reference's, which its uses may want shorter (`let d:
+                        // &dyn Tr = &o; d.m()` with `impl dyn Tr { fn m(&self) }`, whose `dyn Tr` is `+ 'static`).
+                        // Not `&'a dyn Tr`: 'a is its default then)
+                        Some(_) if self.dyn_infer && c.codes.is_some_and(|x| c.pos >= 2 && x.get(c.pos - 2) == Some(&R_ELIDED)) => self.var(),
                         Some(r) => r,
                         None if self.dyn_infer => self.var(),
                         None => STATIC,
@@ -3066,6 +3071,17 @@ impl Cx<'_> {
         };
         let gret = if generic { gsig.ret } else { ret_t };
         let ret = rg.instantiate(prog, gret, codes(params.len()), &lts, &targs, &mut el);
+        // (`-> &'a impl Trait` (Program::opaque_ref_captures): the hidden type's reference is of 'a, what else it
+        // holds not followed)
+        let ret = match (ret, codes(params.len())) {
+            (None, Some(&[c, R_UNKNOWN])) if matches!(ret_t, Ty::Ref(..)) && prog.opaque_ref_captures.contains(&rg.base) => {
+                match (lts.get(c as usize), count(prog, ret_t, 0)) {
+                    (Some(&v), Some(k)) if k > 0 => Some(std::iter::once(v).chain((1..k).map(|_| rg.var())).collect()),
+                    _ => None,
+                }
+            }
+            (r, _) => r,
+        };
         rg.implied_partial = trees.iter().any(|t| t.is_none()) || ret.is_none();
         rg.ret = ret.filter(|_| !bad);
         // (an `impl Trait` result with no region among the parameters: its hidden type's regions are 'static)
@@ -6163,6 +6179,25 @@ impl Cx<'_> {
             (false, false, Some(v), _) | (false, false, None, Some(v)) => v,
             _ => me.var(),
         });
+        // (a generic fn's `-> &'a impl Trait`, whose hidden type each instance's body gives (Program::opaque_generic):
+        // the reference is of the call's 'a, and the opaque type captures the type parameters, so each type argument
+        // outlives 'a for the result's type to be well formed (Program::opaque_ref_captures: `foo(post, x)` of
+        // `fn foo<'x, P>(_: P, x: &'x Foo) -> &'x impl Trait` returned as `&'t impl Trait` needs `T: 't` (E0309),
+        // impl-trait/unactionable_diagnostic.rs))
+        let rtr = match rtr {
+            None if !prelude && matches!(ret, Ty::Ref(..)) && prog.opaque_ref_captures.contains(&id) => (|| {
+                let &[c, R_UNKNOWN] = rs.as_deref()?.slots.get(n)?.as_slice() else { return None };
+                let &v = lts.get(c as usize)?;
+                let k = count(prog, ret, 0).filter(|&k| k > 0)?;
+                for &x in targs.iter().flatten().flatten() {
+                    rg.edge(x, v, sp);
+                }
+                let mut t = vec![v];
+                t.extend((1..k).map(|_| rg.var()));
+                Some(t)
+            })(),
+            r => r,
+        };
         // (an `impl Trait` result that captures no lifetime of the caller's (Program::opaque_static): its regions are
         // 'static, as the callee's body is checked to give them (rg_begin), not the arguments' by elision. Not those of
         // a fn pointer's signature in it (fn_ptr_slots), which are left as they were)
