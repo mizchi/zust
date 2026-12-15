@@ -7754,17 +7754,7 @@ impl Inf<'_> {
             return res;
         }
         let prog = self.prog;
-        let default_method = |sid| {
-            prog.self_default_method(sid, n).filter(|&id| {
-                // A blanket method whose bounds fail must leave the deref target
-                // available for method lookup.
-                prog.method(sid, "deref").is_none()
-                    || !prog.blanket_all.get(n).is_some_and(|candidates| candidates.contains(&id))
-                        && prog.blanket_method(n) != Some(id)
-                    || prog.has_param(Ty::Struct(sid))
-                    || prog.blanket_applies(id, Ty::Struct(sid))
-            })
-        };
+        let default_method = |sid| prog.infer_self_default_method(sid, n);
         let mut callee = sid.and_then(|sid| {
             prog.self_method_at(sid, n, wrap).map(|id| {
                 io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)

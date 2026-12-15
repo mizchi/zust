@@ -14952,7 +14952,7 @@ impl Session {
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
-                a.prog.blanket_all.contains_key(&a.src[start as usize..end as usize])
+                a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
             }) {
                 // Keep a dependency's cached body reusable when unrelated source
                 // edits shift its position within the combined program.
