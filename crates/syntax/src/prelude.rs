@@ -2311,6 +2311,31 @@ impl<'a> PreludeScan<'a> {
         Some(kept.first() == Some(&1))
     }
 
+    /// any by part (None without one): f on the text before the dependencies' part and after it, and f's answer on
+    /// the part kept by its text and key. (The part's ends are item boundaries: as any asks a small source item by
+    /// item, a match across them does not count)
+    fn any_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let src = self.src;
+        let part = self.part.as_mut()?;
+        let (a, z) = (part.a, part.z);
+        if f(&src[..a]) || f(&src[z..]) {
+            return Some(true);
+        }
+        let k = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: the dependencies' part any");
+            h.add(&part.key);
+            h.add(key);
+            h.finish()
+        };
+        let kept = part.deps.get_or(k, || Some(vec![f(&src[a..z]) as u8]))?;
+        let found = kept.first() == Some(&1);
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(&src[a..z]) {
+            panic!("internal: the prelude scan's kept answer for the dependencies' part differs for {key:?}");
+        }
+        Some(found)
+    }
+
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
     /// these are in no source, and f reads all of it)
     fn any_pre(&mut self, key: &str, pre: &[&str], f: &dyn Fn(&str) -> bool) -> bool {
@@ -2325,7 +2350,7 @@ impl<'a> PreludeScan<'a> {
         // (one look at the whole source, as `has` does: running f on every item was 12% of a no-op build of a
         // large program, and the memo only helps an LSP edit)
         if self.spans.len() > 64 {
-            return f(self.src);
+            return self.any_by_part(key, f).unwrap_or_else(|| f(self.src));
         }
         let mut kh: u64 = 0xcbf2_9ce4_8422_2325;
         for &c in key.as_bytes() {
@@ -3058,10 +3083,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("iter_mut");
     }
     // A macro-expanded impl can use zip before its name enters the item index.
-    if sc.has_text("zip")
-        && crate::lexer::may_have_module_function(user_src, "iter", "zip")
-        && has_module_function(user_src, b"iter", b"zip")
-    {
+    if sc.has_text("zip") && sc.any("iter_zip_fn", &|s| {
+        crate::lexer::may_have_module_function(s, "iter", "zip") && has_module_function(s, b"iter", b"zip")
+    }) {
         // Core helpers are indexed by the name without `__core_`.
         need.extend(["zip", "core", "IntoIterator", "Iterator", "next"]);
     }
