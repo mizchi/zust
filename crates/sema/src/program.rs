@@ -4763,6 +4763,22 @@ impl Program {
             // (FNV-1a over the names in order)
             p.targ_traits_key = names.iter().flat_map(|n| n.bytes().chain([0])).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) | 1;
         }
+        for (item, _, shape, _) in &mut sdefs {
+            let Some(bounds) = sums[*item].adt_field_bounds.as_deref() else { continue };
+            let mut qualify = |(_, ty): &mut (String, TySyn)| {
+                let mut names = FxSet::default();
+                param_projection_names(ty, &mut names);
+                if !names.is_empty() {
+                    qualify_bound_projections(&p, ty, &bounds.params, &names, None, true, 0);
+                }
+            };
+            match shape {
+                AdtShape::Struct(fields) => fields.iter_mut().for_each(&mut qualify),
+                AdtShape::Enum(variants) => {
+                    variants.iter_mut().flat_map(|variant| &mut variant.fields).for_each(&mut qualify);
+                }
+            }
+        }
         // An impl's associated value and the methods that use that value
         // must see the same projection before layout or signature resolution.
         let associated_projection_names = p.assoc_bounds.keys()
@@ -11035,17 +11051,30 @@ impl Program {
     pub(crate) fn resolve_impl_bound_ty(
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
+        let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
+        self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+    }
+
+    /// Resolve a bound argument in the environment that declared its projections.
+    pub fn resolve_env_bound_type(&self, ty: &TySyn, generics: &[(String, Vec<String>)], env: &TyEnv) -> R<Ty> {
+        let qualified = self.qualify_parameter_bound_type(ty, generics, None);
+        self.resolve_env(qualified.as_ref().unwrap_or(ty), env)
+    }
+
+    fn qualify_parameter_bound_type(
+        &self, ty: &TySyn, generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
+    ) -> Option<TySyn> {
         if !syn_has_assoc(ty) {
-            return self.resolve_g(ty, names);
+            return None;
         }
         let mut projections = FxSet::default();
         param_projection_names(ty, &mut projections);
         if projections.is_empty() {
-            return self.resolve_g(ty, names);
+            return None;
         }
         let mut qualified = ty.clone();
         qualify_bound_projections(self, &mut qualified, generics, &projections, self_ty, true, 0);
-        self.resolve_g(&qualified, names)
+        Some(qualified)
     }
 
     /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->

@@ -8952,7 +8952,9 @@ impl Cx<'_> {
                             clauses.iter().any(|clause| clause.body.iter().any(|pred| pred.tr == n && pred.args.is_some()))
                         });
                         if (direct || forwards)
-                            && let Some(args) = ys.iter().map(|y| self.prog.resolve_env(y, &self.env).ok()).collect::<Option<Vec<Ty>>>()
+                            && let Some(args) = ys.iter().map(|y| {
+                                self.prog.resolve_env_bound_type(y, cg, &self.env).ok()
+                            }).collect::<Option<Vec<Ty>>>()
                         {
                             if direct {
                                 cands.push(args);

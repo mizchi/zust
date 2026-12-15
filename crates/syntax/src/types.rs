@@ -621,6 +621,8 @@ pub struct Summary {
     /// The plain trait bounds on those parameters (`struct S<T: Tr>`: ("T", ["Tr"])), only the parameters that have
     /// some: a static's type is checked against them
     pub adt_bounds: Vec<(String, Vec<String>)>,
+    /// Full parameter bounds for declarations with projections in their field types.
+    pub adt_field_bounds: Option<Box<AdtFieldBounds>>,
     /// Those parameters declared `?Sized` (`struct Foo<T: ?Sized>`): only they may be an unsized type, in the last
     /// field
     pub adt_unsized: Vec<String>,
@@ -695,6 +697,11 @@ pub struct Summary {
     /// The std marker traits (ast_summary::MARKER_TRAITS, one bit each) the item writes right before a `<`, in a fn's
     /// signature or any other item's text (`T: Copy<U>`, `?Sized<i32>`): read only where one is (E0107 in session)
     pub marker_args: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdtFieldBounds {
+    pub params: Vec<(String, Vec<String>)>,
 }
 
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of
