@@ -112,6 +112,55 @@ fn main() { assert!(matches!(try_iter(&Js), Ok(Some(_)))); }
 }
 
 #[test]
+fn boxed_callback_bound_supplies_the_full_closure_signature() {
+    let source = r#"
+trait ClosureObject {}
+impl<A, R> ClosureObject for dyn FnMut(A) -> R {}
+
+trait IntoCallback<T: ?Sized> {
+    fn convert(self: Box<Self>) -> Box<T>;
+}
+
+impl<F, A, R> IntoCallback<dyn FnMut(A) -> R> for F
+where
+    F: FnMut(A) -> R + 'static,
+{
+    fn convert(self: Box<Self>) -> Box<dyn FnMut(A) -> R> { self }
+}
+
+impl<T: ?Sized + ClosureObject> IntoCallback<T> for T {
+    fn convert(self: Box<Self>) -> Box<T> { self }
+}
+
+struct Closure<T: ?Sized>(Box<T>);
+impl<T: ?Sized + ClosureObject> Closure<T> {
+    fn new<F: IntoCallback<T> + 'static>(f: F) -> Self { Self(Box::new(f).convert()) }
+}
+
+struct Queue {
+    callback: Closure<dyn FnMut(usize) -> Result<(), u32>>,
+}
+
+fn make_queue() -> Queue {
+    let count = 41;
+    Queue { callback: Closure::new(move |_| { assert_eq!(count + 1, 42); Ok(()) }) }
+}
+
+fn main() {
+    let mut queue = make_queue();
+    assert_eq!((queue.callback.0)(1), Ok(()));
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_result = source.replace("assert_eq!(count + 1, 42); Ok(())", "assert_eq!(count + 1, 42); Ok(7u32)");
+    let diagnostics = check(&wrong_result);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {

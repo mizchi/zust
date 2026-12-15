@@ -2536,10 +2536,12 @@ impl TraitDb {
         (!p.has_param(ty)).then_some(ty)
     }
 
-    /// Inputs can be known even when the impl leaves the output to the closure body.
-    pub fn closure_input_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static [Ty]> {
+    /// A callable impl can fix the inputs while leaving the output to the closure body.
+    pub fn closure_type_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<(&'static [Ty], Option<Ty>)> {
         let signature = self.partial_closure_signature(p, tr, args)?;
-        signature.params.iter().all(|&ty| !p.has_param(ty) && !p.names_placeholder(ty, 0)).then_some(signature.params.as_slice())
+        let known = |ty| !p.has_param(ty) && !p.names_placeholder(ty, 0);
+        signature.params.iter().all(|&ty| known(ty))
+            .then(|| (signature.params.as_slice(), known(signature.ret).then_some(signature.ret)))
     }
 
     fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
@@ -2558,6 +2560,13 @@ impl TraitDb {
             }
             let mut types = vec![None; clause.n];
             if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
+                continue;
+            }
+            // Matching a blanket identity impl can bind Self to an existing
+            // trait object. The closure itself has a distinct anonymous type.
+            if let Some(Ty::Param(index)) = clause.self_ty
+                && matches!(types.get(index as usize), Some(Some(Ty::Dyn(_))))
+            {
                 continue;
             }
             if signature.is_some() || !clause.exact || !clause.where_ok {
@@ -5579,6 +5588,14 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                     .is_some_and(|(pattern, value)| mtch(p, pattern, value, sol, lenient, depth + 1)),
                 _ => false,
             }
+        }
+        (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
+            let mut inferred = sol.to_vec();
+            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+                return false;
+            }
+            sol.copy_from_slice(&inferred);
+            true
         }
         // (a goal's i32 / f64 may be an integer / float literal zustc defaulted before an impl could choose its type
         // (`f(0, 2)` with `impl A<isize> for isize`): it matches any integer / float, the goal weakened)

@@ -5371,50 +5371,52 @@ impl Cx<'_> {
             }
         }
         // (`self: Box<Self>`: the Box itself)
-        if let Ty::Box(bi) = self.prog.sigs[id as usize].params[0] {
+        if let Ty::Box(pointee) = self.prog.sigs[id as usize].params[0] {
+            let boxed_self = Ty::Box(intern(st));
             let bv = match recv_box {
-                Some((v, t)) if t == Ty::Box(bi) => Some(v),
-                _ if p0t == Ty::Box(bi) => self.read(p0).0,
+                Some((v, t)) if t == boxed_self => Some(v),
+                _ if p0t == boxed_self => self.read(p0).0,
                 _ => None,
             };
-            if *bi == st {
-                if let Some(bv) = bv {
-                    let moved_field = match recv_temp {
-                        Some(f) => { self.clear_flag(f); None }
-                        None if p0t == Ty::Box(bi) && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => {
-                            self.own_temp(bv, p0t)
-                        }
-                        None => {
-                            self.mark_moved(recv);
-                            // (the Box moves into the call: a use of it after is E0382)
-                            self.bk_acc(recv, borrowck::Acc::Move);
-                            None
-                        }
-                    };
-                    // (the receiver is the Box: of its type also where p0 is what a temporary Box points to,
-                    // `Box::new(S).f()`; an `unsafe fn` is so here too, E0133 outside `unsafe`)
-                    self.check_unsafe_call(id, msp.start)?;
-                    // (the receiver's tree for the region check, as on the other path: a result that borrows
-                    // through the Box's value is tied to what that borrows, `Box::new(S(&x)).get()`)
-                    if !via_deref {
-                        let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
-                        self.rg_recv(recv, Ty::Box(bi), sid, user.then_some(e), false);
+            if let Some(bv) = bv
+                && (*pointee == st || self.prog.has_param(*pointee) && self.prog.match_ty_exact(*pointee, st,
+                    &mut vec![None; self.prog.sigs[id as usize].generics.len()]))
+            {
+                let moved_field = match recv_temp {
+                    Some(f) => { self.clear_flag(f); None }
+                    None if p0t == boxed_self && matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => {
+                        self.own_temp(bv, p0t)
                     }
-                    if self.rg_on() || self.rg.eligible {
-                        self.rg.call_sp = borrowck::pos(e);
+                    None => {
+                        self.mark_moved(recv);
+                        // (the Box moves into the call: a use of it after is E0382)
+                        self.bk_acc(recv, borrowck::Acc::Move);
+                        None
                     }
-                    let r = self.call_fn_mode(id, Some((bv, Ty::Box(bi))), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None, None);
-                    // (the result's tree is this call's, as on the other path)
-                    self.rg_took_call(e);
-                    // (the call takes the receiver after its arguments: what the holder holds ends there, not
-                    // before them (`D(&x).consume({ x = 2; })` is E0506))
-                    if let Some(h) = recv_holder {
-                        self.bk_drop_held(&[h], SP);
-                        self.bk_ev(borrowck::Ev::Def(h, vec![]));
-                        self.bk_consume_tail_receiver(recv);
-                    }
-                    return r;
+                };
+                // (the receiver is the Box: of its type also where p0 is what a temporary Box points to,
+                // `Box::new(S).f()`; an `unsafe fn` is so here too, E0133 outside `unsafe`)
+                self.check_unsafe_call(id, msp.start)?;
+                // (the receiver's tree for the region check, as on the other path: a result that borrows
+                // through the Box's value is tied to what that borrows, `Box::new(S(&x)).get()`)
+                if !via_deref {
+                    let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
+                    self.rg_recv(recv, boxed_self, sid, user.then_some(e), false);
                 }
+                if self.rg_on() || self.rg.eligible {
+                    self.rg.call_sp = borrowck::pos(e);
+                }
+                let r = self.call_fn_mode(id, Some((bv, boxed_self)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None, None);
+                // (the result's tree is this call's, as on the other path)
+                self.rg_took_call(e);
+                // (the call takes the receiver after its arguments: what the holder holds ends there, not
+                // before them (`D(&x).consume({ x = 2; })` is E0506))
+                if let Some(h) = recv_holder {
+                    self.bk_drop_held(&[h], SP);
+                    self.bk_ev(borrowck::Ev::Def(h, vec![]));
+                    self.bk_consume_tail_receiver(recv);
+                }
+                return r;
             }
         }
         if let (Ty::Struct(ps), true) = (self.prog.sigs[id as usize].params[0], via_deref) {
@@ -11499,9 +11501,9 @@ impl Cx<'_> {
         collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
     }
 
-    /// A unique callable blanket impl can fix a closure's inputs while its output stays inferred.
+    /// A callable blanket impl can supply the closure's expected signature.
     #[cold]
-    fn trait_closure_inputs(&self, sig: &FnSig, param: Ty, solution: &[Option<Ty>], arity: usize) -> Option<Vec<Ty>> {
+    fn trait_closure_hint(&self, sig: &FnSig, param: Ty, solution: &[Option<Ty>], arity: usize) -> Option<(Vec<Ty>, Option<Ty>)> {
         let Ty::Param(index) = param else { return None };
         let (_, bounds) = sig.generics.get(index as usize)?;
         let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
@@ -11511,10 +11513,21 @@ impl Cx<'_> {
                 let ty = self.prog.partial_subst(self.prog.resolve_bound_g(arg, &names, sig.self_ty).ok()?, solution);
                 (!self.prog.has_param(ty) && !self.prog.names_placeholder(ty, 0)).then_some(ty)
             }).collect::<Option<Vec<_>>>()?;
-            self.prog.tdb.closure_input_hint(self.prog, &tr, &args)
+            self.prog.tdb.closure_type_hint(self.prog, &tr, &args)
         });
-        let inputs = hints.next()?;
-        (inputs.len() == arity && hints.all(|other| inputs == other)).then(|| inputs.to_vec())
+        let (inputs, mut ret) = hints.next()?;
+        if inputs.len() != arity {
+            return None;
+        }
+        for (other_inputs, other_ret) in hints {
+            if inputs != other_inputs {
+                return None;
+            }
+            if ret != other_ret {
+                ret = None;
+            }
+        }
+        Some((inputs.to_vec(), ret))
     }
 
     /// Keep the identity of a trait's default function item until its arguments can coerce to a pointer.
@@ -12588,8 +12601,8 @@ impl Cx<'_> {
                 if let Some(Ty::Fn(hint)) = result_hint.and_then(|result| self.projected_callable_hint(&sig0, pt, result)) {
                     // The projection fixes the signature without coercing a capturing closure to a fn pointer.
                     self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
-                } else if let Some(params) = self.trait_closure_inputs(&sig0, pt, &sol, inputs.len()) {
-                    self.closure_hint = Some((params, None));
+                } else if let Some(hint) = self.trait_closure_hint(&sig0, pt, &sol, inputs.len()) {
+                    self.closure_hint = Some(hint);
                 }
             }
             let ref_self = hold_ref_self && i == 0;
