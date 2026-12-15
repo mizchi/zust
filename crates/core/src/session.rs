@@ -16,7 +16,7 @@ use crate::lexer::{self, ItemKind, SrcItem};
 use crate::parse::{Block, Expr, Pat, Stmt};
 use crate::front::{FrontMemo, with_prelude_with_spans};
 use crate::prof::{Timer, now_ns};
-use crate::program::{Insts, Program, TyEnv};
+use crate::program::{Insts, PathTail, Program, TyEnv};
 use crate::types::{Summary, Ty};
 
 pub type R<T> = Result<T, String>;
@@ -5845,7 +5845,7 @@ fn opaque_tail_ufcs_unmet(prog: &Program, src: &str, items: &[SrcItem], id: u32)
     if !prog.user_traits.contains(tr) {
         return None;
     }
-    let d = prog.traits.get(tr)?.iter().copied().find(|&d| prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str()))?;
+    let d = prog.traits.get(tr)?.iter().copied().find(|&d| prog.names[d as usize].path_tail() == Some(p.segs[1].name.as_str()))?;
     let ds = &prog.sigs[d as usize];
     if !ds.has_self || !matches!(ds.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) {
         return None;
