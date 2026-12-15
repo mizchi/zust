@@ -2892,7 +2892,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
-    let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
+    let calls_bounds = |name| crate::lexer::match_indices_mm(user_src, name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
@@ -3256,7 +3256,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("identity");
     }
     // (and `T::from` as a fn value, not called (`.map(String::from)` of Strings): the reflexive one is `identity`)
-    if !need.contains("identity") && sc.has("::from") && src.match_indices("::from").any(|(i, _)| {
+    if !need.contains("identity") && sc.has("::from") && crate::lexer::match_indices_mm(src, "::from").any(|(i, _)| {
         let rest = src[i + "::from".len()..].trim_start();
         !rest.starts_with(|c: char| c == '(' || c == '_' || c.is_alphanumeric())
     }) {
@@ -3344,7 +3344,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         let segment = |m: &str| {
             let b = sc.src.as_bytes();
             let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            sc.src.match_indices(m).any(|(i, _)| {
+            crate::lexer::match_indices_mm(sc.src, m).any(|(i, _)| {
                 let end = i + m.len();
                 (i == 0 || !is_id(b[i - 1])) && !b.get(end).is_some_and(|&c| is_id(c))
                     && (sc.src[end..].trim_start().starts_with("::") || sc.src[..i].trim_end().ends_with("::"))
@@ -3641,7 +3641,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let hs = helper_suffixes();
     // (`matches` is the `matches!` macro's name too: `str::matches` only for a method call of it, `s.matches("ab")`,
     // `s.matches('a')`)
-    let str_matches = sc.has("matches") && sc.src.match_indices("matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
+    let str_matches = sc.has("matches") && crate::lexer::match_indices_mm(sc.src, "matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
     // (for a method name that integers, Option or iterators share, only when the program seems to use strings:
     //  String appears, or a string literal is the receiver (`"ab".repeat(3)`))
     // (or a `&str` / `&'static str` written: `NAME.to_ascii_lowercase()` with `static NAME: &'static str`)
@@ -3773,7 +3773,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("split_terminator") {
         need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
         // (a str separator: `s.split_terminator(", ")`)
-        if sc.src.match_indices("split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
+        if crate::lexer::match_indices_mm(sc.src, "split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
             need.extend(["__exr_str_split_terminator_str", "__SplitTerminatorStr", "__exr_str_split_str", "SplitStr"]);
         }
     }
@@ -4349,7 +4349,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let float_named = (need.contains("f64") || need.contains("f32")) && sc.any_pre("float_named", &["f64", "f32"], &|user_src: &str| {
         let b = user_src.as_bytes();
         ["f64", "f32"].iter().any(|w| {
-            user_src.match_indices(w).any(|(i, _)| {
+            crate::lexer::match_indices_mm(user_src, w).any(|(i, _)| {
                 let after = b.get(i + 3).copied().unwrap_or(b' ');
                 // (`3f32`: the suffix of a number literal counts; `x1f32` / `0x1f32` do not)
                 // (`1e3f32` / `1e-3f32`: the exponent is part of the number; `x1e-3f32` is `x1e - 3f32`, where the

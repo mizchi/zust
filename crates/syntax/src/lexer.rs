@@ -7101,7 +7101,7 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
 /// A cheap filter before resolving or tokenizing a possible module function.
 pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) -> bool {
-    src.match_indices(module).any(|(at, name)| {
+    match_indices_mm(src, module).any(|(at, name)| {
         let rest = src[at + name.len()..].trim_ascii_start();
         let Some(tail) = rest.strip_prefix("::") else {
             return rest.starts_with('/') || rest.strip_prefix(':')
@@ -7110,6 +7110,16 @@ pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) 
         let tail = tail.trim_ascii_start();
         tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with(function)
     })
+}
+
+/// hay.match_indices(pat) of a str pattern, by memmem: the same matches, left to right and none overlapping (an empty
+/// pattern by std's, whose matches are at char boundaries)
+pub(crate) fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    let empty = pat.is_empty();
+    let by_std = empty.then(|| hay.match_indices(pat)).into_iter().flatten();
+    let by_memmem = (!empty).then(|| memchr::memmem::find_iter(hay.as_bytes(), pat.as_bytes()).map(move |at| (at, &hay[at..at + pat.len()])))
+        .into_iter().flatten();
+    by_std.chain(by_memmem)
 }
 
 /// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn

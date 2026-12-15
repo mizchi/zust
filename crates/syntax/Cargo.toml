@@ -11,3 +11,7 @@ memchr = "2"
 zust-base = { path = "../base" }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 unicode-ident = "1"
+
+[build-dependencies]
+# (the build script compiles src/lexer.rs, which searches texts with it)
+memchr = "2"

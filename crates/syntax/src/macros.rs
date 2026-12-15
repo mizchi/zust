@@ -6833,7 +6833,7 @@ pub fn crate_name_attribute(src: &str) -> Option<&str> {
 
 #[cold]
 fn contains_file_macro_token(src: &str) -> bool {
-    src.match_indices("file").any(|(at, name)| {
+    memchr::memmem::find_iter(src.as_bytes(), b"file").map(|at| (at, "file")).any(|(at, name)| {
         if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
         }

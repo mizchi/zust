@@ -860,6 +860,8 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         }
     }
     let mut text = String::from_utf8(out).map_err(|e| e.to_string())?;
+    // (the text's lines, counted on from the last count as it grows: lines_so_far)
+    let mut seen = (0, 0);
     // 3. the modules' files, beside the invoking file, appended as at the top level
     for (name, pa) in mods {
         let (p, disp, sub, sub_disp) = if let Some(pa) = pa {
@@ -881,11 +883,11 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             }
         };
         text.push_str(&format!("\npub mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}\n");
-        map.segs.push((start + line_count(&text) - 1, fi, end_line));
+        map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
     }
     Ok(text)
 }
