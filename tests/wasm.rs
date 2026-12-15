@@ -394,6 +394,43 @@ fn wasm_workspace_runs_like_native() {
 }
 
 #[test]
+fn wasm_workspace_keeps_explicit_exports_and_removes_unreachable_imports() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_export_roots");
+    std::fs::write(dir.0.join("library.rs"), r#"
+unsafe extern "C" { fn unused_import() -> u32; }
+pub fn unused() -> u32 { unsafe { unused_import() } }
+fn value() -> u32 { 42 }
+static CALLBACK: fn() -> u32 = value;
+pub fn from_rust() -> u32 { CALLBACK() }
+#[unsafe(export_name = "linked_shim")]
+pub extern "C" fn from_host() -> u32 { from_rust() }
+"#).unwrap();
+    std::fs::write(dir.0.join("main.rs"), "fn main() { let _ = library::from_rust(); }").unwrap();
+    let workspace = dir.0.join("workspace.txt");
+    std::fs::write(&workspace, "lib library library.rs\nbin app main.rs library\n").unwrap();
+    let out = dir.0.join("out");
+    let built = Command::new(env!("CARGO_BIN_EXE_zustc")).arg("build").arg(&workspace)
+        .args(["--target", "wasm32-unknown-unknown", "-o"]).arg(&out).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let module = out.join("app.wasm");
+    let (imports, exports, _) = interface(&std::fs::read(&module).unwrap());
+    assert!(!imports.iter().any(|(_, name, _)| name == "unused_import"), "{imports:?}");
+    let mut names: Vec<_> = exports.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["linked_shim", "main", "memory"]);
+    let run = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         const instance = new WebAssembly.Instance(m, { env });
+         if (instance.exports.linked_shim() !== 42) throw new Error('wrong linked result');"
+    ).arg(module).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn wasm_module_shape() {
     if !ready() {
         return;

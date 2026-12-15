@@ -857,7 +857,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     // Fns and their relocations
-    let mut funcs: Vec<(String, Vec<u8>, Vec<Reloc>, bool)> = vec![];
+    let mut funcs: Vec<WasmFn> = vec![];
+    let mut wasm_exports = vec![];
     let mut fn_off: Vec<(u32, u64)> = vec![];
     let mut text_end = 0u64;
     let split_library = ctx.lib.is_some() && writer.is_none();
@@ -931,6 +932,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         if split_library {
             trap_functions.push(has_traps);
+        }
+        if a.target.is_wasm() && (a.wasm_exports.contains(&uid) || ctx.lib.is_none() && global) {
+            wasm_exports.push(sym_of(uid));
         }
         funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
     }
@@ -1022,7 +1026,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         uv(&mut bytes, nf);
         bytes.extend_from_slice(&fbytes);
-        let first_function = if split_library {
+        // Wasm traps do not report a machine instruction address. A table index cannot anchor this table.
+        let first_function = if a.target.is_wasm() {
+            None
+        } else if split_library {
             trap_functions.iter().position(|trap| *trap).and_then(|index| funcs.get(index))
         } else {
             funcs.first()
@@ -1104,7 +1111,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             if a.target.is_wasm() {
                 let sections = wasm_static_sections(a)?;
                 if output.starts_with(PARTS_MAGIC) {
-                    write_part_sections(&mut output, &sections);
+                    write_part_metadata(&mut output, &sections, &wasm_exports);
                 } else {
                     append_wasm_sections(&mut output, sections);
                 }
@@ -1310,13 +1317,16 @@ fn wasm_bytes(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-fn write_part_sections(out: &mut Vec<u8>, sections: &[WasmSection]) {
-    if !sections.is_empty() {
-        crate::build_cache::put_uv(out, sections.len() as u64);
-        for (name, data) in sections {
-            wasm_bytes(out, name.as_bytes());
-            wasm_bytes(out, data);
-        }
+fn write_part_metadata(out: &mut Vec<u8>, sections: &[WasmSection], exports: &[&str]) {
+    use crate::build_cache::put_uv as uv;
+    uv(out, sections.len() as u64);
+    for (name, data) in sections {
+        wasm_bytes(out, name.as_bytes());
+        wasm_bytes(out, data);
+    }
+    uv(out, exports.len() as u64);
+    for name in exports {
+        wasm_bytes(out, name.as_bytes());
     }
 }
 
@@ -1377,7 +1387,14 @@ fn write_parts(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef])
 
 const PARTS_MAGIC: &[u8] = b"zust-wasm-parts 1\n";
 
-type Parts = (Vec<(String, Vec<u8>, Vec<Reloc>, bool)>, Vec<DataDef>, Vec<WasmSection>);
+type WasmFn = (String, Vec<u8>, Vec<Reloc>, bool);
+
+struct Parts {
+    funcs: Vec<WasmFn>,
+    datas: Vec<DataDef>,
+    sections: Vec<WasmSection>,
+    exports: Option<FxSet<String>>,
+}
 
 fn read_parts(d: &[u8]) -> Option<Parts> {
     let d = d.strip_prefix(PARTS_MAGIC)?;
@@ -1423,7 +1440,16 @@ fn read_parts(d: &[u8]) -> Option<Parts> {
             sections.push((name, r.take(len)?.to_vec()));
         }
     }
-    (r.pos == d.len()).then_some((funcs, datas, sections))
+    let exports = if r.pos == d.len() {
+        None
+    } else {
+        let mut exports = FxSet::default();
+        for _ in 0..r.uv()? {
+            exports.insert(s(&mut r)?);
+        }
+        Some(exports)
+    };
+    (r.pos == d.len()).then_some(Parts { funcs, datas, sections, exports })
 }
 
 /// One module's functions and data from its crates' parts. A name a crate keeps to itself (a generic instance, a
@@ -1433,8 +1459,10 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     // (the global names, and which part defines each: two parts may not both define one, and a local name of the bin's
     //  part (the first) that a dependency defines globally is renamed too, so one name never has two bodies)
     let mut global_of: FxMap<String, usize> = FxMap::default();
-    for (ci, (fs, ds, _)) in parts.iter().enumerate() {
-        for n in fs.iter().filter(|f| f.3).map(|f| &f.0).chain(ds.iter().filter(|d| d.3).map(|d| &d.0)) {
+    for (ci, part) in parts.iter().enumerate() {
+        for n in part.funcs.iter().filter(|f| f.3).map(|f| &f.0)
+            .chain(part.datas.iter().filter(|d| d.3).map(|d| &d.0))
+        {
             if let Some(&cj) = global_of.get(n) {
                 if cj != ci {
                     return Err(format!("wasm32: the symbol `{n}` is defined by two crates of the build"));
@@ -1446,20 +1474,46 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     let mut funcs = vec![];
     let mut datas = vec![];
     let mut sections = vec![];
-    for (ci, (fs, ds, other_sections)) in parts.into_iter().enumerate() {
-        let local: FxSet<String> = fs.iter().filter(|f| !f.3).map(|f| f.0.clone()).chain(ds.iter().filter(|d| !d.3).map(|d| d.0.clone())).collect();
+    for (ci, part) in parts.into_iter().enumerate() {
+        let local: FxSet<String> = part.funcs.iter().filter(|f| !f.3).map(|f| f.0.clone())
+            .chain(part.datas.iter().filter(|d| !d.3).map(|d| d.0.clone())).collect();
         let rn = |n: String| if local.contains(&n) && (ci > 0 || global_of.contains_key(&n)) { format!("{n}@{ci}") } else { n };
-        for (n, code, rs, g) in fs {
+        for (n, code, rs, g) in part.funcs {
             let rs = rs.into_iter().map(|r| Reloc { name: rn(r.name), ..r }).collect();
-            funcs.push((rn(n), code, rs, g));
+            let exported = part.exports.as_ref().map_or(g, |exports| exports.contains(&n));
+            funcs.push((rn(n), code, rs, exported));
         }
-        for (n, d, rs, g) in ds {
+        for (n, d, rs, g) in part.datas {
             let rs = rs.into_iter().map(|(o, x, a)| (o, rn(x), a)).collect();
             datas.push((rn(n), d, rs, g));
         }
-        sections.extend(other_sections);
+        sections.extend(part.sections);
     }
-    Ok((funcs, datas, sections))
+    retain_wasm_exports(&mut funcs, &mut datas);
+    Ok(Parts { funcs, datas, sections, exports: None })
+}
+
+fn retain_wasm_exports(funcs: &mut Vec<WasmFn>, datas: &mut Vec<DataDef>) {
+    let live = {
+        let functions: FxMap<_, _> = funcs.iter().map(|f| (f.0.as_str(), &f.2)).collect();
+        let data: FxMap<_, _> = datas.iter().map(|d| (d.0.as_str(), &d.2)).collect();
+        let mut pending: Vec<_> = funcs.iter().filter(|f| f.3).map(|f| f.0.as_str()).collect();
+        let mut live = FxSet::default();
+        while let Some(symbol) = pending.pop() {
+            if !live.insert(symbol) {
+                continue;
+            }
+            if let Some(relocs) = functions.get(symbol) {
+                pending.extend(relocs.iter().map(|r| r.name.as_str()));
+            }
+            if let Some(relocs) = data.get(symbol) {
+                pending.extend(relocs.iter().map(|(_, name, _)| name.as_str()));
+            }
+        }
+        live.into_iter().map(str::to_owned).collect::<FxSet<_>>()
+    };
+    funcs.retain(|f| live.contains(&f.0));
+    datas.retain(|d| live.contains(&d.0));
 }
 
 fn trap_table_ci(prog: &Program) -> u32 {
@@ -3507,9 +3561,9 @@ impl Session {
                         let d = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
                         parts.push(read_parts(&d).ok_or_else(|| format!("{}: not the parts of a wasm32 module (built for another target?)", o.display()))?);
                     }
-                    let (funcs, datas, sections) = merge_parts(parts)?;
-                    let mut m = w(&funcs, &datas)?;
-                    append_wasm_sections(&mut m, sections);
+                    let parts = merge_parts(parts)?;
+                    let mut m = w(&parts.funcs, &parts.datas)?;
+                    append_wasm_sections(&mut m, parts.sections);
                     std::fs::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
                 }
                 None => {
