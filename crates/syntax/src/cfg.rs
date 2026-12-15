@@ -566,19 +566,29 @@ pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnM
             }
             // (in an expression, not as statements or items: after an operator, `=`, `(`, `,`, `=>`, `return` ..)
             let in_expr = st > 0 && !matches!(t(st - 1), b"{" | b"}" | b";" | b"]");
-            // the arms: `pred => { .. }` / `_ => { .. }`, an optional `,` after each
+            // the arms: `pred => { .. }` / `_ => { .. }`, an optional `,` after each; or `pred => expr,`, an
+            // expression up to the next `,` (gpui_platform's `target_os = "macos" => Rc::new(..),`)
             let mut k = i + 3;
-            let mut chosen: Option<(usize, usize)> = None;
+            let mut chosen: Option<(usize, usize, bool)> = None;
             let mut ok = true;
             while k < close {
                 let (v, j) = if t(k) == b"_" { (true, k + 1) } else { eval(&s, &toks, k, c) };
-                if !(t(j) == b"=" && t(j + 1) == b">" && is_open(t(j + 2))) {
+                if !(t(j) == b"=" && t(j + 1) == b">" && j + 2 < close) {
                     ok = false;
                     break;
                 }
-                let bc = matching(&s, &toks, j + 2);
+                let mut bc = matching(&s, &toks, j + 2);
+                // (a group followed by more of an expression, `{ .. }.len()` / `(a, b).0`, is an expression arm too)
+                let braced = is_open(t(j + 2)) && (bc + 1 >= close || t(bc + 1) == b"," || t(bc + 1) == b"_" || toks[bc + 1].0 != 1);
+                if !braced {
+                    let mut e = j + 2;
+                    while e < close && t(e) != b"," {
+                        e = if is_open(t(e)) { matching(&s, &toks, e) + 1 } else { e + 1 };
+                    }
+                    bc = e - 1;
+                }
                 if v && chosen.is_none() {
-                    chosen = Some((j + 2, bc));
+                    chosen = Some((j + 2, bc, braced));
                 }
                 k = bc + 1;
                 if t(k) == b"," {
@@ -593,11 +603,19 @@ pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnM
                 // (a `{ .. }` arm gives its contents as statements or items; a `( .. )` / `[ .. ]` one, and a `{ .. }`
                 // one of more than one token in an expression, keeps its delimiters: `2 * cfg_select! { _ => { 1 + 2 } }`
                 // is 6, a block. One token, `println!(cfg_select! { _ => { "x" } })`, is itself)
-                Some((bo, bc)) if t(bo) == b"{" && (!in_expr || bc == bo + 2) => {
+                Some((bo, bc, true)) if t(bo) == b"{" && (!in_expr || bc == bo + 2) => {
                     blank(&mut out, toks[st].1, toks[bo].2);
                     blank(&mut out, toks[bc].1, toks[close].2);
                 }
-                Some((bo, bc)) => {
+                // (an expression arm of more than one token is one expression, in a block where the call's own
+                // delimiters were: `2 * cfg_select! { _ => 1 + 2 }` is 6; it is also a function's tail)
+                Some((bo, bc, false)) if bc > bo => {
+                    blank(&mut out, toks[st].1, toks[bo].1);
+                    blank(&mut out, toks[bc].2, toks[close].2);
+                    out[toks[i + 2].1] = b'{';
+                    out[toks[close].1] = b'}';
+                }
+                Some((bo, bc, _)) => {
                     blank(&mut out, toks[st].1, toks[bo].1);
                     blank(&mut out, toks[bc].2, toks[close].2);
                 }
