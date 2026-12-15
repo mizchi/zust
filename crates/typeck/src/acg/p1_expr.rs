@@ -100,6 +100,77 @@ impl Cx<'_> {
         }
     }
 
+    /// (E0593 / E0631 / E0271: a fn item given a field whose type is a parameter with a closure-trait bound, `S { f: hi
+    /// }` or `S(hi)` for `struct S<F: Fn() -> u8>`, or a variant's: its signature is the bound's, as an argument's at a
+    /// call (call_inner). A bound that names a parameter of the type's takes it from the fn. At the field's value)
+    #[cold]
+    pub(crate) fn fn_items_for_adt_bounds(&self, t: Ty, vi: Option<usize>, args: &[(usize, &Expr)]) -> R<()> {
+        let prog = self.prog;
+        let Ty::Struct(sid) = t else { return Ok(()) };
+        let Some(base) = prog.structs[sid as usize].base else { return Ok(()) };
+        let Some(bounds) = prog.adt_fn_bounds.get(&base) else { return Ok(()) };
+        let fields = |s: u32| match vi {
+            Some(v) => prog.structs[s as usize].variants.get(v).map(|v| &v.fields),
+            None => Some(&prog.structs[s as usize].fields),
+        };
+        let (Some(bf), Some(inf)) = (fields(base), fields(sid)) else { return Ok(()) };
+        let names: Vec<&str> = prog.structs[base as usize].generics.iter().map(String::as_str).collect();
+        for &(fi, fe) in args {
+            let Some(&(_, Ty::Param(k), _)) = bf.get(fi) else { continue };
+            let Some(&(_, Ty::Fn(ft), _)) = inf.get(fi) else { continue };
+            let Expr::Path(None, fp) = strip_paren(fe) else { continue };
+            let Some(fid) = self.fn_item(strip_paren(fe)) else { continue };
+            let name = fp.segs.last().map_or("", |s| s.name.as_str());
+            for (_, b) in bounds.iter().filter(|(bk, _)| *bk == k as usize) {
+                let Some((_, ps, ret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
+                if ps.len() != ft.params.len() {
+                    let s = |n: usize| if n == 1 { "" } else { "s" };
+                    let m = format!("function is expected to take {} argument{}, but it takes {} argument{} (E0593)", ps.len(), s(ps.len()), ft.params.len(), s(ft.params.len()));
+                    return Err(self.at(err_pos(fe), m));
+                }
+                for (w, &g) in ps.iter().zip(&ft.params) {
+                    let Ok(w) = prog.resolve_bound_g(w, &names, None) else { continue };
+                    if w != g && self.plain_result(w, true, 0) && self.plain_result(g, true, 0) && !prog.has_param(w) && !prog.has_param(g) {
+                        let m = format!("type mismatch in function arguments: expected `{}`, found `{}` (E0631)", prog.tn(w), prog.tn(g));
+                        return Err(self.at(err_pos(fe), m));
+                    }
+                }
+                let Ok(want) = prog.resolve_bound_g(&ret, &names, None) else { continue };
+                if let Some(got) = self.fn_item_result_differs(Some(fid), ft.ret, want, true, false) {
+                    return Err(self.at(err_pos(fe), format!("expected `{name}` to return `{}`, but it returns `{got}` (E0271)", prog.tn(want))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (a parameter of a struct or enum that only a closure-trait bound's signature names, `R` of `struct S<F: Fn() ->
+    /// R, R>`: what the value given for the bounded parameter takes and returns, as rustc infers it from the bound)
+    #[cold]
+    pub(crate) fn sol_from_fn_bounds(&self, base: u32, sol: &mut [Option<Ty>]) {
+        let prog = self.prog;
+        let Some(bounds) = prog.adt_fn_bounds.get(&base) else { return };
+        let names = &prog.structs[base as usize].generics;
+        for (k, b) in bounds {
+            let Some(Some(t)) = sol.get(*k).copied() else { continue };
+            let Some((ps, ret)) = prog.callable_sig(t) else { continue };
+            let Some((_, bps, bret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
+            if bps.len() != ps.len() {
+                continue;
+            }
+            for (syn, &got) in bps.iter().zip(&ps).chain([(&bret, &ret)]) {
+                if let crate::types::TySyn::Named(n) = syn
+                    && let Some(j) = names.iter().position(|g| g == n)
+                    && sol.get(j).is_some_and(Option::is_none)
+                    && !prog.has_param(got)
+                    && !prog.names_placeholder(got, 0)
+                {
+                    sol[j] = Some(got);
+                }
+            }
+        }
+    }
+
     /// Whether a, the argument of a struct's or enum's parameter bounded by tr (adt_trait_bounds'), surely does not meet
     /// it: of a type parameter's placeholder by its bounds, of a type without parameters or placeholders by the trait
     /// solver, or for std's marker traits by what the type is made of
@@ -1653,6 +1724,7 @@ impl Cx<'_> {
                         self.prog.tn(wanted), self.prog.tn(found),
                     ));
                 }
+                self.fn_item_into_dyn(e, *inner, tr)?;
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
             }
@@ -1718,6 +1790,7 @@ impl Cx<'_> {
                         }
                     }
                     (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
+                        self.fn_item_into_dyn(e, inner, tr)?;
                         let p = self.b.ins().load(PTR, mf(), v, 0);
                         let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
                         return Ok((Some(fat), want));
@@ -1761,6 +1834,7 @@ impl Cx<'_> {
         // `&T` → `&dyn Trait` (data pointer + vtable)
         if let (Some(want @ Ty::Ref(m2, Ty::Dyn(tr))), Some(v), Ty::Ref(m1, inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) && (m1 || !m2) {
+                self.fn_item_into_dyn(e, *inner, tr)?;
                 let fat = self.to_dyn(v, *inner, tr.as_str(), SP)?;
                 return Ok((Some(fat), want));
             }
@@ -4686,6 +4760,9 @@ impl Cx<'_> {
         let r = self.adt_value(sid, None, &args, expected, SP, None, record_alias)?;
         if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
             return Err(self.at(path.pos, self.unmet_adt_message(a, &tr)));
+        }
+        if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+            self.fn_items_for_adt_bounds(r.1, None, &args)?;
         }
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
         // (`union U<T: Copy> { a: T }` with `U { a: Rc::new(0u32) }`, E0277))
@@ -10082,6 +10159,9 @@ impl Cx<'_> {
                     let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
                     let r = self.adt_value(sid, None, &args, expected, SP, None, None);
                     if let Ok((_, t)) = &r {
+                        if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+                            self.fn_items_for_adt_bounds(*t, None, &args)?;
+                        }
                         self.rg_ctor(c, *t, &args);
                         self.rg_written_ctor(c, p);
                     }

@@ -18,15 +18,23 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 15:38 UTC on `6a2e12e`: 272 of 273 crates build (99.6% of their downloads); 1 errors in 1 packages.
+Survey of 2026-12-15 16:58 UTC on `112c0a4`: 272 of 273 crates build (99.6% of their downloads); 15 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | cannot infer an `impl Trait` return type | none yet (closed [#262](https://github.com/mizchi/zust/issues/262)) | 0.4% | 1 |
+| 1 | calls on a value of an opaque type (`…`) reached in this form (a closure's resul… | none yet | 0.0% | 0 |
+| 2 | cannot infer the type of this closure parameter; add a type annotation | none yet | 0.0% | 0 |
+| 3 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.0% | 0 |
+| 4 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.0% | 0 |
+| 5 | expected N arguments, found N | none yet | 0.0% | 0 |
+| 6 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.0% | 0 |
+| 7 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 0.0% | 0 |
+| 8 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
+| 9 | type annotations needed for `…` | none yet | 0.0% | 0 |
 
 By issue, with its tier: no fix the survey needs has an open issue.
 
-No issue yet, the next to file: cannot infer an `impl Trait` return type (0.4%, closed #262).
+No issue yet, the next to file: calls on a value of an opaque type (`…`) reached in this for… (0.0%); cannot infer the type of this closure parameter; add a type … (0.0%); cannot use `…` because it was mutably borrowed (at N:N) (0.0%); closure may outlive the current function, but it borrows `…`… (0.0%); expected N arguments, found N (0.0%).
 
 <!-- /crate-priorities -->
 

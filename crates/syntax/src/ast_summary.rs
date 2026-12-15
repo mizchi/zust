@@ -473,6 +473,31 @@ fn bindings_only(bp: &Path) -> bool {
     bp.segs.len() == 1 && bp.segs[0].fn_args.is_none() && bp.segs[0].args.iter().all(|a| matches!(a, crate::parse::GArg::Bind(..)))
 }
 
+/// A struct's or enum's closure-trait bounds on its type parameters, inline or in its where clause (`F: Fn() -> u8`):
+/// (the parameter, the bound's text)
+fn adt_fn_bounds(g: &Generics) -> Vec<(String, String)> {
+    let fn_bound = |b: &Bound| match b {
+        Bound::Trait(false, bp) => bp.segs.last().filter(|s| s.fn_args.is_some() && matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")).map(|s| s.text.clone()),
+        _ => None,
+    };
+    let mut v = Vec::new();
+    for p in &g.params {
+        if let GParam::Ty(n, bs, _) = p {
+            v.extend(bs.iter().filter_map(fn_bound).map(|b| (n.clone(), b)));
+        }
+    }
+    for (t, bs) in &g.preds {
+        let PTy::Path(None, tp) = t else { continue };
+        if let [s] = tp.segs.as_slice()
+            && s.args.is_empty()
+            && g.params.iter().any(|p| matches!(p, GParam::Ty(pn, ..) if *pn == s.name))
+        {
+            v.extend(bs.iter().filter_map(fn_bound).map(|b| (s.name.clone(), b)));
+        }
+    }
+    v
+}
+
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
@@ -6673,6 +6698,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
     sm.adt_generics = adt_params(g)?;
     sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
+    sm.adt_fn_bounds = adt_fn_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
         let tys: Vec<&PTy> = vars.iter().flat_map(|(_, f, _)| match f {
@@ -6823,6 +6849,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     sm.adt_generics = adt_params(g)?;
     sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
+    sm.adt_fn_bounds = adt_fn_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
         let tys: Vec<&PTy> = match fields {
