@@ -3573,10 +3573,14 @@ impl Cx<'_> {
                         return r;
                     }
                 }
-                // (`self` by value, `fn into_maybe_abi(self)`: the value itself, Self the number)
-                if !matches!(self.prog.sigs[bid as usize].params.first(), Some(Ty::Ref(..))) && t != Ty::Unit {
+                if !matches!(bsig.params.first(), Some(Ty::Ref(..))) {
                     if let Some(v) = v {
                         return self.call_fn(bid, Some((v, t)), &args, tf, expected, SP);
+                    }
+                    if t == Ty::Unit {
+                        // A by-value unit receiver has a type but no ABI argument.
+                        let unit = self.b.ins().iconst(types::I8, 0);
+                        return self.call_fn(bid, Some((unit, t)), &args, tf, expected, SP);
                     }
                 }
                 // (&self に渡すのは値のアドレス。&str は fat pointer の置き場所のアドレスがそのまま &&str; `()` は

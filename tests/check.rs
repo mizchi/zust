@@ -210,6 +210,19 @@ fn main() {
 }
 
 #[test]
+fn blanket_impl_can_take_unit_by_value() {
+    let source = r#"
+trait Primitive { fn number() -> u32; }
+impl Primitive for () { fn number() -> u32 { 42 } }
+trait Value { fn extract(self) -> u32; }
+impl<T: Primitive> Value for T { fn extract(self) -> u32 { T::number() } }
+fn main() { assert_eq!(().extract(), 42); }
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
