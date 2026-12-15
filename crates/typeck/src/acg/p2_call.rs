@@ -13027,8 +13027,10 @@ impl Cx<'_> {
             // `&P` parameter of type parameters not known yet, which U fits and the Rc does not: the deref coercion
             // reaches U, and P is solved from it. A parameter known already is expr's coercion, to the type expected.
             // A `&` one only: an Rc has no DerefMut)
-            if let (Ty::Ref(false, pi), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (pt, t, v) {
-                if self.prog.is_prelude_rc(self.prog.base_of(*sid)) && self.prog.has_param(want) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
+            if let (Ty::Ref(mutable, pi), Ty::Ref(arg_mutable, Ty::Struct(sid)), Some(val)) = (pt, t, v)
+                && (!mutable || arg_mutable) && self.prog.has_param(want)
+            {
+                if !mutable && self.prog.is_prelude_rc(self.prog.base_of(*sid)) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
                     if let Some(&u) = self.prog.structs[*sid as usize].args.first() {
                         if self.prog.match_ty(*pi, u, &mut sol.clone()) {
                             if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
@@ -13037,9 +13039,9 @@ impl Cx<'_> {
                             }
                         }
                     }
-                } else if self.prog.has_param(want) && self.prog.has_deref(*sid) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
-                    // (the same through any type's Deref impl, a user's `W<Vec<u8>>` for `&Vec<T>`, tokio's
-                    //  `ManuallyDrop<Arc<T>>` for `&Arc<Self>`: the first target in the chain that P fits)
+                } else if self.prog.has_deref(*sid) && !self.prog.match_ty(pt, t, &mut sol.clone()) {
+                    // Find the first matching target. Lowering the coercion also verifies that every
+                    // step provides DerefMut when the parameter is mutable.
                     let (mut s0, mut target) = (*sid, None);
                     for _ in 0..4 {
                         let Some(u) = self.deref_target(s0) else { break };
@@ -13054,9 +13056,9 @@ impl Cx<'_> {
                         s0 = s2;
                     }
                     if let Some(u) = target {
-                        if let Some(r) = self.deref_coerce_user(val, *sid, u, false, expr_start(a))? {
+                        if let Some(r) = self.deref_coerce_user(val, *sid, u, mutable, expr_start(a))? {
                             v = Some(r);
-                            t = Ty::Ref(false, intern(u));
+                            t = Ty::Ref(mutable, intern(u));
                         }
                     }
                 }
