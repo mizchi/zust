@@ -810,10 +810,11 @@ impl ConstPlace {
 const CHECK_SALT: Key = 0x5eed_c4ec_0000_0000_0000_0000_0000_0001;
 
 impl Analysis {
-    /// The trait import scopes over item `item` (Program::trait_import_scope_list), cut to its lines and counted from
-    /// its first: what the lookups at its calls read of them (a call's place is the item's line base plus its place in
-    /// the item). None where that is not all they read (trait_scope_item_base), or for an item hoisted out of a body,
-    /// whose places are mapped back (trait_import_position)
+    /// The trait import scopes over item `item` (Program::trait_import_scope_list), and the I/O methods' scopes
+    /// (Program::io_scope_key), cut to its lines and counted from its first: what the lookups at its calls read of them
+    /// (a call's place is the item's line base plus its place in the item). None where that is not all they read
+    /// (trait_scope_item_base), or for an item hoisted out of a body, whose places are mapped back
+    /// (trait_import_position)
     fn item_trait_scope_key(&self, item: usize) -> Option<Key> {
         let base = self.trait_scope_item_base?;
         let it = &self.items[item];
@@ -835,6 +836,7 @@ impl Analysis {
             h.add(&(lo, hi));
             h.add(visible);
         }
+        self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
     }
 
@@ -5165,20 +5167,21 @@ impl Session {
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
             }
-            if scoped_io_methods {
-                hash.add(&prog.own_src);
-            }
+            // (and what the I/O methods' lookup reads of the own source: their traits' import scopes and the blanket
+            // traits' block scopes, not the whole source, which every edit changes)
+            prog.io_scope_key(None, &mut hash);
             hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
-        // (scalar extension methods and numeric `from` are looked up in trait_import_scopes alone: by the scopes over
-        // an item, at their places in it, a fn's key does not change when an edit above moves them. Not with io's
-        // scopes, which are of the whole own source)
-        let trait_scope_item_base = (trait_import_scope_key.is_some() && !scoped_io_methods).then(|| {
+        // (scalar extension methods, numeric `from` and the I/O methods are looked up in the scopes alone: by the scopes
+        // over an item, at their places in it (item_trait_scope_key), a fn's key does not change when an edit above
+        // moves them, or one below changes the scopes' ends)
+        let trait_scope_item_base = trait_import_scope_key.is_some().then(|| {
             let mut hash = KeyHasher::new();
             hash.add("trait scopes over an item");
             hash.add(&has_no_implicit_prelude);
             hash.add(&deferred_trait_import_key.is_some());
+            hash.add(&scoped_io_methods);
             hash.finish()
         });
         let os_string_ext_scope_key = (!prog.os_string_ext_scopes.is_empty()).then(|| {

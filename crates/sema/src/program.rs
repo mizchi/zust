@@ -3272,7 +3272,18 @@ impl Program {
     }
 
     fn blanket_trait_hidden_at(&self, tr: &str, line: u32) -> bool {
-        let (names, chunks) = self.dyn_blanket_trait_scopes.get_or_init(|| {
+        let (names, chunks) = self.dyn_blanket_scopes();
+        let Some(at) = names.iter().position(|name| name == trait_short_name(tr)) else { return false };
+        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return false;
+        };
+        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+    }
+
+    /// The blanket extension traits for a dynamic receiver, and the block scopes of the own source that have each 63 of
+    /// them (blanket_trait_hidden_at)
+    fn dyn_blanket_scopes(&self) -> &(Vec<String>, Vec<Vec<(u32, u32, u64)>>) {
+        self.dyn_blanket_trait_scopes.get_or_init(|| {
             let mut out: Vec<_> = self.blanket.values().chain(self.blanket_all.values().flatten())
                 .filter_map(|&id| {
                     let sig = &self.sigs[id as usize];
@@ -3291,12 +3302,7 @@ impl Program {
                 crate::lexer::trait_name_block_scopes(&self.own_src, Some(&tokens), &refs)
             }).collect();
             (out, chunks)
-        });
-        let Some(at) = names.iter().position(|name| name == trait_short_name(tr)) else { return false };
-        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
-            return false;
-        };
-        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+        })
     }
 
     /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
@@ -21012,6 +21018,46 @@ impl Program {
             let name = Self::method_name(&self.names[id as usize]);
             self.blanket.contains_key(name) && source.contains(name)
         })
+    }
+
+    /// What scoped_io_blanket_method reads of the own source, for a cache key: the I/O traits' import scopes and the
+    /// blanket traits' block scopes (blanket_trait_hidden_at). All of them, or (`item`: the item's line base, first and
+    /// last line) those over the item, at their places from its line base, so that an edit elsewhere that moves the
+    /// item leaves its part as it was. Nothing without scoped I/O methods
+    pub fn io_scope_key(&self, item: Option<(u32, u32, u32)>, h: &mut KeyHasher) {
+        let Some(scopes) = self.io_trait_scopes.as_ref() else { return };
+        let scopes = scopes.get_or_init(|| crate::lexer::io_trait_import_scopes(&self.own_src));
+        let (names, chunks) = self.dyn_blanket_scopes();
+        h.add(names);
+        let Some((line_base, first, last)) = item else {
+            h.add(scopes);
+            h.add(chunks);
+            return;
+        };
+        // (as item_trait_scope_key cuts the trait import scopes: one that begins before the item from its start, one
+        // that ends after it at its end; the last over a place is the one taken, so their order stays)
+        for &(lo, hi, bits) in scopes {
+            if hi.0 < line_base || lo.0 > last {
+                continue;
+            }
+            let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
+            let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
+            h.add(&(lo, hi, bits));
+        }
+        // (the block scope blanket_trait_hidden_at takes at each line of the item, the smallest over it, where it
+        // changes: a scope's size is not the item's, which an edit elsewhere in the scope changes)
+        for chunk in chunks {
+            let over: Vec<&(u32, u32, u64)> = chunk.iter().filter(|(lo, hi, _)| *hi >= first && *lo <= last).collect();
+            let mut taken = None;
+            for line in first..=last {
+                let bits = over.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo).map(|s| s.2);
+                if bits != taken || line == first {
+                    h.add(&(line - first, bits));
+                    taken = bits;
+                }
+            }
+            h.add(&u32::MAX);
+        }
     }
 
     /// A visible blanket method can take the receiver when a concrete I/O impl
