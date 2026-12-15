@@ -9058,7 +9058,7 @@ impl Cx<'_> {
             && let (Expr::Path(None, p), Some(first)) = (strip_paren(func), cargs.first())
             && !p.global && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.user_traits.contains(&p.segs[0].name)
         {
-            self.ufcs_self_bound(&p.segs[0].name, &p.segs[1].name, first)?;
+            self.ufcs_self_bound(&p.segs[0].name, &p.segs[1].name, first, expected)?;
         }
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
@@ -10742,7 +10742,7 @@ impl Cx<'_> {
     /// the solver says that type surely has no impl of the trait (issue-102140)
     #[cold]
     #[inline(never)]
-    fn ufcs_self_bound(&self, tr: &str, m: &str, first: &Expr) -> R<()> {
+    fn ufcs_self_bound(&self, tr: &str, m: &str, first: &Expr, expected: Option<Ty>) -> R<()> {
         let Some(d) = self.prog.traits.get(tr).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) else {
             return Ok(());
         };
@@ -10754,6 +10754,15 @@ impl Cx<'_> {
         let st = *st;
         if has_hole(self.prog, st) || self.prog.has_param(st) || self.prog.holds_placeholder(st, 0) {
             return Ok(());
+        }
+        // An expected result can fix Self before the receiver is coerced.
+        if let Some(want) = expected.filter(|&ty| !has_hole(self.prog, ty) && !self.prog.has_param(ty))
+            && self.prog.has_param(ds.ret)
+        {
+            let mut inferred = [None];
+            if self.prog.match_ty_exact(ds.ret, want, &mut inferred) && inferred[0].is_some_and(|ty| ty != st) {
+                return Ok(());
+            }
         }
         if self.prog.tdb.holds(self.prog, st, tr) != crate::traits::Ans::No {
             return Ok(());
