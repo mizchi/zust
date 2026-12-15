@@ -17666,3 +17666,96 @@ fn part175_generic_fns_with_impl_trait_results_and_program_impls() {
         ("pub fn f() -> impl Into<u64> + Copy + 'static { 1i16 }\n", Some((1, "the trait bound `u64: From<i16>` is not satisfied")), Some((1, "the trait bound `u64: From<i16>` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn part176_conversions_of_impl_trait_results_by_their_bounds() {
+    // `bar().into()` / `bar().as_ref()` of a fn whose result is `impl Into<X>` / `impl AsRef<X>` is X / `&X`, what
+    // rustc knows of the result by its bounds alone, not the hidden type (a `u8` for `impl Into<u64>`): its methods
+    // and operators are X's, and E0308 where another type is expected. Also String's `as_ref()` to `&str` (the
+    // prelude kept no `as_str` for it), and `let x = f(); x` in an `impl Trait` fn as its own recursion (E0720)
+    part118_cases(&[
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { println!(\"{:?}\", bar().into()); }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { let x = bar().into(); println!(\"{:?}\", x); }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> String { format!(\"{}\", bar().into()) }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> u64 { bar().into() + 1 }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> bool { bar().into() == 1 }\n", None, None),
+        ("pub fn bar() -> impl Into<String> { \"a\" }\npub fn m() -> usize { bar().into().len() }\n", None, None),
+        ("pub fn bar() -> impl AsRef<str> { String::new() }\npub fn m() -> usize { bar().as_ref().len() }\n", None, None),
+        ("pub fn bar() -> impl AsRef<[u8]> { vec![1u8] }\npub fn m() -> usize { bar().as_ref().len() }\n", None, None),
+        ("pub fn bar() -> impl Into<[u8; 1]> { [99] }\npub fn m() { println!(\"{:?}\", bar().into()); }\n", None, None),
+        ("pub fn bar() -> impl Into<Vec<u8>> { vec![1] }\npub fn m() -> usize { bar().into().len() }\n", None, None),
+        ("pub fn bar() -> impl Into<Option<u8>> { Some(1) }\npub fn m() -> bool { bar().into().is_some() }\n", None, None),
+        ("pub fn bar() -> impl Into<(u8, u16)> { (1, 2) }\npub fn m() -> u8 { bar().into().0 }\n", None, None),
+        ("pub fn bar() -> impl AsRef<str> { \"x\" }\npub fn m() -> usize { bar().as_ref().len() }\n", None, None),
+        ("pub fn m() -> usize { let s = String::new(); let r: &str = s.as_ref(); r.len() }\n", None, None),
+        ("pub fn bar() -> String { String::new() }\npub fn m() -> usize { let b = bar(); let r: &str = b.as_ref(); r.len() }\n", None, None),
+        ("pub fn f() -> impl Sized { let x = f(); x }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { let v: Vec<u64> = vec![bar().into()]; drop(v); }\n", None, None),
+        ("pub struct S;\nimpl S { pub fn bar() -> impl Into<u64> { 1u8 } }\npub fn m() { println!(\"{}\", S::bar().into()); }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> + Clone { 1u8 }\npub fn m() { println!(\"{}\", bar().into()); }\n", None, None),
+        ("pub fn bar() -> impl Into<String> { \"a\" }\npub fn m() -> String { let mut s = bar().into(); s.push('b'); s }\n", None, None),
+        ("pub fn bar() -> impl AsRef<std::path::Path> { \"a\" }\npub fn m() -> bool { bar().as_ref().exists() }\n", None, None),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> u8 { bar().into() }\n", Some((2, "mismatched types: expected `u8`, found `u64`")), Some((2, "mismatched types: expected `u8`, found `u64`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { let _: u16 = bar().into(); }\n", Some((2, "mismatched types: expected `u16`, found `u64`")), Some((2, "mismatched types: expected `u16`, found `u64`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> usize { bar().into().len() }\n", Some((2, "no method `len` on type `u64`")), Some((2, "no method `len` on type `u64`"))),
+        ("pub fn bar() -> impl AsRef<str> { \"x\" }\npub fn m() -> usize { bar().as_ref().foo() }\n", Some((2, "no method `foo` on `&str`")), Some((2, "no method `foo` on `&str`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { let _s: String = bar().into(); }\n", Some((2, "mismatched types: expected `String`, found `u64`")), Some((2, "mismatched types: expected `String`, found `u64`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> u64 { bar().into() + 1u8 }\n", Some((2, "mismatched types: expected `u64`, found `u8`")), Some((2, "mismatched types: expected `u64`, found `u8`"))),
+        ("pub fn bar() -> impl AsRef<str> { \"x\" }\npub fn m() { let _: &[u8] = bar().as_ref(); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&str`")), Some((2, "mismatched types: expected `&[u8]`, found `&str`"))),
+        ("pub fn bar() -> impl Into<String> { \"a\" }\npub fn m() { let mut s = bar().into(); s.push(1); }\n", Some((2, "mismatched types: expected `char`, found `i32`")), Some((2, "mismatched types: expected `char`, found `i32`"))),
+        ("pub fn bar() -> impl Into<Vec<u8>> { vec![1] }\npub fn m() { bar().into().push('a'); }\n", Some((2, "mismatched types: expected `u8`, found `char`")), Some((2, "mismatched types: expected `u8`, found `char`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> bool { bar().into() == \"a\" }\n", Some((2, "mismatched types: expected `u64`, found `&str`")), Some((2, "mismatched types: expected `u64`, found `&str`"))),
+        ("pub fn bar() -> impl AsRef<[u8]> { vec![1u8] }\npub fn m() -> u16 { bar().as_ref()[0] }\n", Some((2, "mismatched types: expected `u16`, found `u8`")), Some((2, "mismatched types: expected `u16`, found `u8`"))),
+        ("pub fn bar() -> impl Into<Option<u8>> { Some(1) }\npub fn m() -> u8 { bar().into() }\n", Some((2, "mismatched types: expected `u8`, found `Option<u8>`")), Some((2, "mismatched types: expected `u8`, found `Option<u8>`"))),
+        ("pub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() { let b = bar(); println!(\"{}\", b.into()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part176_conversions_of_generic_impl_trait_results() {
+    // The same of a generic fn's result, `foo(42).into()` of a `foo<T>(t: T) -> impl Into<[T; 1]>`: X with the
+    // call's type arguments, and an unsuffixed literal argument takes the type the conversion's context expects of
+    // it (`let a: [u8; 1] = foo(7).into()` is `foo::<u8>`) rather than i32
+    part118_cases(&[
+        ("pub fn g() -> impl Into<u8> { 1 }\npub fn m() -> u8 { g().into() }\n", None, None),
+        ("pub fn g() -> impl Into<u8> { 1 }\npub fn m() { println!(\"{}\", g().into()); }\n", None, None),
+        ("pub fn g() -> impl Into<[u8; 1]> { let a = 5; [a] }\npub fn m() { println!(\"{:?}\", g().into()); }\n", None, None),
+        ("pub fn g() -> impl Into<Option<u8>> { 1 }\npub fn m() { println!(\"{:?}\", g().into()); }\n", None, None),
+        ("pub fn g() -> impl Into<Option<u8>> { 1u8 }\npub fn m() { println!(\"{:?}\", g().into()); }\n", None, None),
+        ("pub fn g() -> impl Into<Vec<u8>> { vec![1] }\npub fn m() -> usize { g().into().len() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { println!(\"{:?}\", foo(42).into()); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { println!(\"{:?}\", foo(42u8).into()); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<Vec<T>> { vec![t] }\npub fn m() -> usize { foo(1u8).into().len() }\n", None, None),
+        ("pub fn bar() -> impl Into<[u8; { const FOO: usize = 1; FOO }]> { [99] }\npub fn m() { println!(\"{:?}\", bar().into()); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; { const FOO: usize = 1; FOO }]> { [t] }\npub fn m() { println!(\"{:?}\", foo(42).into()); }\n", None, None),
+        ("pub fn w<T>(t: T) -> impl AsRef<[T]> { vec![t] }\npub fn m() -> usize { w(1u8).as_ref().len() }\n", None, None),
+        ("pub fn foo<T: AsRef<str>>(t: T) -> impl AsRef<str> { t }\npub fn m() -> usize { foo(String::new()).as_ref().len() }\n", None, None),
+        ("pub trait Conv { fn into(self) -> u8; }\nimpl Conv for i32 { fn into(self) -> u8 { 1 } }\npub fn bar() -> impl Into<u64> { 1u8 }\npub fn m() -> u64 { let x: u64 = bar().into(); x + Conv::into(2i32) as u64 }\n", None, None),
+        ("pub struct S;\nimpl S { pub fn make() -> impl Into<u64> { 1u8 } }\npub fn m() { println!(\"{}\", S::make().into()); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { println!(\"{:?}\", foo::<u8>(1).into()); }\n", None, None),
+        ("pub fn r<'a, T>(t: &'a T) -> impl Into<Option<&'a T>> + 'a { Some(t) }\npub fn m() -> bool { r(&5).into().is_some() }\n", None, None),
+        ("pub fn s() -> impl Into<String> { \"hi\" }\npub fn m() -> usize { s().into().len() }\n", None, None),
+        ("pub fn p<A, B>(a: A, b: B) -> impl Into<(A, B)> { (a, b) }\npub fn m() -> char { p(1u8, 'c').into().1 }\n", None, None),
+        ("pub fn q<T>(v: Vec<T>) -> impl AsRef<[T]> { v }\npub fn m() -> u8 { q(vec![1u8]).as_ref()[0] }\n", None, None),
+        ("pub fn g<T>(_t: T) -> impl Into<u64> { 1u8 }\npub fn m() -> u64 { g(\"x\").into() + 1 }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { println!(\"{:?}\", foo(if true { 1u8 } else { 2 }).into()); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { let a: [u8; 1] = Into::into(foo(1u8)); println!(\"{:?}\", a); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { foo(1u8).into().push(1); }\n", Some((2, "no method `push` on type `[u8; 1]`")), Some((2, "no method `push` on type `[u8; 1]`"))),
+        ("pub fn foo<T>(t: T) -> impl Into<Vec<T>> { vec![t] }\npub fn m() -> u16 { foo(1u8).into()[0] }\n", Some((2, "mismatched types: expected `u16`, found `u8`")), Some((2, "mismatched types: expected `u16`, found `u8`"))),
+        ("pub fn foo<T: Clone>(t: &T) -> impl Into<Vec<T>> + '_ { vec![t.clone()] }\npub fn m() -> usize { let v = 3u8; foo(&v).into().len() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { let x = 5u16; let y = foo(x).into(); println!(\"{:?}\", y); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { foo(7).into() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [i64; 1] { let a = foo(7).into(); a }\n", None, None),
+        ("pub fn st() -> impl AsRef<str> { String::from(\"x\") }\npub fn m() -> usize { st().as_ref().len() }\n", None, None),
+        ("pub fn st() -> impl AsRef<str> { String::from(\"x\") }\npub fn m() -> String { st().as_ref().to_uppercase() }\n", None, None),
+        ("pub fn st() -> impl AsRef<[u8]> { String::from(\"x\") }\npub fn m() -> usize { st().as_ref().len() }\n", None, None),
+        ("pub fn st<T: Into<u64>>(t: T) -> impl Into<u64> { t }\npub fn m() -> u64 { st(1u8).into() + st(2u32).into() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { foo(7u8).into() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { let a: [u8; 1] = foo(7).into(); a }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [i32; 1] { foo(7).into() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<Vec<T>> { vec![t] }\npub fn m() -> Vec<u8> { foo(7).into() }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() { let a = foo(7).into(); let b: [u8; 1] = a; println!(\"{:?}\", b); }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { let x = 7; let a: [u8; 1] = foo(x).into(); a }\n", None, None),
+        ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { let a: [u8; 1] = foo(7).into(); let _b: [u8; 1] = foo(8).into(); a }\n", None, None),
+    ]);
+}

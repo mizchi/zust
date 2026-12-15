@@ -904,6 +904,9 @@ fn infer_block(
     if s.deferred_opaque.is_some() {
         s.finish_deferred_opaque();
     }
+    if s.waiting_opaque.is_some() {
+        s.finish_waiting_opaque();
+    }
     s.finish_int_into_conversions();
     s.finish_adt_into_conversions();
     s.finish_result_overloads();
@@ -1556,6 +1559,41 @@ impl Inf<'_> {
         self.known_g(ret, &mut pv)
     }
 
+    /// The untyped integer / float literals in var's value set to the numeric types at the same places of `target`,
+    /// where var has its shape (arrays of its length, the same ADT, tuples)
+    #[cold]
+    fn literal_target(&mut self, var: u32, target: Ty, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let root = self.find(var);
+        match self.shape[root as usize] {
+            None => {
+                if self.int_lit[root as usize] && target.is_int() || self.float_lit[root as usize] && target.is_float() {
+                    let known = self.known(target);
+                    self.unify(root, known);
+                }
+            }
+            Some(Shape::Arr(element, n)) => {
+                if let Ty::Array(inner, m) = target && m == n {
+                    self.literal_target(element, *inner, depth + 1);
+                }
+            }
+            Some(Shape::Adt(base, start, len)) => {
+                let Ty::Struct(sid) = target else { return };
+                let args = &self.prog.structs[sid as usize].args;
+                if self.prog.base_of(sid) != base || args.len() != len as usize {
+                    return;
+                }
+                let pairs: Vec<(u32, Ty)> = self.adt_vars_of(start, len).into_iter().zip(args.iter().copied()).collect();
+                for (arg, ty) in pairs {
+                    self.literal_target(arg, ty, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn constrain_opaque_return(&mut self, var: u32, written: &PTy) {
         use crate::parse::Bound;
         let root = self.find(var);
@@ -1586,6 +1624,26 @@ impl Inf<'_> {
                     let count = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_))).count();
                     if trait_args.len() != count {
                         continue;
+                    }
+                    // (`-> impl Into<[u8; 1]> { [99] }`: the untyped literals of the hidden type take X's numeric
+                    // types where its shape is X's, as std's `impl<T> From<T> for T` is the impl rustc selects
+                    // for them; `Some(1)` / `1` for an `Into<Option<u8>>` (`impl<T> From<T> for Option<T>`) too)
+                    if seg.name == "Into" && let [target] = trait_args.as_slice()
+                        && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+                    {
+                        let target = *target;
+                        let root = self.find(var);
+                        if self.shape[root as usize].is_none() && (self.int_lit[root as usize] || self.float_lit[root as usize])
+                            && let Ty::Struct(sid) = target
+                            && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
+                            && let [inner] = self.prog.structs[sid as usize].args.as_slice()
+                        {
+                            self.literal_target(var, *inner, 0);
+                        } else if !target.is_int() && !target.is_float() {
+                            // (not a number's own: several numbers convert into one, `impl Into<u64>` of a literal
+                            // is its fallback i32 (session's tail_number))
+                            self.literal_target(var, target, 0);
+                        }
                     }
                     for (name, ty) in names {
                         let assoc = if name == "Output" && trait_args.is_empty()
@@ -2905,6 +2963,14 @@ impl Inf<'_> {
                                 self.record_written_os_text(v, ty);
                             }
                             self.scopes.last_mut().unwrap().push((n.clone(), v));
+                            // (`let b = bar();` of a `bar() -> impl Into<X>`: `b.into()` is X, as for a parameter
+                            // `b: impl Into<X>`)
+                            if ann.is_none() && !self.prog.opaque_return_bounds.is_empty()
+                                && let Some(init) = init
+                                && let Some(target) = self.opaque_conversion_target(init, "Into")
+                            {
+                                self.into_of.push((IntoSource::Value(v), target));
+                            }
                         }
                         p => self.pat(p, v, None),
                     }
@@ -3095,6 +3161,45 @@ impl Inf<'_> {
         self.opaque_bound_call(callee, id, args, written, &tr, &expected)
     }
 
+    /// The X of the one `Tr<X>` bound (`Into<X>`, `AsRef<X>`) of the `impl Trait` result of the non-generic fn that
+    /// a call names, where the program has no trait of that name (nor `From` for `Into`) and no method of the trait's
+    #[cold]
+    fn opaque_conversion_target(&self, recv: &Expr, trait_name: &str) -> Option<Ty> {
+        let (id, target) = self.opaque_conversion(recv, trait_name)?;
+        self.prog.sigs[id as usize].generics.is_empty().then_some(target)
+    }
+
+    /// opaque_conversion_target of any fn: the fn and X, with a generic fn's type parameters (of a call that gives
+    /// all its arguments)
+    #[cold]
+    fn opaque_conversion(&self, recv: &Expr, trait_name: &str) -> Option<(u32, Ty)> {
+        let prog = self.prog;
+        if prog.user_traits.contains(trait_name) || trait_name == "Into" && prog.user_traits.contains("From")
+            || !prog.user_trait_methods(if trait_name == "Into" { "into" } else { "as_ref" }).is_empty()
+        {
+            return None;
+        }
+        let Expr::Call(callee, args) = crate::program::strip_parens(recv) else { return None };
+        let Expr::Path(None, path) = crate::program::strip_parens(callee) else { return None };
+        if let [segment] = path.segs.as_slice() && self.lookup(&segment.name).is_some() {
+            return None;
+        }
+        let id = self.fn_by(path)?;
+        let sig = &prog.sigs[id as usize];
+        if !sig.generics.is_empty() && (sig.params.len() != args.len() || sig.has_self) {
+            return None;
+        }
+        let mut bounds = prog.opaque_return_bounds.get(&id)?.iter()
+            .filter_map(|bound| crate::ast_summary::bound_args(bound)).filter(|(name, _)| name == trait_name);
+        let (_, arguments) = bounds.next()?;
+        if bounds.next().is_some() {
+            return None;
+        }
+        let [argument] = arguments.as_slice() else { return None };
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        Some((id, prog.resolve_g(argument, &names).ok()?))
+    }
+
     fn single_opaque_bound(&self, id: u32) -> Option<(String, Vec<crate::types::TySyn>)> {
         let mut bounds = self.prog.opaque_return_bounds.get(&id)?.iter()
             .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe"));
@@ -3139,6 +3244,21 @@ impl Inf<'_> {
                 break;
             }
             self.finish_assocs();
+        }
+    }
+
+    /// The results of `foo(7).into()` receivers, with the literals' types the conversion's expected type gave
+    #[cold]
+    fn finish_waiting_opaque(&mut self) {
+        let Some(calls) = self.waiting_opaque.take() else { return };
+        for (site, callee, result, arguments) in *calls {
+            let Some(ty) = self.opaque_call_return(callee, &arguments) else { continue };
+            if site != 0 {
+                let inferred = arguments.iter().map(|&var| var.and_then(|var| self.resolve(var))).collect();
+                self.record_opaque_call_types(OpaqueCallTypes { site, callee, arguments: inferred });
+            }
+            let concrete = self.known(ty);
+            self.unify(result, concrete);
         }
     }
 
@@ -3424,7 +3544,10 @@ impl Inf<'_> {
                 let prog = self.prog;
                 let sig = &prog.sigs[id as usize];
                 self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut args);
-                if let Some(ty) = self.opaque_call_return(id, &args) {
+                if result == v && self.conversion_callee == Some(id) && self.opaque_waits_for_literals(id, &args) {
+                    let site = match e { Expr::Call(callee, _) => callee.as_ref() as *const Expr as usize, _ => 0 };
+                    self.waiting_opaque.get_or_insert_with(|| Box::new(Vec::new())).push((site, id, result, args));
+                } else if let Some(ty) = self.opaque_call_return(id, &args) {
                     let concrete = self.known(ty);
                     self.unify(result, concrete);
                 } else if result == v {
@@ -6967,6 +7090,32 @@ impl Inf<'_> {
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
         if self.gen_root.is_some() && let Some(result) = self.enclosing_trait_call(recv, n, tf, args, named.as_deref(), expected) {
             return result;
+        }
+        // (`bar().into()` / `bar().as_ref()` of a fn whose result is `impl Into<X>` / `impl AsRef<X>`: X / `&X`, as
+        // rustc knows the result by its bounds alone, not by the hidden type zustc puts in the fn's signature)
+        if !self.prog.opaque_return_bounds.is_empty() && args.is_empty() && tf.is_empty()
+            && let Some(trait_name) = match n { "into" => Some("Into"), "as_ref" => Some("AsRef"), _ => None }
+            && named.as_deref().is_none_or(|name| name == trait_name)
+        {
+            if let Some((id, target)) = self.opaque_conversion(recv, trait_name) {
+                if self.prog.sigs[id as usize].generics.is_empty() {
+                    let _ = self.expr(recv);
+                    return self.known(if n == "into" { target } else { Ty::Ref(false, intern(target)) });
+                }
+                // (of a generic fn's: X with the call's type arguments, the solver's last_opaque_call, whose untyped
+                // literals wait for what X is expected to be (conversion_callee). The receiver is inferred once: the
+                // lookup below takes it)
+                self.last_opaque_call = None;
+                let outer = self.conversion_callee.replace(id);
+                let receiver = self.expr(recv);
+                self.conversion_callee = outer;
+                self.pre_recv = Some((recv as *const Expr as usize, receiver));
+                if let Some((callee, mut arguments)) = self.last_opaque_call.take() && callee == id {
+                    let target = self.known_g(target, &mut arguments);
+                    let _ = self.expr(recv);
+                    return if n == "into" { target } else { self.with(Shape::Ref(false, target)) };
+                }
+            }
         }
         if n == "into" && args.is_empty() && tf.is_empty()
             && named.as_deref().is_none_or(|name| name == "Into")
