@@ -871,9 +871,11 @@ impl TraitDb {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.path_tail().unwrap_or(tr).to_string();
             let future_binding = tr == "Future" && !db.user.contains("Future") && s.where_types.is_empty()
-                && s.hdr_regions.is_none() && s.impl_generics.iter().any(|(_, bounds)| {
+                && s.hdr_regions.is_none() && (s.impl_generics.iter().any(|(_, bounds)| {
                     bounds.iter().any(|bound| bound.contains("Output") && bound.contains('='))
-                });
+                }) || defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| {
+                    def.name == "Output" && crate::program::syn_has_assoc(&def.value)
+                })));
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
@@ -998,7 +1000,9 @@ impl TraitDb {
             let clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
             if future_binding {
                 if let Some(Ty::Struct(id)) = clause.self_ty
-                    && clause.exact && clause.assocs.iter().any(|(member, ty)| member == "Output" && matches!(ty, Ty::Param(_)))
+                    && clause.exact && clause.assocs.iter().any(|(member, ty)| {
+                        member == "Output" && (matches!(ty, Ty::Param(_)) || p.mentions_assoc(*ty))
+                    })
                 {
                     db.future_output_clauses.entry(p.base_of(id)).or_default().push(clause);
                 }
@@ -4124,7 +4128,24 @@ impl Cx<'_> {
             _ => weak = true,
         }
         self.infer_projection_parameters(c, &mut sol);
-        let r = self.body(fuel, c, &sol);
+        if self.norm_depth > 0 && self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
+            && self.future_projection_value(t, tr, "Ok").is_some()
+        {
+            return Ans::Yes;
+        }
+        // Projection normalization can require a forwarded callable predicate
+        // whose signature determines an impl parameter absent from its head.
+        let mut r = Ans::Overflow;
+        if self.norm_depth > 0 && !weak
+            && let [predicate] = c.body.as_slice()
+            && self.db.callable_signatures.contains_key(&c.item)
+            && Some(predicate.ty) == c.self_ty
+        {
+            r = self.infer_builtin_bound(tr, c, predicate, t, &mut sol);
+        }
+        if r == Ans::Overflow {
+            r = self.body(fuel, c, &sol);
+        }
         if self.strict && weak && r == Ans::Yes {
             return Ans::Overflow;
         }
@@ -4427,6 +4448,23 @@ impl Cx<'_> {
         owner
     }
 
+    /// A blanket impl whose whole predicate equates Future::Output with a
+    /// concrete shape projects a component of that output.
+    fn future_projection_value(&self, subject: Ty, tr: &str, member: &str) -> Option<Ty> {
+        let (count, receiver, pattern, component) = self.db.future_projection_pattern(tr, member)?;
+        let sub = Cx {
+            db: self.db, p: self.p, search: Search { region_free: true, ..Search::default() }, steps: 0,
+            strict: true, rigid_env: false, norm_depth: self.norm_depth + 1,
+        };
+        let output = sub.normalize(subject, "Output", Some("Future"), Some(&[]))?;
+        let mut solution = vec![None; count];
+        solution[receiver as usize] = Some(subject);
+        if !self.p.match_ty_exact(pattern, output, &mut solution) || sub.isubst(pattern, &solution, 0) != Some(output) {
+            return None;
+        }
+        solution[component as usize]
+    }
+
     /// `normalize` of Normalize.lean: the impls of tr (or of any program trait that defines `name`) whose head
     /// matches t exactly and whose where clauses hold (a strict `Yes`), and their definition of `name` under what
     /// matching found. One answer or none: two impls that give two (an incoherent program) or one zustc cannot decide
@@ -4447,6 +4485,12 @@ impl Cx<'_> {
                     return self.normalize_candidates(t, name, tr, args, clauses.iter());
                 }
             }
+        }
+        if self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
+            && let Some(tr) = tr.filter(|&tr| tr != "Future")
+            && let Some(value) = self.future_projection_value(t, tr, name)
+        {
+            return Some(value);
         }
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
@@ -4968,6 +5012,12 @@ impl Cx<'_> {
         // (E0277, "`()` is not a future", impl-trait/auto-trait-leakage/auto-trait-contains-err.rs)
         if matches!(tr, "Future" | "IntoFuture") && raw.trim() == tr && !self.db.user.contains(tr) {
             if self.p.builtin_future_output(t).is_some() || matches!(t, Ty::Struct(id) if self.p.is_std_ready(id)) {
+                return Ans::Yes;
+            }
+            if tr == "Future" && self.norm_depth > 0 && self.search.region_free
+                && self.db.has_future_output_binding(self.p, t)
+                && self.normalize(t, "Output", Some("Future"), Some(&[])).is_some()
+            {
                 return Ans::Yes;
             }
             let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
