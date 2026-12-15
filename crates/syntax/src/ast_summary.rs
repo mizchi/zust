@@ -5686,19 +5686,27 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
         sm.alias_fixed_lts.push(n.clone());
     }
     // (the region codes of a body with a fn pointer type in it, of an alias without parameters: a use of it written
-    // without lifetimes stands for them. Not one with a trait object (its default lifetime is the alias's own) or a
-    // type the codes do not follow)
+    // without lifetimes stands for them, including the default object lifetime of a closed alias)
     // (and of an alias with lifetime parameters only, whose body names no other lifetime: its codes name its own
     // lifetimes by their indices, which a use's lifetimes take the place of (`type Putter<'a> = Box<dyn FnMut() +
     // 'a>`: `Putter` and `Putter<'_>` in a signature are an object of an elided lifetime, not 'static))
     // (type parameters too: a use whose type arguments hold no region, `BoxFuture<'a, A>` of `type BoxFuture<'a, T> =
     // Pin<Box<dyn Future<Output = T> + 'a + Send>>`, takes the codes as they are, the arguments' places having none)
     let lt_only = !own.is_empty() && g.params.iter().all(|p| !matches!(p, GParam::Const(..))) && !sm.alias_fixed_lts.contains(n);
-    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0)) {
+    let owned_object = g.params.is_empty() && crate::regions::dyn_default_owned(t, 0);
+    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
+        || owned_object
+    {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
-        if !codes.iter().any(|&c| c == crate::types::R_DYN_DEFAULT || c == crate::types::R_UNKNOWN || c == crate::types::R_ELIDED) {
+        let eligible = if owned_object && codes.contains(&crate::types::R_DYN_DEFAULT) {
+            // The alias provides a default, but the concrete owner still decides it.
+            codes.iter().all(|&c| matches!(c, crate::types::R_DYN_DEFAULT | crate::types::R_ELIDED_ADT))
+        } else {
+            !codes.iter().any(|&c| matches!(c, crate::types::R_DYN_DEFAULT | crate::types::R_UNKNOWN | crate::types::R_ELIDED))
+        };
+        if eligible {
             sm.alias_rcodes.push((n.clone(), codes));
         }
     }

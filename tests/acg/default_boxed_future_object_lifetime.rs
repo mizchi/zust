@@ -15,6 +15,20 @@ impl Service {
     }
 }
 
+type OwnedReply = Pin<Box<dyn Future<Output = Result<u32, ()>> + Send>>;
+
+trait Start {
+    type Work: Future<Output = Result<u32, ()>>;
+    fn submit(&mut self) -> Self::Work;
+}
+
+impl Start for Service {
+    type Work = OwnedReply;
+    fn submit(&mut self) -> Self::Work {
+        Box::pin(Reply(self.0))
+    }
+}
+
 fn main() {
     let mut service = Service(42);
     let borrowed = &mut service;
@@ -23,4 +37,10 @@ fn main() {
     assert_eq!(service.0, 0);
     let mut cx = Context::from_waker(Waker::noop());
     assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
+
+    let mut service = Service(17);
+    let mut future = (&mut service).submit();
+    service.0 = 99;
+    assert_eq!(service.0, 99);
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(17)));
 }
