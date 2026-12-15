@@ -3,6 +3,63 @@
 use zustc::{Options, Session};
 
 #[test]
+fn pinned_trait_method_cannot_return_the_receivers_borrow() {
+    let errors = check(r#"
+use std::pin::Pin;
+
+trait View {
+    fn get(self: Pin<&mut Self>) -> &u8;
+}
+
+fn borrow(value: Pin<&mut dyn View>) -> &u8 {
+    value.get()
+}
+
+fn escape(mut value: Pin<Box<dyn View>>) -> &'static u8 {
+    value.as_mut().get()
+}
+
+fn main() {}
+"#);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("E0515"), "{errors:?}");
+}
+
+#[test]
+fn str_bytes_borrow_through_box_deref() {
+    let base = r#"
+use std::ops::Deref;
+
+struct Text(String);
+impl Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str { self.0.as_str() }
+}
+
+struct Owner { text: Box<Text> }
+fn owner() -> Owner { Owner { text: Box::new(Text(String::from("abc"))) } }
+fn boxed(owner: &Owner) -> &Box<Text> { &owner.text }
+fn main() {}
+"#;
+    let good = check(&format!("{base}fn bytes(owner: &Owner) -> &[u8] {{ boxed(owner).as_bytes() }}"));
+    assert!(good.is_empty(), "{good:?}");
+    let inherent = base.replace("impl Deref for Text {
+    type Target = str;", "impl Text {");
+    let errors = check(&format!("{inherent}fn bytes(owner: &Owner) -> usize {{ owner.text.len() }}"));
+    assert!(errors.iter().any(|(_, error)| error.contains("no method `len`")), "{errors:?}");
+
+    for (source, message) in [
+        ("fn bytes(text: Box<Text>) -> &'static [u8] { text.as_bytes() }", "cannot return value referencing local variable"),
+        ("fn bytes() -> &'static [u8] { owner().text.as_bytes() }", "cannot return value referencing temporary value"),
+        ("fn bytes(owner: &Owner) -> &'static [u8] { boxed(owner).as_bytes() }", "must outlive `'static`"),
+        (r#"fn bytes(text: Box<Text>) { let bytes = text.as_bytes(); drop(text); println!("{}", bytes[0]); }"#, "because it is borrowed"),
+    ] {
+        let errors = check(&format!("{base}{source}"));
+        assert!(errors.iter().any(|(_, error)| error.contains(message)), "{errors:?}");
+    }
+}
+
+#[test]
 fn zip_item_projection_preserves_shared_sources_and_iteration_borrows() {
     let errors = check(r#"
 fn main() {

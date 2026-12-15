@@ -6442,6 +6442,21 @@ impl Cx<'_> {
         r
     }
 
+    /// A builtin view of a Deref target borrows the original receiver.
+    pub(crate) fn rg_autoref_result(&mut self, e: &Expr, recv: &Expr, receiver: Ty, result: Ty, temporary: bool) {
+        if !self.rg_on() {
+            return;
+        }
+        let region = if temporary {
+            let region = self.rg.var();
+            self.rg.loans.push((region, String::new(), super::borrowck::pos(recv)));
+            region
+        } else {
+            self.rg_autoref(recv, receiver)
+        };
+        self.rg.calls.insert(e as *const Expr as usize, (result, vec![region]));
+    }
+
     /// The tree of the receiver of a call through a trait object to a method of `impl dyn Tr` (rg.recv): a
     /// reference's as it is, a Box's content or an object place borrowed for the call. need_static: the impl is for
     /// `dyn Tr + 'static`, which the object's lifetime (its tree's last region) must outlive
