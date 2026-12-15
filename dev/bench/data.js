@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797351501959,
+  "lastUpdate": 1797351511749,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -514708,6 +514708,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6a2e12e8fa4c8382fc04ed3a981797a8db322d67"
         },
         "date": 1797349344466,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6547,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e014f80d521e32947d7b30b94f0e967870c74d13",
+          "message": "Normalize concrete Future outputs and boxed slice views (#2082)\n\n* Normalize outputs of concrete future and closure adapters\n\n* Recognize the exact AsRef target of boxed slices\n\n* Preserve the boxed slice reference in method inference\n\n* Finish bounded layout proofs with concrete associated types",
+          "timestamp": "2026-12-16T01:05:05+09:00",
+          "tree_id": "66268178e0d605143f212e3bce72d00afbf1ea23",
+          "url": "https://github.com/mizchi/zust/commit/e014f80d521e32947d7b30b94f0e967870c74d13"
+        },
+        "date": 1797351510854,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
