@@ -723,15 +723,23 @@ ISSUES = os.path.join(HERE, "issues.tsv")
 
 @functools.lru_cache(maxsize=None)
 def issue_rules():
-    """issues.tsv: (regex, issue or None, the fix's name), in order"""
+    """issues.tsv: (regex, open issue or None, closed issue or None, the fix's name), in order. The issue column is
+    `N` for an open tracking issue, `(N)` for a closed one kept for the record, or empty"""
     rows = []
     if os.path.exists(ISSUES):
         for line in open(ISSUES):
             if line.startswith("#") or not line.strip():
                 continue
             pat, num, title = line.rstrip("\n").split("\t")
-            rows.append((re.compile(pat), int(num) if num.strip() else None, title))
+            m = re.fullmatch(r"\s*(?:(\d+)|\((\d+)\))?\s*", num)
+            if not m:
+                raise ValueError(f"issues.tsv: the issue column is N, (N) or empty, not {num!r} ({title})")
+            rows.append((re.compile(pat), int(m[1]) if m[1] else None, int(m[2]) if m[2] else None, title))
     return tuple(rows)
+
+
+# (the fixes of names zustc cannot find, when no issues.tsv row matches: their issues, both closed)
+PRELUDE_ISSUE, OWN_ITEM_ISSUE = 250, 254
 
 
 def owner_of(pkg, what, name, known):
@@ -742,19 +750,28 @@ def owner_of(pkg, what, name, known):
 
 
 def fix_of(msg, pkg, known):
-    """an error's fix: (its name, its issue or None). `pkg`: the package the error is in (`name version`, or None);
-    `known`: the classes results.json kept of the names zustc cannot find"""
-    for pat, num, title in issue_rules():
+    """an error's fix: (its name, its open issue or None, its closed issue or None). `pkg`: the package the error is
+    in (`name version`, or None); `known`: the classes results.json kept of the names zustc cannot find"""
+    for pat, num, closed, title in issue_rules():
         if pat.search(msg):
-            return title, num
+            return title, num, closed
     m = MISSING.search(msg)
     if m:
         o = owner_of(pkg, m.group(1), m.group(2), known)
         if o is False:
-            return f"prelude: {m.group(1)} `{m.group(2)}`", 250
+            return f"prelude: {m.group(1)} `{m.group(2)}`", None, PRELUDE_ISSUE
         if o is True:
-            return "a crate's own item zustc cannot find (resolution, cfg, a macro's output)", 254
-    return kind_of(msg), None
+            return "a crate's own item zustc cannot find (resolution, cfg, a macro's output)", None, OWN_ITEM_ISSUE
+    return kind_of(msg), None, None
+
+
+def issue_cell(g, link=None, none="—"):
+    """a fix's issue for a report: `#N` (a link with `link`, the issues' URL) for its open issue; for a closed one,
+    `none` and `(closed #N)`: no issue tracks the fix now"""
+    ref = lambda n: f"[#{n}]({link}{n})" if link else f"#{n}"
+    if g["issue"]:
+        return ref(g["issue"])
+    return f"{none} (closed {ref(g['closed'])})" if g.get("closed") else none
 
 
 # (a build's first error: `name version: ` when it is a dependency's, then zago's `crate`: name or probe, a path)
@@ -771,14 +788,14 @@ def fixes(res):
     known = {(m["what"], m["name"]): m.get("own") for m in res.get("missing") or []}
     F = {}
 
-    def entry(key, num, example):
-        return F.setdefault(key, dict(fix=key, issue=num, score=0.0, crates=[], alone=[], packages=set(), errors=0,
-                                      example=example))
+    def entry(key, num, closed, example):
+        return F.setdefault(key, dict(fix=key, issue=num, closed=closed, score=0.0, crates=[], alone=[], packages=set(),
+                                      errors=0, example=example))
     pkg_fixes = {}
     for k, v in s["with_err"].items():
         for e in v["errors"]:
-            key, num = fix_of(e, k, known)
-            g = entry(key, num, f"{k}: {e}")
+            key, num, closed = fix_of(e, k, known)
+            g = entry(key, num, closed, f"{k}: {e}")
             g["packages"].add(k)
             g["errors"] += 1
             pkg_fixes.setdefault(k, set()).add(key)
@@ -790,10 +807,10 @@ def fixes(res):
             m = BUILD_ENVELOPE.match(c["first_error"])
             msg = c["first_error"][m.end():]
             pkg = m.group("pkg") or f'{c["name"]} {c["version"]}'
-            key, num = fix_of(msg, pkg, known)
-            if num is None and c["status"] == "build-fail":
+            key, num, closed = fix_of(msg, pkg, known)
+            if num is None and closed is None and c["status"] == "build-fail":
                 key = "build: " + key
-            g = entry(key, num, f'{c["id"]}: {c["first_error"]}')
+            g = entry(key, num, closed, f'{c["id"]}: {c["first_error"]}')
             g["packages"].add(f'{c["name"]} {c["version"]}')
             g["errors"] += 1
             need.add(key)
@@ -892,12 +909,15 @@ def write_report(res, history):
           "|---:|---|---|---:|---:|---|---:|---:|---|"]
     for n, g in enumerate(fx[:40], 1):
         al = ", ".join(g["alone"][:5]) + (" …" if len(g["alone"]) > 5 else "")
-        iss = f"#{g['issue']}" if g["issue"] else "—"
+        iss = issue_cell(g)
         o.append(f"| {n} | {cell(g['fix'], 90)} | {iss} | {g['share']:.1f}% | {len(g['crates'])} | "
                  f"{len(g['alone'])}{': ' + al if al else ''} | {len(g['packages'])} | {g['errors']} | {cell(g['example'], 100)} |")
     no_issue = [g for g in fx if not g["issue"]]
-    o += ["", f"{len(fx)} fixes; {len(no_issue)} have no tracking issue yet "
-              f"(together {sum(g['share'] for g in no_issue):.1f}%). The top ones without an issue are the next to file."]
+    closed = sum(bool(g.get("closed")) for g in no_issue)
+    o += ["", f"{len(fx)} fixes; {len(no_issue)} have no open tracking issue "
+              f"(together {sum(g['share'] for g in no_issue):.1f}%)"
+              + (f", {closed} of them fixed before under an issue that is closed now" if closed else "")
+              + ". The top ones without an issue are the next to file (or, for a closed one, to reopen)."]
     o += ["", "## Packages with errors", "",
           "Packages with errors, ordered by the downloads of the surveyed crates that only they keep from checking "
           "(*alone*: no other package of the crate's graph has errors), then by how many surveyed crates need them. "
@@ -1008,7 +1028,7 @@ def write_todo(res, s, fx):
          f"({pct(s['builds_dl'], s['dl'])} of their downloads); {s['n_err']} errors in {len(s['with_err'])} packages.", "",
          "| # | fix | issue | holds back | crates it alone unblocks |", "|---:|---|---|---:|---:|"]
     for n, g in enumerate(fx[:12], 1):
-        iss = f"[#{g['issue']}]({url}{g['issue']})" if g["issue"] else "none yet"
+        iss = issue_cell(g, url, "none yet")
         o.append(f"| {n} | {cell(g['fix'], 80)} | {iss} | {g['share']:.1f}% | {len(g['alone'])} |")
     # (by issue: the issues' tiers, the labels T0 / T1 / T2 on GitHub)
     tot = {}
@@ -1017,15 +1037,20 @@ def write_todo(res, s, fx):
             t = tot.setdefault(g["issue"], dict(share=0.0, fixes=[]))
             t["share"] += g["share"]
             t["fixes"].append(g["fix"])
-    o += ["", "By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with "
-              "all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):", "",
-          "| tier | issue | holds back | fixes | the largest |", "|---|---|---:|---:|---|"]
+    if tot:
+        o += ["", "By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads "
+                  "with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):", "",
+              "| tier | issue | holds back | fixes | the largest |", "|---|---|---:|---:|---|"]
+    else:
+        o += ["", "By issue, with its tier: no fix the survey needs has an open issue."]
     for num, t in sorted(tot.items(), key=lambda kv: -kv[1]["share"]):
         o.append(f"| {tier_of(t['share'])} | [#{num}]({url}{num}) | {t['share']:.1f}% | {len(t['fixes'])} | "
                  f"{cell(t['fixes'][0], 70)} |")
     nxt = [g for g in fx if not g["issue"]][:5]
     if nxt:
-        o += ["", "No issue yet, the next to file: " + "; ".join(f"{cell(g['fix'], 60)} ({g['share']:.1f}%)" for g in nxt) + "."]
+        o += ["", "No issue yet, the next to file: " + "; ".join(
+            f"{cell(g['fix'], 60)} ({g['share']:.1f}%" + (f", closed #{g['closed']}" if g.get("closed") else "") + ")"
+            for g in nxt) + "."]
     o += ["", end]
     a, b = text.index(start), text.index(end) + len(end)
     open(TODO, "w").write(text[:a] + "\n".join(o) + text[b:])
