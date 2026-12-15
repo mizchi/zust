@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797295421513,
+  "lastUpdate": 1797295429054,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -505824,6 +505824,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui check-pass passing",
             "value": 1683,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 87.98,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6498,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a9598c5b5b7cfe6fec187456fe0cbfba8942fb6",
+          "message": "Advance Reqwest 0.13.5 type checking (#2055)\n\n* Resolve aliases inside closed trait object bindings\n\n* Use source columns for pinned method trait imports\n\n* Normalize generic projections in trait object bounds\n\n* Carry generic receiver bounds through enum matches\n\n* Infer callable arguments through nested trait bounds\n\n* Preserve GAT arguments in trait object bounds\n\n* Avoid rebuilding unchanged type token text",
+          "timestamp": "2026-12-15T09:31:09+09:00",
+          "tree_id": "5710f366db55871faa43e53e39e730dc4b5a932a",
+          "url": "https://github.com/mizchi/zust/commit/2a9598c5b5b7cfe6fec187456fe0cbfba8942fb6"
+        },
+        "date": 1797295428286,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1684,
             "unit": "tests"
           },
           {
