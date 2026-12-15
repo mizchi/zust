@@ -13,7 +13,7 @@ LSP session	10.091	1	cbb49bf7
 traits check	1181.597	0.5	fb4bab09
 traits edit	302.209	0.5	9d6b9fed
 crates no-op	2.992	2	cbb49bf7
-crates edit	324.213	0.5	fb4bab09
+crates edit	325.996	0.5	8d1e0151
 patterns check	802.249	0.5	09f8c6db
 patterns edit	267.336	0.5	9d6b9fed
 rw errors no-op	10.972	2	cbb49bf7
