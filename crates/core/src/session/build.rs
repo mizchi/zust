@@ -2957,10 +2957,12 @@ impl Session {
 
     /// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now), when
     /// nothing it read has changed (load_key). None otherwise, and the crate is loaded again
+    /// (with `wrap`, the text comes in `pub mod <wrap> { .. }`, made in the buffer it was read into: a dependency's
+    ///  megabytes are copied once, not again to decode them and to wrap them)
     fn cached_load(
-        &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet,
+        &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, wrap: Option<&str>,
     ) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)> {
-        let bytes = std::fs::read(path).ok()?;
+        let mut bytes = std::fs::read(path).ok()?;
         let nl = bytes.iter().position(|&b| b == b'\n')?;
         let head = std::str::from_utf8(&bytes[..nl]).ok()?;
         let mut words = head.split(' ');
@@ -2978,8 +2980,24 @@ impl Session {
         if key_hex(self.load_key(c, cfg, &inputs)) != key {
             return None;
         }
-        let (text, map) = crate::srcmap::SrcMap::decode(&bytes[nl + 1 + len..])?;
-        Some((text, map, inputs.env))
+        let base = nl + 1 + len;
+        let (text, map) = crate::srcmap::SrcMap::decode_in(&bytes[base..])?;
+        let (a, e) = (base + text.start, base + text.end);
+        bytes.truncate(e);
+        match wrap {
+            Some(name) => {
+                let open = format!("pub mod {name} {{ ");
+                if open.len() <= a {
+                    bytes[a - open.len()..a].copy_from_slice(open.as_bytes());
+                    bytes.drain(..a - open.len());
+                } else {
+                    bytes.splice(..a, open.bytes());
+                }
+                bytes.extend_from_slice(b"\n}\n");
+            }
+            None => drop(bytes.drain(..a)),
+        }
+        Some((String::from_utf8(bytes).ok()?, map, inputs.env))
     }
 
     /// Keeps a crate's loading for the next build (cached_load): not one whose file changed while it was read
@@ -3774,10 +3792,11 @@ impl Session {
             // Older workspace files have no edition metadata and historically skipped the loader's token checks.
             let cfg = crate::cfg::CfgSet { edition: c.edition.unwrap_or(0), ..workspace_cfg(&self.opts, c) };
             let cache = (!self.opts.no_cache && self.ws_overlay.is_empty()).then(|| out_dir.join(format!("{}.load", c.name).as_str()));
-            if let Some((text, map, env)) = cache.as_ref().and_then(|p| self.cached_load(p, c, &cfg)) {
+            let wrap = (c.lib && !c.test).then_some(c.name.as_str());
+            if let Some((text, map, env)) = cache.as_ref().and_then(|p| self.cached_load(p, c, &cfg, wrap)) {
                 cached_env.extend(env);
                 let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
-                let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
+                let text = if c.lib && c.test { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
                 loaded[i] = Some((text, map));
                 continue;
             }

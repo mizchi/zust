@@ -1863,16 +1863,18 @@ impl Session {
         };
         // (src0's tokens, when the front read them (prep::std_renames))
         let mut front_toks = self.sel.src_tokens.take();
-        let src0_toks = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
+        // (shared, not copied: a workspace's joined source has megabytes of tokens)
+        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
-            .then(|| front_toks.take().unwrap_or_else(|| crate::lexer::tokenize(src0.as_bytes())));
+            .then(|| front_toks.take().unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
+        let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
         let src0_tok_cell = std::cell::OnceCell::new();
         if let Some(toks) = front_toks {
             let _ = src0_tok_cell.set(toks);
         }
         let src0_all_toks = || -> &[(u8, usize, usize)] {
-            src0_toks.as_deref().unwrap_or_else(|| src0_tok_cell.get_or_init(|| crate::lexer::tokenize(src0.as_bytes())))
+            src0_toks.unwrap_or_else(|| src0_tok_cell.get_or_init(|| crate::lexer::tokenize_shared(src0.as_bytes())))
         };
         // (the dependencies' part of a workspace crate's source, for the scans that keep their results for it: found
         // at the first)

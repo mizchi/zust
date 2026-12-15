@@ -176,8 +176,18 @@ impl SrcMap {
 
     /// What encode wrote: (text, map), or None if the bytes are not such
     pub fn decode(b: &[u8]) -> Option<(String, SrcMap)> {
+        let (text, map) = SrcMap::decode_in(b)?;
+        Some((std::str::from_utf8(&b[text]).ok()?.to_string(), map))
+    }
+
+    /// As decode, with the text left where it is in `b`: its range, not checked to be UTF-8 (a caller that makes a
+    /// String of it in place checks it then, once)
+    pub fn decode_in(b: &[u8]) -> Option<(std::ops::Range<usize>, SrcMap)> {
         let mut d = Dec(crate::enc::Rd::new(b));
-        let text = d.s()?.to_string();
+        let n = d.n()?;
+        let start = d.0.pos;
+        d.0.take(n)?;
+        let text = start..start + n;
         let segs = d.list(|d| Some((d.n()? as u32, d.n()? as u32, d.n()? as u32)))?;
         let files = d.list(|d| d.s().map(str::to_string))?;
         let path = |d: &mut Dec| d.s().map(PathBuf::from);

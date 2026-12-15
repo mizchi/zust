@@ -404,8 +404,13 @@ pub(crate) fn start(
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
     let flag = status.clone();
+    // (src's tokens, if this thread read them (prep::std_renames): the thread's first pass reads them, not again)
+    let toks = crate::lexer::kept_tokens(src.as_bytes());
     let handle = std::thread::spawn(move || {
         let t0 = std::env::var_os("ZUSTC_PREP_PROF").map(|_| std::time::Instant::now());
+        if let Some(toks) = toks {
+            crate::lexer::keep_tokens_of(src.as_bytes(), toks);
+        }
         let mut spans = spans_in.clone();
         let ((result, out_dir_read), env_reads) = crate::cfg::recording_env_reads(|| {
             crate::cfg::recording_out_dir_read(true, || {

@@ -6,7 +6,7 @@
 
 use crate::key::{Key, KeyHasher};
 use crate::macro_spans::MacroSpans;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// モジュールの名前の付け替えの表用の速いハッシュ (fxhash.rs と同じ方式。lexer は単独でもコンパイルされるので自前で持つ)
 #[derive(Default, Clone, Copy)]
@@ -3162,7 +3162,7 @@ fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet
 thread_local! {
     /// The last large texts tokenized and their tokens (tokenize): the preparation's passes read the same text one
     /// after another, each tokenizing it again when the one before changed nothing
-    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Rc<Vec<(u8, usize, usize)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Arc<Vec<(u8, usize, usize)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
@@ -3177,10 +3177,11 @@ pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
     Vec::clone(&tokenize_shared(s))
 }
 
-/// tokenize, the kept tokens of a large text shared, not copied (the preparation's passes, which read whole texts)
-pub(crate) fn tokenize_shared(s: &[u8]) -> Rc<Vec<(u8, usize, usize)>> {
+/// tokenize, the kept tokens of a large text shared, not copied (the preparation's passes, which read whole texts;
+/// the session, which reads the front's)
+pub fn tokenize_shared(s: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
     if s.len() < TOKENIZED_MIN {
-        return Rc::new(tokenize_text(s));
+        return Arc::new(tokenize_text(s));
     }
     let hit = TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
@@ -3196,7 +3197,7 @@ pub(crate) fn tokenize_shared(s: &[u8]) -> Rc<Vec<(u8, usize, usize)>> {
     if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
         eprintln!("tok: read {} bytes ({:?})", s.len(), std::thread::current().name());
     }
-    let toks = Rc::new(tokenize_text(s));
+    let toks = Arc::new(tokenize_text(s));
     keep_tokens(s, toks.clone());
     toks
 }
@@ -3450,11 +3451,27 @@ pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize
     if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && toks != tokenize_text(new) {
         panic!("internal: the tokens worked out from a rewrite's edits ({}) are not the text's", edits.len());
     }
-    keep_tokens(new, Rc::new(toks));
+    keep_tokens(new, Arc::new(toks));
+}
+
+/// The kept tokens of a large text, if this thread has them (to hand to another thread: keep_tokens_of)
+pub(crate) fn kept_tokens(s: &[u8]) -> Option<Arc<Vec<(u8, usize, usize)>>> {
+    if s.len() < TOKENIZED_MIN {
+        return None;
+    }
+    TOKENIZED.with(|m| m.borrow().iter().find(|e| e.0.as_slice() == s).map(|e| e.1.clone()))
+}
+
+/// Keeps another thread's tokens of s (kept_tokens) for this thread's tokenize. In debug builds, checked
+pub(crate) fn keep_tokens_of(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
+    debug_assert!(*toks == tokenize_text(s));
+    if s.len() >= TOKENIZED_MIN {
+        keep_tokens(s, toks);
+    }
 }
 
 /// Keeps the tokens of a large text (tokenize), the oldest kept dropped
-fn keep_tokens(s: &[u8], toks: Rc<Vec<(u8, usize, usize)>>) {
+fn keep_tokens(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
     TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(i) = m.iter().position(|e| e.0.as_slice() == s) {
@@ -7769,7 +7786,7 @@ fn rename_module_collisions_pass(
         })
     };
     let mut toks = tokenize_shared(s);
-    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, Rc::make_mut(&mut toks)) } else { LSet::default() };
+    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, Arc::make_mut(&mut toks)) } else { LSet::default() };
     // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
     let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -7818,10 +7835,13 @@ fn rename_module_collisions_pass(
     }
     let scope_of = |k: usize| -> usize { scope_tab[k] };
     // (`{` のトークン → それを開くモジュール、パス → モジュール)
-    let mut open_of: LMap<usize, usize> = LMap::default();
+    // (by the `{` token, in order: the loop below reads the tokens in order, and finds each by a cursor, not a
+    //  lookup for every token)
+    let mut opens: Vec<(usize, usize)> = mods.iter().enumerate().map(|(i, m)| (m.1, i)).collect();
+    opens.sort_by_key(|o| o.0);
+    let mut next_open = 0;
     let mut mod_of_path: LMap<Vec<Vec<u8>>, usize> = LMap::default();
     for (i, m) in mods.iter().enumerate() {
-        open_of.insert(m.1, i);
         if !mod_of_path.contains_key(&m.0) {
             mod_of_path.insert(m.0.clone(), i);
         }
@@ -7835,7 +7855,16 @@ fn rename_module_collisions_pass(
     let mut scope_depth: Vec<(usize, i32)> = vec![(usize::MAX, 0)];
     let mut k = 0;
     while k < toks.len() {
-        if let Some(&m) = open_of.get(&k) {
+        while next_open < opens.len() && opens[next_open].0 < k {
+            next_open += 1;
+        }
+        // (the last of a `{` that opens two, as the map this was kept the one put last)
+        let mut opened = None;
+        while next_open < opens.len() && opens[next_open].0 == k {
+            opened = Some(opens[next_open].1);
+            next_open += 1;
+        }
+        if let Some(m) = opened {
             depth += 1;
             scope_depth.push((m, depth));
             k += 1;

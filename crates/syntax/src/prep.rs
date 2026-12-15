@@ -1861,7 +1861,7 @@ pub fn std_renames(src: &str) -> Option<String> {
 }
 
 /// std_renames, with src's tokens in toks when it read them (to be read again by a later scan of src)
-pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<Vec<(u8, usize, usize)>>) -> Option<String> {
+pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>) -> Option<String> {
     // A qualified path or an import from one of these modules needs a path separator.
     let b = src.as_bytes();
     let has = |w: &str| memchr::memmem::find(b, w.as_bytes()).is_some();
@@ -1879,7 +1879,9 @@ pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<Vec<(u8, us
     }
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = src.to_string();
-    let mut changed = false;
+    // (each rename's place: the names are replaced by names of their length, `out` in place, and its tokens are src's
+    // worked out by these (lexer::note_rewrite))
+    let mut edits: Vec<(usize, usize, usize)> = vec![];
     // (src's tokens (toks), when a name is to be renamed or a `use` is read)
     let scopes_base: std::cell::OnceCell<UseScopesBase> = std::cell::OnceCell::new();
     // (what follows each `mod` and `as` keyword, the words around it no identifier's: where a local module of a
@@ -1926,19 +1928,19 @@ pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<Vec<(u8, us
                 || (m == "mpsc" && ["std", "core", "alloc"].into_iter().any(starts_with_name))
         });
         let scoped = (has_imports || local_module)
-            .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize(b)))), src, m, name));
-        let cur = std::mem::take(&mut out);
-        let cb = cur.as_bytes();
+            .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize_shared(b)))), src, m, name));
+        // (the places of this name to rename, read in the text the renames before it made; written after)
+        let mut renames: Vec<usize> = vec![];
+        let cb = out.as_bytes();
         let mut i = 0;
         let finder = memchr::memmem::Finder::new(name);
         while let Some(k) = finder.find(&cb[i..]) {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
-            out.push_str(&cur[i..at]);
             // All replacements preserve byte offsets. The lexer excludes comments and literal contents.
             let token = || {
-                let t = toks.get_or_init(|| crate::lexer::tokenize(b));
+                let t = toks.get_or_init(|| crate::lexer::tokenize_shared(b));
                 let k = t.partition_point(|x| x.1 < at);
                 t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at).then_some((t.as_slice(), k))
             };
@@ -1975,16 +1977,22 @@ pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<Vec<(u8, us
                     }
                 });
             if rename && token().is_some() {
-                out.push_str(to);
-                changed = true;
-            } else {
-                out.push_str(name);
+                renames.push(at);
             }
             i = end;
         }
-        out.push_str(&cur[i..]);
+        debug_assert!(name.len() == to.len());
+        for at in renames {
+            out.replace_range(at..at + name.len(), to);
+            edits.push((at, at + name.len(), to.len()));
+        }
     }
-    changed.then_some(out)
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_unstable();
+    crate::lexer::note_rewrite(b, out.as_bytes(), &edits);
+    Some(out)
 }
 
 /// The first token of an identifier path and whether it starts with `::`.
@@ -2321,7 +2329,10 @@ struct UseScopesBase<'a> {
 fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBase<'a> {
     let b = src.as_bytes();
     let tk = |k: usize| &src[toks[k].1..toks[k].2];
-    let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
+    // (by bytes: these read each of the source's tokens, hundreds of thousands in a workspace's joined source. A
+    // symbol token is one byte)
+    let sym = |k: usize, c: u8| toks[k].0 == 1 && b[toks[k].1] == c;
+    let word = |k: usize, w: &[u8]| toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
     // (every brace block, with whether it is a module's body: a `use` in a fn body is that body's)
     let mut blocks: Vec<(usize, usize, bool)> = vec![];
     let mut parents: Vec<usize> = vec![];
@@ -2331,23 +2342,37 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
     // (an enum's body: the first brace after the keyword, before any `;` or `}`)
     let mut enum_bodies: Vec<bool> = vec![];
     let mut after_enum = false;
-    for k in 0..toks.len() {
-        if sym(k, "{") {
-            let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
-            parents.push(open.last().copied().unwrap_or(usize::MAX));
-            open.push(blocks.len());
-            blocks.push((toks[k].1, b.len(), is_mod));
-            macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
-            enum_bodies.push(std::mem::take(&mut after_enum));
-        } else if sym(k, "}") {
-            after_enum = false;
-            if let Some(o) = open.pop() {
-                blocks[o].1 = toks[k].1;
+    // (the `use` and `mod` keywords and those of the type definitions, read below once the blocks are known)
+    let mut keywords: Vec<usize> = vec![];
+    for (k, &(kind, a, e)) in toks.iter().enumerate() {
+        if kind == 1 {
+            match b[a] {
+                b'{' => {
+                    let is_mod = k >= 2 && toks[k - 1].0 == 0 && word(k - 2, b"mod");
+                    parents.push(open.last().copied().unwrap_or(usize::MAX));
+                    open.push(blocks.len());
+                    blocks.push((a, b.len(), is_mod));
+                    macro_blocks.push(k >= 1 && sym(k - 1, b'!') || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, b'!'));
+                    enum_bodies.push(std::mem::take(&mut after_enum));
+                }
+                b'}' => {
+                    after_enum = false;
+                    if let Some(o) = open.pop() {
+                        blocks[o].1 = a;
+                    }
+                }
+                b';' => after_enum = false,
+                _ => {}
             }
-        } else if sym(k, ";") {
-            after_enum = false;
-        } else if toks[k].0 == 0 && tk(k) == "enum" {
-            after_enum = true;
+        } else if kind == 0 && matches!(e - a, 3..=6) {
+            match &b[a..e] {
+                b"enum" => {
+                    after_enum = true;
+                    keywords.push(k);
+                }
+                b"use" | b"mod" | b"struct" | b"trait" | b"type" | b"union" => keywords.push(k),
+                _ => {}
+            }
         }
     }
     let mut sc = UseScopes {
@@ -2361,12 +2386,20 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
         enum_bodies,
     };
     let mut imports = vec![];
-    let mut k = 0;
-    while k < toks.len() {
-        if toks[k].0 == 0 && tk(k) == "use" {
+    let mut definitions = vec![];
+    // (the tokens a `use` holds, to its `;`, are no keywords of their own)
+    let mut next = 0;
+    for &k in &keywords {
+        if k + 1 < toks.len() && toks[k + 1].0 == 0 && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
+            definitions.push((tk(k + 1), toks[k].1));
+        }
+        if k < next {
+            continue;
+        }
+        if word(k, b"use") {
             let start = toks[k].2;
             let mut j = k + 1;
-            while j < toks.len() && !sym(j, ";") {
+            while j < toks.len() && !sym(j, b';') {
                 j += 1;
             }
             let end = toks.get(j).map_or(b.len(), |t| t.1);
@@ -2376,23 +2409,15 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
             sc.imports.push((start, end));
             imports.push((at, slot, use_leaves(tree)));
             // (`use super::*;`: the module's parent's imports are its own too)
-            let flat: String = tree.chars().filter(|c| !c.is_whitespace()).collect();
-            if flat == "super::*" {
+            if tree.chars().filter(|c| !c.is_whitespace()).eq("super::*".chars()) {
                 sc.super_globs[slot] = true;
             }
-            k = j;
-        } else if toks[k].0 == 0 && tk(k) == "mod" && toks.get(k + 2).is_some()
-            && toks[k + 1].0 == 0 && (sym(k + 2, "{") || sym(k + 2, ";"))
+            next = j + 1;
+        } else if word(k, b"mod") && toks.get(k + 2).is_some()
+            && toks[k + 1].0 == 0 && (sym(k + 2, b'{') || sym(k + 2, b';'))
         {
             let body = sc.blocks.binary_search_by_key(&toks[k + 2].1, |t| t.0).ok().map(|index| index + 1);
             sc.modules.push((sc.block_at(toks[k].1), tk(k + 1), ModuleTarget::Local(body)));
-        }
-        k += 1;
-    }
-    let mut definitions = vec![];
-    for k in 0..toks.len().saturating_sub(1) {
-        if toks[k].0 == 0 && toks[k + 1].0 == 0 && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
-            definitions.push((tk(k + 1), toks[k].1));
         }
     }
     UseScopesBase { sc, macro_blocks, imports, definitions }

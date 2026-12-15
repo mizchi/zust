@@ -23,7 +23,7 @@ pub struct FrontMemo {
     /// The dependencies' part of a workspace crate's source, and what is kept of it between builds
     pub deps: DepMemo,
     /// The tokens (lexer::tokenize) of the source the last with_prelude call was given, when it read them
-    pub src_tokens: Option<Vec<(u8, usize, usize)>>,
+    pub src_tokens: Option<std::sync::Arc<Vec<(u8, usize, usize)>>>,
 }
 
 /// A workspace crate's source as zago gives it: the crate's own lines, then its dependencies' interfaces (each a `pub
