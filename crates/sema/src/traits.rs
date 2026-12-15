@@ -2312,7 +2312,13 @@ impl TraitDb {
         let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
         let callables = self.nominal_callable_bounds.get(tr).and_then(|by_item| by_item.get(&clause.item))
             .map(Vec::as_slice).unwrap_or(&[]);
-        (clause.exact && clause.where_ok).then_some((clause.body.as_slice(), callables))
+        // A built-in associated binding may be left for later checking while
+        // the unique impl's callable signature still constrains its input.
+        if !clause.where_ok || !clause.exact && (!clause.loose || callables.is_empty()) {
+            return None;
+        }
+        let predicates = if clause.exact { clause.body.as_slice() } else { &[] };
+        Some((predicates, callables))
     }
 
     /// The signature of a unique callable blanket impl whose trait arguments
