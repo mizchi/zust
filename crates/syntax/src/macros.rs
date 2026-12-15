@@ -1120,8 +1120,13 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
                     continue;
                 }
                 // (a closure's parameters where an operand starts, `|s, d| s * d` (tiny-skia's `blend_fn!`): their
-                // commas end neither the fragment nor the parameters' list; `||` has none)
-                if kind == "expr" && !after_operand && punct_at(toks, n, '|') && !pair_at(toks, n, '|', '|') {
+                // commas end neither the fragment nor the parameters' list. `||` has none, and both of its tokens are
+                // passed: its second `|` is no list's start (libm's `init: || { .. }, call: |p: F| ..`)
+                if kind == "expr" && !after_operand && pair_at(toks, n, '|', '|') {
+                    n += 2;
+                    continue;
+                }
+                if kind == "expr" && !after_operand && punct_at(toks, n, '|') {
                     if let Some(close) = (n + 1..toks.len()).find(|&k| punct_at(toks, k, '|')) {
                         n = close + 1;
                         continue;
