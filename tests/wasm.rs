@@ -142,6 +142,27 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
 }
 
 #[test]
+fn wasm_c_single_scalar_aggregate_results() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_c_scalar_result");
+    let module = dir.0.join("scalar-result.wasm");
+    build_wasm(Path::new("tests/wasm/c_scalar_result.rs"), &module).unwrap();
+    let output = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         const instance = new WebAssembly.Instance(m, { env, host: { give: value => value + 1 } });
+         for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
+             if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
+                 throw new Error(`wrong ABI for ${name}`);
+             }
+         }"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn wasm_preserves_custom_sections_and_import_modules() {
     if !ready() {
         return;

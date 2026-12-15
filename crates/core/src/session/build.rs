@@ -639,7 +639,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let mut key = Vec::with_capacity(b.code.len() + 64);
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            sig_key(&acg::clif_sig(sig), &mut key);
+            sig_key(&acg::clif_sig(prog, sig), &mut key);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);
