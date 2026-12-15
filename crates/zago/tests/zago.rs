@@ -1584,6 +1584,31 @@ fn wasm32_runs_like_native() {
 }
 
 #[test]
+fn wasm_bindgen_library_checks_and_builds() {
+    let manifest = fixture("wasm-bindgen/Cargo.toml");
+    let target = Scratch::new("wasm-bindgen-library");
+    let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
+    assert!(ok, "cargo fetch wasm-bindgen: {err}");
+    for phase in ["check", "build"] {
+        let (ok, _, err) = zago(&[phase, "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+        assert!(ok, "zago {phase} wasm-bindgen: {err}");
+    }
+    let output = target.0.join("zust/wasm32-unknown-unknown/debug/app-wasm-bindgen.wasm");
+    assert!(output.is_file(), "missing Wasm module at {}", output.display());
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(
+            "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+             const names = WebAssembly.Module.exports(module).map(e => e.name);
+             const binding = names.find(name => name.startsWith('answer_'));
+             if (!binding || !names.includes('__wbindgen_describe_' + binding)) {
+                 throw new Error('missing the wasm-bindgen export or its descriptor');
+             }"
+        ).arg(output));
+        assert!(ok, "wasm-bindgen module exports: {err}");
+    }
+}
+
+#[test]
 fn registry_crates_run_like_cargo() {
     // (the crates on every core: each is built by cargo and by zago)
     let crates = ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"];

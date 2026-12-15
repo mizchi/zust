@@ -1078,17 +1078,18 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);
             changed = true;
+            let attrs_end = if pclose > after && t(pclose - 1) == b"," { pclose - 1 } else { pclose };
             // (`#[cfg_attr(p, cfg(q))]` with p true is `#[cfg(q)]`)
             let mut name = name;
-            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == pclose {
+            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == attrs_end {
                 v = eval(s, &toks, after + 3, c).0;
                 name = b"cfg";
             }
             if name == b"cfg_attr" {
-                if v && t(after) == b"," {
-                    // `#[cfg_attr(p, a, b)]` → `#[         a, b ]`
+                if v && t(after) == b"," && after + 1 < attrs_end {
+                    // Keep the configured attributes and remove the optional trailing comma.
                     blank(&mut out, toks[lb + 1].1, toks[after].2);
-                    blank(&mut out, toks[pclose].1, toks[pclose].2);
+                    blank(&mut out, toks[attrs_end].1, toks[pclose].2);
                     i = after + 1;
                     continue;
                 }
@@ -1431,6 +1432,9 @@ mod tests {
         assert_eq!(run("struct S { #[serde(x)] #[cfg(test)] a: u8, b: u8 }", &[]), "struct S { b: u8 }");
         assert_eq!(run("#[derive(Debug)] #[cfg_attr(test, inline)] #[cfg(test)] struct A;", &[]), "");
         assert_eq!(run("#[cfg_attr(feature = \"std\", derive(Debug))] struct S;", &["std"]), "#[ derive(Debug) ] struct S;");
+        assert_eq!(run("#[cfg_attr(all(), export_name = \"f\",)] fn g() {}", &[]), "#[ export_name = \"f\" ] fn g() {}");
+        assert_eq!(run("#[cfg_attr(all(), cfg(any()),)] fn g() {} fn f() {}", &[]), "fn f() {}");
+        assert_eq!(run("#[cfg_attr(all(),)] fn f() {}", &[]), "fn f() {}");
         assert_eq!(run("#![cfg_attr(not(feature = \"std\"), no_std)] fn f() {}", &["std"]), "fn f() {}");
         assert_eq!(run("let a = cfg!(all(unix, target_pointer_width = \"64\"));", &[]), "let a = true ;");
         // (in the arguments of std's format macros too; a user macro's are left for after its expansion)

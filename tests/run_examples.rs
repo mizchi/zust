@@ -48,6 +48,32 @@ fn private_dir(prefix: &str) -> PrivateDir {
 }
 
 #[test]
+fn panic_any_reports_string_and_opaque_payloads() {
+    let dir = private_dir("zust_panic_any");
+    let source = dir.join("main.rs");
+    let binary = dir.join("panic-any");
+    std::fs::write(&source, r#"
+fn main() {
+    let selector = std::env::args().nth(1).unwrap();
+    match selector.as_str() {
+        "borrowed" => std::panic::panic_any("borrowed payload"),
+        "owned" => std::panic::panic_any(String::from("owned payload")),
+        _ => std::panic::panic_any(77u8),
+    }
+}
+"#).unwrap();
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .arg(&source).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    for (argument, message) in [("borrowed", "borrowed payload"), ("owned", "owned payload"), ("opaque", "Box<dyn Any>")] {
+        let result = std::process::Command::new(&binary).arg(argument).output().unwrap();
+        assert_eq!(result.status.code(), Some(101));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
 fn file_macro_uses_its_invocation_source_path() {
     let dir = private_dir("zust_file_macro");
     let root = dir.join("root.rs");

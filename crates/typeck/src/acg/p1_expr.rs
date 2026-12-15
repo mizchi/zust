@@ -3044,6 +3044,7 @@ impl Cx<'_> {
                     }
                 }
                 let int_lit = matches!(strip_paren(x), Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Int(i)) if i.suffix().is_empty()));
+                let cast_target = if to == Ty::Param(crate::program::HOLE) { expected } else { Some(to) };
                 let hint = if int_lit && matches!(to, Ty::Ptr(..)) {
                     // (`0 as *mut u8`: an address)
                     Some(Ty::Usize)
@@ -3065,6 +3066,11 @@ impl Cx<'_> {
                         }
                     }
                     Some(Ty::U8)
+                } else if self.prog.target.is_wasm()
+                    && cast_target.is_some_and(|ty| matches!(ty, Ty::Ptr(_, pointee) if !pointee.is_unsized()))
+                    && self.fn_item(strip_paren(x)).is_some()
+                {
+                    cast_target
                 } else if let (Ty::Fn(_), Expr::Path(q, path)) = (to, strip_paren(x))
                     && (q.is_some() || path.segs.len() > 1 || self.lookup(&path.segs[0].name).is_none())
                     && self.fn_item(strip_paren(x)).is_none_or(|f| self.prog.sigs[f as usize].is_generic())

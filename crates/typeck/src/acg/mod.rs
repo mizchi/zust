@@ -6050,12 +6050,29 @@ impl Cx<'_> {
     }
 
     /// A bare trait-associated call can still have an unresolved owner.
-    fn syntactic_call_result(&self, function: &Expr, id: u32, sig: &FnSig) -> Option<Ty> {
+    fn syntactic_call_result(&self, function: &Expr, args: &[Expr], id: u32, sig: &FnSig) -> Option<Ty> {
         if !self.prog.self_ty_groups.is_empty() && !sig.has_self && sig.impl_trait.is_some()
             && let Expr::Path(None, path) = function
             && self.prog.static_trait_overloads(id, path).is_some()
         {
             return None;
+        }
+        // A direct call such as `ManuallyDrop::into_inner(value)` can reveal its
+        // source type before the caller chooses an overload of `From`.
+        if let Ty::Param(ret) = sig.ret
+            && !sig.has_self && sig.trait_of.is_none() && sig.impl_trait.is_none()
+            && args.len() == sig.params.len()
+            && let Expr::Path(None, path) = function
+            && path.segs.iter().all(|seg| seg.args.is_empty())
+            && !self.prog.overloads.contains_key(self.prog.names[id as usize].split('#').next()?)
+        {
+            let mut types = vec![None; sig.generics.len()];
+            if sig.params.iter().zip(args).all(|(&param, arg)| {
+                self.peek(arg).is_some_and(|ty| !self.prog.has_param(ty) && self.prog.match_ty_exact(param, ty, &mut types))
+            }) && let Some(ty) = types.get(ret as usize).copied().flatten()
+            {
+                return Some(ty);
+            }
         }
         Some(sig.ret)
     }
@@ -6160,11 +6177,11 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 self.prog.struct_by_p(&PPath::of(p), self.self_sid).map(Ty::Struct)
             }
-            Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2) => {
+            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2) => {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                     Some((sid, _)) => Some(Ty::Struct(sid)),
-                    None => self.callee(f).and_then(|(id, sig)| self.syntactic_call_result(f, id, sig)),
+                    None => self.callee(f).and_then(|(id, sig)| self.syntactic_call_result(f, args, id, sig)),
                 }
             }
             Expr::Path(None, p) => ident_of(p).and_then(|n| {
@@ -6173,8 +6190,8 @@ impl Cx<'_> {
                 })
             }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
-            Expr::Call(f, _) => match self.callee(f) {
-                Some((id, sig)) => self.syntactic_call_result(f, id, sig).filter(|&t| !self.prog.has_param(t)),
+            Expr::Call(f, args) => match self.callee(f) {
+                Some((id, sig)) => self.syntactic_call_result(f, args, id, sig).filter(|&t| !self.prog.has_param(t)),
                 None => {
                     let mut t = self.peek(f)?;
                     while let Ty::Ref(_, i) = t {
