@@ -17,15 +17,14 @@ needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 08:47 UTC on `c293a34`: 272 of 273 crates build (99.6% of their downloads); 6 errors in 1 packages.
+Survey of 2026-12-15 09:38 UTC on `327fe79`: 272 of 273 crates build (99.6% of their downloads); 4 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 0 |
 | 2 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.1% | 0 |
-| 3 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.1% | 0 |
-| 4 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
-| 5 | type annotations needed for `…` | none yet | 0.1% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
+| 4 | type annotations needed for `…` | none yet | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -34,7 +33,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
 | T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 
-No issue yet, the next to file: cannot infer the return type of this closure; annotate it (`… (0.1%); cannot use `…` because it was mutably borrowed (at N:N) (0.1%); type annotations needed for `…` (0.1%).
+No issue yet, the next to file: cannot infer the return type of this closure; annotate it (`… (0.1%); type annotations needed for `…` (0.1%).
 
 <!-- /crate-priorities -->
 
