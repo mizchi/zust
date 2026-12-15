@@ -111,12 +111,22 @@ impl FnSig {
 
     /// Whether the method's regions can be compared with the corresponding trait signature.
     pub fn comparable_method_regions(&self) -> bool {
+        self.regions.as_deref().is_none_or(|r| r.outlives.is_empty()) && self.comparable_method_regions_bounded(true)
+    }
+
+    /// comparable_method_regions, with bounds among the method's own lifetimes and 'static allowed (`fn foo<'a:
+    /// 'static>`), which make those lifetimes early-bound; the result's regions too unless `ret` is false
+    pub fn comparable_method_regions_bounded(&self, ret: bool) -> bool {
         self.regions.as_deref().is_none_or(|r| {
             let region = |c: u8| {
                 matches!(c, R_STATIC | R_ELIDED | R_ELIDED_ADT | R_DYN_DEFAULT)
                     || (c >= r.outer && (c as usize) < r.lts.len())
             };
-            r.outlives.is_empty() && r.ty_outlives.is_empty() && r.slots.iter().all(|codes| {
+            let own = |c: u8| c >= r.outer && (c as usize) < r.lts.len();
+            let slots = if ret { usize::MAX } else { self.params.len() };
+            r.outlives.iter().all(|&(a, b)| own(a) && (own(b) || b == R_STATIC))
+                && r.ty_outlives.is_empty()
+                && r.slots.iter().take(slots).all(|codes| {
                 let mut codes = codes.as_slice();
                 while let Some((&code, rest)) = codes.split_first() {
                     if code == R_DYN_ARGS {

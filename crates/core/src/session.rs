@@ -21690,14 +21690,22 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
         let we = t[ws..].find(';').map_or(t.len(), |k| ws + k);
         preds(&t[ws..we], ws, &mut raw);
     }
-    let idx = |n: &str| if n == "'static" { Some(-1) } else { names.iter().position(|x| x == n).map(|k| k as i32) };
+    // ('static is -1, and a lifetime not the GAT's own (the impl's or the trait's) -2)
+    let idx = |n: &str| match n {
+        "'static" => Some(-1),
+        "'_" => None,
+        _ => Some(names.iter().position(|x| x == n).map_or(-2, |k| k as i32)),
+    };
     let rel: Vec<(i32, i32, usize)> = raw.iter().filter_map(|(a, b, o)| Some((idx(a)?, idx(b)?, *o))).collect();
-    let outer = rel.len() < raw.len();
+    let outer = rel.len() < raw.len() || rel.iter().any(|&(a, b, _)| a == -2 || b == -2);
     (names, rel, outer)
 }
 
 /// E0276 for a generic associated type: the offset in the impl's text of an outlives between its own lifetimes that
-/// the trait's declaration does not imply (by the lifetimes' places; the same number of them)
+/// the trait's declaration does not imply (by the lifetimes' places; the same number of them), or of one of its own
+/// outliving a lifetime of the impl's (`where 'b: 'a` in `impl<'a, I> Iterable for &'a I`): the declaration's `where
+/// Self: 'a` gives only what outlives its own lifetimes, so that holds only when it makes the own one 'static
+/// (impl-trait/in-trait/bad-item-bound-within-rpitit.rs)
 fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
     let (dn, drel, d_outer) = gat_outlives(&blank_comments(decl));
     let (mn, mrel, _) = gat_outlives(&blank_comments(imp));
@@ -21724,7 +21732,9 @@ fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
         }
         false
     };
-    mrel.iter().find(|&&(a, b, _)| !implied(a, b)).map(|x| x.2)
+    // (a lifetime of the impl's outliving one of its own may be given by the declaration's `where Self: 'a`, and two
+    // of the impl's by its header: not compared)
+    mrel.iter().find(|&&(a, b, _)| a != -2 && !implied(a, b)).map(|x| x.2)
 }
 
 /// The where clause of an item's header text: (subject, bounds) of each predicate, split at depth 0 (None: no where)
