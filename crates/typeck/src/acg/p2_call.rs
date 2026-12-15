@@ -7624,12 +7624,20 @@ impl Cx<'_> {
                 return self.expr(&c, expected).map(Some);
             }
         }
-        if let Ty::Ref(_, slice @ Ty::Slice(_)) = t
+        if let Ty::Ref(mutable, inner @ (Ty::Slice(_) | Ty::Array(..))) = t
             && !self.prog.ref_impl_defaults(method).is_empty()
         {
             let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
-            let overridden = self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t));
-            if !overridden && (named.is_some() || !self.own_method_at(*slice, t, method)) {
+            let has_array_method = |receiver| self.prog.prim_method(receiver, method).is_some_and(|id| {
+                self.prog.sigs[id as usize].has_self && self.self_fits(id, receiver)
+                    && (self.prog.blanket_method(method) != Some(id) || self.prog.blanket_applies(id, receiver))
+            });
+            let overridden = if matches!(inner, Ty::Array(..)) {
+                has_array_method(t)
+            } else {
+                self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t))
+            };
+            if !overridden && (named.is_some() || !self.own_method_at(*inner, t, method)) {
                 let visible = |tr: &str| {
                     let short = tr.rsplit("__").next();
                     self.traits_in_scope().is_none_or(|scope| {
@@ -7638,14 +7646,29 @@ impl Cx<'_> {
                     })
                         && !self.prog.ref_trait_hidden(tr)
                 };
-                let default = self.prog.ref_self_default(t, method, named, visible)
-                    .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))?;
+                let default_at = |receiver| {
+                    self.prog.ref_self_default(receiver, method, named, visible)
+                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")))
+                };
+                let mut receiver_ty = t;
+                let mut default = default_at(t)?;
+                // Resolve the array candidates first. The unsized receiver then
+                // offers `&[T]` itself, but does not automatically borrow that reference.
+                if default.is_none()
+                    && let Ty::Array(element, _) = *inner
+                    && !mutable
+                    && !has_array_method(*inner)
+                    && !Program::std_inherent(Ty::Slice(element), method)
+                {
+                    receiver_ty = Ty::Ref(false, intern(Ty::Slice(element)));
+                    default = default_at(receiver_ty)?.filter(|&id| self.prog.sigs[id as usize].params.first() == Some(&Ty::Param(0)));
+                }
                 if let Some(id) = default {
                     let sig = &self.prog.sigs[id as usize];
-                    let Some(tr) = self.slice_ref_trait_path(sig, t) else { return Ok(None) };
+                    let Some(tr) = self.slice_ref_trait_path(sig, receiver_ty) else { return Ok(None) };
                     // The ordinary call path keeps a receiver reborrow alive
                     // when the default method returns a reference to its Self.
-                    let source = format!("<{} as {tr}>::{method}", self.prog.tn(t));
+                    let source = format!("<{} as {tr}>::{method}", self.prog.tn(receiver_ty));
                     let Ok(Expr::Path(owner, mut path)) = crate::parse::parse_expr_at(&source, msp.at) else { return Ok(None) };
                     path.segs.last_mut().unwrap().args = gargs.clone();
                     let receiver = match sig.params.first() {
@@ -16787,7 +16810,7 @@ impl Cx<'_> {
                     args.iter().all(|arg| matches!(arg, crate::types::TySyn::Named(name)
                         if name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')))
                 });
-                !name.contains(['\'', '(']) && simple_type_arguments
+                !name.contains('\'') && !argumentless.contains('(') && simple_type_arguments
                     && !self.prog.trait_lt_supers.get(argumentless).is_some_and(|(lifetimes, _)| !lifetimes.is_empty())
                     && !self.prog.trait_self_outlives.get(argumentless).is_some_and(|bounds| bounds.iter().any(|bound| bound != "static"))
             }

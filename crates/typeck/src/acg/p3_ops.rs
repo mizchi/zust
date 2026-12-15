@@ -950,6 +950,23 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
 
+        // An unsized place has the representation of its address, but its trait
+        // impl is selected for the place's type. In particular, a forwarding
+        // PartialEq<&str> impl can compare against *other to call PartialEq<str>.
+        if matches!(op, "==" | "!=") {
+            let operand_ty = |expr: &Expr, lowered: Ty| match lowered {
+                Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if self.peek(strip_paren(expr)) == Some(*inner) => *inner,
+                _ => lowered,
+            };
+            let (left_ty, right_ty) = (operand_ty(left, lt), operand_ty(right, rt));
+            if (left_ty != lt || right_ty != rt) && left_ty != right_ty
+                && let Some(equal) = self.trait_eq(l, left_ty, r, right_ty, SP)?
+            {
+                let value = if op == "!=" { self.b.ins().bxor_imm_u(equal, 1) } else { equal };
+                return Ok((Some(value), Ty::Bool));
+            }
+        }
+
         // `String == &str` / `&str == String`: compares with the String as a &str
         let (mut l, mut lt, mut r, mut rt) = (l, lt, r, rt);
         // (an unsized struct behind a reference's deref beside one a `Deref` impl gave, `*s.name() == *owned` with
@@ -1414,6 +1431,7 @@ impl Cx<'_> {
         let views = |t: Ty| -> Vec<(Ty, bool)> {
             match t {
                 Ty::Ref(_, i) => vec![(t, true), (*i, false)],
+                Ty::Str | Ty::Slice(_) => vec![(t, false)],
                 t => vec![(t, true)],
             }
         };
