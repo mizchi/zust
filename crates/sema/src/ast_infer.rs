@@ -1435,7 +1435,8 @@ impl Inf<'_> {
             return None;
         }
         let ty = self.env.params.iter().find(|(name, _)| *name == owner.name)?.1;
-        let root = self.gen_root.or_else(|| self.clo_root.map(|root| root.0))?;
+        let root = self.gen_root.or_else(|| self.clo_root.map(|root| root.0))
+            .or_else(|| self.clo_ctx.as_ref().map(|(root, _)| *root))?;
         let (_, bounds) = self.prog.sigs[root as usize].generics.iter().find(|(name, _)| *name == owner.name)?;
         let mut candidates = bounds.iter().filter_map(|bound| {
             let (name, arguments) = crate::ast_summary::bound_args(bound)?;
@@ -4248,6 +4249,10 @@ impl Inf<'_> {
                         }
                         v
                     }
+                    None if let Some(ci) = self.prog.root_const(p) => {
+                        let ty = self.prog.consts[ci as usize].ty;
+                        self.known(ty)
+                    }
                     // (a constant of the prelude's at its std path, `std::env::consts::EXE_EXTENSION`: its type, so a
                     // method called on it is found (cc))
                     None if let Some(ci) = self.prog.std_const(p) && !self.prog.has_param(self.prog.consts[ci as usize].ty) => {
@@ -6074,26 +6079,8 @@ impl Inf<'_> {
                 }
             }
         }
-        let callee = match f {
-            Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
-            // The inherent Box conversion takes precedence over traits with an into_raw method.
-            Expr::Path(None, p)
-                if matches!(p.segs.as_slice(), [.., owner, method] if owner.name == "Box" && method.name == "into_raw")
-                    && args.len() == 1
-                    && !self.prog.struct_index.contains_key("Box") => None,
-            Expr::Path(None, p) => self.fn_by(p),
-            _ => None,
-        };
-        if callee.is_none()
-            && let Expr::Path(None, path) = f
-            && let Some((base, id)) = self.prog.inferred_default_constructor(path)
-        {
-            let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
-            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
-            let owner = self.adt(base, parameters);
-            return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
-        }
-        if callee.is_none()
+        // A generic call uses its declared trait bound even when a blanket impl also supplies the same function name.
+        if !self.env.params.is_empty()
             && let Expr::Path(None, path) = f
             && let Some((id, owner, types)) = self.bound_static_fn(path)
             && self.prog.sigs[id as usize].params.len() == args.len()
@@ -6116,6 +6103,25 @@ impl Inf<'_> {
                 args.iter().map(|arg| self.expr(arg)).collect()
             };
             return self.apply_with(Some(id), arguments, 0, None, pre);
+        }
+        let callee = match f {
+            Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_some()) => None,
+            // The inherent Box conversion takes precedence over traits with an into_raw method.
+            Expr::Path(None, p)
+                if matches!(p.segs.as_slice(), [.., owner, method] if owner.name == "Box" && method.name == "into_raw")
+                    && args.len() == 1
+                    && !self.prog.struct_index.contains_key("Box") => None,
+            Expr::Path(None, p) => self.fn_by(p),
+            _ => None,
+        };
+        if callee.is_none()
+            && let Expr::Path(None, path) = f
+            && let Some((base, id)) = self.prog.inferred_default_constructor(path)
+        {
+            let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
+            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+            let owner = self.adt(base, parameters);
+            return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
         }
         if callee.is_none()
             && let Expr::Path(None, p) = f
