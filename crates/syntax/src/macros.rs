@@ -1119,6 +1119,19 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
                     n += 1;
                     continue;
                 }
+                // (a closure's parameters where an operand starts, `|s, d| s * d` (tiny-skia's `blend_fn!`): their
+                // commas end neither the fragment nor the parameters' list. `||` has none, and both of its tokens are
+                // passed: its second `|` is no list's start (libm's `init: || { .. }, call: |p: F| ..`)
+                if kind == "expr" && !after_operand && pair_at(toks, n, '|', '|') {
+                    n += 2;
+                    continue;
+                }
+                if kind == "expr" && !after_operand && punct_at(toks, n, '|') {
+                    if let Some(close) = (n + 1..toks.len()).find(|&k| punct_at(toks, k, '|')) {
+                        n = close + 1;
+                        continue;
+                    }
+                }
                 if let Some(s) = stop {
                     if at_stop(toks, n, s) {
                         break;
@@ -3627,7 +3640,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
                 e += 1;
             }
-            if builtin(&b[a..e]).is_some() { twice = true; break; }
+            // (a standard macro's name: a definition of it in a module shadows the standard one only there)
+            if builtin(&b[a..e]).is_some() || std::str::from_utf8(&b[a..e]).is_ok_and(crate::lexer::is_std_macro) { twice = true; break; }
             let body = def_text(e);
             match names.iter().find(|(n, _)| *n == &b[a..e]) {
                 Some((_, t)) if *t == body && !origins.track_macro_usage => {}
@@ -3724,9 +3738,14 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
         i += 1;
     }
+    // (one local definition of a standard macro's name (rustc-demangle's `macro_rules! write` in `mod v0`): renamed
+    // with the calls in its textual scope, so that a call outside it (`write!` in lib.rs) stays the standard macro)
+    let std_shadow = |name: &[u8], ds: &[usize]| {
+        ds.len() == 1 && toks[ds[0]].1 < dependency_start && std::str::from_utf8(name).is_ok_and(crate::lexer::is_std_macro)
+    };
     let mut dup: HashMap<&[u8], Vec<usize>> = defs.into_iter().filter_map(|(name, (ds, exported))| {
         let track = if builtin(name).is_some() { exported || !used.contains(&name) }
-            else { ds.len() > 1 && !exported && !used.contains(&name) };
+            else { (ds.len() > 1 || std_shadow(name, &ds)) && !exported && !used.contains(&name) };
         track.then_some((name, ds))
     }).collect();
     if dup.is_empty() {

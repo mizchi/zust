@@ -1178,8 +1178,24 @@ fn rustc_command(member: bool) -> Command {
     c
 }
 
+/// `RUSTC`, or the toolchain's own rustc as the directory zago runs in selects it. rustup's `rustc` is a proxy that
+/// picks the toolchain from the directory it runs in, and zago runs rustc in each package's directory: a registry
+/// package with a `rust-toolchain.toml` of its own (convert_case 0.10 pins 1.83.0) would get that toolchain, which
+/// cannot read the rlibs the others wrote. Under cargo the rustup proxy puts the toolchain's `bin` first on the PATH,
+/// so every rustc cargo starts is that one; the path in the sysroot does the same here
 fn rustc() -> String {
-    std::env::var("RUSTC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "rustc".into())
+    static RUSTC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUSTC
+        .get_or_init(|| {
+            if let Some(r) = std::env::var("RUSTC").ok().filter(|s| !s.is_empty()) {
+                return r;
+            }
+            let out = Command::new("rustc").args(["--print", "sysroot"]).stderr(std::process::Stdio::null()).output();
+            let root = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let exe = root.map(|r| Path::new(&r).join("bin").join("rustc")).filter(|p| p.is_file());
+            exe.map(|p| p.display().to_string()).unwrap_or_else(|| "rustc".into())
+        })
+        .clone()
 }
 
 /// Which rustc builds the host libraries and scripts (`rustc -vV`, hashed): a part of their cache keys, so a new
