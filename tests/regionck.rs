@@ -15695,7 +15695,7 @@ fn part158_impl_trait_results_of_diverging_bodies_return_sites_and_bound_names()
         ("fn f() -> impl std::fmt::Display { loop {} }\n", Some((1, "the trait bound `(): Display` is not satisfied")), None),
         ("fn f() -> impl std::fmt::Debug { panic!(\"x\") }\n", None, None),
         ("fn f() -> impl Clone + Copy { loop {} }\n", None, None),
-        ("fn f() -> impl Iterator<Item = u8> { loop {} }\n", Some((1, "the trait bound `(): Iterator<Item = u8>` is not satisfied")), Some((1, "the trait bound `!: Iterator<Item = u8>` is not satisfied"))),
+        ("fn f() -> impl Iterator<Item = u8> { loop {} }\n", Some((1, "`()` is not an iterator")), Some((1, "`!` is not an iterator"))),
         ("fn f() -> impl Default { todo!() }\n", Some((1, "this function depends on never type fallback being `()`")), Some((1, "the trait bound `!: Default` is not satisfied"))),
         ("fn f() -> impl std::ops::Add<u32> { unimplemented!() }\n", Some((1, "the trait bound `(): Add<u32>` is not satisfied")), Some((1, "the trait bound `!: Add<u32>` is not satisfied"))),
         ("fn f() -> impl Send + Sync + 'static { loop {} }\n", None, None),
@@ -16074,5 +16074,73 @@ fn part161_defining_uses_follow_lexical_bindings() {
     todo!()
 }
 "#, None, None),
+    ]);
+}
+
+#[test]
+fn part162_impl_future_of_values_that_are_not_futures() {
+    // (E0277 "`()` is not a future" for `-> impl Future` / `impl IntoFuture` (+ Send, nested in `Option<impl Future>`)
+    // of `()`, a scalar, `&str` or a reference to a scalar, and of a diverging body's `()` (`!` in 2024). Accepted:
+    // async blocks and fns, std's futures, boxed and pinned futures, a parameter bounded by Future, a trait of the
+    // program's named Future. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    1\n}\n", Some((2, "`i32` is not a future")), Some((2, "`i32` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl IntoFuture {\n    ()\n}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    \"a\"\n}\n", Some((2, "`&str` is not a future")), Some((2, "`&str` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future + Send {\n    true\n}\n", Some((2, "`bool` is not a future")), Some((2, "`bool` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> Option<impl Future> {\n    Some(())\n}\n", Some((2, "`()` is not a future")), Some((2, "`()` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f(x: &u8) -> impl Future + '_ {\n    x\n}\n", Some((2, "`&u8` is not a future")), Some((2, "`&u8` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future<Output = u8> {\n    async { 1 }\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    std::future::ready(())\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl IntoFuture {\n    async {}\n}\n", None, None),
+        ("trait Future {}\nimpl Future for () {}\nfn f() -> impl Future {}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nasync fn g() {}\nfn f() -> impl Future {\n    g()\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> Box<dyn Future<Output = ()>> {\n    Box::new(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    Box::pin(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f<F: Future>(x: F) -> impl Future {\n    x\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> std::pin::Pin<Box<dyn Future<Output = ()>>> {\n    Box::pin(async {})\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future<Output = impl Send> {\n    async { 1u8 }\n}\n", None, None),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    loop {}\n}\n", Some((2, "`()` is not a future")), Some((2, "`!` is not a future"))),
+        ("use std::future::{Future, IntoFuture};\nfn f() -> impl Future {\n    todo!()\n}\n", Some((2, "`()` is not a future")), Some((2, "`!` is not a future"))),
+    ]);
+}
+
+#[test]
+fn part162_calls_of_a_fn_in_its_own_body_for_other_arguments() {
+    // (A generic fn's `impl Trait` result given by a call of the fn itself whose arguments make another instance
+    // (`Some(t)`, `&t`, `(t,)`, a literal, a turbofish type, the fn's own result, another fn's `impl Trait` result):
+    // E0720 when no other value gives the hidden type, E0792 at the last value when one does. Accepted: calls that pass
+    // the parameters on (`f(n - 1, t)`, `f(t.clone())`), with or without another value. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn opaque<T>(t: T) -> impl Sized {\n    opaque(Some(t))\n}\n", Some((1, "cannot resolve opaque type (`opaque` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`opaque` returns its own result for other arguments)"))),
+        ("fn g<T>(t: T) -> impl Sized {\n    if true {\n        return g(Some(t));\n    }\n    loop {}\n}\n", Some((1, "cannot resolve opaque type (`g` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`g` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return 1;\n    }\n    f(n - 1, Some(t))\n}\n", Some((5, "expected generic type parameter, found `Option<T>`")), Some((5, "expected generic type parameter, found `Option<T>`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, Some(t));\n    }\n    1\n}\n", Some((5, "expected generic type parameter, found `Option<T>`")), Some((5, "expected generic type parameter, found `Option<T>`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, Some(t));\n    }\n    panic!()\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return f::<u8>(1, 2);\n    }\n    1\n}\n", Some((5, "expected generic type parameter, found `u8`")), Some((5, "expected generic type parameter, found `u8`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, &t);\n    }\n    1u8\n}\n", Some((5, "expected generic type parameter, found `&T`")), Some((5, "expected generic type parameter, found `&T`"))),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, 5u8);\n    }\n    todo!()\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(t: T) -> impl Sized {\n    f((t,))\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(t: T) -> impl Sized {\n    f([t])\n}\n", Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)")), Some((1, "cannot resolve opaque type (`f` returns its own result for other arguments)"))),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n == 0 {\n        return 1;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T: Clone>(n: u32, t: T) -> impl Clone {\n    if n == 0 {\n        return t;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn g<T>(t: &'static T) -> &'static impl Sized {\n    if true {\n        return g(t);\n    }\n    todo!()\n}\n", None, None),
+        ("fn f<T>(t: T) -> impl Sized {\n    f(t)\n}\n", None, None),
+        ("fn f() -> impl Sized {\n    f()\n}\n", None, None),
+        ("fn f<T: Clone>(n: u32, t: T) -> impl Clone {\n    let t = t.clone();\n    if n == 0 {\n        return t;\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T>(c: bool, t: T) -> impl Sized {\n    if c {\n        return f(c, t);\n    }\n    panic!()\n}\n", None, None),
+        ("fn f<T: Clone>(c: bool, t: T) -> impl Clone {\n    if c {\n        return f(false, t.clone());\n    }\n    t\n}\n", None, None),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    if n > 0 {\n        return f(n - 1, t);\n    }\n    (n, 1)\n}\n", None, None),
+        ("fn f<T>(t: T) -> impl Sized {\n    let g = |x: u8| {\n        return Some(x);\n    };\n    let _ = g(1);\n    f(t)\n}\n", None, None),
+        ("fn f<T, U>(t: T, u: U) -> impl Sized {\n    f::<T, U>(t, u)\n}\n", None, None),
+        ("fn f<T>(n: u32, t: T) -> impl Sized {\n    match n {\n        0 => return 1,\n        _ => {}\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T>(n: u32, _: T) -> impl Copy {\n    let f = |n: u32, value: u8| n as u8 + value;\n    if n == 0 {\n        return f(1, 2u8);\n    }\n    3u8\n}\n", None, None),
+        ("fn f<T>(_: T) -> impl Copy {\n    let f = |value: u8| value;\n    f(2u8)\n}\n", None, None),
+        ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    if true {\n        return x;\n    }\n    repeat(wrap(x))\n}\n", Some((8, "expected generic type parameter, found `impl Sized`")), Some((8, "expected generic type parameter, found `impl Sized`"))),
+        ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    repeat(wrap(x))\n}\n", Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)")), Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)"))),
+        ("pub fn wrap<T>(x: T) -> T {\n    x\n}\nfn repeat<T>(c: bool, x: T) -> impl Sized {\n    if c {\n        return x;\n    }\n    repeat(c, wrap(x))\n}\n", None, None),
+        ("trait T {}\nfn wrap(x: impl T) -> impl T {\n    wrap(wrap(x))\n}\n", Some((2, "cannot resolve opaque type (`wrap` returns its own result for other arguments)")), Some((2, "cannot resolve opaque type (`wrap` returns its own result for other arguments)"))),
+        ("trait T {}\nimpl T for u8 {}\nfn wrap(c: bool, x: impl T) -> impl T {\n    if c {\n        return wrap(false, x);\n    }\n    x\n}\n", None, None),
     ]);
 }

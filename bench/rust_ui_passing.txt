@@ -4095,6 +4095,7 @@ run-pass	impl-header-lifetime-elision/trait-underscore.rs
 compile-fail	impl-trait/apit/arg-position-impl-trait-too-long.rs
 compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
 compile-fail	impl-trait/associated-type-cycle.rs
+compile-fail	impl-trait/auto-trait-leakage/auto-trait-contains-err.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
@@ -4200,6 +4201,7 @@ check-pass	impl-trait/in-trait/variances-of-gat.rs
 compile-fail	impl-trait/in-trait/wf-bounds.rs
 check-pass	impl-trait/in-trait/where-clause.rs
 check-pass	impl-trait/inside-item-nested-in-anon-const.rs
+compile-fail	impl-trait/issues/fuzzer-ice-issue-112201.rs
 compile-fail	impl-trait/issues/infinite-impl-trait-issue-38064.rs
 compile-fail	impl-trait/issues/issue-100075-2.rs
 check-pass	impl-trait/issues/issue-100187.rs
