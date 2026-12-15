@@ -165,6 +165,8 @@ fn associated_constants_of_callable_trait_objects_resolve_through_bounds() {
     let source = r#"
 use std::marker::PhantomData;
 trait Callback { const MUTABLE: bool; }
+impl<R> Callback for dyn Fn() -> R { const MUTABLE: bool = false; }
+impl<R> Callback for dyn FnMut() -> R { const MUTABLE: bool = true; }
 impl<A, R> Callback for dyn Fn(A) -> R { const MUTABLE: bool = false; }
 impl<A, R> Callback for dyn FnMut(A) -> R { const MUTABLE: bool = true; }
 trait Describe { fn describe() -> bool; }

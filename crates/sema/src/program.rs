@@ -4472,16 +4472,10 @@ impl Program {
                     let pk = p.consts[prev as usize].item as usize;
                     let other_block = header(ii).is_some() && header(pk).is_some() && header(ii) != header(pk);
                     match (trait_of(ii), trait_of(pk)) {
-                        // (two of one trait impl's: a real duplicate. But impls for trait objects of each arity,
-                        // `impl Tr for dyn Fn(A) -> R` and `.. for dyn Fn(A, B) -> R`, are one `__dyn_Fn` here: the
-                        // first one's stands when they give it alike, `const IS_MUT: bool = false;`)
+                        // Each impl remains selectable by its full self type, including callable
+                        // objects of different arities with the same associated constant value.
                         (Some(a), Some(b)) if a == b => {
-                            // (not two in one impl: `impl Tr for dyn Obj { const N: bool = false; const N: bool = false; }`
-                            // is E0201's duplicate)
-                            if n.starts_with("__dyn_") && ii != pk && other_block && sums[pk].consts.iter().any(|c| c.0 == n && c.2 == *e) {
-                                // (kept under a name no path reaches: the consts stay in the summaries' order)
-                                n = format!("{n}#dyn{}", p.consts.len());
-                            } else if other_block {
+                            if other_block {
                                 // (two impls of one trait for one type, with other trait arguments or self types:
                                 // `impl ToInt<i8> for Z0` and `impl ToInt<i16> for Z0` (typenum), `impl FixedTag for S`
                                 // and `impl FixedTag for &S` (der). Each has its own; a use chooses (pick_const))
