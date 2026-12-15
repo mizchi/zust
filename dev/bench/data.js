@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797310047180,
+  "lastUpdate": 1797310056219,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -508401,6 +508401,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d568742d0288b30b2c1cb17d6d9d185322f32263"
         },
         "date": 1797308124946,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1684,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.26,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6519,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d3ad6fb01b50a94aea68257de3054cd542bd417",
+          "message": "Infer callback types through associated and forwarded trait bounds (#2064)\n\n* Link blanket adapter projections to their callable result\n\n* Infer extension trait arguments from caller and callback bounds\n\n* Infer callback inputs through trait impls with built-in bindings",
+          "timestamp": "2026-12-15T13:37:32+09:00",
+          "tree_id": "92c6095dddf89a076b556809ad6a957ac477a14f",
+          "url": "https://github.com/mizchi/zust/commit/6d3ad6fb01b50a94aea68257de3054cd542bd417"
+        },
+        "date": 1797310055014,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
