@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797360634304,
+  "lastUpdate": 1797360645937,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -516192,6 +516192,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9b670db801d7ce4dc18ca02e81324f94f1ced0b7"
         },
         "date": 1797357964325,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eff99cccd161a396fc6dd45f5782eba38071027b",
+          "message": "Fix trait and borrow checking in Reqwest’s dependency stack (#2086)\n\n* Resolve concrete Future layout bounds with bounded proofs\n\n* Track projected pin regions and infer empty Option arguments\n\n* Honor consuming trait methods on fields captured by closures\n\n* Check projected bounds before selecting a nominal trait impl\n\n* Keep Cursor payload types visible during method probing\n\n* Preserve two-phase borrows when lowering calls through trait bounds\n\n* Infer Result residuals through Poll wrappers\n\n* Propagate caller trait arguments before lowering enum values\n\n* Qualify associated types in caller trait arguments\n\n* Infer generic arguments through mutable deref coercions\n\n* Support replacing values in boxed pins\n\n* Track consuming conversions in nested closure captures\n\n* End statement temporary loans on loop exits\n\n* Limit early trait inference to enum constructor arguments\n\n* Resolve reflexive BorrowMut bounds for method receivers\n\n* Infer patterned encoder results from their conversion bounds\n\n* Record expected outputs for Reqwest regressions",
+          "timestamp": "2026-12-16T03:30:53+09:00",
+          "tree_id": "eb2e1331bfd0cea3faee375eb169d5a2c8e7010f",
+          "url": "https://github.com/mizchi/zust/commit/eff99cccd161a396fc6dd45f5782eba38071027b"
+        },
+        "date": 1797360644713,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
