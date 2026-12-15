@@ -1677,6 +1677,10 @@ pub struct Program {
     /// only 'static regions then, whatever its hidden type (rg_call: `ascii_class(kind).map(..)` of regex-syntax,
     /// whose hidden type `Copied<slice::Iter<'static, _>>` is not the argument's)
     pub opaque_static: HashMap<u32, bool>,
+    /// fns of the program whose result is `&'a impl Trait` with no outlives bound in the `impl`'s: its opaque type
+    /// captures every type parameter (a `use<..>` must list them all), so a call's type arguments outlive 'a, as the
+    /// result's type is well formed (rg_call)
+    pub opaque_ref_captures: crate::fxhash::FxSet<u32>,
     /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
     /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
@@ -3996,6 +4000,7 @@ impl Program {
             opaque_binds: Default::default(),
             opaque_return_bounds: Default::default(),
             opaque_static: Default::default(),
+            opaque_ref_captures: Default::default(),
             fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
@@ -22154,6 +22159,9 @@ impl Program {
         // rg_call)
         if let Some(st) = self.opaque_static.get(&id) {
             h.add(&("opaque_static", st));
+        }
+        if self.opaque_ref_captures.contains(&id) {
+            h.add(&"opaque_ref_captures");
         }
     }
 

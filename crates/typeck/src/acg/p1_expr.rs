@@ -9053,6 +9053,13 @@ impl Cx<'_> {
         if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
+        // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef)
+        if self.user_code
+            && let (Expr::Path(None, p), Some(first)) = (strip_paren(func), cargs.first())
+            && !p.global && p.segs.len() == 2 && p.segs[0].args.is_empty() && self.prog.user_traits.contains(&p.segs[0].name)
+        {
+            self.ufcs_self_bound(&p.segs[0].name, &p.segs[1].name, first)?;
+        }
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {
@@ -10728,6 +10735,37 @@ impl Cx<'_> {
             }
         }
         open
+    }
+
+    /// `Tr::m(&x)` of a trait of the program's whose `m` takes `&self` (or `&mut self`): Self is the argument's
+    /// pointee itself, with no autoderef (`Tr::m(&s)` of `s: &dyn Tr` is for `&dyn Tr`). E0277 at the argument when
+    /// the solver says that type surely has no impl of the trait (issue-102140)
+    #[cold]
+    #[inline(never)]
+    fn ufcs_self_bound(&self, tr: &str, m: &str, first: &Expr) -> R<()> {
+        let Some(d) = self.prog.traits.get(tr).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m))) else {
+            return Ok(());
+        };
+        let ds = &self.prog.sigs[d as usize];
+        if !ds.has_self || ds.generics.len() != 1 || ds.generics[0].0 != "Self" || !matches!(ds.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) {
+            return Ok(());
+        }
+        let Some(Ty::Ref(_, st)) = self.peek(first) else { return Ok(()) };
+        let st = *st;
+        if has_hole(self.prog, st) || self.prog.has_param(st) || self.prog.holds_placeholder(st, 0) {
+            return Ok(());
+        }
+        if self.prog.tdb.holds(self.prog, st, tr) != crate::traits::Ans::No {
+            return Ok(());
+        }
+        // (at the argument's first `&`, as rustc points; expr_pos is the operand's)
+        let mut at = crate::parse::expr_pos(first);
+        let mut e = first;
+        while let Expr::Ref(m, inner) = e {
+            at.col = at.col.saturating_sub(if *m { 5 } else { 1 });
+            e = inner;
+        }
+        Err(self.at(at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(st))))
     }
 
     /// Whether the declaration of `tr`'s method `m` takes `self` by value (`IntoIterator::into_iter`)

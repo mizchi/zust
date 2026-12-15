@@ -5478,6 +5478,14 @@ fn fn_name_at(src: &str, it: &SrcItem) -> String {
 }
 
 fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::Ty>) {
+    // (`-> &'a impl Trait`: Program::opaque_ref_captures, without an outlives bound that makes the opaque type
+    // outlive 'a by itself (`&'a (impl Trait + 'a)`))
+    if let Some(crate::parse::Ty::Ref(Some(_), _, inner)) = ret
+        && let crate::parse::Ty::Impl(bs) = &**inner
+        && !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(_)))
+    {
+        prog.opaque_ref_captures.insert(id);
+    }
     let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
@@ -5774,6 +5782,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         if let Some(e) = opaque_tail_not_general(prog, src, items, ids[k]) {
             return Err(e);
         }
+        if let Some(e) = opaque_tail_ufcs_unmet(prog, src, items, ids[k]) {
+            return Err(e);
+        }
         // (rustc's E0282 is at the body's first return site, the first `return`'s value or else its tail
         // (impl-trait/fallback_inference.rs, `PhantomData` for `-> PhantomData<impl Sized>`); the fn's name when
         // there is none)
@@ -5814,6 +5825,38 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
+}
+
+/// The tail of an `impl Trait` result's body that calls a method of the program's trait through the trait's path
+/// with a borrow of `self` (`MyTrait::foo(&self)` in `impl dyn MyTrait`): the method's `&Self` makes `Self` the
+/// receiver's type, and with no impl for it rustc's E0277 is at the argument, not an inference error at the fn
+/// (impl-trait/in-trait/issue-102140.rs)
+fn opaque_tail_ufcs_unmet(prog: &Program, src: &str, items: &[SrcItem], id: u32) -> Option<String> {
+    use crate::parse::{Expr, Stmt};
+    let it = items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
+    let f = parse_fn(src, it).ok()??;
+    let Some(Stmt::Expr(Expr::Call(callee, args), false)) = f.block.stmts.last() else { return None };
+    let (Expr::Path(None, p), [arg @ Expr::Ref(false, inner)]) = (&**callee, args.as_slice()) else { return None };
+    let Expr::Path(None, me) = &**inner else { return None };
+    if p.global || p.segs.len() != 2 || !p.segs[0].args.is_empty() || f.sig.recv.is_none() || me.segs.len() != 1 || me.segs[0].name != "self" {
+        return None;
+    }
+    let tr = p.segs[0].name.as_str();
+    if !prog.user_traits.contains(tr) {
+        return None;
+    }
+    let d = prog.traits.get(tr)?.iter().copied().find(|&d| prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str()))?;
+    let ds = &prog.sigs[d as usize];
+    if !ds.has_self || !matches!(ds.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) {
+        return None;
+    }
+    let st = *prog.sigs[id as usize].params.first()?;
+    if prog.has_param(st) || prog.tdb.holds(prog, st, tr) != crate::traits::Ans::No {
+        return None;
+    }
+    // (the `&`, one column before `self`, which the borrow's position is)
+    let at = crate::parse::expr_pos(arg);
+    Some(format!("{}:{}: the trait bound `{}: {tr}` is not satisfied (E0277)", it.line + at.line as usize - 1, at.col.max(1), prog.tn(st)))
 }
 
 /// `fn foo() -> impl for<'a> MyTrait<&'a str> { bar() }` with `fn bar<Input>() -> impl MyTrait<Input>`: the tail's

@@ -4165,6 +4165,7 @@ compile-fail	impl-trait/in-trait/ensure-rpitits-are-created-before-freezing.rs
 check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.rs
 compile-fail	impl-trait/in-trait/gat-outlives.rs
 compile-fail	impl-trait/in-trait/generics-mismatch.rs
+compile-fail	impl-trait/in-trait/issue-102140.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
 compile-fail	impl-trait/in-trait/issue-102571.rs
 check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
@@ -4335,6 +4336,7 @@ check-pass	impl-trait/transmute/in-defining-scope.rs
 check-pass	impl-trait/transmute/outside-of-defining-scope.rs
 compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
 compile-fail	impl-trait/type_parameters_captured.rs
+compile-fail	impl-trait/unactionable_diagnostic.rs
 compile-fail	impl-trait/universal-mismatched-type.rs
 compile-fail	impl-trait/universal-two-impl-traits.rs
 run-pass	impl-trait/universal_hrtb_anon.rs
