@@ -571,16 +571,25 @@ fn levels_around_from(src0: &str, offset: usize, lint_name: &str, group: &str, r
                 };
                 let close = super::attr_close(b, bracket)?;
                 i = close + 1;
-                let text = &src0[bracket + 1..close];
-                let text = crate::cfg::blank_comments(text);
-                let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let raw = &src0[bracket + 1..close];
+                // (one with no `(` names no lint (lint_attr_in_group): its text is not made)
+                if !raw.contains('(') {
+                    if !inner {
+                        head = false;
+                    }
+                    continue;
+                }
+                let text = crate::cfg::blank_comments(raw);
+                // (without its spaces: as written, when it has none)
+                let spaced = !text.is_ascii() || text.bytes().any(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r'));
+                let text: std::borrow::Cow<str> = if spaced { text.chars().filter(|c| !c.is_whitespace()).collect::<String>().into() } else { text };
                 // cfg_attr preserves its expanded attribute entries in the same bracket pair.
                 let entries = if text.contains(',') && (text.contains(group) || text.contains(lint_name) || text.contains("warnings")) {
                     crate::cfg::attr_entries(&text)
                 } else {
                     Vec::new()
                 };
-                let one = text.as_str();
+                let one: &str = &text;
                 let entries = if entries.is_empty() { std::slice::from_ref(&one) } else { &entries };
                 let mut lints = entries.iter().filter_map(|entry| super::lint_attr_in_group(entry, lint_name, group)).peekable();
                 if inner {

@@ -3100,7 +3100,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Select the owning array iterator for written array iteration or an explicit standard type.
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
-        || (need.contains("IntoIter") && sc.has("array") && has_module_function(sc.src, b"array", b"IntoIter"))
+        || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
+            crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
+        }))
     {
         need.extend(["__ArrayIntoIter", "__exr_array_into_iter"]);
         if need.contains("next_back") || need.contains("rev") {
@@ -4275,7 +4277,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`Box::pin(x)`: `__exr_box_pin(x)`, a `Pin<Box<T>>`; also `Box::<T>::pin` and a spaced `Box :: pin`)
     if sc.has("Box::pin")
         || (sc.has("Box::<") && sc.has("pin"))
-        || (sc.has("pin") && crate::lexer::may_have_module_function(user_src, "Box", "pin") && has_module_function(user_src, b"Box", b"pin"))
+        || (sc.has("pin") && sc.any("box_pin_fn", &|s| {
+            crate::lexer::may_have_module_function(s, "Box", "pin") && has_module_function(s, b"Box", b"pin")
+        }))
     {
         need.extend(["__exr_box_pin", "Pin", "Deref", "deref", "deref_mut"]);
     }
