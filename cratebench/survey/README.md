@@ -36,7 +36,10 @@ The **Crate support ratchet** PR check runs fresh check and build probes for eve
 features are disabled. The current survey list and lockfile supply the crate versions. Any protected
 profile that fails or disappears fails the job. Removing entries from the base branch's baseline
 also fails it. The `main` ruleset requires the **Crate support ratchet** check from GitHub Actions
-and requires the PR branch to be up to date before merging.
+and requires the PR branch to be up to date before merging. The ratchet also runs a
+consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
+punctuated tokens in Syn and repetition over map values in Quote. It uses the survey versions
+and requires zustc to compile the three proc-macro workers.
 
 The full survey on main fails its **Crate support on main** check on regressions. Its results are
 available as a workflow artifact. Successful surveys publish the current results and add every newly

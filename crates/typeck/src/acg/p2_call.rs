@@ -6725,39 +6725,37 @@ impl Cx<'_> {
     /// sum / sum / Sum, product / product / Product)
     #[allow(clippy::too_many_arguments)]
     fn user_from_iter(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str, via: &str, tr: &str) -> Option<(u32, Ty)> {
-        let target = match gargs {
-            // (a collection of one parameter written with a hole, `collect::<FlatSet<_>>()` (clap_builder): of the
-            // iterator's Item)
-            [GArg::Ty(t)] => self.parse_ty(t).ok().and_then(|t| {
-                let Ty::Struct(s) = t else { return Some(t) };
-                let st = &self.prog.structs[s as usize];
-                if !has_hole(self.prog, t) {
-                    return Some(t);
-                }
-                if !matches!(st.args.as_slice(), [Ty::Param(crate::program::HOLE)]) {
-                    return None;
-                }
-                // (the type expected or inferred for the call, where it fills the hole: smallvec's
-                // `collect::<SmallVec<_>>()` into a field of `IntoIter<[SpanRef; 16]>`, whose parameter is the array
-                // and not the item (tracing-subscriber's Scope::from_root))
-                let base = self.prog.base_of(s);
-                let known = expected.into_iter().chain(self.peek(e)).find(|&t| {
-                    matches!(t, Ty::Struct(k) if self.prog.base_of(k) == base) && !has_hole(self.prog, t) && !self.prog.has_param(t)
-                });
-                if known.is_some() {
-                    return known;
-                }
-                let item = self.peek(recv).and_then(|r| self.prog.assoc_of(r, "Item")).filter(|&i| !has_hole(self.prog, i) && !self.prog.has_param(i))?;
-                self.prog.instantiate(self.prog.base_of(s), vec![item]).ok().map(Ty::Struct)
-            }),
+        let prog = self.prog;
+        let written = match gargs {
+            [GArg::Ty(t)] => self.parse_ty(t).ok(),
             [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
             _ => None,
         }?;
+        let Ty::Struct(written_id) = written else { return None };
+        let target = if has_hole(prog, written) {
+            // A complete expected or inferred type can fill even a hole for a parameter that is not the Item.
+            let hint = expected.into_iter().chain(self.peek(e)).find(|&ty| !prog.has_param(ty) && hole_fits(prog, written, ty));
+            hint.or_else(|| {
+                let item = self.peek(recv).and_then(|r| prog.assoc_of(r, "Item")).filter(|&ty| !prog.has_param(ty))?;
+                let base = prog.base_of(written_id);
+                if m == "collect"
+                    && let Some(target) = self.collection_type_from_item(written, base, item, tr)
+                {
+                    return Some(target);
+                }
+                // Existing explicit one-parameter collects can infer their sole parameter from Item.
+                if !gargs.is_empty() && matches!(prog.structs[written_id as usize].args.as_slice(), [Ty::Param(crate::program::HOLE)]) {
+                    return prog.instantiate(base, vec![item]).ok().map(Ty::Struct);
+                }
+                None
+            })?
+        } else {
+            written
+        };
         let Ty::Struct(sid) = target else { return None };
-        if self.prog.has_param(target) || self.own_collect(recv, m) {
+        if prog.has_param(target) || self.own_collect(recv, m) {
             return None;
         }
-        let prog = self.prog;
         let first = prog.method(sid, via)?;
         let name = &prog.names[first as usize];
         let group = prog.overloads.get(name).or_else(|| prog.overloads.get(name.split('#').next().unwrap_or(name)));
@@ -6773,6 +6771,34 @@ impl Cx<'_> {
             None => Some(first).filter(|&c| fits(c))?,
         };
         Some((id, target))
+    }
+
+    /// Fill a written collect target's holes using its FromIterator impls, e.g. `Punctuated<_, Comma>`.
+    fn collection_type_from_item(&self, written: Ty, base: u32, item: Ty, tr: &str) -> Option<Ty> {
+        let prog = self.prog;
+        let mut found = None;
+        for &(owner, ref arguments, generics) in prog.impl_targs.get(tr)? {
+            let Ty::Struct(sid) = owner else { continue };
+            let [element] = arguments.as_slice() else { continue };
+            if prog.base_of(sid) != base {
+                continue;
+            }
+            let mut solution = vec![None; generics];
+            if !(prog.match_ty_exact(owner, written, &mut solution) || hole_fits(prog, written, owner))
+                || !prog.match_ty_exact(*element, item, &mut solution)
+            {
+                continue;
+            }
+            let target = prog.partial_subst(owner, &solution);
+            if prog.has_param(target) || !hole_fits(prog, written, target) {
+                continue;
+            }
+            if found.is_some_and(|previous| previous != target) {
+                return None;
+            }
+            found = Some(target);
+        }
+        found
     }
 
     /// The receiver of a `collect()` has a method `collect` of the program's: an inherent one of its type, or a trait's
