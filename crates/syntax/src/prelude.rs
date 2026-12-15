@@ -2260,6 +2260,39 @@ fn imports_unix_prelude(src: &str) -> bool {
     false
 }
 
+/// Whether an import alias or macro expansion might call the I/O error constructor.
+fn has_io_error_other(src: &str) -> bool {
+    // Most occurrences of "other" are bindings. Only tokenize if one could
+    // follow a path separator, allowing whitespace, comments and raw names.
+    if !src.match_indices("other").any(|(at, name)| {
+        if src[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            return false;
+        }
+        let before = &src[..at];
+        let before = before.strip_suffix("r#").unwrap_or(before);
+        let prefix = before.trim_end();
+        prefix.ends_with(':') || prefix.ends_with("*/")
+            || before[prefix.len()..].contains('\n')
+                && prefix.rsplit('\n').next().is_some_and(|line| line.contains("//"))
+    }) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let word = |i| tokens.get(i).map_or(&b""[..], |&(_, a, b)| &bytes[a..b]);
+    (2..tokens.len()).any(|i| word(i - 2) == b":" && word(i - 1) == b":"
+        && (word(i) == b"other" || word(i) == b"r" && word(i + 1) == b"#" && word(i + 2) == b"other"))
+}
+
+#[test]
+fn io_error_other_prefilter_keeps_spaced_and_raw_paths() {
+    assert!(has_io_error_other("ErrAlias::other(payload)"));
+    assert!(has_io_error_other("ErrAlias  ::  r#other(payload)"));
+    assert!(has_io_error_other("ErrAlias:: /* payload */ other(payload)"));
+    assert!(has_io_error_other("ErrAlias:: // payload\n other(payload)"));
+    assert!(!has_io_error_other("let other = ErrAlias::from(payload); other"));
+}
+
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
     if !src.match_indices("io").any(|(at, _)| {
@@ -2519,13 +2552,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Error::other through an import alias or a macro expansion.
     let user_io_new = need.contains("ErrorKind") || user_kind
         || (need.contains("other") || need.contains("r#other"))
-            && sc.any_pre("io_error_other", &["::", "other"], &|src| {
-                let bytes = src.as_bytes();
-                let tokens = crate::lexer::tokenize(bytes);
-                let word = |i| tokens.get(i).map_or(&b""[..], |&(_, a, b)| &bytes[a..b]);
-                (2..tokens.len()).any(|i| word(i - 2) == b":" && word(i - 1) == b":"
-                    && (word(i) == b"other" || word(i) == b"r" && word(i + 1) == b"#" && word(i + 2) == b"other"))
-            });
+            && sc.any_pre("io_error_other", &["::"], &has_io_error_other);
     let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
     // (a program's write! into a Formatter, which its impl of a fmt trait names: the Formatter of its own that codegen
     // gives it. Asked of the program's names alone, before any rule adds the formatting names, Formatter among them)
