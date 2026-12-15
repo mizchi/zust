@@ -1789,6 +1789,10 @@ fn declared_const_param(bounds: &[String]) -> Option<&str> {
         .or_else(|| bounds.iter().any(|bound| bound == CONST_GENERIC).then_some("usize"))
 }
 
+fn default_object_region_codes(codes: &[u8]) -> bool {
+    codes.contains(&R_DYN_DEFAULT) && codes.iter().all(|&c| matches!(c, R_ELIDED_ADT | R_DYN_DEFAULT))
+}
+
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
 pub type AssocRegions = (Vec<u8>, Vec<u8>, Vec<(u8, u8)>, Vec<u8>);
 
@@ -5420,7 +5424,10 @@ impl Program {
                             let k = g.iter().position(|x| x == "#gat").unwrap_or(g.len());
                             let (impl_g, gat_g) = (&g[..k], g.get(k + 1..).unwrap_or(&[]));
                             (impl_g.len() <= gnames.len() && impl_g.iter().zip(&gnames).all(|(a, b)| a == b)).then(|| {
-                                if k == g.len() && let Some(codes) = regions.as_deref() {
+                                if k == g.len() && let Some(codes) = regions.as_deref()
+                                    && (!default_object_region_codes(codes) || matches!(&ss.ret,
+                                        TySyn::Assoc(base, name) if &**base == self_ty && name == n))
+                                {
                                     if !codes.contains(&R_UNKNOWN) {
                                         own_region_codes.push((n.as_str(), codes));
                                     }
@@ -18671,7 +18678,12 @@ impl Program {
         let Some(codes) = self.assoc_value_region_codes(&sums[ii], k) else { return };
         // (an impl that names no lifetime has no header regions: no self slots)
         let (self_slots, outlives, trait_lts) = sums[h as usize].hdr_regions.as_ref().map(|r| (r.self_slots.clone(), r.outlives.clone(), r.trait_lts.clone())).unwrap_or_default();
-        self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+        // An omitted object bound must be interpreted where the type is used.
+        // Keep it on a method's written return slot, without inferring a lifetime
+        // for other projections of the associated type.
+        if !default_object_region_codes(&codes) || !outlives.is_empty() {
+            self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+        }
     }
 
     /// Expand the region slots of an alias used as an associated type value.
