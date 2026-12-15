@@ -223,6 +223,7 @@ impl Cx<'_> {
         let Expr::Match(scrut, arms) = m else {
             return err(SP, "internal: match_ on a non-match expression");
         };
+        let expected = self.future_branch_expected(m, expected);
         if self.user_code && !self.prog.has_mods {
             for arm in arms {
                 if let Some(kind) = self.shadowed_pattern_item(&arm.pat) {
@@ -515,7 +516,16 @@ impl Cx<'_> {
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
-            if concrete_pattern {
+            if let Ty::Struct(sid) = place.ty()
+                && let Pat::TupleStruct(path, fields) = pat
+                && path.segs.last().is_some_and(|segment| segment.name == "Err")
+                && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+                && self.std_struct_name(sid) == "Result"
+                && let Some(payload) = self.generic_try_from_error(scrut)
+                && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
+            {
+                self.gen_lets.push((*location, payload));
+            } else if concrete_pattern {
                 self.record_concrete_pattern(0);
             }
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
@@ -668,8 +678,10 @@ impl Cx<'_> {
                     for flag in binding_flags { self.b.ins().stack_store(one, flag, 0); }
                 }
             }
-            // (an arm that takes the whole scrutinee moves it: its drop holds nothing on this arm's path)
-            if let Some(id) = scrut_drop.filter(|_| self.takes_whole(pat)) {
+            // A moved scrutinee or a variant with no borrowed fields holds no loans through its drop.
+            if let Some(id) = scrut_drop
+                && (self.takes_whole(pat) || self.variant_drop_holds_no_loans(pat, place.ty()))
+            {
                 self.bk_ev(borrowck::Ev::Def(id, vec![]));
             }
             let t0 = self.temps.len();
@@ -2065,6 +2077,18 @@ impl Cx<'_> {
         match p.ty() {
             Ty::Struct(x) if self.prog.is_tuple(x) => Ok(self.prog.structs[x as usize].fields.clone()),
             Ty::Unit if matches!(pattern, [] | [Pat::Rest]) => Ok(vec![]),
+            // (`let () = x;`: rustc's words, the pattern's type `()` against the value's. In a placeholder instance a
+            // parameter's type is never `()` (`let () = y;` of `y: impl FnOnce(..)`, impl-trait/apit/
+            // arg-position-impl-trait-too-long.rs))
+            t if pattern.is_empty() => {
+                // (a placeholder, an `impl Trait` argument's too, or a reference to one: never `()` whatever the
+                // instance is, the solver's mark. A projection of one is left to its uses)
+                let placeholder = matches!(self.strip_refs(t), Ty::Struct(s) if self.prog.structs[s as usize].placeholder.is_some());
+                if placeholder {
+                    return err(span, format!("mismatched types: expected `{}`, found `()` {}", crate::traits::display_ty(self.prog, t), super::RIGID_ASSOC_MISMATCH));
+                }
+                err(span, format!("mismatched types: expected `{}`, found `()`", self.prog.tn(t)))
+            }
             t => err(span, format!("mismatched types: expected a tuple of {} elements, found `{}`", pattern.len(), self.prog.tn(t))),
         }
     }
@@ -2410,6 +2434,11 @@ impl Cx<'_> {
                         top.push((kind, name.clone()));
                     }
                 }
+                // (a binding by value of an unsized place: `let &y = x;` with x: `&[u8]`, `for &mut s in v.chunks_mut(2)`
+                // (E0277, iterators/explicit-deref-non-deref-type-15756), not the move out of the reference)
+                if matches!(mode, BindMode::Move) && self.user_code && matches!(p.ty(), Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) {
+                    return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
+                }
                 match mode {
                     BindMode::Move => {
                         let (v, t) = self.read(p);
@@ -2480,6 +2509,11 @@ impl Cx<'_> {
                     return err(SP, m);
                 }
                 let (q, _) = self.pat_deref_once(p);
+                // (E0033: a reference's pattern on a reference to a trait object, `let &y = x` or `let &ref y = x` with
+                // x: `&dyn Debug`; `&_` reads nothing)
+                if self.user_code && matches!(q.ty(), Ty::Dyn(_)) && !matches!(**inner, Pat::Wild) {
+                    return Err(self.at(self.at_pat_pos(), format!("type `{}` cannot be dereferenced (E0033)", crate::traits::display_ty(self.prog, t))));
+                }
                 let saved = self.bk_pat_proj(borrowck::ref_deref(*pm));
                 let rs = (self.rg.pat.clone(), self.rg.pat_ref);
                 self.rg_pat_align(q.ty());
@@ -2625,6 +2659,11 @@ impl Cx<'_> {
                 if let Some(Pat::Ident(by_ref, mutable, rname, _)) = rest {
                     if *by_ref && *mutable && matches!(mode, BindMode::Ref(false)) {
                         return Err(self.ref_mut_through_shared());
+                    }
+                    // (`rest @ ..` by value of a slice, not an array: the elements between are a `[T]` (E0277,
+                    // moves/move-out-of-slice-2), where through a reference they are a `&[T]`)
+                    if !*by_ref && matches!(mode, BindMode::Move) && rmode.is_none() && self.user_code && matches!(p.ty(), Ty::Slice(_)) {
+                        return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
                     }
                     let (es, _) = self.prog.size_align(elem);
                     // (`mut rest @ ..` of an array where the default binding mode is by reference: by value again before
@@ -2956,10 +2995,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn zero(&mut self, dst: Value, t: Ty) {
-        let (size, _) = self.prog.size_align(t);
-        let z = self.b.ins().iconst(types::I8, 0);
-        for i in 0..size {
-            self.b.ins().store(mf(), z, dst, i as i32);
+        let (size, align) = self.prog.size_align(t);
+        // The address of a packed field may have less alignment than its type.
+        let align = if self.prog.packed.is_empty() { align } else { 1 };
+        let mut offset = 0;
+        for (width, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
+            if width > align || size - offset < width {
+                continue;
+            }
+            let zero = self.b.ins().iconst(ty, 0);
+            while size - offset >= width {
+                self.b.ins().store(mf(), zero, dst, offset as i32);
+                offset += width;
+            }
         }
     }
 
@@ -3254,6 +3302,24 @@ impl Cx<'_> {
                 _ => return,
             }
         }
+    }
+
+    fn variant_drop_holds_no_loans(&self, pat: &Pat, t: Ty) -> bool {
+        if let Pat::Or(alternatives, _) = pat {
+            return !alternatives.is_empty() && alternatives.iter().all(|pat| self.variant_drop_holds_no_loans(pat, t));
+        }
+        // A constant pattern compares against the value, rather than binding a variant directly.
+        if const_ident_pat(self.prog, pat).is_some() {
+            return false;
+        }
+        let Ty::Struct(sid) = t else { return false };
+        let Some((owner, variant)) = self.pat_variant(pat, t) else { return false };
+        if owner != sid || self.prog.impls.contains(&(self.prog.base_of(sid), "Drop".to_string())) {
+            return false;
+        }
+        self.prog.structs[sid as usize].variants[variant].fields.iter().all(|(_, ty, _)| {
+            !self.prog.has_param(*ty) && !borrowck::has_refs(self.prog, *ty, 0)
+        })
     }
 
     /// The variant (enum, variant) a match arm's pattern names, if it names one: `None`, `E::A(..)`, `E::S { .. }`
@@ -5090,4 +5156,10 @@ fn e0023(m: String, variant: bool) -> String {
     let (Ok(a), Ok(b)) = (n.parse::<usize>(), r.parse::<usize>()) else { return m };
     let f = |k: usize| if k == 1 { "field" } else { "fields" };
     format!("this pattern has {a} {}, but the corresponding tuple {} has {b} {} (E0023)", f(a), if variant { "variant" } else { "struct" }, f(b))
+}
+
+/// rustc's E0277 of a value whose type has no size known at compilation time (a binding by value of a `str`, a slice
+/// or a trait object): unsized whatever the fn's type parameters are, so a placeholder instance reports it too
+pub(crate) fn unsized_value(prog: &crate::program::Program, t: Ty) -> String {
+    format!("the size for values of type `{}` cannot be known at compilation time {}", crate::traits::display_ty(prog, t), crate::traits::SOLVED_NO)
 }

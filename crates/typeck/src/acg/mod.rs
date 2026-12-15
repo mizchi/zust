@@ -182,6 +182,18 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     }
     let Some(m) = e.find("mismatched types: expected `") else { return false };
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
+    // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
+    // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
+    // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,
+    // rpitit-mismatch-missing-item-name-issue-161915). Not where a coercion may go to a trait object, nor with a hole)
+    let hole = |t: &str| {
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
+            w == "_" || (w.len() > 1 && w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    if tys.len() == 2 && tys.iter().any(|t| t.contains(crate::types::RPITIT_PREFIX)) && tys.iter().all(|t| !t.contains("dyn ") && !hole(t)) {
+        return true;
+    }
     // (the placeholders named: `T#`)
     let names = |t: &str| -> Vec<String> {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).filter_map(|w| w.strip_suffix('#')).map(str::to_string).collect()
@@ -518,8 +530,8 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin
         let user = prog.item_of.get(b as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
         if user && prog.sigs[b as usize].impl_trait.is_some() {
             if let Some(d) = regionck::trait_decl_of(prog, b) {
-                if regionck::impl_sig_mismatch(prog, d, b) {
-                    return Err(format!("{}:{}: `impl` item signature doesn't match `trait` item signature (E0308)", origin.line_base + 1, origin.first_col + 1));
+                if let Some(msg) = regionck::impl_sig_mismatch(prog, d, b) {
+                    return Err(format!("{}:{}: {msg}", origin.line_base + 1, origin.first_col + 1));
                 }
             }
         }
@@ -788,6 +800,7 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            const_depth: 0,
             concrete_generic_inst: false,
             self_where_traits: vec![],
             ret_call: None,
@@ -1021,12 +1034,31 @@ fn param_lacks_item(prog: &Program, bounds: &[String], m: &str, with_self: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
+fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
+    let closure = prog.closures.get(&body)?;
+    if closure.owning_fields.is_empty() {
+        return None;
+    }
+    let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() else { return None };
+    let args = &prog.structs[*sid as usize].args;
+    let fields: Vec<_> = closure.owning_fields.iter().filter_map(|(index, _)| {
+        let field = closure.projected_field(args, *index)?;
+        Some((closure.captures[*index].clone(), field.to_owned()))
+    }).collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut f = f.clone();
+    crate::ast_closure::rewrite_capture_fields(&mut f.block, &fields);
+    Some(f)
+}
+
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound, closure_param_bounds) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1053,13 +1085,16 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     };
     let flat_adapter = flat_adapter_body(prog, body_id, &sig, f);
     let f = flat_adapter.as_ref().unwrap_or(f);
+    let projected_body = projected_capture_body(prog, body_id, &sig, f);
+    let f = projected_body.as_ref().unwrap_or(f);
     // クロージャの本体: キャプチャ (名前, 変数の型, by-ref か, オフセット)
     let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
     if let Some(cd) = prog.closures.get(&body_id) {
         if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
             let sd = &prog.structs[*sid as usize];
             for (i, (n, (_, ft, off))) in cd.captures.iter().zip(&sd.fields).enumerate() {
-                match (cd.moved.get(i).copied().unwrap_or(false), ft) {
+                let moved = cd.moved.get(i).copied().unwrap_or(false) || cd.projected_field(&sd.args, i).is_some();
+                match (moved, ft) {
                     (false, Ty::Ptr(_, t)) => caps.push((n.clone(), **t, true, *off)),
                     _ => caps.push((n.clone(), *ft, false, *off)),
                 }
@@ -1091,7 +1126,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let extra: Vec<(String, Ty)> = caps.iter().map(|c| (c.0.clone(), c.1)).collect();
     let user_code = prog.item_of.get(body_id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
-    let gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
+    let mut gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
+    if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
+        add_inferred_closure_params(&mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
+    }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
     if let Some((pos, message)) = ambiguous {
         let (line, col) = origin.diagnostic_pos(pos);
@@ -1143,7 +1181,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.origin = origin;
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
     cx.self_sid = env.self_sid;
-    cx.env_rigid = prog.closures.get(&body_id).is_none() && prog.fn_preds.get(&(root as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
+    // (a closure's body is in its enclosing fn's environment: rigid when the fn's is)
+    let top = std::iter::successors(Some(root), |r| prog.closures.get(r).map(|cd| cd.parent)).take(64).last().unwrap_or(root);
+    cx.env_rigid = prog.fn_preds.get(&(top as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
     cx.self_where_traits = f
         .sig
         .generics
@@ -1455,6 +1495,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
+    let r = if placeholder { r.map_err(|e| cx.prog.rpitit_shown(e)) } else { r };
     let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
     let r = r.map_err(|e| if solved(&e) {
         e.replace(crate::traits::SOLVED_NO, "(E0277)")
@@ -2110,6 +2151,10 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// How many named constants' values the fn's code is evaluating now (const_value_in): their code is their own
+    /// item's, not the root fn's (a trait's default `const SHIFT: usize = Self::Prev::SHIFT;` read from an inherent
+    /// impl's method)
+    pub const_depth: u32,
     /// A concrete instance of a generic fn (not its placeholder instance): what only the generic body decides (rustc
     /// checks that alone) is left to the placeholder instance, zustc check's last round
     pub concrete_generic_inst: bool,
@@ -2644,6 +2689,7 @@ impl Cx<'_> {
     pub fn same(&self, span: Sp, got: Ty, want: Ty) -> R<()> {
         if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want)
             || matches!((got, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected))
+            || self.prog.same_dyn_alias_type(got, want)
         {
             Ok(())
         } else {
@@ -3343,11 +3389,23 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `let _: Self::Baz` in an inherent impl's method: an associated type only a trait gives, E0223
+    fn self_projection_err(&self, t: &crate::parse::Ty) -> R<()> {
+        if self.user_code && self.const_depth == 0 && let Some(sig) = self.prog.sigs.get(self.root as usize)
+            && sig.self_ty.is_some() && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && let Some(m) = crate::ast_summary::self_projection(t)
+        {
+            return Err(format!("ambiguous associated type `{m}`: use fully-qualified syntax, `<Self as Trait>::{m}` (E0223)"));
+        }
+        Ok(())
+    }
+
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
         // (a plain name, the most common, writes no arguments)
         if self.user_code && !matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())) {
             self.lifetime_args_order(t, 0)?;
         }
+        self.self_projection_err(t)?;
         let ts = crate::ast_types::tysyn(t, Some(&crate::types::TySyn::Named("Self".into()))).map_err(|e| self.item_line_err(e))?;
         let r = self.resolve_body_ty(&ts).map_err(|e| self.local_len_err(t, e))?;
         // (E0277: a type written in the program's code that puts a maybe-unsized type where only a sized one may be:
@@ -5086,13 +5144,16 @@ impl Cx<'_> {
                     }
                 }
                 Stmt::Let(Pat::Wild, ann_ty, init, None, let_at) => {
+                    if let Some(t) = ann_ty {
+                        self.self_projection_err(t).map_err(|e| self.at(*let_at, e))?;
+                    }
                     // `let _ = e;`: 場所ならムーブしない。値ならすぐ drop する
                     let Some(init) = init else {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)
                         if let Some(t) = ann_ty {
                             let a = self.parse_ty(t)?;
                             if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                                return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                             }
                             self.rg_let_uninit(None, t, *let_at);
                         }
@@ -5133,7 +5194,7 @@ impl Cx<'_> {
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
                     // named binding: `let _: AssertSync<Foo> = ..;` (E0277))
                     if self.user_code && let Some(a) = ann && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                        return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                        return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                     }
                     let ann = ann.map(|a| {
                         if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| fill_let_holes(self.prog, a, t)) } else { a }
@@ -5246,7 +5307,7 @@ impl Cx<'_> {
                             // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
                             if self.user_code {
                                 if let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                    return Err(self.at(*let_at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(x))));
+                                    return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                                 }
                             }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
@@ -6407,6 +6468,18 @@ impl Cx<'_> {
         (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))
     }
 
+    /// A rigid parameter whose declared bounds supply a non-parameterized trait.
+    pub(crate) fn placeholder_holds_trait(&self, subject: Ty, trait_name: &str) -> bool {
+        let Ty::Struct(sid) = subject else { return false };
+        self.prog.is_placeholder(sid)
+            && self.prog.tdb.user.contains(trait_name)
+            && !self.prog.tdb.lt_traits.contains(trait_name)
+            && self.prog.trait_ngen.get(trait_name) == Some(&1)
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| {
+                bounds.iter().any(|bound| self.prog.bound_implies(bound, &[trait_name], false, 0))
+            })
+    }
+
     pub fn callee(&self, f: &Expr) -> Option<(u32, &FnSig)> {
         let Expr::Path(q, p) = f else { return None };
         let by_ty = |t: Ty, m: &str| -> Option<u32> {
@@ -6453,6 +6526,13 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
+                if p.segs.len() == 2 && p.segs[0].args.is_empty() && self.placeholder_holds_trait(t, tr)
+                    && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
+                        self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
+                    }))
+                {
+                    return Some((id, &self.prog.sigs[id as usize]));
+                }
                 if tr == "Sub" && m == "sub"
                     && let [crate::parse::GArg::Ty(rhs)] = p.segs[p.segs.len() - 2].args.as_slice()
                     && self.parse_ty(rhs).ok().is_some_and(|rhs| self.has_structured_sub_bound(t, rhs))
@@ -6967,6 +7047,23 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
         }
     }
     out
+}
+
+/// Give optimized and out-of-line closure bodies the callback input's original type parameter.
+fn add_inferred_closure_params(
+    params: &mut Vec<(String, Ty)>, f: &ItemFn, sig: &FnSig, env: &TyEnv, parent_count: usize, fnptr: bool,
+    bounds: &[(u8, u8)],
+) {
+    for &(input, parameter) in bounds {
+        let input = input as usize + usize::from(!fnptr);
+        let parent = parameter as usize;
+        if parent < parent_count
+            && sig.params.get(input).is_some_and(|&ty| env.params.get(parent).is_some_and(|bound| bound.1 == ty))
+            && let Some((Pat::Ident(false, _, name, None), _)) = f.sig.params.get(input)
+        {
+            params.push((name.clone(), Ty::Param(parameter)));
+        }
+    }
 }
 
 /// Whether the type parameters t names are all below n (a closure's: its parent's, which lead its own)

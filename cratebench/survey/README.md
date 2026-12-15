@@ -11,6 +11,7 @@ python3 cratebench/survey/survey.py run                 # every crate of crates.
 python3 cratebench/survey/survey.py run tokio serde     # some of them (the others' results are kept)
 python3 cratebench/survey/survey.py run --tests         # also the own tests of the crates that build
 python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md again from results.json
+python3 cratebench/survey/survey.py verify              # CI ratchet for known buildable profiles
 ```
 
 ## Files
@@ -19,13 +20,29 @@ python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md agai
 |---|---|---|
 | `crates.tsv` | the crates: the top N by recent downloads, then `extra.tsv`'s; rank, name, version, downloads, kind, category, features | `survey.py list [--top N]` |
 | `extra.tsv` | extra crates and feature profiles, including profiles applied to an existing top-N row | by hand |
-| `issues.tsv` | the fixes with a tracking issue: a regex on an error's text, the issue, the fix's name | by hand, when an issue is filed |
+| `issues.tsv` | the fixes with a tracking issue: a regex on an error's text, the issue (`N` while open, `(N)` once closed), the fix's name | by hand, when an issue is filed or closed |
 | `Cargo.lock` | one lock for every probe (the probes resolved as one workspace); each probe takes the versions it uses | `survey.py lock [--fresh]` |
 | `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
 | `history.tsv` | one row per survey on main | `run --history` (CI) |
+| `passing.txt` | the crate profiles that must check and build on Linux | the main-branch survey |
 
 `list` and `lock` change what is measured, so run them on purpose and commit what they write: a new list or new
 versions move the numbers as much as zustc does.
+
+## Crate support ratchet
+
+The **Crate support ratchet** PR check runs fresh check and build probes for every profile in
+`passing.txt`. A profile is a crate name and its requested features, including whether default
+features are disabled. The current survey list and lockfile supply the crate versions. Any protected
+profile that fails or disappears fails the job. Removing entries from the base branch's baseline
+also fails it. The `main` ruleset requires the **Crate support ratchet** check from GitHub Actions
+and requires the PR branch to be up to date before merging.
+
+The full survey on main fails its **Crate support on main** check on regressions. Its results are
+available as a workflow artifact. Successful surveys publish the current results and add every newly
+passing profile to `passing.txt`. Publication checks that the measured inputs still match main and
+keeps every earlier entry. Other generated reports receive the same required status after verifying
+that they only modify generated files.
 
 ## What a probe is
 
@@ -74,8 +91,9 @@ The first that applies:
 | builds | zago builds the crate and every dependency |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
-Proc-macro crates are not probed: they run on the host, where rustc builds them, and the crates that use them test
-them. Crates for other platforms (windows-*, wasm-bindgen, …) are listed and not probed.
+Proc-macro crates are not probed on their own: zago builds and runs them for the crates that use them, which test
+them. Crates for another target (windows-*, core-foundation, …) are listed and not probed on x86_64 Linux. Neither
+kind is counted.
 
 ## Categories
 
@@ -87,10 +105,10 @@ in crates.tsv, so a category corrected by hand stays.
 
 Every error (and every reason zago cannot plan or build a crate) is given the fix it needs:
 
-1. The first row of `issues.tsv` whose regex matches the error's text, which gives its issue.
+1. The first row of `issues.tsv` whose regex matches the error's text, which gives its issue. A row whose issue is closed, `(N)`, still names the fix, but the fix has no open issue: the report shows it as "— (closed #N)".
 2. Otherwise, a name zustc cannot find:
-   - if the crate does not define it, a prelude addition (#250);
-   - if it does, one of the crate's own items zustc lost (#254).
+   - if the crate does not define it, a prelude addition (#250, closed);
+   - if it does, one of the crate's own items zustc lost (#254, closed).
 3. Otherwise, the error's text without places and names (its *kind*), with no issue yet.
 
 Each surveyed crate that does not build needs the fixes of every error in its graph, its own and its dependencies'. Its downloads are shared equally among them. A fix's score, *holds back*, is the sum of its shares, as a share of the surveyed crates' downloads.
@@ -101,7 +119,7 @@ Each surveyed crate that does not build needs the fixes of every error in its gr
 
 *Alone* lists the crates that need only that fix. Fixing it makes them check, or plan, or build, until the next error shows.
 
-The top rows without an issue are the next ones to file. When one is filed, add its row to `issues.tsv`.
+The top rows without an open issue are the next ones to file, or, for a closed one, to reopen. When one is filed, add its row to `issues.tsv` (or write its number in the row); when it closes, write the number as `(N)`.
 
 ## Packages with errors
 

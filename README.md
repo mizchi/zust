@@ -1,7 +1,7 @@
 # zust
 
 [![CI](https://github.com/mizchi/zust/actions/workflows/ci.yml/badge.svg)](https://github.com/mizchi/zust/actions/workflows/ci.yml)
-[![Benchmark](https://github.com/mizchi/zust/actions/workflows/bench.yml/badge.svg)](https://mizchi.github.io/zust/dev/bench/)
+[![Benchmark](https://github.com/mizchi/zust/actions/workflows/bench.yml/badge.svg)](https://mizchi.github.io/zust/benchmarks/)
 
 **zustc** is a compiler for a subset of Rust built for fast incremental builds. **zust-analyzer** is a lightweight LSP server.
 
@@ -20,10 +20,14 @@
 
 > **Status**: experimental.
 >
-> - zustc targets Linux x86-64 and does not support all of Rust ([supported language](docs/language.md)).
->   `--target wasm32-unknown-unknown` writes a wasm module (experimental: [tests/wasm/README.md](tests/wasm/README.md)).
->   `--target aarch64-unknown-linux-gnu` writes AArch64 Linux executables with the Cranelift backend, linked by
->   `aarch64-linux-gnu-gcc` (experimental: `tests/compare_aarch64.sh` runs the example programs under qemu).
+> - zustc does not support all of Rust ([supported language](docs/language.md)).
+> - Built by Cargo, zustc writes x86-64 Linux executables with Cranelift (the default) or minclif. With Cranelift it
+>   also writes for two more targets, both experimental:
+>   - `--target wasm32-unknown-unknown`: a wasm module ([tests/wasm/README.md](tests/wasm/README.md))
+>   - `--target aarch64-unknown-linux-gnu`: AArch64 Linux executables, linked by `aarch64-linux-gnu-gcc`
+>     (`tests/compare_aarch64.sh` runs the example programs under qemu)
+>
+>   The zustc that zustc builds from its own sources has only minclif, so it writes x86-64 Linux only.
 > - Security regression tests from past Rust CVEs and soundness bugs: [tests/security/README.md](tests/security/README.md).
 >   What zustc does not catch yet, and what else is left: [TODO.md](TODO.md).
 > - zustc's checks (types, borrow checking, region errors against signatures) are partial, so it is not a replacement for rustc for checking correctness.
@@ -31,7 +35,8 @@
 
 ## Requirements
 
-- Linux x86-64
+- A Linux x86-64 host to build and run zustc, zust-analyzer and zago: CI runs on it, and other hosts are not tested
+  (what zustc can write for is under Status, above)
 - A Rust toolchain that supports edition 2024 (rustup stable is fine)
 - The C compiler driver `cc` (used to build the link line)
 - A linker: wild, mold, ld.lld or ld. zustc picks the first one on PATH in the order wild > mold > ld.lld > ld.
@@ -254,7 +259,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-14, bee38b0<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-15, e4b3aa3<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -267,9 +272,9 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 | kind | applicable | pass |
 |---|---:|---:|
 | run-pass (builds, runs, same output) | 2403 | 2202 (91.6%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1682 (92.8%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1687 (93.1%) |
 | build-pass | 135 | 127 (94.1%) |
-| compile-fail (rejected at an annotated line) | 7386 | 6487 (87.8%) |
+| compile-fail (rejected at an annotated line) | 7386 | 6533 (88.5%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
@@ -284,20 +289,18 @@ anyhow, syn and regex stand.
 
 ### Speed
 
-Generated programs of 1000 / 5000 functions, on shared GitHub Actions runners (times vary by about ±20%). The full
-table, with instruction counts, cache and binary sizes and memory, is in [PERFORMANCE.md](PERFORMANCE.md#kpis):
+CI measures each push to main:
 
-<!-- auto:kpi-summary -->
-| | gen1000 | gen5000 |
-|---|---:|---:|
-| cold build | 153 ms | 648 ms |
-| no-op build | 0.7 ms | 0.7 ms |
-| build after editing one function | 18.4 ms | 69.9 ms |
-| `check` | 45 ms | 210 ms |
-<!-- /auto:kpi-summary -->
+- builds, instruction counts, memory and sizes on generated programs
+- the run time of small programs built with `-O`
+- zust-analyzer's latency, and how often its answers match rust-analyzer's
+- rustc's tests/ui
 
-Against `rustc -C incremental` on gen1000 (a snapshot measured by hand): about 6x faster cold, 15x faster after an
-edit, and a 14x smaller cache ([PERFORMANCE.md](PERFORMANCE.md#against-rustc-relax-and-rust-analyzer-snapshots)).
+Each number over time is on the [benchmarks page](https://mizchi.github.io/zust/benchmarks/).
+
+The [comparison](https://mizchi.github.io/zust/compare/) times the same builds and edits with rustc, blaze and forge,
+one pattern at a time, on libraries, real-world apps and generated code. It includes the patterns where zust is
+slower. [PERFORMANCE.md](PERFORMANCE.md) has the tables and how each was measured.
 
 ## Roadmap
 
@@ -318,7 +321,7 @@ What is planned and what blocks it: [CONTRIBUTING.md](CONTRIBUTING.md#roadmap) a
   (zustc in the browser), the [crate dashboard](https://mizchi.github.io/zust/crates/), the
   [development dashboard](https://mizchi.github.io/zust/dashboard/) (commits, pass rates and KPIs over time), the
   [comparison with rustc, forge and blaze](https://mizchi.github.io/zust/compare/) (build times of the edit loop) and the
-  [benchmark history](https://mizchi.github.io/zust/dev/bench/)
+  [benchmark history](https://mizchi.github.io/zust/benchmarks/)
 
 ## License
 

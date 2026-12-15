@@ -13,65 +13,38 @@ crate survey: each fix is ranked by the share of the surveyed crates' downloads 
 markers is written by `cratebench/survey/survey.py` (CI rewrites it after each survey on main); the full ranking is in
 [CRATES_SUPPORT.md](CRATES_SUPPORT.md#what-to-fix-by-importance) and on the
 [dashboard](https://mizchi.github.io/zust/crates/). Pick the top row whose issue is open; a row without an issue
-needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)).
+needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)), and a row whose
+issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-14 06:16 UTC on `bee38b0`: 248 of 273 crates build (91.9% of their downloads); 39 errors in 15 packages.
+Survey of 2026-12-15 10:27 UTC on `f6c0bb0`: 272 of 273 crates build (99.6% of their downloads); 4 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | [#259](https://github.com/mizchi/zust/issues/259) | 4.2% | 12 |
-| 2 | false E0277: a bound zustc does not see | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 3 |
-| 3 | `…` does not live long enough (dropped while still borrowed) | none yet | 0.6% | 0 |
-| 4 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.6% | 0 |
-| 5 | a loan kept after copying a shared-reference field through Deref | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 0 |
-| 6 | cannot borrow `…` as mutable because it is also borrowed as immutable (at N:N) | none yet | 0.4% | 0 |
-| 7 | false E0119: impls read as overlapping | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 |
-| 8 | a generic type's default parameters taken where inference gives them | [#321](https://github.com/mizchi/zust/issues/321) | 0.2% | 0 |
-| 9 | expected N arguments, found N | none yet | 0.2% | 0 |
-| 10 | cannot borrow `…` as mutable, as `…` is not declared as mutable | none yet | 0.1% | 0 |
-| 11 | the size for values of type `…` cannot be known at compilation time (E0277) | none yet | 0.1% | 0 |
-| 12 | moving a captured value out of a closure is not supported | none yet | 0.0% | 0 |
+| 1 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 0 |
+| 2 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.1% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
+| 4 | type annotations needed for `…` | none yet | 0.1% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T0 | [#259](https://github.com/mizchi/zust/issues/259) | 4.2% | 1 | mismatched types (to sort by cause) |
-| T2 | [#261](https://github.com/mizchi/zust/issues/261) | 0.9% | 1 | false E0277: a bound zustc does not see |
-| T2 | [#1415](https://github.com/mizchi/zust/issues/1415) | 0.4% | 1 | a loan kept after copying a shared-reference field through Deref |
-| T2 | [#657](https://github.com/mizchi/zust/issues/657) | 0.3% | 1 | false E0119: impls read as overlapping |
-| T2 | [#321](https://github.com/mizchi/zust/issues/321) | 0.2% | 1 | a generic type's default parameters taken where inference gives them |
+| T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
+| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
 
-No issue yet, the next to file: `…` does not live long enough (dropped while still borrowed) (0.6%); cannot use `…` because it was mutably borrowed (at N:N) (0.6%); cannot borrow `…` as mutable because it is also borrowed as … (0.4%); expected N arguments, found N (0.2%); cannot borrow `…` as mutable, as `…` is not declared as muta… (0.1%).
+No issue yet, the next to file: cannot infer the return type of this closure; annotate it (`… (0.1%); type annotations needed for `…` (0.1%).
 
 <!-- /crate-priorities -->
 
 ### The named crates: serde, tokio, anyhow, syn, regex
 
-Where each stands on main at `bb2ec16` (2026-12-04; tokio on 2026-12-05). "check" is `zago check` of a package that
-depends on the crate; "build" is the survey's row in [CRATES_SUPPORT.md](CRATES_SUPPORT.md). A crate that checks clean
-can still fail to build: the build compiles every body for the instances the program uses.
-
-| crate | check | build | what is left |
-|---|---|---|---|
-| serde, serde_core, serde with `derive` | clean | builds | |
-| syn, quote, proc-macro2 | clean | builds | |
-| serde_json | clean | fails | its dependency zmij: "in static `zmij__STATIC_DATA`: unsupported expression in constant" (no issue yet, the survey's row) |
-| regex (regex-syntax, regex-automata, aho-corasick) | clean | fails | memchr: "`__m256` cannot be formatted" in a derived `Debug` (no issue yet, the survey's row) |
-| anyhow | clean | builds | a program that uses `context`, `chain`, `downcast`, `bail!` and `anyhow!` runs with the same output as rustc's |
-| tokio (default features) | clean | | |
-| tokio (`full`) | 54 errors | | see below; its dependencies mio, bytes, socket2, signal-hook-registry and parking_lot_core check clean (bytes does not build: "`*const ()` cannot be formatted") |
-
-What tokio with `full` stops at (it was 233 before [#842](https://github.com/mizchi/zust/pull/842), 66 before the
-deferred async model):
-
-- About 30 borrow-check false positives (E0515 / E0505 / E0506 / E0373 / E0507 / E0597 through guards, `Arc` derefs and
-  closures), and 4 "lifetime may not live long enough".
-- About 12 type mismatches and inferences (closure results, `cannot find associated type`, a turbofish).
-- `ReusableBoxFuture` (tokio::signal) keeps a `NonNull<dyn Future>` and reuses its allocation by layout, which the
-  erased `dyn Future` (`__AsyncFut<T>`, docs/language.md) cannot give.
+In the crate survey of 2026-12-14 (main `56b0efd`, [CRATES_SUPPORT.md](CRATES_SUPPORT.md)) all of them build: serde,
+serde_core, serde_json, syn, quote, proc-macro2, regex (with regex-syntax, regex-automata, aho-corasick and memchr),
+anyhow and tokio with its default features. tokio with `full` checks clean under `zago check`, and a program that runs
+a future with `Runtime::block_on` builds and runs under `zago run` (main `9b647d6`). What the survey still fails on is
+in the table above.
 
 ## Security: holes zustc does not catch yet (`tests/security/`)
 
@@ -200,7 +173,8 @@ rustc's wasm32-wasip1 builds (tests/wasm/README.md). Left:
   has no ymm registers yet): real AVX2 code when Cranelift has it. 512-bit vectors (four halves) are not tested, and
   nothing produces them while AVX-512 is skipped.
 - `core::arch::x86_64`: rounding-mode forms (`round_ps`, `floor_ps`), `rcp_ps` /
-  `rsqrt_ps`, `sign_epi*`, string / CRC / AES / F16C (tests/simd/README.md has the subset done). Integer `hadd` is
+  `rsqrt_ps`, `sign_epi*`, SSE4.2's string and CRC instructions, AES (tests/simd/README.md has the subset done, F16C,
+  SHA and carry-less multiplication among it). Integer `hadd` is
   two `pshufb`s and an add, not `phaddw`; gathers and `sllv` are lane by lane, not `vpgatherdd` / `vpsllvd`.
 - AVX-512 (intrinsics, 512-bit registers): skipped for now. Few machines have it and implementations of it differ in
   problems; the Cranelift ISA leaves it out.
@@ -252,9 +226,9 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 - Cargo graphs: `crates/zago` ([#28](https://github.com/mizchi/zust/issues/28), [docs/zago.md](docs/zago.md))
   reads Cargo.toml / Cargo.lock, turns on features as cargo does and builds path and crates.io packages (M0); runs
   build scripts and gives their cfgs, `rustc-env` and `OUT_DIR` to the crates (M1). thiserror 2's library builds.
-  Builds for wasm32 too (one module per bin, run with cargo's runner variable). Left: two versions of one crate
-  (zustc's workspace has one name per crate; renamed dependencies are `extern=ALIAS=NAME`, #249), a crate's own
-  edition, link instructions of build scripts. `zago test` runs each test in a process of its own ([#96](https://github.com/mizchi/zust/issues/96));
+  Builds for wasm32 too (one module per bin, run with cargo's runner variable). Two versions of one crate build
+  (mizchi/zust#1005). Left: a crate's modules and the libraries share one namespace (a `mod lock_api` beside the
+  library lock_api), link instructions of build scripts. `zago test` runs each test in a process of its own ([#96](https://github.com/mizchi/zust/issues/96));
   left there: doc tests, `test = false`, building only the chosen targets.
   - What the caches do not see yet:
     - the process environment that an `env!($k)` made by a macro reads (the crate's own environment is in its
@@ -352,15 +326,16 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   `fn f<A: AsRef<str>, B: AsRef<[u8]>>(a: A, b: B)` with a text `B`, `b.as_ref()` is inferred as `&str`.
 - `include!("x.rs")` as an item shifts the line numbers after it (`line!()`, panic locations) by the lines of the
   included file: its code goes in as it is, not on one line.
-- async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): an `async fn` / block / closure is a future
-  whose body runs whole at its first poll, so `select!` / `join!` run their arms one after another. The checks inside
-  an `async fn`'s body that look at the fn's signature (lifetime elision and `'a` mismatches of what it returns, a
-  closure in it that borrows `self` past the fn, `unreachable_code`) are not made, since the body is a closure; and
-  futures carry no lifetimes and are all one type (`__AsyncFut<T>`), so an async block that borrows a local given to
-  `F: 'static` and two async blocks given as one `F` are not caught; and every future is `Send` / `Sync` whatever it
-  captures (`__AsyncFut` erases its captures: an async block holding an `Rc` given to `F: Send` is not caught). An
-  `async fn`'s future dropped before its first poll drops its parameters last first (rustc: first first; after the
-  body they drop last first in both).
+- async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): a future's body runs on a stack of its own
+  ([#1362](https://github.com/mizchi/zust/pull/1362)), so `.await` of a pending future suspends it and `select!` /
+  `join!` interleave; on wasm, which has no `swapcontext`, the first poll still runs the body to its end. An
+  `async fn`'s body is checked against its signature, and an async block that borrows a local past its scope, or
+  borrows one and is given to `F: 'static`, is an error ([#1380](https://github.com/mizchi/zust/pull/1380)). Left:
+  futures are all one type (`__AsyncFut<T>`), so two async blocks given as one `F` are not caught, nor a block
+  without `move` that uses a local reference given to `F: 'static`, nor an async block that borrows `self` returned
+  as `impl Future + 'static`; every future is `Send` / `Sync` whatever it captures (`__AsyncFut` erases its captures:
+  an async block holding an `Rc` given to `F: Send` is not caught). An `async fn`'s future dropped before its first
+  poll drops its parameters last first (rustc: first first; after the body they drop last first in both).
   rust-ui tests these cost (taken out of the baseline): self/elision/*-async (5),
   self/arbitrary_self_types_pin_lifetime_{impl_trait,mismatch}-async, async-await/{issue-76547,
   spurious-static-bound-issue-115376, unreachable-lint-1, coroutine-desc, issue-69446-fnmut-capture,
@@ -395,17 +370,17 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 
 - either's tests do not build under zago yet. Stdin and Stdout have their Read / Write impls now, and serde_core and
   the std types it wanted (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`)
-  are there. The build stops in the dev-dependency serde_json's own dependency: "crate `zmij`: in static
-  `zmij__STATIC_DATA`: unsupported expression in constant" (the row of that name in the survey's table above; no
-  issue yet). `cratebench/test_result.md` still shows the earlier error until `cratebench/test.py --write` runs again.
+  are there. The build used to stop in the dev-dependency serde_json's own dependency zmij, which builds in the
+  survey now (2026-12-14), so either needs a new run of `cratebench/test.py either --write`;
+  `cratebench/test_result.md` still shows its older error.
 - A method of a trait with several impls for one type that differ only in the trait's arguments is not chosen by a
   bound: `fn f<T: AsMut<[u8]>>(t: &mut T) { t.as_mut() }` with `T = Either<..>` (either's `AsMut<str>` /
   `AsMut<[Target]>` / `AsMut<Target>` ..) takes the first impl's `as_mut`, or cannot infer `Target`. The expected
   type chooses (`let x: u16 = s.get()`), and a bound does when the impls' arguments are concrete; an impl's trait
   arguments are not kept per method (FnSig has the trait's name only), so a generic one (`AsMut<[Target]>`) cannot
   be matched against the bound.
-- hex and itoa: their dev-dependency criterion needs two versions of one crate (#28). The error message names
-  `itoa v1.0.19` twice (#178).
+- hex and itoa: their dev-dependency criterion needs two versions of one crate, which zago builds since
+  [#1005](https://github.com/mizchi/zust/pull/1005); they need a new run of `cratebench/test.py hex itoa --write`.
 - Smaller gaps found on the way: inherent impls on instances of one type (associated fns, implicit `Sized`: #201),
   an integer literal's type from a later use (#202), a Cursor seek past `i64::MAX` (#203), `Read` / `BufRead`
   through `&mut &[u8]` (#173), and items the hoister misses (#198).
@@ -415,9 +390,13 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 - `tests/selfhost.sh` runs the `link`, `minclif` and `enc` steps, in CI. The steps that compiled slices of the syntax
   crate are gone (its modules depend on one another now); self-hosting the whole syntax crate as one step is #1604.
   The `enc` step's own `main` stops at `"x".into()` in a struct literal with `..Default::default()`.
-- `tests/selfhost_compiler.sh --bootstrap-only` currently stops in stage 1. The combined source type-checks with
-  rustc, but zustc reports E0434 on the `None` in the nested `ann` function in `ast_consteval.rs`.
-  The Self-host workflow runs `tests/selfhost_minclif.sh` on compiler changes.
+- `tests/selfhost_compiler.sh` (not in CI) stops at stage 1: the source `tests/selfhost/build_compiler.py` bundles is
+  incomplete. zustc stops at its first missing module (`trait_signatures`, E0583), and rustc reports 69 errors on main
+  `4bd786b`. The bundle leaves out modules the compiler uses now (`lit`, `macro_text`, `prelude_names`, `target`,
+  `store`, `const_pointer`, the files of `worker`, `unused` and `trait_signatures`) and the crates memchr and
+  unicode_ident, and its proc_macro2 stub lacks `set_span` and `FromStr`. Restoring it is the first step of
+  [#686](https://github.com/mizchi/zust/issues/686). The Self-host workflow runs `tests/selfhost_minclif.sh` on
+  compiler changes.
 - `bench/rust_ui.py --check` checks nothing without `--baseline`: it exits 0 whatever passes. CI runs
   `python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check`, which compares test by test and against
   `bench/rust_ui_ratchet.txt`; run that locally before pushing a change to the compiler.

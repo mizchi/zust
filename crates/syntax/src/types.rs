@@ -621,6 +621,8 @@ pub struct Summary {
     /// The plain trait bounds on those parameters (`struct S<T: Tr>`: ("T", ["Tr"])), only the parameters that have
     /// some: a static's type is checked against them
     pub adt_bounds: Vec<(String, Vec<String>)>,
+    /// Full parameter bounds for declarations with projections in their field types.
+    pub adt_field_bounds: Option<Box<AdtFieldBounds>>,
     /// Those parameters declared `?Sized` (`struct Foo<T: ?Sized>`): only they may be an unsized type, in the last
     /// field
     pub adt_unsized: Vec<String>,
@@ -697,6 +699,11 @@ pub struct Summary {
     pub marker_args: u8,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AdtFieldBounds {
+    pub params: Vec<(String, Vec<String>)>,
+}
+
 /// A trait's declaration: the lifetimes Self must outlive (`trait Wedding<'t>: 't`) are the item `#outlives` of
 /// Summary::trait_generics, as the indices of its lifetime parameters (`static`: 'static)
 pub const SELF_OUTLIVES: &str = "#outlives";
@@ -740,6 +747,8 @@ pub struct ClosureSyn {
     pub generics: Vec<String>,
     /// Captures (name, `__Ci`)
     pub fields: Vec<(String, TySyn)>,
+    /// Potential owning projections, as a capture index and its direct field.
+    pub owning_fields: Vec<(u64, String)>,
     pub sig: SigSyn,
     pub by_move: bool,
     /// Per capture, whether it is held by value (`move`, or the body passes / returns that capture by value). The rest are held by reference
@@ -791,6 +800,9 @@ pub const CONST_GENERIC: &str = "__const";
 pub const CONST_LEN_BASE: u32 = 0xFFFF_FF00;
 /// The placeholder type name of an `impl Trait` in return position
 pub const IMPL_RET: &str = "impl Trait";
+/// The name of the hidden associated type of a trait's method `fn f() -> impl Tr;` (its result through a type
+/// parameter), before the method's name
+pub const RPITIT_PREFIX: &str = "__rpitit_";
 /// A return value of `impl Trait` that is not a closure (`-> impl Iterator<Item = u32>`): decided by the body's type inference
 /// SigSyn::ret_from's mark for a result `impl Trait`
 pub const OPAQUE_FROM: u64 = 1 << 62;

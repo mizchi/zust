@@ -2,6 +2,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn iterator_callback_parameter_requires_the_method_bound() {
+    let source = r#"
+trait BitBlock { fn count_ones(self) -> u32; }
+impl BitBlock for u32 {
+    fn count_ones(self) -> u32 { self.count_ones() }
+}
+struct Blocks<B>(Option<B>);
+impl<B> Iterator for Blocks<B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> { self.0.take() }
+}
+fn count<B: Copy>(blocks: Blocks<B>) -> u32 {
+    blocks.fold(0, |acc, block| acc + block.count_ones())
+}
+fn main() { let _ = count(Blocks(Some(1u32))); }
+"#;
+    let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("no method named `count_ones` found for type parameter `B`")), "{diagnostics:?}");
+}
+
+#[test]
 fn let_chains_require_edition_2024() {
     let source = r#"
 fn main() {
@@ -50,6 +71,50 @@ fn main() {}
     let diagnostics = Session::new(Options::default()).check(&wrong_argument);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("Service<u32>` is not satisfied (E0277)"), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_object_bindings_resolve_closed_type_aliases() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+mod error {
+    pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+}
+type Expanded = Pin<Box<dyn Future<Output = Result<u32, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
+type Named = Pin<Box<dyn Future<Output = Result<u32, error::BoxError>> + Send>>;
+fn into_alias(f: Expanded) -> Named { f }
+fn expand_alias(f: Named) -> Expanded { f }
+fn main() {}
+"#;
+    let check = |text| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let different_auto_traits = source.replace("Error + Send + Sync>>>", "Error + Send>>>");
+    let different_regions = r#"
+use std::future::Future;
+use std::pin::Pin;
+type Long = &'static str;
+type Short<'a> = &'a str;
+type Named<'a> = Pin<Box<dyn Future<Output = Short<'a>> + 'a>>;
+fn convert<'a>(f: Named<'a>) -> Pin<Box<dyn Future<Output = Long> + 'a>> { f }
+fn main() {}
+"#;
+    let different_principals = r#"
+use std::pin::Pin;
+mod left { pub trait Future { type Output; } }
+mod right { pub trait Future { type Output; } }
+type ResultAlias = Result<u32, ()>;
+type Left = Pin<Box<dyn left::Future<Output = ResultAlias>>>;
+type Right = Pin<Box<dyn right::Future<Output = Result<u32, ()>>>>;
+fn convert(f: Left) -> Right { f }
+fn main() {}
+"#;
+    for invalid in [&different_auto_traits, different_regions, different_principals] {
+        let diagnostics = check(invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -1850,6 +1915,36 @@ fn main() { let _ = Buffer([]); }
     assert!(rejected.iter().any(|d| d.msg.contains("literal out of range for `u8`")), "{rejected:?}");
     let unsafe_method = source.replace("const fn size", "const unsafe fn size").replace("256", "0");
     assert!(!session.check(&unsafe_method).is_empty());
+}
+
+#[test]
+fn path_and_str_trait_arguments_stay_distinct_on_const_generic_receivers() {
+    let source = r#"
+use std::path::Path;
+use std::ffi::OsStr;
+struct Text<const N: usize>;
+impl<const N: usize> AsRef<str> for Text<N> {
+    fn as_ref(&self) -> &str { "" }
+}
+impl<const CAP: usize> AsRef<Path> for Text<CAP> {
+    fn as_ref(&self) -> &Path { Path::new("") }
+}
+impl<const N: usize> AsRef<OsStr> for Text<N> {
+    fn as_ref(&self) -> &OsStr { OsStr::new("") }
+}
+fn main() {}
+"#;
+    let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let shadowed = source.replace("use std::path::Path;", "type Path = str;").replace("Path::new(\"\")", "\"\"");
+    let errors = check(&shadowed);
+    assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{errors:?}");
+
+    let duplicate = source.replace("use std::ffi::OsStr;", "use std::path::Path as OsStr;").replace("OsStr::new(\"\")", "Path::new(\"\")");
+    let errors = check(&duplicate);
+    assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{errors:?}");
 }
 
 #[test]
@@ -4372,6 +4467,25 @@ fn field_privacy() {
         assert_eq!(check(edition, src), at(3, 13, "cannot construct `S` with struct literal syntax due to private fields"), "left_out");
         let src = "mod a {\n    pub struct Foo { x: u32 }\n    impl Foo { pub fn new() -> Foo { Foo { x: 0 } } }\n}\nfn main() {\n    let f = a::Foo::new();\n    let _ = f.x;\n}\n";
         assert_eq!(check(edition, src), at(7, 15, "field `x` of struct `Foo` is private (E0616)"), "access");
+        let src = r#"mod owner {
+    pub struct State {
+        payload: String,
+    }
+
+    impl State {
+        pub fn new() -> State {
+            State { payload: String::from("private") }
+        }
+    }
+}
+
+fn main() {
+    let state = owner::State::new();
+    let capture = move || -> String { state.payload };
+    drop(capture());
+}
+"#;
+        assert_eq!(check(edition, src), at(15, 45, "field `payload` of struct `State` is private (E0616)"), "closure capture");
         let src = "mod a {\n    pub struct Wrapper(u32);\n    pub fn make() -> Wrapper { Wrapper(2) }\n    impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } }\n}\nfn main() {\n    let f = a::make();\n    let _ = f.0;\n}\n";
         assert_eq!(check(edition, src), at(8, 15, "field `0` of struct `Wrapper` is private (E0616)"), "tuple access");
         let src = "mod m { pub union U { pub a: u8, c: u8 } }\nfn main() {\n    let _ = m::U { c: 0 };\n}\n";
@@ -4778,8 +4892,13 @@ fn generic_methods_require_the_receiver_traits() {
     let missing = "trait Other {}\ntrait HasMethod { fn run(&self); }\nfn f<T: Other>(arg: T) { arg.run(); }\nfn main() {}";
     let errors = check(missing);
     assert!(errors.iter().any(|d| d.msg.contains("no method named `run` found for type parameter `T`")), "{errors:?}");
+    // (rustc 1.97's words: a reference to the parameter has Ord's `cmp` by its impl for `&A`, whose bound is unmet;
+    // the parameter itself has no method of the name)
     let comparison = "fn f<T>(a: &T, b: &T) -> std::cmp::Ordering { a.cmp(b) }\nfn main() {}";
     let errors = check(comparison);
+    assert!(errors.iter().any(|d| d.msg.contains("the method `cmp` exists for reference `&T`, but its trait bounds were not satisfied")), "{errors:?}");
+    let by_value = "fn f<T>(a: T, b: T) -> std::cmp::Ordering { a.cmp(&b) }\nfn main() {}";
+    let errors = check(by_value);
     assert!(errors.iter().any(|d| d.msg.contains("no method named `cmp` found for type parameter `T`")), "{errors:?}");
     let comparison = comparison.replace("fn f<T>", "fn f<T: Ord>");
     assert!(check(&comparison).is_empty(), "{:?}", check(&comparison));
@@ -11153,6 +11272,45 @@ fn a_supertrait_method_of_an_associated_type_bound_is_found_beside_another_trait
 }
 
 #[test]
+fn a_supertrait_method_uses_the_bound_instead_of_a_compatibility_blanket_impl() {
+    let source = r#"
+pub mod first {
+    pub trait Probe { fn state(&self) -> bool; }
+    pub trait Change { fn change(&mut self); }
+    pub mod toggleable {
+        use super::{Change, Probe};
+        pub trait Default: Probe {}
+        impl<P: Default> Change for P {
+            fn change(&mut self) { if self.state() {} }
+        }
+    }
+}
+pub mod second {
+    pub trait Probe { fn state(&self) -> Result<bool, ()>; }
+    pub trait Change { fn change(&mut self); }
+    pub mod toggleable {
+        use super::{Change, Probe};
+        pub trait Default: Probe {}
+        impl<P: Default> Change for P {
+            fn change(&mut self) { if self.state().unwrap() {} }
+        }
+    }
+}
+
+mod compat {
+    use super::{first, second};
+    impl<T: first::Probe> second::Probe for T {
+        fn state(&self) -> Result<bool, ()> { Ok(self.state()) }
+    }
+    impl<T: first::toggleable::Default> second::toggleable::Default for T {}
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn optimized_check_solves_associated_bounds_of_placeholder_methods() {
     let source = r#"
 use std::marker::PhantomData;
@@ -11240,4 +11398,93 @@ fn generic_try_into_requires_the_try_from_impls_bounds() {
         let diagnostics = session.check(&bad);
         assert!(diagnostics.iter().any(|d| d.msg.contains("TryInto<Decoded") && d.msg.contains("not satisfied")), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn generic_trait_object_bindings_infer_a_pinned_future() {
+    let source = r#"
+use std::future::Future;
+use std::task::{Context, Poll};
+struct Immediate(u32);
+impl Future for Immediate {
+    type Output = Result<u32, BoxError>;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> { Poll::Ready(Ok(self.0)) }
+}
+use std::pin::Pin;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+trait Service<Request> {
+    type Response;
+    type Error;
+    type Future: Future<Output = Result<Self::Response, Self::Error>>;
+    fn call(&mut self, request: Request) -> Self::Future;
+}
+trait CloneService<Request>: Service<Request> {}
+impl<S, Request> CloneService<Request> for S where S: Service<Request> {}
+struct Handler;
+impl Service<u32> for Handler {
+    type Response = u32;
+    type Error = BoxError;
+    type Future = Immediate;
+    fn call(&mut self, request: u32) -> Self::Future { Immediate(request + 1) }
+}
+struct Mapped<S, F>(S, F);
+impl<S, F, Output, Request, Error> Service<Request> for Mapped<S, F>
+where
+    S: Service<Request>,
+    F: FnMut(S::Future) -> Output,
+    Output: Future<Output = Result<S::Response, Error>>,
+    Error: From<S::Error>,
+{
+    type Response = S::Response;
+    type Error = Error;
+    type Future = Output;
+    fn call(&mut self, request: Request) -> Output { (self.1)(self.0.call(request)) }
+}
+trait ServiceExt<Request>: Service<Request> {
+    fn map_future<F, Output, Error>(self, f: F) -> Mapped<Self, F>
+    where Self: Sized,
+        F: FnMut(Self::Future) -> Output,
+        Error: From<Self::Error>,
+        Output: Future<Output = Result<Self::Response, Error>>
+    { Mapped(self, f) }
+}
+impl<S, Request> ServiceExt<Request> for S where S: Service<Request> {}
+struct Erased<Request, Response, Error>(
+    Box<dyn CloneService<Request, Response = Response, Error = Error, Future = BoxFuture<'static, Result<Response, Error>>>>,
+);
+fn erase<S, Request, Response, Error>(service: S) -> Erased<Request, Response, Error>
+where
+    S: Service<Request, Response = Response, Error = Error> + 'static,
+    S::Future: Send + 'static,
+{
+    let mapped = service.map_future(|job| Box::pin(job) as _);
+    Erased(Box::new(mapped))
+}
+fn main() { let _ = erase(Handler).0.call(41); }
+"#;
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for owner in ["Service", "CloneService"] {
+        let source = source.replace("Box<dyn CloneService<", &format!("Box<dyn {owner}<"));
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    let competing = "impl Service<u16> for Handler {
+    type Response = u32;
+    type Error = BoxError;
+    type Future = Immediate;
+    fn call(&mut self, request: u16) -> Self::Future { Immediate(u32::from(request)) }
+}
+";
+    let ambiguous = source.replace("struct Mapped", &format!("{competing}struct Mapped"));
+    let (declarations, _) = ambiguous.split_once("fn main()").unwrap();
+    let ambiguous = format!("{declarations}
+fn main() {{
+    let mapped = Handler.map_future(|job| Box::pin(job) as _);
+    let _: Erased<u32, u32, BoxError> = Erased(Box::new(mapped));
+}}
+");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer type parameter `Request`")), "{diagnostics:?}");
 }

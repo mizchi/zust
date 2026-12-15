@@ -1,33 +1,29 @@
 name: Crate survey
 
-# Builds the top crates of crates.io (cratebench/survey/crates.tsv) with zago, each in a probe package in a temporary
-# directory (sources from crates.io, versions from cratebench/survey/Cargo.lock), and commits what it finds to main:
-# CRATES_SUPPORT.md, TODO.md's "what to fix next", cratebench/survey/results.json and a row of
-# cratebench/survey/history.tsv. The Pages workflow then
-# rebuilds /crates/ from them. It reports; it does not fail on a crate that does not build yet.
-#
-# Two jobs: the survey runs the crates' build scripts (code from crates.io), so it has a read-only token and keeps no
-# credentials in its checkout; the publish job, which may push, runs none of that code and takes the survey's files
-# as data.
+# The survey reports current support and adds newly passing profiles to passing.txt on main.
+# Build scripts run in jobs with a read-only token and no checkout credentials.
 on:
   push:
     branches: [main]
     paths:
       - src/**
       - crates/**
+      - .cargo/**
+      - Cargo.toml
       - Cargo.lock
-      - cratebench/survey/survey.py
-      - cratebench/survey/crates.tsv
-      - cratebench/survey/Cargo.lock
+      - build.rs
+      - cratebench/test.py
+      - cratebench/survey/**
       - .github/workflows/crate-survey.yml
+      - scripts/publish-ci-report.sh
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# (one run at a time; a push while one runs waits, and only the latest waiting one runs: every run finishes)
+# Serialize surveys on the same branch so their report and baseline updates stay in order.
 concurrency:
-  group: crate-survey
+  group: crate-survey-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -48,7 +44,7 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Build zustc and zago
-        run: cargo build --release -p zustc -p zago
+        run: cargo build --release --locked -p zustc -p zago
       - name: Survey the crates
         run: python3 cratebench/survey/survey.py run --work "$RUNNER_TEMP/crate-survey" --commit "${GITHUB_SHA::7}" --history
       - name: Summary
@@ -64,15 +60,34 @@ jobs:
             cratebench/survey/history.tsv
           if-no-files-found: error
 
-  # (as bench.yml commits the README's numbers: on main only, retried when main moves on. No cargo, zago or crate
-  #  code runs here)
-  publish:
+  check-main:
+    name: Crate support on main
     needs: survey
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: crate-survey
+          path: ${{ runner.temp }}/crate-survey
+      - name: Check the full survey against the ratchet
+        shell: bash
+        run: |
+          python3 cratebench/survey/ratchet.py check cratebench/survey/passing.txt \
+            "$RUNNER_TEMP/crate-survey/cratebench/survey/results.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Publish only from a passing survey of the inputs still on main.
+  publish:
+    needs: [survey, check-main]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
+      statuses: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -82,18 +97,28 @@ jobs:
       - name: Commit the results
         env:
           FROM: ${{ runner.temp }}/crate-survey
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          # (TODO.md: only its crate-priorities block differs from this commit's, so the rebase below keeps others' edits)
-          files="CRATES_SUPPORT.md TODO.md cratebench/survey/results.json cratebench/survey/history.tsv"
-          for f in $files; do cp "$FROM/$f" "$f"; done
+          source scripts/publish-ci-report.sh
+          files=(CRATES_SUPPORT.md TODO.md cratebench/survey/results.json cratebench/survey/history.tsv)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add $files
-          if git diff --cached --quiet; then echo "$files unchanged"; exit 0; fi
-          git commit -q -m "CRATES_SUPPORT.md: crate survey on ${GITHUB_SHA::7} [skip ci]"
           for i in 1 2 3 4; do
-            if git pull -q --rebase origin main && git push -q origin HEAD:main; then exit 0; fi
-            git rebase --abort 2>/dev/null || true
+            git fetch -q origin main
+            if ! same_crate_inputs "$GITHUB_SHA" FETCH_HEAD ||
+               ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${files[@]}"; then
+              echo "::notice::Main has moved past this survey. A newer survey will publish its results."
+              exit 0
+            fi
+            git reset -q --hard FETCH_HEAD
+            for f in "${files[@]}"; do cp "$FROM/$f" "$f"; done
+            python3 cratebench/survey/ratchet.py tighten cratebench/survey/passing.txt cratebench/survey/results.json
+            git add "${files[@]}" cratebench/survey/passing.txt
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -q -m "CRATES_SUPPORT.md: crate survey on ${GITHUB_SHA::7} [skip ci]"
+            if publish_ci_report; then exit 0; fi
             sleep $((i * 5))
           done
-          echo "::warning::could not push $files (main moved on); the next run writes them again"
+          echo "::error::Could not publish the crate survey to main."
+          exit 1

@@ -7,7 +7,7 @@ use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
 use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
-    AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
+    AdtFieldBounds, AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
 
 pub type R<T> = Result<T, String>;
@@ -467,6 +467,12 @@ fn adt_unsized(g: &Generics) -> Vec<String> {
     v
 }
 
+/// A one-segment bound without arguments but its associated types' (`Wf`, `Wf<Assoc = U>`): adt_bounds keeps its
+/// trait, which a type without an impl of it lacks with any binding (methods/bad-wf-when-selecting-method)
+fn bindings_only(bp: &Path) -> bool {
+    bp.segs.len() == 1 && bp.segs[0].fn_args.is_none() && bp.segs[0].args.iter().all(|a| matches!(a, crate::parse::GArg::Bind(..)))
+}
+
 fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     let mut v = Vec::new();
     for p in &g.params {
@@ -480,7 +486,7 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
             let trs: Vec<String> = bs
                 .iter()
                 .filter_map(|b| match b {
-                    Bound::Trait(false, bp) if bp.segs.len() == 1 && bp.segs[0].args.is_empty() && bp.segs[0].fn_args.is_none() => Some(bp.segs[0].name.clone()),
+                    Bound::Trait(false, bp) if bindings_only(bp) => Some(bp.segs[0].name.clone()),
                     _ => None,
                 })
                 .collect();
@@ -502,7 +508,7 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
         let trs: Vec<String> = bs
             .iter()
             .filter_map(|b| match b {
-                Bound::Trait(false, bp) if bp.segs.len() == 1 && bp.segs[0].args.is_empty() && bp.segs[0].fn_args.is_none() => Some(bp.segs[0].name.clone()),
+                Bound::Trait(false, bp) if bindings_only(bp) => Some(bp.segs[0].name.clone()),
                 _ => None,
             })
             .collect();
@@ -515,6 +521,28 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
         }
     }
     v
+}
+
+fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn>) -> Option<Box<AdtFieldBounds>> {
+    fn has_projection(ty: &TySyn) -> bool {
+        match ty {
+            TySyn::Assoc(base, member) => {
+                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':']) || has_projection(base)
+            }
+            TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+                has_projection(inner)
+            }
+            TySyn::App(_, types) | TySyn::Tuple(types) | TySyn::FnPtr(types, _) => types.iter().any(has_projection),
+            _ => false,
+        }
+    }
+    if g.params.is_empty() || !fields.any(has_projection) {
+        return None;
+    }
+    let mut params = Vec::new();
+    collect_generics(g, &mut params, None).ok()?;
+    params.retain(|(_, bounds)| !bounds.is_empty());
+    (!params.is_empty()).then(|| Box::new(AdtFieldBounds { params }))
 }
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
@@ -1204,7 +1232,15 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
                 own_unsized.push(g.clone());
             }
             impl_lts.extend(bs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((g.clone(), l.clone())) } else { None }));
-            generics.push((g.clone(), bound_names(bs)?));
+            generics.push((g.clone(), vec![]));
+            // (`impl IntoIterator<Item = impl Borrow<str>>`: each `impl Trait` its bounds write as a type argument or an
+            // associated type's value is a parameter without a name of its own, `__impl0: IntoIterator<Item = __impl1>,
+            // __impl1: Borrow<str>`, which a call infers and checks (dont-suggest-borrow-whole-call-issue-155088))
+            let lifted = lift_arg_bound_impls(bs, &mut generics, &mut impl_lts, &mut own_unsized)?;
+            let names = bound_names(lifted.as_deref().unwrap_or(bs))?;
+            if let Some(entry) = generics.iter_mut().find(|(n, _)| *n == g) {
+                entry.1 = names;
+            }
             let n = TySyn::Named(g);
             params.push(match rf {
                 Some(m) => TySyn::Ref(m, Box::new(n)),
@@ -4317,7 +4353,12 @@ fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     let mut found = None;
     for st in &b.stmts {
         let Stmt::Let(pat, ann, init, _, ..) = st else { continue };
-        let Pat::Ident(_, _, name, None) = pat else { continue };
+        let Pat::Ident(_, _, name, None) = pat else {
+            if ast_closure::pat_binds_name_pub(pat, n) {
+                found = None;
+            }
+            continue;
+        };
         if name != n {
             continue;
         }
@@ -4377,6 +4418,67 @@ fn fresh_impl_name(generics: &[(String, Vec<String>)]) -> String {
     format!("__impl{k}")
 }
 
+/// The bounds of an `impl Trait` argument with each `impl Trait` they write as a type argument or an associated type's
+/// value replaced by a new type parameter `__implN` (added to generics with its bounds, as lift_impls does): None when
+/// none writes one, or one has a const argument
+fn lift_arg_bound_impls(bs: &[Bound], generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<(String, String)>, unsized_names: &mut Vec<String>) -> R<Option<Vec<Bound>>> {
+    use crate::parse::{GArg, Seg};
+    if !bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if p.segs.iter().any(seg_writes_impl))) {
+        return Ok(None);
+    }
+    // (a type argument / binding as text; None for a const argument or an array type, whose length ty_text leaves out)
+    fn arg_text(a: &GArg) -> Option<String> {
+        Some(match a {
+            GArg::Ty(t) => Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?,
+            GArg::Lifetime(l) => l.clone(),
+            GArg::Bind(n, t) => format!("{n} = {}", Some(crate::parse::ty_text(t)).filter(|t| !t.contains("; N]"))?),
+            GArg::Const(_) => return None,
+        })
+    }
+    let mark = (generics.len(), lts.len(), unsized_names.len());
+    let mut bs = bs.to_vec();
+    for b in bs.iter_mut() {
+        let Bound::Trait(_, bp) = b else { continue };
+        for s in bp.segs.iter_mut().filter(|s| seg_writes_impl(s)) {
+            let mut text = format!("{}<", s.name);
+            for (j, a) in s.args.iter_mut().enumerate() {
+                if j > 0 {
+                    text.push_str(", ");
+                }
+                if let GArg::Ty(PTy::Impl(ibs)) | GArg::Bind(_, PTy::Impl(ibs)) = a {
+                    let ibs = std::mem::take(ibs);
+                    let n = fresh_impl_name(generics);
+                    if relaxes_sized(&ibs) {
+                        unsized_names.push(n.clone());
+                    }
+                    lts.extend(ibs.iter().filter_map(|b| if let Bound::Lifetime(l) = b { Some((n.clone(), l.clone())) } else { None }));
+                    generics.push((n.clone(), vec![]));
+                    let inner = lift_arg_bound_impls(&ibs, generics, lts, unsized_names)?;
+                    let names = bound_names(inner.as_deref().unwrap_or(&ibs))?;
+                    if let Some(entry) = generics.iter_mut().find(|(g, _)| *g == n) {
+                        entry.1 = names;
+                    }
+                    let t = PTy::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n.clone(), args: vec![], fn_args: None, text: n }], pos: Default::default() });
+                    *a = match a {
+                        GArg::Bind(b, _) => GArg::Bind(b.clone(), t),
+                        _ => GArg::Ty(t),
+                    };
+                }
+                let Some(t) = arg_text(a) else {
+                    generics.truncate(mark.0);
+                    lts.truncate(mark.1);
+                    unsized_names.truncate(mark.2);
+                    return Ok(None);
+                };
+                text.push_str(&t);
+            }
+            text.push('>');
+            s.text = text;
+        }
+    }
+    Ok(Some(bs))
+}
+
 /// t with each `impl Trait` in it replaced by a new type parameter `__implN` (added to generics with its bounds; its
 /// lifetime bounds to lts, `impl Debug + 'static`: (`__implN`, `'static`))
 fn lift_impls(t: &PTy, generics: &mut Vec<(String, Vec<String>)>, lts: &mut Vec<(String, String)>, unsized_names: &mut Vec<String>) -> R<PTy> {
@@ -4425,6 +4527,8 @@ fn nested_impl(t: &PTy) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_impl(i),
         PTy::Tuple(v) => v.iter().any(nested_impl),
         PTy::Fn(v, r, _) => v.iter().any(nested_impl) || nested_impl(r),
+        // (`&'static dyn Trait<impl Sized>` / `Box<dyn Iterator<Item = impl Sized>>`: a trait object's arguments)
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if nested_impl(&PTy::Path(None, p.clone())))),
         _ => false,
     }
 }
@@ -4479,6 +4583,13 @@ fn impl_as_infer(t: &PTy) -> PTy {
         PTy::Array(i, n) => PTy::Array(b(i), n.clone()),
         PTy::Tuple(v) => PTy::Tuple(v.iter().map(impl_as_infer).collect()),
         PTy::Fn(v, r, foreign_abi) => PTy::Fn(v.iter().map(impl_as_infer).collect(), b(r), *foreign_abi),
+        PTy::Dyn(bs) => PTy::Dyn(bs.iter().map(|bd| match bd {
+            Bound::Trait(m, p) => match impl_as_infer(&PTy::Path(None, p.clone())) {
+                PTy::Path(_, p) => Bound::Trait(*m, p),
+                _ => bd.clone(),
+            },
+            _ => bd.clone(),
+        }).collect()),
         t => t.clone(),
     }
 }
@@ -4581,6 +4692,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let ast_closure::ClosureCaptures { vars: caps, fn_params, fake_reads } = local_captures
             .remove(pos)
             .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
+        let owning_fields: Vec<_> = if ast_closure::wild_fake_reads() {
+            ast_closure::owning_field_captures(c, &caps)
+        } else {
+            Vec::new()
+        };
         let mut fields = Vec::new();
         for (i, n) in caps.iter().enumerate() {
             let g = format!("__C{i}");
@@ -4598,6 +4714,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 }
             }
         }
+        generics.extend(owning_fields.iter().map(|(i, _)| format!("__CaptureField{i}")));
         generics.push("__R".into());
         let ret_ann = match cret {
             None => None,
@@ -4663,6 +4780,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             name: name,
             generics: generics,
             fields: fields,
+            owning_fields,
             sig: csig,
             by_move: by_move,
             moved: moved,
@@ -4702,13 +4820,19 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             return Ok(());
         };
         let cl = &out[k];
+        if !cl.owning_fields.is_empty() {
+            // A projection can be chosen only after resolving the capture's
+            // type. Infer the opaque result with the rest of the program.
+            sig.ret = TySyn::Named(OPAQUE_RET.into());
+            sm.closures = out;
+            return Ok(());
+        }
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();
-        let skip = sig.has_self as usize;
-        for (n, _) in &cl.fields {
+        for (i, (n, _)) in cl.fields.iter().enumerate() {
             if cl.by_move {
-                let ty = sig_ast.params.iter().zip(sig.params.iter().skip(skip)).find_map(|((p, _), t)| {
-                    if pat_name(p) == Some(n.as_str()) { Some(t.clone()) } else { None }
-                });
+                let ty = cl.param_caps.get(i).and_then(|position| position.checked_sub(1))
+                    .filter(|&position| position >= u64::from(sig.has_self))
+                    .and_then(|position| sig.params.get(position as usize)).cloned();
                 let int_hint = match &bret {
                     TySyn::Prim(t) if t.is_int() => Some(*t),
                     _ => None,
@@ -4780,6 +4904,22 @@ mod closure_capture_tests {
             }
         "#;
         assert_eq!(captures(src), [vec!["from_match"], vec!["before"], vec!["before"], vec!["local", "before"], vec!["one"], vec!["two"]]);
+    }
+
+    #[test]
+    fn returned_closure_types_follow_the_capture_binding() {
+        use super::{OPAQUE_RET, Ty, TySyn};
+        let hidden_type = |body| {
+            let source = format!("fn make<T>(value: T) -> impl Fn() {{ {body} move || drop(value) }}");
+            let file = super::parse_file(&source).unwrap();
+            super::summarize(&file.items[0], None).unwrap().fns.into_iter().next().unwrap().1.ret
+        };
+        let TySyn::App(_, parameter) = hidden_type("") else { panic!("expected a closure type") };
+        assert_eq!(parameter[1], TySyn::Named("T".into()));
+        let TySyn::App(_, shadow) = hidden_type("let value = 1usize;") else { panic!("expected a closure type") };
+        assert_eq!(shadow[1], TySyn::Prim(Ty::Usize));
+        assert_eq!(hidden_type("let value = get();"), TySyn::Named(OPAQUE_RET.into()));
+        assert_eq!(hidden_type("let value = 1usize; let (value, _) = get();"), TySyn::Named(OPAQUE_RET.into()));
     }
 
     #[test]
@@ -5086,6 +5226,37 @@ fn tail_borrows_own_local(b: &Block) -> Option<(u32, String, bool)> {
     Some((p.pos.line, seg.name.clone(), init.is_some()))
 }
 
+/// The member of the first `Self::X` / `<Self>::X` that t writes: in an inherent impl, an associated type that only
+/// a trait could give, which rustc asks to be named with its trait (E0223)
+pub fn self_projection(t: &PTy) -> Option<&str> {
+    fn path_args(p: &Path) -> Option<&str> {
+        p.segs.iter().find_map(|sg| {
+            sg.args
+                .iter()
+                .find_map(|a| match a {
+                    crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) => self_projection(t),
+                    _ => None,
+                })
+                .or_else(|| sg.fn_args.as_ref().and_then(|(ps, r)| ps.iter().find_map(self_projection).or_else(|| r.as_deref().and_then(self_projection))))
+        })
+    }
+    match t {
+        PTy::Path(q, p) => {
+            let own = match (q.as_deref(), p.segs.as_slice()) {
+                (None, [base, member]) if !p.global && base.name == "Self" && base.args.is_empty() && base.fn_args.is_none() => Some(member.name.as_str()),
+                (Some(PTy::Path(None, qp)), [member]) if !qp.global && matches!(qp.segs.as_slice(), [s] if s.name == "Self" && s.args.is_empty()) => Some(member.name.as_str()),
+                _ => None,
+            };
+            own.or_else(|| q.as_deref().and_then(self_projection)).or_else(|| path_args(p))
+        }
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => self_projection(i),
+        PTy::Tuple(ts) => ts.iter().find_map(self_projection),
+        PTy::Fn(ps, r, _) => ps.iter().find_map(self_projection).or_else(|| self_projection(r)),
+        PTy::Dyn(bs) | PTy::Impl(bs) => bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { path_args(p) } else { None }),
+        _ => None,
+    }
+}
+
 /// Check shorthand associated type paths in generic bounds and function signatures.
 fn projection_error(item: &Item) -> Option<String> {
     fn simple_type(t: &PTy) -> Option<&str> {
@@ -5183,6 +5354,13 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
     }
     if let Some(m) = projection_error(item) {
         return err(&m);
+    }
+    // (`fn f() -> Self::Baz` of an inherent impl's method: E0223, whatever trait impl of the self type has a Baz)
+    if let (Some(o), ItemKind::Fn(fs, _)) = (owner, &item.kind)
+        && !o.is_trait && o.impl_trait.is_none()
+        && let Some(member) = fs.recv_ty.iter().chain(fs.params.iter().map(|(_, t)| t)).chain(fs.ret.iter()).chain(fs.generics.preds.iter().map(|(t, _)| t)).find_map(self_projection)
+    {
+        return err(&format!("ambiguous associated type `{member}`: use fully-qualified syntax, `<Self as Trait>::{member}` (E0223)"));
     }
     let mut sm = Summary::default();
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)
@@ -5289,7 +5467,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
     // the lifetimes its self type and trait write (nll/normalization-bounds-error.rs), whatever its value)
     let hdr_outlives = ow.regions.as_deref().is_some_and(|r| !r.outlives.is_empty());
     let (lts, self_slots) = ow.regions.as_deref().map(|r| (r.lts.as_slice(), r.self_slots.as_slice())).unwrap_or_default();
-    if !ow.is_trait && (crate::regions::names_lt(t) || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
+    let has_object_default = crate::regions::dyn_default_owned(t, 0);
+    if !ow.is_trait && (crate::regions::names_lt(t) || has_object_default || hdr_outlives || (!self_slots.is_empty() && names_self(t, 0))) {
         {
             let tps: Vec<&str> = ow.generics.iter().map(|g| g.0.as_str()).collect();
             let mut s = crate::regions::Slots { lts: lts.to_vec(), tparams: tps, self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
@@ -5297,7 +5476,7 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             s.slots(t, false, &mut v);
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
             // its codes have the mark R_UNKNOWN, so that no tree is made of them)
-            if (s.any && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
+            if ((s.any || has_object_default) && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
                 sm.assoc_regions.push((sm.assocs.len() as u64, v));
             }
         }
@@ -5553,7 +5732,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     let mut self_outlives = vec![];
     let mut sup = vec![];
     let mut auto_supers = vec![];
-    let mut sized_super = None;
+    let mut sized_supers = Vec::new();
     // (the traits that bound an associated type of a supertrait, `trait B: A<T: C>`: `C@line:col`, for the cycle of
     // implied clauses through them, Program's E0391)
     let mut assoc_bound = vec![];
@@ -5576,17 +5755,19 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             {
                 auto_supers.push(name.to_string());
             }
-            if p.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) {
-                // The marker participates in Sized queries, separately from method lookup.
+            // Keep the identity of built-in traits that require a sized Self, including where-Self bounds.
+            if let Some(s) = p.segs.last()
+                && matches!(s.name.as_str(), "Sized" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
+            {
                 let marker = match p.segs.as_slice() {
-                    [_] if !p.global => Some("Sized"),
-                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") && module.name == "marker" => {
-                        Some("core::marker::Sized")
+                    [_] if !p.global => Some(s.name.clone()),
+                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") => {
+                        Some(format!("core::{}::{}", module.name, s.name))
                     }
                     _ => None,
                 };
-                if marker.is_some() && sized_super != Some("core::marker::Sized") {
-                    sized_super = marker;
+                if let Some(marker) = marker && !sized_supers.contains(&marker) {
+                    sized_supers.push(marker);
                 }
             }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
@@ -5674,8 +5855,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     if !assoc_bound.is_empty() {
         sm.trait_generics.push(("#assoc_bound_traits".to_string(), assoc_bound));
     }
-    if let Some(marker) = sized_super {
-        sm.trait_generics.push(("#sized_super".to_string(), vec![marker.to_string()]));
+    if !sized_supers.is_empty() {
+        sm.trait_generics.push(("#sized_super".to_string(), sized_supers));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));
@@ -6550,6 +6731,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         let is_default = item.enum_default == Some(vs.len());
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
+    sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
     let d = derive_names(&item.attrs);
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
@@ -6666,6 +6848,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
     }
+    sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
 }
@@ -6856,8 +7039,30 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 sig.has_body = body.is_some();
                 // (`fn f(&self) -> impl Tr;` in a trait: each impl's method has its own type from its body; the
                 // declaration's type is a placeholder (calls through a type parameter do not know it))
+                let mut hidden = None;
                 if sig.ret == TySyn::Named(IMPL_RET.into()) && body.is_none() {
                     sig.ret = TySyn::Prim(Ty::Unit);
+                    // (a method of no lifetime or type parameters of its own, of a trait of none either, `fn create() ->
+                    // impl Form;`: its result through a type parameter is a hidden associated type of the trait,
+                    // `<T as Tr>::__rpitit_create`, with the bounds the `impl` writes (issue-102571). A call on a type
+                    // gives its impl's method's type, as before)
+                    if let Some(PTy::Impl(bs)) = &fs.ret
+                        && fs.generics.params.is_empty()
+                        && ow.generics.iter().all(|g| g.0 == "Self")
+                        && let Ok(mut names) = bound_names(bs)
+                    {
+                        // (`+ 'static`: the type outlives every lifetime; and Sized unless written `?Sized`, last, so
+                        // that Program::rpitit_shown shows the bounds as written)
+                        if bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'static")) {
+                            names.push("'static".to_owned());
+                        }
+                        if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
+                            names.push("Sized".to_owned());
+                        }
+                        let n = format!("{}{}", crate::types::RPITIT_PREFIX, fs.name);
+                        sig.ret = TySyn::Assoc(Box::new(ow.self_ty.clone()), n.clone());
+                        hidden = Some((n, names));
+                    }
                 }
                 // (a default method `fn bar() -> impl Sized { .. }`: the type is its body's, as for a free fn)
                 if sig.ret == TySyn::Named(IMPL_RET.into()) {
@@ -6870,6 +7075,9 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 // `panic::catch_unwind(|| Self::from_str(src))`))
                 if let Some(body) = body {
                     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
+                }
+                if let Some((n, names)) = hidden {
+                    sm.assoc_bounds.push((ow.base.clone(), n, names));
                 }
                 sm.fns.push((name, sig));
                 mark_track_caller(item, &mut sm);

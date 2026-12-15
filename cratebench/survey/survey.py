@@ -20,8 +20,9 @@ does not use). cargo fetches the sources from crates.io. Then, for x86_64 Linux:
   3. with --tests, for the crates that build: the crate's own tests (lib, bins, tests/; not doc tests), copied from
      its crates.io package into the work directory, under `cargo test` and `zago test`, compared test by test.
 A crate's status is the first of: graph-fail (zago cannot plan the graph), errors (its own code has errors),
-blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates run on the host,
-where rustc builds them, and crates for other platforms are listed but not probed.
+blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates are not probed on
+their own: zago builds and runs them for the crates that use them, which test them. Crates for another target are
+listed but not probed on x86_64 Linux; neither kind is counted.
 """
 import argparse
 import collections
@@ -38,6 +39,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
+
+import ratchet
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -48,6 +52,7 @@ from test import zago_outcomes
 LIST = os.path.join(HERE, "crates.tsv")
 LOCK = os.path.join(HERE, "Cargo.lock")
 RESULTS = os.path.join(HERE, "results.json")
+PASSING = Path(HERE) / "passing.txt"
 HISTORY = os.path.join(HERE, "history.tsv")
 DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
@@ -436,7 +441,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
     code, _, err, _ = sh([ZAGO, "check", "-j", str(jobs)], cwd=d, env=env)
-    open(os.path.join(d, "check.log"), "w").write(err)
+    (Path(d) / "check.log").write_text(err)
     if code is None:
         out.update(status="timeout", first_error="zago check: " + err)
         return
@@ -466,9 +471,14 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         first = (f'{bad[0]}: {errs[next(p["id"] for p in pkgs if key(p) == bad[0])][0]}' if bad else
                  f'not checked: its dependency `{unchecked[top["id"]]}` could not be read or expanded')
         out.update(status="blocked", first_error=first[:300])
+    elif code != 0:
+        first = next((f"{lib}: {messages[0]}" for lib, messages in errs.items() if messages), None)
+        if first is None:
+            first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
+        out.update(status="graph-fail", first_error=first[:300])
     else:
         code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
-        open(os.path.join(d, "build.log"), "w").write(err)
+        (Path(d) / "build.log").write_text(err)
         if code == 0:
             out["status"] = "builds"
             if tests:
@@ -513,28 +523,19 @@ def base(r, **kw):
                 blocked_by=[]) | kw
 
 
-def cmd_run(a):
-    if not os.path.exists(ZAGO):
-        sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
-    # Probe commands run from their own directories and receive generated target paths.
-    work = os.path.abspath(a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey"))
-    rows = read_list()
-    if a.names:
-        rows = [r for r in rows if r["name"] in a.names or r["id"] in a.names]
-    os.makedirs(work, exist_ok=True)
-    old = json.load(open(RESULTS)) if a.names and os.path.exists(RESULTS) else None
+def run_probes(rows, work, parallel, tests):
     crates, packages = {}, {}
     todo = [r for r in rows if r["kind"] != "other-platform"]
     for r in rows:
         if r["kind"] == "other-platform":
             crates[r["id"]] = base(r)
-    jobs = max(1, (os.cpu_count() or 2) // a.parallel)
+    jobs = max(1, (os.cpu_count() or 2) // parallel)
     t0 = time.time()
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
-    last = json.load(open(RESULTS))["crates"] if os.path.exists(RESULTS) else {}
+    last = json.loads(Path(RESULTS).read_text())["crates"] if os.path.exists(RESULTS) else {}
     todo.sort(key=lambda r: -(last.get(r["id"], {}).get("seconds") or 0))
-    with concurrent.futures.ThreadPoolExecutor(a.parallel) as ex:
-        futs = {ex.submit(probe, r, work, jobs, a.tests): r for r in todo}
+    with concurrent.futures.ThreadPoolExecutor(parallel) as ex:
+        futs = {ex.submit(probe, r, work, jobs, tests): r for r in todo}
         for f in concurrent.futures.as_completed(futs):
             r = futs[f]
             try:
@@ -546,12 +547,52 @@ def cmd_run(a):
                 merge_package(packages, k, v)
             print(f'{c["rank"]:4} {c["id"][:28]:28} {c["status"]:10} {c["errors"]:3} {c.get("tests", "")[:11]:11} '
                   f'{c["first_error"][:90]}', flush=True)
+    return crates, packages, round(time.time() - t0)
+
+
+def survey_work(path):
+    if not os.path.exists(ZAGO):
+        sys.exit(f"{ZAGO} is missing: cargo build --release -p zustc -p zago first")
+    # Probe commands run from their own directories and receive generated target paths.
+    work = os.path.abspath(path or os.path.join(tempfile.gettempdir(), "zust-crate-survey"))
+    os.makedirs(work, exist_ok=True)
+    return work
+
+
+def cmd_verify(a):
+    required = ratchet.read(PASSING)
+    if a.base is not None:
+        dropped = ratchet.read(a.base) - required
+        if dropped:
+            sys.exit("Previously protected profiles removed from passing.txt: " + ", ".join(sorted(dropped)))
+    if not required:
+        sys.exit("No crate profiles are protected by passing.txt")
+    rows = [r for r in read_list() if ratchet.profile(r) in required]
+    missing = required - {ratchet.profile(r) for r in rows}
+    if missing:
+        sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
+    for key, label in [(ratchet.profile, "profile"), (dir_of, "probe directory")]:
+        duplicates = sorted(value for value, count in collections.Counter(map(key, rows)).items() if count > 1)
+        if duplicates:
+            sys.exit(f"Duplicate protected {label} in crates.tsv: " + ", ".join(duplicates))
+    crates, _, _ = run_probes(rows, survey_work(a.work), a.parallel, False)
+    if not ratchet.report(required, crates):
+        raise SystemExit(1)
+
+
+def cmd_run(a):
+    work = survey_work(a.work)
+    rows = read_list()
+    if a.names:
+        rows = [r for r in rows if r["name"] in a.names or r["id"] in a.names]
+    old = json.load(open(RESULTS)) if a.names and os.path.exists(RESULTS) else None
+    crates, packages, seconds = run_probes(rows, work, a.parallel, a.tests)
     if old:
         old["crates"].update(crates)
         old["packages"].update(packages)
         crates, packages = old["crates"], old["packages"]
     res = dict(date=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), commit=a.commit or git_head(),
-               seconds=round(time.time() - t0), top=n_top(), categories=CATEGORIES,
+               seconds=seconds, top=n_top(), categories=CATEGORIES,
                crates=dict(sorted(crates.items(), key=lambda kv: kv[1]["rank"])),
                packages=dict(sorted(packages.items())), tests=a.tests or bool(old and old.get("tests")))
     save(res, write_report(res, a.history))
@@ -682,15 +723,23 @@ ISSUES = os.path.join(HERE, "issues.tsv")
 
 @functools.lru_cache(maxsize=None)
 def issue_rules():
-    """issues.tsv: (regex, issue or None, the fix's name), in order"""
+    """issues.tsv: (regex, open issue or None, closed issue or None, the fix's name), in order. The issue column is
+    `N` for an open tracking issue, `(N)` for a closed one kept for the record, or empty"""
     rows = []
     if os.path.exists(ISSUES):
         for line in open(ISSUES):
             if line.startswith("#") or not line.strip():
                 continue
             pat, num, title = line.rstrip("\n").split("\t")
-            rows.append((re.compile(pat), int(num) if num.strip() else None, title))
+            m = re.fullmatch(r"\s*(?:(\d+)|\((\d+)\))?\s*", num)
+            if not m:
+                raise ValueError(f"issues.tsv: the issue column is N, (N) or empty, not {num!r} ({title})")
+            rows.append((re.compile(pat), int(m[1]) if m[1] else None, int(m[2]) if m[2] else None, title))
     return tuple(rows)
+
+
+# (the fixes of names zustc cannot find, when no issues.tsv row matches: their issues, both closed)
+PRELUDE_ISSUE, OWN_ITEM_ISSUE = 250, 254
 
 
 def owner_of(pkg, what, name, known):
@@ -701,19 +750,28 @@ def owner_of(pkg, what, name, known):
 
 
 def fix_of(msg, pkg, known):
-    """an error's fix: (its name, its issue or None). `pkg`: the package the error is in (`name version`, or None);
-    `known`: the classes results.json kept of the names zustc cannot find"""
-    for pat, num, title in issue_rules():
+    """an error's fix: (its name, its open issue or None, its closed issue or None). `pkg`: the package the error is
+    in (`name version`, or None); `known`: the classes results.json kept of the names zustc cannot find"""
+    for pat, num, closed, title in issue_rules():
         if pat.search(msg):
-            return title, num
+            return title, num, closed
     m = MISSING.search(msg)
     if m:
         o = owner_of(pkg, m.group(1), m.group(2), known)
         if o is False:
-            return f"prelude: {m.group(1)} `{m.group(2)}`", 250
+            return f"prelude: {m.group(1)} `{m.group(2)}`", None, PRELUDE_ISSUE
         if o is True:
-            return "a crate's own item zustc cannot find (resolution, cfg, a macro's output)", 254
-    return kind_of(msg), None
+            return "a crate's own item zustc cannot find (resolution, cfg, a macro's output)", None, OWN_ITEM_ISSUE
+    return kind_of(msg), None, None
+
+
+def issue_cell(g, link=None, none="—"):
+    """a fix's issue for a report: `#N` (a link with `link`, the issues' URL) for its open issue; for a closed one,
+    `none` and `(closed #N)`: no issue tracks the fix now"""
+    ref = lambda n: f"[#{n}]({link}{n})" if link else f"#{n}"
+    if g["issue"]:
+        return ref(g["issue"])
+    return f"{none} (closed {ref(g['closed'])})" if g.get("closed") else none
 
 
 # (a build's first error: `name version: ` when it is a dependency's, then zago's `crate`: name or probe, a path)
@@ -730,14 +788,14 @@ def fixes(res):
     known = {(m["what"], m["name"]): m.get("own") for m in res.get("missing") or []}
     F = {}
 
-    def entry(key, num, example):
-        return F.setdefault(key, dict(fix=key, issue=num, score=0.0, crates=[], alone=[], packages=set(), errors=0,
-                                      example=example))
+    def entry(key, num, closed, example):
+        return F.setdefault(key, dict(fix=key, issue=num, closed=closed, score=0.0, crates=[], alone=[], packages=set(),
+                                      errors=0, example=example))
     pkg_fixes = {}
     for k, v in s["with_err"].items():
         for e in v["errors"]:
-            key, num = fix_of(e, k, known)
-            g = entry(key, num, f"{k}: {e}")
+            key, num, closed = fix_of(e, k, known)
+            g = entry(key, num, closed, f"{k}: {e}")
             g["packages"].add(k)
             g["errors"] += 1
             pkg_fixes.setdefault(k, set()).add(key)
@@ -749,10 +807,10 @@ def fixes(res):
             m = BUILD_ENVELOPE.match(c["first_error"])
             msg = c["first_error"][m.end():]
             pkg = m.group("pkg") or f'{c["name"]} {c["version"]}'
-            key, num = fix_of(msg, pkg, known)
-            if num is None and c["status"] == "build-fail":
+            key, num, closed = fix_of(msg, pkg, known)
+            if num is None and closed is None and c["status"] == "build-fail":
                 key = "build: " + key
-            g = entry(key, num, f'{c["id"]}: {c["first_error"]}')
+            g = entry(key, num, closed, f'{c["id"]}: {c["first_error"]}')
             g["packages"].add(f'{c["name"]} {c["version"]}')
             g["errors"] += 1
             need.add(key)
@@ -812,8 +870,8 @@ def write_report(res, history):
         if v or st in ("builds", "errors", "blocked"):
             o.append(f"| {st} | {len(v)} / {len(C)} ({pct(len(v), len(C))}) | {pct(sum(c['downloads'] for c in v), dl)} | {meaning[st]} |")
     o += ["",
-          f"- Not probed: {n_pm} proc-macro crates (rustc builds them for the host; the crates that use them test them) "
-          f"and {n_os} crates for other platforms.",
+          f"- Not counted: {n_pm} proc-macro crates (zago builds and runs them for the crates that use them, which test "
+          f"them) and {n_os} crates for another target.",
           f"- Errors zustc reports in the probes' graphs: **{s['n_err']}** in {len(s['with_err'])} of "
           f"{len(s['P'])} packages. A lower bound: zustc stops reading a crate at a syntax or macro error, and checks "
           "each function only up to its first error, so fixing one can show more."]
@@ -851,12 +909,15 @@ def write_report(res, history):
           "|---:|---|---|---:|---:|---|---:|---:|---|"]
     for n, g in enumerate(fx[:40], 1):
         al = ", ".join(g["alone"][:5]) + (" …" if len(g["alone"]) > 5 else "")
-        iss = f"#{g['issue']}" if g["issue"] else "—"
+        iss = issue_cell(g)
         o.append(f"| {n} | {cell(g['fix'], 90)} | {iss} | {g['share']:.1f}% | {len(g['crates'])} | "
                  f"{len(g['alone'])}{': ' + al if al else ''} | {len(g['packages'])} | {g['errors']} | {cell(g['example'], 100)} |")
     no_issue = [g for g in fx if not g["issue"]]
-    o += ["", f"{len(fx)} fixes; {len(no_issue)} have no tracking issue yet "
-              f"(together {sum(g['share'] for g in no_issue):.1f}%). The top ones without an issue are the next to file."]
+    closed = sum(bool(g.get("closed")) for g in no_issue)
+    o += ["", f"{len(fx)} fixes; {len(no_issue)} have no open tracking issue "
+              f"(together {sum(g['share'] for g in no_issue):.1f}%)"
+              + (f", {closed} of them fixed before under an issue that is closed now" if closed else "")
+              + ". The top ones without an issue are the next to file (or, for a closed one, to reopen)."]
     o += ["", "## Packages with errors", "",
           "Packages with errors, ordered by the downloads of the surveyed crates that only they keep from checking "
           "(*alone*: no other package of the crate's graph has errors), then by how many surveyed crates need them. "
@@ -892,12 +953,12 @@ def write_report(res, history):
     o += ["", "## All crates", "", "By category, then by rank (the top N's; extra.tsv's come after). *Own errors*: in the "
           "crate's own code; *blocked by*: the packages of its graph with errors."]
     for cat, label in res.get("categories", CATEGORIES).items():
-        cs = sorted((c for c in allc if c.get("category", "other") == cat), key=lambda c: c["rank"])
+        cs = sorted((c for c in C if c.get("category", "other") == cat), key=lambda c: c["rank"])
         if not cs:
             continue
         o += ["", f"### {label}", "", "| # | crate | status | own errors | blocked by | first error |", "|---:|---|---|---:|---|---|"]
         for c in cs:
-            st = c["status"] if c["kind"] == "lib" else c["kind"]
+            st = c["status"]
             if c.get("tests"):
                 st += f" (tests: {c['tests']})"
             bb = ", ".join(c.get("blocked_by", [])[:3]) + (" …" if len(c.get("blocked_by", [])) > 3 else "")
@@ -967,7 +1028,7 @@ def write_todo(res, s, fx):
          f"({pct(s['builds_dl'], s['dl'])} of their downloads); {s['n_err']} errors in {len(s['with_err'])} packages.", "",
          "| # | fix | issue | holds back | crates it alone unblocks |", "|---:|---|---|---:|---:|"]
     for n, g in enumerate(fx[:12], 1):
-        iss = f"[#{g['issue']}]({url}{g['issue']})" if g["issue"] else "none yet"
+        iss = issue_cell(g, url, "none yet")
         o.append(f"| {n} | {cell(g['fix'], 80)} | {iss} | {g['share']:.1f}% | {len(g['alone'])} |")
     # (by issue: the issues' tiers, the labels T0 / T1 / T2 on GitHub)
     tot = {}
@@ -976,15 +1037,20 @@ def write_todo(res, s, fx):
             t = tot.setdefault(g["issue"], dict(share=0.0, fixes=[]))
             t["share"] += g["share"]
             t["fixes"].append(g["fix"])
-    o += ["", "By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with "
-              "all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):", "",
-          "| tier | issue | holds back | fixes | the largest |", "|---|---|---:|---:|---|"]
+    if tot:
+        o += ["", "By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads "
+                  "with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):", "",
+              "| tier | issue | holds back | fixes | the largest |", "|---|---|---:|---:|---|"]
+    else:
+        o += ["", "By issue, with its tier: no fix the survey needs has an open issue."]
     for num, t in sorted(tot.items(), key=lambda kv: -kv[1]["share"]):
         o.append(f"| {tier_of(t['share'])} | [#{num}]({url}{num}) | {t['share']:.1f}% | {len(t['fixes'])} | "
                  f"{cell(t['fixes'][0], 70)} |")
     nxt = [g for g in fx if not g["issue"]][:5]
     if nxt:
-        o += ["", "No issue yet, the next to file: " + "; ".join(f"{cell(g['fix'], 60)} ({g['share']:.1f}%)" for g in nxt) + "."]
+        o += ["", "No issue yet, the next to file: " + "; ".join(
+            f"{cell(g['fix'], 60)} ({g['share']:.1f}%" + (f", closed #{g['closed']}" if g.get("closed") else "") + ")"
+            for g in nxt) + "."]
     o += ["", end]
     a, b = text.index(start), text.index(end) + len(end)
     open(TODO, "w").write(text[:a] + "\n".join(o) + text[b:])
@@ -1014,11 +1080,15 @@ def main():
     p.add_argument("--work")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
+    p = sub.add_parser("verify", help="build the protected crate profiles")
+    p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    p.add_argument("--work")
+    p.add_argument("--base", type=Path, help="base branch baseline, to catch removed entries")
     p = sub.add_parser("report")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
     a = ap.parse_args()
-    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "report": cmd_report}[a.cmd](a)
+    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "verify": cmd_verify, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -424,8 +424,8 @@ pub struct Bk {
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
-    /// The drop of a `match` scrutinee some of whose arms take the whole value (`x => drop(x)`): those arms move it,
-    /// so it holds nothing there (bk_scrutinee; the match takes it)
+    /// The temporary holding the loans of a match scrutinee until its drop.
+    /// An arm can release the loans after moving the whole value or matching a variant that holds none.
     pub scrut_drop: Option<u32>,
     /// The address of the value a `let` with no type written is initialized from (through parentheses and block
     /// tails, value_tail): no coercion site, so a `&mut` read out of a place there by value is moved, not reborrowed
@@ -3491,9 +3491,7 @@ impl Cx<'_> {
                     self.bk_ev(Ev::Def(id, held));
                     self.bk.stmt_temps.push(id);
                     self.bk.drop_temps.push(id);
-                    if pats.iter().any(|q| self.takes_whole(q)) {
-                        self.bk.scrut_drop = Some(id);
-                    }
+                    self.bk.scrut_drop = Some(id);
                 }
             }
         }
@@ -3793,6 +3791,14 @@ impl Cx<'_> {
                 }
                 if prelude {
                     return sd.args.iter().any(|&a| self.dropck(a, depth + 1));
+                }
+                // A declared type with no generic parameters can only store
+                // static references. Its destructor cannot keep local loans live.
+                if prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from)
+                    && prog.structs[base as usize].generics.is_empty()
+                    && prog.adt_regions.get(&base).is_none_or(|r| r.lts.is_empty())
+                {
+                    return false;
                 }
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
                 // whose drop needs nothing the cell borrows alive, as rustc's drop check requires only its parameters)
@@ -4207,19 +4213,23 @@ impl Cx<'_> {
     /// place whose type holds U values (a container of the U x points to, or the U itself) is what x is, not what U
     /// holds: what that place holds stands for it. A loan of anything else (`&s` in `*id(&&s)`) is what U holds
     pub(crate) fn bk_copy_out(&mut self, srcs: &[Src], u: Ty) {
-        for &s in srcs {
-            let s = match s {
-                Src::Loan(ln) => {
-                    let p = &self.bk.loans[ln as usize].place;
-                    let pt = self.bk.locals.get(p.local as usize).map(|l| l.ty);
-                    match pt.and_then(|t| self.place_ty(t, &p.proj)) {
-                        Some(t) if self.ty_holds(t, u, 0) => Src::Local(p.local),
-                        _ => s,
-                    }
-                }
-                s => s,
+        let storage = |this: &Self, source| {
+            let Src::Loan(loan) = source else { return None };
+            let place = &this.bk.loans[loan as usize].place;
+            let ty = this.bk.locals.get(place.local as usize)?.ty;
+            let ty = this.place_ty(ty, &place.proj)?;
+            this.ty_holds(ty, u, 0).then_some(place.local)
+        };
+        for &source in srcs {
+            let copied = match source {
+                Src::Local(local) if srcs.iter().any(|&s| storage(self, s) == Some(local)) => continue,
+                Src::Loan(_) => match storage(self, source) {
+                    Some(local) => Src::Local(self.bk_copy_out_of(local, u)),
+                    None => source,
+                },
+                _ => source,
             };
-            self.bk.src(s);
+            self.bk.src(copied);
         }
     }
 
@@ -4532,6 +4542,9 @@ impl Cx<'_> {
         }
         for (_, local) in mine {
             self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Read, sp));
+            // These locals only keep the value alive through the exit. A
+            // later iteration can reach this exit through a different break.
+            self.bk_ev(Ev::Def(local, vec![]));
         }
     }
 
@@ -5058,7 +5071,7 @@ impl Cx<'_> {
             && self.bk_ret_skips_reference_region(id, index)
     }
 
-    fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
+    pub(crate) fn bk_ret_skips_reference_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
         if !matches!(sig.params.get(index), Some(Ty::Ref(..))) {
             return false;
@@ -5499,7 +5512,7 @@ impl Cx<'_> {
         own.peek().is_some() && own.all(|x| self.bk.static_rooted(&x.0))
     }
 
-    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool) -> bool {
+    pub(crate) fn bk_capture(&mut self, c: &Expr, n: &str, loc: Loc, t: Ty, by_move: bool, consumes_param: bool, static_rooted: bool, field: Option<(&str, Ty)>) -> bool {
         if !self.bk_on() {
             return false;
         }
@@ -5516,7 +5529,7 @@ impl Cx<'_> {
         // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
         // a source of the closure's value)
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
-        if (by_move || move_kw || consumes_param) && self.bk.locals[l as usize].refs && !static_rooted {
+        if (by_move || move_kw || consumes_param) && field.map_or(self.bk.locals[l as usize].refs, |(_, ty)| self.bk_ty(ty).1) && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
         }
         let let_moved = matches!(t, Ty::Ref(true, _)) && crate::ast_closure::let_moves_capture(c, &[n.to_string()]);
@@ -5654,7 +5667,10 @@ impl Cx<'_> {
         // the variable is moved, all of it. A type with a `Drop` impl of the program's is left to the parts:
         // rustc does not let them be moved out of it)
         let mut copy_cap = false;
-        if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
+        if let Some((field, ty)) = field {
+            let at = paths.iter().map(|x| x.3).find(|pos| pos.line != 0).unwrap_or(super::SP);
+            paths = vec![(BPlace { local: l, proj: vec![Proj::Field(field.to_owned())] }, Some(ty), CapMode::Val, at)];
+        } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
             if parts && self.zeroable(t) {
@@ -7054,6 +7070,100 @@ impl Cx<'_> {
             _ => None,
         };
         self.bk_map_output(value_tail(body), *output, copied, 0)
+    }
+
+    /// A by-value enum map can end the receiver's loans at the call if
+    /// neither its unchanged variant nor its callback can return them.
+    pub(crate) fn bk_enum_map_detached(&self, receiver: Ty, callback: &Expr) -> bool {
+        self.bk_enum_map_callback(receiver, callback, &mut Vec::new(), 0)
+    }
+
+    fn bk_enum_map_callback<'e>(&self, receiver: Ty, callback: &'e Expr, bindings: &mut Vec<(&'e str, Ty)>, depth: u8) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if depth >= 8 || self.prog.has_param(receiver) {
+            return false;
+        }
+        let args = self.prog.structs[id as usize].args.as_slice();
+        let input = match (self.std_struct_name(id), args) {
+            ("Option", [input]) => *input,
+            ("Result", [input, error]) if super::regionck::count(self.prog, *error, 0) == Some(0) => *input,
+            _ => return false,
+        };
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, params, _, body, _) = callback else {
+            return Self::bk_map_local(callback, bindings).is_none()
+                && self.fn_item(callback).is_some_and(|id| self.bk_static_call_result(id));
+        };
+        let [(Pat::Ident(false, false, name, None), _)] = params.as_slice() else { return false };
+        if may_exit(body, 0, true) {
+            return false;
+        }
+        bindings.push((name, input));
+        let detached = self.bk_enum_map_value(body, bindings, depth + 1);
+        bindings.pop();
+        // A capture can keep the input even when the callback returns an
+        // independent value (`map(|item| store(item, &mut captured))`).
+        detached && !crate::ast_closure::free_vars(callback).iter().any(|free| {
+            self.lookup(free).is_some() || bindings.iter().any(|(bound, _)| *bound == free)
+        })
+    }
+
+    fn bk_map_local(e: &Expr, bindings: &[(&str, Ty)]) -> Option<Ty> {
+        let Expr::Path(None, path) = strip_paren(e) else { return None };
+        let name = ident_of(path)?;
+        bindings.iter().rev().find(|&&(bound, _)| bound == name).map(|&(_, ty)| ty)
+    }
+
+    fn bk_static_call_result(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        let name = &self.prog.names[id as usize];
+        !sig.is_generic() && !sig.is_unsafe && !sig.is_extern
+            && !self.prog.overloads.contains_key(name.split('#').next().unwrap_or(name))
+            && (!has_refs(self.prog, sig.ret, 0) || self.static_result(sig))
+    }
+
+    fn bk_enum_map_value<'e>(&self, value: &'e Expr, bindings: &mut Vec<(&'e str, Ty)>, depth: u8) -> bool {
+        use crate::program::PPath;
+
+        if depth >= 8 {
+            return false;
+        }
+        match strip_paren(value) {
+            Expr::Block(None, false, block) if block.stmts.len() == 1 => block_tail(block)
+                .is_some_and(|tail| self.bk_enum_map_value(tail, bindings, depth + 1)),
+            Expr::Call(callee, args) => {
+                let callee = strip_paren(callee);
+                if Self::bk_map_local(callee, bindings).is_some() {
+                    return false;
+                }
+                if let Some(id) = self.fn_item(callee) {
+                    return self.bk_static_call_result(id);
+                }
+                let Expr::Path(None, path) = callee else { return false };
+                ident_of(path).is_none_or(|name| self.lookup(name).is_none())
+                    && self.prog.variant_by_p(&PPath::of(path), self.self_sid)
+                        .is_some_and(|(owner, _)| matches!(self.std_struct_name(owner), "Option" | "Result"))
+                    && args.iter().all(|arg| self.bk_enum_map_value(arg, bindings, depth + 1))
+            }
+            Expr::MethodCall(receiver, method, generic, args, _) if generic.is_empty() => {
+                let receiver = strip_paren(receiver);
+                let ty = Self::bk_map_local(receiver, bindings).or_else(|| self.peek(receiver));
+                let Some(Ty::Struct(id)) = ty else { return false };
+                let Some(method_id) = self.prog.self_method(id, method) else { return false };
+                let sig = &self.prog.sigs[method_id as usize];
+                if !sig.has_self || sig.impl_trait.is_some() {
+                    return false;
+                }
+                if method == "map" && let [callback] = args.as_slice()
+                    && self.prog.item_of[method_id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                {
+                    return self.bk_enum_map_callback(Ty::Struct(id), callback, bindings, depth + 1);
+                }
+                args.is_empty() && sig.self_ty == ty && sig.params.as_slice() == [Ty::Struct(id)]
+                    && self.bk_static_call_result(method_id)
+            }
+            _ => false,
+        }
     }
 
     fn bk_map_output(&self, value: &Expr, output: Ty, copied: Option<(&str, Ty)>, depth: u8) -> Option<bool> {

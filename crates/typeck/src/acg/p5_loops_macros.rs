@@ -4066,8 +4066,12 @@ impl Cx<'_> {
             let (name, args) = crate::ast_summary::bound_args(bound)?;
             let matches_call = |signature: &crate::program::FnSig| {
                 let Some(actual) = call_args else { return true };
-                if signature.params.len() != actual.len() || signature.generics.len() != args.len() + 1 {
+                if signature.params.len() != actual.len() {
                     return false;
+                }
+                if signature.generics.len() != args.len() + 1 {
+                    // A method's own generic arguments are inferred when the qualified call is checked.
+                    return args.is_empty() && signature.generics.len() > 1;
                 }
                 let Some(owner) = self.path_self_ty(p) else { return false };
                 let mut types = vec![owner];
@@ -5114,6 +5118,14 @@ impl Cx<'_> {
         // own constant)
         if q.is_none() && p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "std" | "core") && Ty::prim(&p.segs[1].name).is_some() {
             return self.prim_module_path(p, _expected);
+        }
+        // (`f32::consts::PI`: `consts` read as an associated type of the primitive, E0223, where no `use std::f32;`
+        // brings the module in)
+        if q.is_none() && !p.global && self.user_code && p.segs.len() == 3 && p.segs[1].name == "consts"
+            && matches!(p.segs[0].name.as_str(), "f32" | "f64") && self.prog.float_mod_uses & (if p.segs[0].name == "f32" { 1 } else { 2 }) == 0
+        {
+            let (f, c) = (&p.segs[0].name, &p.segs[2].name);
+            return Err(self.at(p.pos, format!("ambiguous associated type `consts`: you are looking for the module in `std`, not the primitive type: `std::{f}::consts::{c}` (E0223)")));
         }
         let segs: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
         // `char::UNICODE_VERSION` describes the same tables as the prelude's character operations.

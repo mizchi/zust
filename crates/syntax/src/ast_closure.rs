@@ -4,7 +4,7 @@
 //! It depends on no external crate, so zustc itself can compile it.
 
 use crate::macro_spans::MacroSpans;
-use crate::parse::{Block, Expr, MacroArguments, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr, parse_expr_at_with_macro_spans, pos_at, tokenize};
+use crate::parse::{Block, Expr, MacroArguments, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr_at_with_macro_spans, pos_at, tokenize};
 
 /// Reads a macro's arguments (the text `( a , b )`) as `,`-separated expressions. None if they do not parse
 pub fn macro_args(g: &str) -> Option<Vec<Expr>> {
@@ -717,7 +717,7 @@ thread_local! {
     pub static WILD_FAKE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-fn wild_fake_reads() -> bool {
+pub(crate) fn wild_fake_reads() -> bool {
     WILD_FAKE_READS.with(|c| c.get())
 }
 
@@ -1103,6 +1103,180 @@ pub fn moves_capture_places(c: &Expr, caps: &[String], takes: TakesPlace) -> boo
         return true;
     }
     moves_in(body, &caps, takes)
+}
+
+fn direct_capture_field<'a, 'n>(expr: &'a Expr, names: &'n [String]) -> Option<(&'n str, &'a str, Pos)> {
+    match unparen(expr) {
+        Expr::Field(base, field, span) => Some((cap_name(unparen(base), names)?, field, span.at)),
+        _ => None,
+    }
+}
+
+/// Visit the direct fields or an unsplittable use of each captured binding.
+fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Option<(&str, Pos)>)) {
+    if names.is_empty() {
+        return;
+    } else if let Some((name, field, pos)) = direct_capture_field(expr, names) {
+        visit(name, Some((field, pos)));
+    } else if let Some(name) = cap_name(expr, names) {
+        visit(name, None);
+    } else if matches!(expr, Expr::Macro(..) | Expr::Closure(..)) {
+        // These expressions have their own binding or expansion rules.
+        for name in used_vars(expr).iter().filter(|name| names.contains(name)) {
+            visit(name, None);
+        }
+    } else {
+        scoped_children(expr, names, &mut |child, names, _| {
+            capture_fields(child, names, visit);
+            false
+        });
+    }
+}
+
+/// Direct fields that account for every use of their respective bindings and
+/// are used by value. The caller decides which types are actually moved.
+pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<(u64, String)> {
+    let Expr::Closure(by_move, params, _, body, _) = closure else { return Vec::new() };
+    if captures.is_empty() {
+        return Vec::new();
+    }
+    let indexes: crate::fxhash::FxMap<_, _> = captures.iter().enumerate()
+        .map(|(i, name)| (name.as_str(), i)).collect();
+    let mut names = captures.to_vec();
+    for (pat, _) in params {
+        names = unbound(&names, pat);
+    }
+    let mut candidates = vec![None::<String>; captures.len()];
+    let mut excluded = vec![false; captures.len()];
+    capture_fields(body, &names, &mut |name, field| {
+        let i = indexes[name];
+        match field {
+            Some((field, _)) if !excluded[i] => {
+                if let Some(previous) = &candidates[i] {
+                    excluded[i] = previous != field;
+                } else {
+                    candidates[i] = Some(field.to_owned());
+                }
+            }
+            None => excluded[i] = true,
+            _ => {}
+        }
+    });
+    let moved = vec![std::cell::Cell::new(*by_move); captures.len()];
+    if !*by_move {
+        names.retain(|name| {
+            let i = indexes[name.as_str()];
+            !excluded[i] && candidates[i].is_some()
+        });
+        moves_capture_places(closure, &names, &|expr, names, pat| {
+            if let Some((name, field, _)) = direct_capture_field(expr, names)
+                && pat.is_none_or(binds_by_value)
+            {
+                let i = indexes[name];
+                if candidates[i].as_deref() == Some(field) {
+                    moved[i].set(true);
+                }
+            }
+            false
+        });
+    }
+    candidates.into_iter().enumerate().filter_map(|(i, field)| {
+        if excluded[i] || !moved[i].get() {
+            return None;
+        }
+        Some((i as u64, field?))
+    }).collect()
+}
+
+/// The selected captures in a lifted body are locals of the field's type.
+/// Replace just the references that were resolved to those captured bindings.
+pub fn rewrite_capture_fields(body: &mut Block, fields: &[(String, String)]) {
+    if fields.is_empty() {
+        return;
+    }
+    let empty = Block { stmts: Vec::new(), spos: Default::default() };
+    let mut expr = Expr::Block(None, false, std::mem::replace(body, empty));
+    let mut uses = crate::fxhash::FxSet::default();
+    let names: Vec<_> = fields.iter().map(|(name, _)| name.clone()).collect();
+    let selected: crate::fxhash::FxMap<_, _> = fields.iter()
+        .map(|(name, field)| (name.as_str(), field.as_str())).collect();
+    capture_fields(&expr, &names, &mut |name, field| {
+        if let Some((actual, pos)) = field
+            && let Some((&name, &field)) = selected.get_key_value(name)
+            && field == actual
+        {
+            uses.insert((name, field, pos));
+        }
+    });
+
+    type Uses<'a> = crate::fxhash::FxSet<(&'a str, &'a str, Pos)>;
+
+    fn rewrite_block(block: &mut Block, uses: &Uses<'_>) {
+        for stmt in &mut block.stmts {
+            match stmt {
+                Stmt::Let(_, _, init, els, ..) => {
+                    if let Some(init) = init {
+                        rewrite(init, uses);
+                    }
+                    if let Some(els) = els {
+                        rewrite_block(els, uses);
+                    }
+                }
+                Stmt::Expr(expr, _) => rewrite(expr, uses),
+                Stmt::Item(_) => {}
+            }
+        }
+    }
+
+    fn rewrite(expr: &mut Expr, uses: &Uses<'_>) {
+        if let Expr::Field(base, field, span) = expr
+            && let Expr::Path(None, path) = unparen(base)
+            && let [segment] = path.segs.as_slice()
+            && uses.contains(&(segment.name.as_str(), field.as_str(), span.at))
+        {
+            *expr = *base.clone();
+            return;
+        }
+        let expr_at = |expr: &mut Box<Expr>| rewrite(expr, uses);
+        let block_at = |block: &mut Block| rewrite_block(block, uses);
+        match expr {
+            Expr::Ref(_, e) | Expr::RawRef(_, e) | Expr::Unary(_, e, _) | Expr::Cast(e, _)
+            | Expr::Try(e) | Expr::Paren(e) | Expr::Field(e, ..) | Expr::Let(_, e) => expr_at(e),
+            Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _)
+            | Expr::Index(l, r, _) | Expr::Repeat(l, r) => { expr_at(l); expr_at(r); }
+            Expr::Call(e, args) | Expr::MethodCall(e, _, _, args, _) => {
+                expr_at(e);
+                args.iter_mut().for_each(|arg| rewrite(arg, uses));
+            }
+            Expr::Range(l, r, _) => l.iter_mut().chain(r).for_each(expr_at),
+            Expr::Return(expr, _) | Expr::Break(_, expr, _) => expr.iter_mut().for_each(expr_at),
+            Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => block_at(block),
+            Expr::If(c, block, other) => {
+                expr_at(c);
+                block_at(block);
+                other.iter_mut().for_each(expr_at);
+            }
+            Expr::While(_, c, block) | Expr::For(_, _, c, block) => { expr_at(c); block_at(block); }
+            Expr::Match(e, arms) => {
+                expr_at(e);
+                for arm in arms {
+                    if let Some(guard) = &mut arm.guard { rewrite(guard, uses); }
+                    rewrite(&mut arm.body, uses);
+                }
+            }
+            Expr::Tuple(values) | Expr::Array(values) => values.iter_mut().for_each(|e| rewrite(e, uses)),
+            Expr::Struct(_, fields, base) => {
+                fields.iter_mut().for_each(|(_, e)| rewrite(e, uses));
+                base.iter_mut().for_each(expr_at);
+            }
+            Expr::Closure(..) | Expr::Macro(..) | Expr::Lit(..) | Expr::Path(..)
+            | Expr::Continue(..) | Expr::StructRest(_) => {}
+        }
+    }
+
+    rewrite(&mut expr, &uses);
+    let Expr::Block(_, _, rewritten) = expr else { unreachable!() };
+    *body = rewritten;
 }
 
 /// Where the body of closure c first moves one of caps out (what moves_capture finds), with that capture's name. Not
@@ -2493,6 +2667,29 @@ fn destructuring_assignees_do_not_move_captures() {
     }
     let construction = crate::parse::parse_expr("move || Field { value }").unwrap();
     assert!(moves_capture(&construction, &captures));
+}
+
+#[cfg(test)]
+#[test]
+fn identifies_direct_field_moves_in_closures() {
+    for (source, expected) in [
+        ("|| Constructor { field: state.endpoint }", Some("endpoint")),
+        ("move || state.1.read()", Some("1")),
+        ("|| { let saved = state.endpoint; let state = saved; state.other }", Some("endpoint")),
+        ("|| state.endpoint.read()", None),
+        ("move || (state.first, state.second)", None),
+        ("move || (state.first, state)", None),
+        ("move || (state.first, format!(\"{state}\"))", None),
+        ("move || (state.first, move || state.first)", None),
+        ("move |state| state.first", None),
+    ] {
+        let closure = crate::parse::parse_expr(source).unwrap();
+        let captures = owning_field_captures(&closure, &["state".into()]);
+        assert_eq!(captures.first().map(|(_, field)| field.as_str()), expected, "{source}");
+    }
+    let closure = crate::parse::parse_expr("|| (take(state.endpoint), other, pair.right)").unwrap();
+    let captures = ["state".to_owned(), "other".to_owned(), "pair".to_owned()];
+    assert_eq!(owning_field_captures(&closure, &captures), [(0, "endpoint".to_owned()), (2, "right".to_owned())]);
 }
 
 /// x86's unsigned `div` by inline assembly, num-bigint's div_wide: `asm!("div {0:r}", in(reg) d, inout("dx") hi =>

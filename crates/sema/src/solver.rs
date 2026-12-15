@@ -1,7 +1,7 @@
 //! 型推論の単一化器 (型変数・形・union-find・関連型と境界の後回し)。infer.rs (syn の構文木を辿る) から
 //! 構文木に依存しない部分を分けたもの。外部クレートに依存しないので zustc 自身でもコンパイルできる。
 
-use crate::program::{Program, TyEnv};
+use crate::program::{PathTail, Program, TyEnv};
 use crate::types::{Ty, intern};
 
 pub type R<T> = Result<T, String>;
@@ -113,6 +113,8 @@ pub struct Solver<'p> {
     pub brk: Vec<(Option<String>, u32, bool, bool)>,
     /// 後で解く関連型 (基になる型の変数, 名前, 結果の変数)
     pub assoc_later: Vec<(u32, String, u32)>,
+    /// Projections being expanded by known_g for this inference context.
+    active_projections: Vec<(u32, &'static str)>,
     /// 0 でなければ式の型を記録しない (一時的に parse したノードの推論中)
     pub no_record: u32,
     /// 0 でなければ式の型をソース上の位置で記録する (マクロの引数: codegen も同じ位置のノードを parse し直す)
@@ -138,6 +140,8 @@ pub struct Solver<'p> {
     /// variable and where its arguments' variables start in adt_args and how many, so the object it is given decides
     /// them (dyn_args_unify)
     pub dyn_args: Vec<(u32, u32, u32)>,
+    /// The enclosing type parameters used by an object's associated type bindings.
+    dyn_object_params: Vec<(u32, &'static str, Vec<(u8, u32)>)>,
     /// the callee's type parameters a turbofish gives (index, variable), for the next apply_self (`tr::<u16>()`)
     pub pre_pv: Vec<(usize, u32)>,
     /// (a type argument of `S<..>` passed where `S<[T]>` is expected (a coercion), the `T`): the argument may be
@@ -193,6 +197,7 @@ impl<'p> Solver<'p> {
             written: 0,
             brk: vec![],
             assoc_later: vec![],
+            active_projections: vec![],
             no_record: 0,
             pos_record: 0,
             collects: vec![],
@@ -202,6 +207,7 @@ impl<'p> Solver<'p> {
             bound_hints: vec![],
             dyn_hints: vec![],
             dyn_args: vec![],
+            dyn_object_params: vec![],
             pre_pv: vec![],
             unsize_later: vec![],
             gen_fns: vec![],
@@ -487,9 +493,10 @@ impl<'p> Solver<'p> {
             self.dyn_hints.push((source, bound, object));
         }
         let bound = crate::types::dyn_autos(bound).0;
+        self.hint_object_callable(source, bound, object);
         if let Some((tr, _)) = bound.split_once('<').filter(|_| bound.contains('=')) {
             let tr = tr.trim();
-            let tr = tr.rsplit("::").next().unwrap_or(tr);
+            let tr = tr.path_tail().unwrap_or(tr);
             if self.prog.trait_ngen.get(tr) == Some(&1) && !self.known_in_full(source, 0) {
                 for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
                     let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
@@ -504,11 +511,116 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// A trait-object assignment can update the destination through coercion.
-    /// The concrete reference still has the same type at its other uses.
+    /// An object binding can determine a callable's output through the only
+    /// compatible associated type impl for the concrete pointee.
+    #[cold]
+    fn hint_object_callable(&mut self, source: u32, bound: &'static str, target: u32) {
+        let prog = self.prog;
+        if prog.assoc_param_fn_bounds.is_empty() || !bound.contains('=') {
+            return;
+        }
+        let root = self.find(source);
+        let Some(Shape::Adt(_, start, len)) = self.shape[root as usize] else { return };
+        let variables = self.adt_vars_of(start, len);
+        if !variables.into_iter().any(|var| {
+            let var = self.find(var);
+            matches!(self.shape[var as usize], Some(Shape::Clo(..) | Shape::Fnp(..)))
+        }) || self.known_in_full(root, 0) {
+            return;
+        }
+        let Some(object @ Ty::Dyn(bound)) = self.resolve_object_binding_parameters(bound, target) else { return };
+        let principal = crate::traits::trait_name(bound);
+        for (member, _) in crate::ast_summary::assoc_bindings(bound) {
+            let Some(owner) = prog.object_binding_owner(principal, &member) else { continue };
+            let Ok(Some((arguments, bindings))) = prog.object_trait_reference(object, bound, owner) else { continue };
+            let Some(expected) = bindings.into_iter().find_map(|(name, value)| {
+                (name.as_deref() == Some(member.as_str()) && !prog.has_param(value)).then_some(value)
+            }) else { continue };
+            let arguments: Vec<_> = arguments.into_iter().map(|ty| self.known(ty)).collect();
+            let mut candidate = None;
+            for (index, def) in prog.assocs.iter().enumerate() {
+                if def.trait_name != owner || def.name != member || def.ngat != 0 {
+                    continue;
+                }
+                let mut fit = ImplFit::default();
+                if !self.fits_in(root, def.self_ty, 0, &mut fit) {
+                    continue;
+                }
+                let Some(patterns) = def.trait_args.as_ref() else {
+                    candidate = None;
+                    break;
+                };
+                if patterns.len() != arguments.len()
+                    || !arguments.iter().zip(patterns).all(|(&var, &ty)| self.fits_in(var, ty, 0, &mut fit))
+                {
+                    continue;
+                }
+                if candidate.is_some() {
+                    candidate = None;
+                    break;
+                }
+                candidate = Some((index as u32, def, fit.params));
+            }
+            let Some((index, def, solution)) = candidate else { continue };
+            let Ty::Param(output) = def.value else { continue };
+            if !matches!(def.self_ty, Ty::Struct(_)) || solution.get(output as usize).is_some_and(|s| !s.is_empty()) {
+                continue;
+            }
+            let Some(bounds) = prog.assoc_param_fn_bounds.get(&index) else { continue };
+            for (input, params, result) in bounds {
+                let (Some(params), Some([FitBind::Var(input)])) =
+                    (params, solution.get(*input as usize).map(Vec::as_slice)) else { continue };
+                if *result == def.value && let Some((_, output)) = self.callable(*input, params.len()) {
+                    let expected = self.known(expected);
+                    self.unify(output, expected);
+                }
+            }
+        }
+    }
+
+    fn resolve_object_binding_parameters(&mut self, bound: &'static str, target: u32) -> Option<Ty> {
+        let object = Ty::Dyn(crate::types::intern_str(bound));
+        if !self.prog.has_param(object) {
+            return Some(object);
+        }
+        let target = self.find(target);
+        let index = (0..self.dyn_object_params.len()).find(|&i| {
+            let (owner, written, _) = &self.dyn_object_params[i];
+            let (owner, written) = (*owner, *written);
+            crate::types::dyn_autos(written).0 == bound && self.find(owner) == target
+        })?;
+        let variables = self.dyn_object_params[index].2.clone();
+        let mut types = Vec::new();
+        for (index, variable) in variables {
+            if !self.known_in_full(variable, 0) {
+                return None;
+            }
+            let ty = self.resolve(variable)?;
+            let index = index as usize;
+            types.resize(types.len().max(index + 1), Ty::Param(crate::program::HOLE));
+            types[index] = ty;
+        }
+        let object = self.prog.subst(object, &types);
+        (!self.prog.has_param(object)).then_some(object)
+    }
+
     pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
-        let destination = self.find(target);
-        let value = self.find(source);
+        let (target, source) = (self.find(target), self.find(source));
+        if !self.coerce_object_reference(target, source) {
+            self.unify_roots(target, source);
+        }
+    }
+
+    pub(crate) fn unify_argument(&mut self, source: u32, target: u32) {
+        let (source, target) = (self.find(source), self.find(target));
+        if !self.coerce_object_reference(target, source) {
+            self.unify_roots(source, target);
+        }
+    }
+
+    /// Preserve the type of a concrete reference at its other uses when it
+    /// unsizes to a trait object. Both arguments are roots.
+    fn coerce_object_reference(&mut self, destination: u32, value: u32) -> bool {
         if let (Some(Shape::Ref(_, to)), Some(Shape::Ref(_, from))) =
             (self.shape[destination as usize], self.shape[value as usize])
         {
@@ -522,17 +634,21 @@ impl<'p> Solver<'p> {
                     } else {
                         self.object_bindings(from, bound, to);
                     }
-                    return;
+                    return true;
                 }
-                (Some(_), Some(Shape::Known(Ty::Dyn(_)))) => return,
+                (Some(_), Some(Shape::Known(Ty::Dyn(_)))) => return true,
                 _ => {}
             }
         }
-        self.unify(target, source);
+        false
     }
 
     pub fn unify(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
+        self.unify_roots(a, b);
+    }
+
+    fn unify_roots(&mut self, a: u32, b: u32) {
         if a == b {
             return;
         }
@@ -932,7 +1048,7 @@ impl<'p> Solver<'p> {
                 ))
             }
             Ty::Dyn(s) => {
-                let (_, ps, r) = crate::ast_summary::parse_fn_bound(s)?;
+                let (_, ps, r) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0)?;
                 let ps = ps
                     .iter()
                     .map(|t| self.prog.resolve_env(t, self.env).ok())
@@ -959,12 +1075,17 @@ impl<'p> Solver<'p> {
                     let vs = self.adt_args[st as usize..=(st + k) as usize].to_vec();
                     return Some((vs[..n].to_vec(), vs[n]));
                 }
-                Some(Shape::Known(Ty::Ref(_, t))) => {
-                    let (ps, r) = self.closure_sig(*t)?;
-                    let ps = ps.into_iter().map(|t| self.known(t)).collect();
-                    return Some((ps, self.known(r)));
-                }
-                Some(Shape::Known(t)) => {
+                Some(Shape::Known(mut t)) => {
+                    // Follow the same built-in pointer dereferences as a value call.
+                    for _ in 0..16 {
+                        t = match t {
+                            Ty::Ref(_, inner) | Ty::Box(inner) => *inner,
+                            t => match self.prog.rc_receiver(t) {
+                                Some((_, inner)) => inner,
+                                None => break,
+                            },
+                        };
+                    }
                     let (ps, r) = self.closure_sig(t)?;
                     let ps = ps.into_iter().map(|t| self.known(t)).collect();
                     return Some((ps, self.known(r)));
@@ -972,8 +1093,8 @@ impl<'p> Solver<'p> {
                 // (a generic fn's closure, its type parameters still variables: what `fn equivalent_key<Q, K, V>(k: &Q)
                 // -> impl Fn(&(K, V)) -> bool` gives, passed to `impl FnMut(&T) -> bool` (hashbrown), whose bound
                 // then gives K and V)
-                // (`AssertUnwindSafe<F>`, F still a variable: called as F, without arguments)
-                Some(Shape::Adt(b, st, 1)) if n == 0 && self.prog.unwind_safe == Some(b) => {
+                // The pointer's argument can itself still be an inference variable.
+                Some(Shape::Adt(b, st, 1)) if self.prog.is_prelude_rc(b) || n == 0 && self.prog.unwind_safe == Some(b) => {
                     f = self.adt_args[st as usize];
                 }
                 Some(Shape::Adt(b, st, l)) => {
@@ -1195,11 +1316,12 @@ impl<'p> Solver<'p> {
                 } else {
                     (name, tr)
                 };
-                let Some(def) = prog.assocs.iter().find(|a| {
+                let mut defs = prog.assocs.iter().filter(|a| {
                     a.name == name
                         && tr.is_none_or(|tr| a.trait_name.is_empty() || a.trait_name == tr)
                         && matches!(a.self_ty, Ty::Struct(sid) if prog.base_of(sid) == b)
-                }) else {
+                });
+                let Some(def) = defs.next() else {
                     // The prelude's blanket IntoIterator for Iterator has no
                     // associated type definition specific to this ADT.
                     if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") && self.known_in_full(v, 0) {
@@ -1233,6 +1355,25 @@ impl<'p> Solver<'p> {
                             self.unify(expected, actual);
                         }
                     }
+                }
+                // The associated type can be the still-open result of an adapter's callback.
+                if let Ty::Param(output) = value
+                    && pv.get(output as usize) == Some(&None)
+                    && let [(input, Some(parameters), result)] = prog.assoc_callable_bounds(def)
+                    && *result == value
+                    && defs.next().is_none()
+                    && vars.len() == sargs.len()
+                    && sargs.iter().enumerate().all(|(i, ty)| matches!(ty, Ty::Param(_)) && !sargs[..i].contains(ty))
+                    && let Some(Some(callback)) = pv.get(*input as usize).copied()
+                    && let Some((args, result)) = self.callable(callback, parameters.len())
+                    && parameters.iter().zip(args).all(|(&param, arg)| {
+                        let expected = self.known_g(param, &mut pv);
+                        self.find(expected) == self.find(arg)
+                            || self.known_in_full(expected, 0) && self.known_in_full(arg, 0)
+                                && self.resolve(expected).zip(self.resolve(arg)).is_some_and(|(expected, arg)| expected == arg)
+                    })
+                {
+                    pv[output as usize] = Some(result);
                 }
                 Some(self.known_g(value, &mut pv))
             }
@@ -1400,7 +1541,7 @@ impl<'p> Solver<'p> {
                         }
                     }
                 }
-                let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
+                let tr = b.split('<').next().unwrap_or(b).trim().path_tail().unwrap_or(b);
                 if self.prog.tdb.user.contains(tr) {
                     let complete = self.known_in_full(v, 0);
                     let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
@@ -1430,7 +1571,7 @@ impl<'p> Solver<'p> {
                 }
                 // (a number's own arithmetic, `T: Add<Output = U>` given f32: its Output is the number, which the
                 // program writes no impl of (taffy's `Rect::horizontal_axis_sum`))
-                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
+                if b.split('<').next().is_some_and(|tr| matches!(tr.trim().path_tail(), Some("Add" | "Sub" | "Mul" | "Div" | "Rem")))
                     && crate::ast_summary::bound_args(b).is_some_and(|(tr, args)| args.is_empty() && !self.prog.user_traits.contains(&tr))
                     && self.resolve(v).is_some_and(|t| t.is_int() || t.is_float())
                 {
@@ -1475,7 +1616,7 @@ impl<'p> Solver<'p> {
                     let w = self.known_g(want, pv);
                     // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
                     // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
-                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("IntoIterator"));
+                    let into_iter_item = an == "Item" && b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("IntoIterator"));
                     let r = self.find(v);
                     let array_item = into_iter_item && matches!(self.shape[r as usize], Some(Shape::Arr(..)));
                     let actual = match if array_item {
@@ -1571,7 +1712,7 @@ impl<'p> Solver<'p> {
         use crate::types::TySyn;
         let trait_arg = |bound: &str, trait_name: &str| {
             let (name, _) = bound.split_once('<')?;
-            let name = name.trim().rsplit("::").next()?;
+            let name = name.trim().path_tail()?;
             if name.strip_prefix("__p_").unwrap_or(name) != trait_name {
                 return None;
             }
@@ -1683,7 +1824,7 @@ impl<'p> Solver<'p> {
             let arg = bounds.iter().find_map(|b| {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                 let (tr, rest) = b.split_once('<')?;
-                if !user(tr.rsplit("::").next().unwrap_or(tr)) {
+                if !user(tr.path_tail().unwrap_or(tr)) {
                     return None;
                 }
                 let a = rest.strip_suffix('>')?;
@@ -1764,7 +1905,7 @@ impl<'p> Solver<'p> {
         let mut own = vec![];
         for b in bounds {
             let head = b.split('<').next().unwrap_or(b).trim();
-            if prog.tdb.user.contains(head.rsplit("::").next().unwrap_or(head)) {
+            if prog.tdb.user.contains(head.path_tail().unwrap_or(head)) {
                 own.push(b);
             } else if by_ref.is_some() {
                 return;
@@ -1818,7 +1959,7 @@ impl<'p> Solver<'p> {
         }
         if open {
             let tr = trait_of.split('<').next().unwrap_or(trait_of).trim();
-            self.int_lit_by_impl(recv, tr.rsplit("::").next().unwrap_or(tr), 0);
+            self.int_lit_by_impl(recv, tr.path_tail().unwrap_or(tr), 0);
         }
     }
 
@@ -1998,19 +2139,33 @@ impl<'p> Solver<'p> {
                 for i in 0..n_parent {
                     args.push(self.env.params.get(i)?.1);
                 }
+                let mut fields = cd.owning_fields.iter().peekable();
+                let mut markers = Vec::with_capacity(cd.owning_fields.len());
+                // SAFETY: cexpr points into the body the inference runs over.
+                let closure = unsafe { &*cexpr };
+                let explicit_move = matches!(closure, crate::parse::Expr::Closure(true, ..));
                 for (i, cv) in caps.into_iter().enumerate() {
                     let t = self.resolve(cv)?;
+                    if fields.peek().is_some_and(|(index, _)| *index == i) {
+                        let (_, field) = fields.next().unwrap();
+                        if let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move) {
+                            markers.push(Ty::Bool);
+                            args.push(projected);
+                            continue;
+                        }
+                        markers.push(Ty::Unit);
+                    }
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
-                    // SAFETY: cexpr points into the body the inference runs over
                     let by_value = moved.get(i).copied().unwrap_or(false)
-                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(unsafe { &*cexpr }, n, t));
+                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {
                     let pv = self.adt_args[st as usize + i];
                     args.push(self.resolve(pv)?);
                 }
+                args.extend(markers);
                 let rv = self.adt_args[(st + n) as usize];
                 args.push(self.resolve(rv)?);
                 self.prog.instantiate(sid, args).ok().map(Ty::Struct)
@@ -2310,16 +2465,21 @@ impl<'p> Solver<'p> {
             }
             Ty::Assoc(a) => {
                 let b = self.known_g(a.base, pv);
-                let name = a.name.clone();
-                match self.assoc_var(b, &name) {
-                    Some(v) => v,
-                    // (`T::Err` の T がまだ分からない: 最後に解く)
-                    None => {
-                        let v = self.var();
-                        self.assoc_later.push((b, name, v));
-                        v
+                let goal = (self.find(b), a.name.as_str());
+                // An associated definition can call known_g with the same
+                // projection, or keep expanding it with fresh receiver variables.
+                if self.active_projections.len() < 16 && !self.active_projections.contains(&goal) {
+                    self.active_projections.push(goal);
+                    let resolved = self.assoc_var(b, goal.1);
+                    self.active_projections.pop();
+                    if let Some(v) = resolved {
+                        return v;
                     }
                 }
+                // Retry after more of the receiver and its bounds are known.
+                let v = self.var();
+                self.assoc_later.push((b, a.name.clone(), v));
+                v
             }
             Ty::Dyn(s) if self.prog.has_param(t) => {
                 let v = self.with(Shape::Known(t));
@@ -2336,6 +2496,14 @@ impl<'p> Solver<'p> {
     #[inline(never)]
     fn dyn_param_args(&mut self, v: u32, s: &'static str, pv: &mut Vec<Option<u32>>) {
         let principal = crate::types::dyn_autos(s).0;
+        if principal.contains('=') && !self.prog.assoc_param_fn_bounds.is_empty() {
+            let mut indices: Vec<_> = crate::program::dyn_marks(principal)
+                .filter(|&i| i < crate::program::HOLE).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let params = indices.into_iter().map(|i| (i, self.known_g(Ty::Param(i), pv))).collect();
+            self.dyn_object_params.push((v, s, params));
+        }
         let Some((_, args)) = crate::ast_summary::bound_args(principal) else { return };
         if args.is_empty() {
             return;
@@ -2499,7 +2667,7 @@ impl<'p> Solver<'p> {
                 }
                 for (a, p) in args.into_iter().zip(params) {
                     let k = self.known_g(p, &mut pv);
-                    self.unify(a, k);
+                    self.unify_argument(a, k);
                 }
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
@@ -2749,7 +2917,7 @@ impl<'p> Solver<'p> {
         loop {
             let before = pending.len();
             pending.retain(|(v, tr, args)| match args {
-                Some(args) => !self.hint_impl_args(*v, tr, args, root),
+                Some(args) => !self.hint_impl_args(*v, tr, args, root, 0),
                 None => !self.hint_impl(*v, tr, 0),
             });
             if pending.len() == before {
@@ -2772,7 +2940,11 @@ impl<'p> Solver<'p> {
         for (v, bound, object) in std::mem::take(&mut self.dyn_hints) {
             let principal = crate::types::dyn_autos(bound).0;
             let tr = principal.split('<').next().unwrap_or(principal).trim();
-            if !prog.user_traits.contains(tr) || principal.contains('=') {
+            if principal.contains('=') {
+                self.hint_object_callable(v, principal, object);
+                continue;
+            }
+            if !prog.user_traits.contains(tr) {
                 continue;
             }
             let root = self.find(v);
@@ -2919,8 +3091,26 @@ impl<'p> Solver<'p> {
         true
     }
 
+    fn has_open_callable(&mut self, v: u32, depth: u32) -> bool {
+        if depth >= 6 {
+            return false;
+        }
+        let v = self.find(v);
+        match self.shape[v as usize] {
+            Some(Shape::Clo(..) | Shape::Fnp(..)) => !self.known_in_full(v, 0),
+            Some(Shape::Adt(_, start, len)) => (start..start + len).any(|i| {
+                self.has_open_callable(self.adt_args[i as usize], depth + 1)
+            }),
+            Some(Shape::Ref(_, inner) | Shape::Bx(inner)) => self.has_open_callable(inner, depth + 1),
+            _ => false,
+        }
+    }
+
     /// Infer the subject or trait arguments from the only impl that can satisfy the bound.
-    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
+    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
+        if depth >= 4 {
+            return false;
+        }
         if self.deferred_opaque.is_some() && let Some(actual) = self.opaque_trait_args(v, tr, args.len()) {
             for (&formal, actual) in args.iter().zip(actual) {
                 self.unify(formal, actual);
@@ -3004,18 +3194,36 @@ impl<'p> Solver<'p> {
         for (&arg, &param) in args.iter().zip(params) {
             self.unify_pat(arg, param, &mut vars, 0);
         }
-        if self.deferred_opaque.is_some() && let Some(predicates) = prog.tdb.impl_head_predicates(tr, *st, params, *n) {
+        let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
+        if (self.deferred_opaque.is_some() || open_callable)
+            && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
+        {
+            if open_callable {
+                for &(index, signature) in callables {
+                    let Some(Some(callback)) = vars.get(index as usize).copied() else { continue };
+                    let Some((inputs, output)) = self.callable(callback, signature.params.len()) else { continue };
+                    for (var, ty) in inputs.into_iter().zip(signature.params.iter().copied()).chain([(output, signature.ret)]) {
+                        let ty = self.known_g(ty, &mut vars);
+                        self.unify(var, ty);
+                    }
+                }
+            }
             for predicate in predicates {
                 let (Ty::Param(index), Some(args)) = (predicate.ty, predicate.args.as_ref()) else { continue };
                 let Some(Some(subject)) = vars.get(index as usize).copied() else { continue };
-                if !predicate.eqs_read || !predicate.eqs.is_empty() || predicate.hr.is_some()
-                {
+                if !predicate.eqs_read || !predicate.eqs.is_empty() || predicate.hr.is_some() {
                     continue;
                 }
-                let Some(actual) = self.opaque_trait_args(subject, &predicate.tr, args.len()) else { continue };
-                for (&arg, actual) in args.iter().zip(actual) {
-                    let formal = self.known_g(arg, &mut vars);
-                    self.unify(formal, actual);
+                if let Some(actual) = self.opaque_trait_args(subject, &predicate.tr, args.len()) {
+                    for (&arg, actual) in args.iter().zip(actual) {
+                        let formal = self.known_g(arg, &mut vars);
+                        self.unify(formal, actual);
+                    }
+                } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
+                    && self.has_open_callable(subject, 0)
+                {
+                    let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
                 }
             }
         }
@@ -3727,5 +3935,5 @@ fn scalar_ty(t: Ty) -> bool {
 
 /// Whether a bound's text is `Future<..>` (`std::future::Future<Output = T>`)
 fn is_future_bound(b: &str) -> bool {
-    b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Future"))
+    b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Future"))
 }

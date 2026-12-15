@@ -339,8 +339,9 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   the ceilings main measures below are lowered, as the `ratchet` job does. A new push does not cancel a run of it.
 - `.github/workflows/bench.yml` runs `bench/ci_bench.py` on every push to main and stores the results in `dev/bench/`
   on the gh-pages branch with
-  [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark). The dashboard is at
-  https://mizchi.github.io/zust/dev/bench/ (publish the gh-pages branch in the repository's Settings → Pages).
+  [github-action-benchmark](https://github.com/benchmark-action/github-action-benchmark). The site shows them at
+  https://mizchi.github.io/zust/benchmarks/ (the Pages workflow turns `dev/bench/data.js` into its data with
+  `scripts/bench_site.py`; publish the gh-pages branch in the repository's Settings → Pages).
   It tracks:
   - zustc: build (cold / no-op / one-function edit) and check times and instruction counts for programs with 1000 and
     5000 functions, peak RSS, output and cache size, and run time of `bench/rt`

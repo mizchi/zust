@@ -436,12 +436,12 @@ zago test --lib parse -- --include-ignored
 
 ## Not yet (mizchi/zust#28)
 
-- **Two versions of one library** are an error: zustc's workspace has one name per crate. A renamed dependency
-  (`common = { package = "crypto-common" }`) is the library under that name in its dependent only (`extern=` in the
-  workspace file, as rustc's `--extern common=..`). Still not: a bin's or test crate's own top-level module of a
-  dependency's library name (spin's `mod lock_api` beside the library lock_api, in its unit tests): the crate's
-  modules and the libraries share one namespace.
+- **A module named like a dependency's library:** a bin's or test crate's own top-level module of a dependency's
+  library name (spin's `mod lock_api` beside the library lock_api, in its unit tests) is not told apart from it: the
+  crate's modules and the libraries share one namespace. (Two versions of one library build since mizchi/zust#1005,
+  proc macros included since mizchi/zust#1562, and a renamed dependency, `common = { package = "crypto-common" }`, is
+  the library under that name in its dependent only: `extern=` in the workspace file, as rustc's `--extern common=..`.)
 - **Other sources:** git dependencies, other registries, source replacement.
-- **No `[patch]`, no resolver of its own, no downloads, no `doc`.**
-- **Editions:** zustc has no edition setting: it accepts what any edition accepts, so a crate's edition is not
-  passed on. (rustc, building build scripts, gets each crate's own.)
+- **No `[patch]`, no resolver of its own, no downloads, no `doc`.** A package needs a `Cargo.lock` (`cargo
+  generate-lockfile`). zago does not read `[patch]`: a package that it replaces with a path is found only when a path
+  dependency on that directory was read first, and is otherwise an error ("no directory for the path package").

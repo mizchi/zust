@@ -184,6 +184,7 @@ crate::enc_struct!(Summary {
     derives,
     adt_generics,
     adt_bounds,
+    adt_field_bounds,
     adt_unsized,
     adt_defaults,
     impl_generics,
@@ -215,6 +216,7 @@ crate::enc_struct!(Summary {
     assoc_const_decl,
     marker_args,
 });
+crate::enc_struct!(AdtFieldBounds { params });
 crate::enc_struct!(RAdtSyn { lts, fields, outlives, ty_outlives });
 crate::enc_struct!(AssocSyn {
     name,
@@ -236,6 +238,7 @@ crate::enc_struct!(ClosureSyn {
     mutated,
     param_caps,
     consumed_params,
+    owning_fields,
 });
 
 

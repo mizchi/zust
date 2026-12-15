@@ -228,10 +228,65 @@ impl Cx<'_> {
         }
     }
 
+    /// E0599 of a comparison method of std's (`eq`, `partial_cmp`, `cmp`, ..) called on a receiver of type rt that
+    /// surely lacks its trait tr (lacks_cmp): rustc's words for a reference, a tuple, an array, a derived impl whose
+    /// bounds an argument does not meet, or a type of the program's with none (whose comparison methods rustc takes for
+    /// Iterator's). Marked as the solver's when rt has a placeholder of an instance whose environment is its bounds
+    /// alone (env_rigid), and none in any other placeholder instance
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unmet_cmp_method(&self, rt: Ty, name: &str, tr: &str) -> Option<String> {
+        if !self.user_code || self.prog.blanket.contains_key(name) {
+            return None;
+        }
+        // (a method of the name the type has otherwise, of an impl or a trait's default, or through a Deref, which
+        // rustc's probe goes on to)
+        match self.strip_refs(rt) {
+            Ty::Dyn(_) => return None,
+            Ty::Struct(sid) if self.prog.method(sid, name).is_some() || self.prog.self_default_method(sid, name).is_some() || self.prog.has_deref(sid) || self.prog.has_deref(self.prog.base_of(sid)) => return None,
+            _ => {}
+        }
+        if !self.lacks_cmp(rt, &|| Some(rt), tr, 0) {
+            return None;
+        }
+        let tn = self.prog.tn(rt);
+        let exists = |what: &str| format!("the method `{name}` exists for {what} `{tn}`, but its trait bounds were not satisfied");
+        let message = match rt {
+            // (a slice's comparisons are of its impls for `[T]`, which rustc's probe does not reach from `&[T]`)
+            Ty::Ref(..) if matches!(self.strip_refs(rt), Ty::Slice(_)) => format!("no method named `{name}` found for reference `{tn}` in the current scope"),
+            Ty::Ref(..) => exists("reference"),
+            Ty::Array(..) => exists("array"),
+            Ty::Slice(_) => exists("slice"),
+            Ty::Struct(sid) => {
+                let b = self.prog.base_of(sid);
+                let sd = &self.prog.structs[b as usize];
+                if self.prog.is_tuple(b) {
+                    exists("tuple")
+                } else if self.prog.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) {
+                    exists(if sd.is_enum { "enum" } else { "struct" })
+                } else if self.prog.is_placeholder(sid) {
+                    return None;
+                } else if matches!(name, "partial_cmp" | "cmp" | "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
+                    // (Iterator's methods of the names, which rustc's probe finds for a type with no impl of the trait)
+                    format!("`{tn}` is not an iterator")
+                } else {
+                    format!("no method named `{name}` found for {} `{tn}` in the current scope", if sd.is_enum { "enum" } else { "struct" })
+                }
+            }
+            _ => return None,
+        };
+        // (a placeholder's where clauses or a closure's environment may give it the trait: left to the call's lookup)
+        if !self.prog.holds_placeholder(rt, 0) {
+            Some(format!("{message} (E0599)"))
+        } else {
+            self.env_rigid.then(|| format!("{message} {RIGID_METHOD_BOUND}"))
+        }
+    }
+
     /// A struct of the program in t that does not implement tr (PartialEq / PartialOrd), the type of a comparison's
     /// operands: itself, the elements of an array / slice / tuple, behind references. A prelude type or a generic
     /// struct's instance is left to the impls it has
-    fn lacks_cmp(&self, t: Ty, rt: &dyn Fn() -> Option<Ty>, tr: &str, depth: u32) -> bool {
+    pub(crate) fn lacks_cmp(&self, t: Ty, rt: &dyn Fn() -> Option<Ty>, tr: &str, depth: u32) -> bool {
         if depth > 8 {
             return false;
         }
@@ -285,6 +340,14 @@ impl Cx<'_> {
                 // Program::implements also counts)
                 let known = b == sid || self.env_rigid && self.prog.item_crate.is_empty() && !self.prog.has_mods
                     && self.prog.holds_placeholder(t, 0);
+                // (a derived impl is for arguments that hold the trait, `impl<T: PartialEq> PartialEq for P<T>`: `P<N>`
+                // with an N that lacks it lacks it too)
+                if user && b != sid && !self.prog.blanket_traits.contains(tr)
+                    && self.prog.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr))
+                    && self.prog.structs[sid as usize].args.iter().any(|&a| self.lacks_cmp(a, &|| Some(a), tr, depth + 1))
+                {
+                    return true;
+                }
                 user && known && !self.prog.impls.contains(&(b, tr.to_string())) && !self.prog.blanket_traits.contains(tr)
                     && !{
                         // (`impl PartialEq<i32> for S`: the functions `S::<PartialEq<i32>>::eq`, which `==` picks directly)
@@ -1967,8 +2030,21 @@ impl Cx<'_> {
         }
     }
 
+    /// Preserve the branch's inferred future type until the enclosing expression coerces it.
+    pub(crate) fn future_branch_expected(&self, branch: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        if matches!(expected, Some(Ty::Struct(sid)) if self.prog.is_async_fut(sid))
+            && let Some(common @ Ty::Struct(sid)) = self.lets.get(&(branch as *const Expr as usize)).copied()
+            && !self.prog.is_async_fut(sid)
+        {
+            Some(common)
+        } else {
+            expected
+        }
+    }
+
     pub(crate) fn if_(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(cond, then_branch, else_branch) = e else { unreachable!() };
+        let expected = self.future_branch_expected(e, expected);
         // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
         // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
         if let Expr::Binary(op, ..) = &**cond {
@@ -2393,6 +2469,23 @@ impl Cx<'_> {
                     self.prog.instantiate(self.prog.base_of(base), targs).or_else(|e| err(span, e))?
                 }
                 None => {
+                    // (first a bound of a parameter that the values decide, which they do not meet: `Wrapper(t)` of a
+                    // `struct Wrapper<T: Wf<Assoc = U>, U>(T)` with an unbounded `t: T` is E0277 at `t`, as rustc
+                    // reports it (methods/bad-wf-when-selecting-method))
+                    if self.user_code && self.inline_depth == 0 {
+                        let p = self.prog;
+                        for (k, tr) in p.adt_trait_bounds.get(&p.base_of(base)).into_iter().flatten() {
+                            let Some(Some(a)) = sol.get(*k).copied() else { continue };
+                            if self.unmet_param_bound(a, tr) {
+                                let message = self.unmet_adt_message(a, tr.trim());
+                                let at = vals.iter().find(|(fi, ..)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, *k as u32, 0)));
+                                return match at {
+                                    Some(&(.., at)) => Err(self.at(at, message)),
+                                    None => err(span, message),
+                                };
+                            }
+                        }
+                    }
                     let n = &self.prog.structs[base as usize].name;
                     return err(span, format!("type annotations needed for `{n}<..>`"));
                 }
@@ -2415,6 +2508,25 @@ impl Cx<'_> {
             if let Some(bad) = bad {
                 let name = crate::traits::display_ty(self.prog, bad);
                 return err(span, format!("the size for values of type `{name}` cannot be known at compilation time (E0277)"));
+            }
+            // (and a bound of its parameters that its arguments do not meet: `W(1u8)`, `W { t }` or `E::A(t)` with
+            // `struct W<T: Wf>`, of a u8 without the impl or an unbounded `t: T` (E0277))
+            // (at the start of the first field's value whose type names the parameter, where rustc points: `&mut n`
+            // of `C { value: &mut n }`. Not a union's, which rustc reports at its path, as struct_lit's check of the
+            // Copy parameters does (`U { a: Rc::new(0u32) }` of a `union U<T: Copy>`))
+            if (self.prog.unions.is_empty() || !self.prog.unions.contains(&self.prog.structs[self.prog.base_of(inst) as usize].name))
+                && let Some((x, tr)) = self.unmet_adt_bound(t, 0)
+            {
+                let message = self.unmet_adt_message(x, &tr);
+                let p = self.prog;
+                let k = p.adt_trait_bounds.get(&p.base_of(inst)).into_iter().flatten()
+                    .find(|(k, b)| b.trim() == tr && p.structs[inst as usize].args.get(*k) == Some(&x))
+                    .map(|(k, _)| *k as u32);
+                let at = k.and_then(|k| args.iter().find(|(fi, _)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, k, 0))));
+                return match at {
+                    Some((_, e)) => Err(self.at(expr_start(e), message)),
+                    None => err(span, message),
+                };
             }
         }
         let a = match hint {
@@ -3411,6 +3523,20 @@ pub(crate) fn copy_mut_ref(p: &Program, t: Ty, depth: u32) -> bool {
         Ty::Array(e, _) => depth < 16 && copy_mut_ref(p, *e, depth + 1),
         Ty::Struct(sid) if p.is_tuple(sid) => depth < 16 && p.structs[sid as usize].fields.iter().any(|f| copy_mut_ref(p, f.1, depth + 1)),
         Ty::Struct(sid) => depth < 16 && copy_needs_args(p, sid) && p.structs[sid as usize].args.iter().any(|&a| copy_mut_ref(p, a, depth + 1)),
+        _ => false,
+    }
+}
+
+/// t names the type parameter k (`Ty::Param(k)`), in it anywhere
+fn names_param(p: &Program, t: Ty, k: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match t {
+        Ty::Param(i) => u32::from(i) == k,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => names_param(p, *i, k, depth + 1),
+        Ty::Struct(s) => p.structs[s as usize].args.iter().any(|&a| names_param(p, a, k, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| names_param(p, a, k, depth + 1)),
         _ => false,
     }
 }
