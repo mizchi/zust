@@ -4933,7 +4933,63 @@ fn merge_declared(prog: &Program, decl: Ty, inf: Ty) -> Ty {
 /// `unreachable!()`), with no `return` anywhere outside closures, nor a call of the fn itself (`me`): its result's uses
 /// may say what the type is (`match foo() { Subtype::Bar => () }` in `loop {}`,
 /// borrowck/opaque-types-patterns-subtyping-ice-104779.rs)
-fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
+/// A written type with no reference, trait object, fn pointer, `impl` or lifetime argument in it (`()`, `u8`,
+/// `Vec<(u8, String)>`)
+/// Whether each `let` of the fn's own call names the fn's lifetime parameters, in order, as its lifetime arguments
+/// (`bar::<'a>()` in `fn bar<'a: 'a>()`), and there is one
+fn own_lifetime_self_calls(f: &ItemFn, me: &str) -> bool {
+    use crate::parse::{Expr, GArg, GParam, Stmt};
+    let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+        GParam::Lifetime(l) => Some(l.as_str()),
+        _ => None,
+    }).collect();
+    let mut calls = f.block.stmts.iter().filter_map(|st| match st {
+        Stmt::Let(_, _, Some(Expr::Call(c, _)), None, _) => match &**c {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me => Some(&p.segs[0].args),
+            _ => None,
+        },
+        _ => None,
+    }).peekable();
+    !own.is_empty() && calls.peek().is_some() && calls.all(|args| {
+        let named: Vec<&str> = args.iter().filter_map(|a| match a {
+            GArg::Lifetime(l) => Some(l.as_str()),
+            _ => None,
+        }).collect();
+        named == own
+    })
+}
+
+/// Where the first `let` of the fn's own call starts
+fn first_self_call_let(f: &ItemFn, me: &str) -> Option<crate::parse::Pos> {
+    use crate::parse::{Expr, Stmt};
+    f.block.stmts.iter().find_map(|st| match st {
+        Stmt::Let(_, Some(_), Some(Expr::Call(c, _)), None, at) => match &**c {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me && at.line != 0 => Some(*at),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn region_free(t: &crate::parse::Ty, depth: u32) -> bool {
+    use crate::parse::{GArg, Ty};
+    depth < 16
+        && match t {
+            Ty::Path(None, p) => p.segs.iter().all(|s| {
+                s.fn_args.is_none() && s.args.iter().all(|a| match a {
+                    GArg::Ty(t) | GArg::Bind(_, t) => region_free(t, depth + 1),
+                    GArg::Lifetime(_) => false,
+                    GArg::Const(_) => true,
+                })
+            }),
+            Ty::Slice(t) | Ty::Array(t, _) => region_free(t, depth + 1),
+            Ty::Tuple(ts) => ts.iter().all(|t| region_free(t, depth + 1)),
+            Ty::Never => true,
+            _ => false,
+        }
+}
+
+fn diverging_tail(b: &crate::parse::Block, me: &str, self_calls: bool) -> bool {
     use crate::parse::{Expr, Stmt};
     fn any(e: &Expr, hit: &dyn Fn(&Expr) -> bool, depth: u32) -> bool {
         if depth > 64 || hit(e) {
@@ -4954,7 +5010,7 @@ fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
         Stmt::Item(_) => false,
     };
     let calls_me = |e: &Expr| matches!(e, Expr::Call(callee, _) if matches!(&**callee, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == me)));
-    if b.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Return(..)) || calls_me(e))) {
+    if b.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Return(..)) || !self_calls && calls_me(e))) {
         return false;
     }
     match b.stmts.last() {
@@ -5664,6 +5720,18 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 Some(crate::parse::Stmt::Expr(crate::parse::Expr::Macro(p, _, _), _)) => {
                     matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable"))
                 }
+                // (a call of a closure with no value, `(|| {})()`)
+                Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), false)) if args.is_empty() => {
+                    let mut callee = &**callee;
+                    while let crate::parse::Expr::Paren(inner) = callee {
+                        callee = inner;
+                    }
+                    matches!(callee, crate::parse::Expr::Closure(_, params, None, body, _) if params.is_empty() && match &**body {
+                        crate::parse::Expr::Block(_, _, b) => !matches!(b.stmts.last(), Some(crate::parse::Stmt::Expr(_, false))),
+                        crate::parse::Expr::Tuple(v) => v.is_empty(),
+                        _ => false,
+                    })
+                }
                 _ => false,
             };
             let no_value = no_value || unit_tail;
@@ -5742,7 +5810,31 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         // (a body that only diverges, `loop {}` with no `break` or `panic!()` as its tail and no `return`: the
         // diverging type's fallback, `()` before edition 2024 and `!` from it (`fn f() -> impl Display { loop {} }` is
         // E0277 for `()` in 2021, accepted in 2024; impl-trait/in-trait/sibling-function-constraint.rs))
-        if !done[k] && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret && diverging_tail(&f.block, &me) {
+        // (one that diverges after a use of its own result that a written type takes, `let _: () = foo::<'a>(); loop
+        // {}`: that type (impl-trait/defining-use-uncaptured-non-universal-region.rs))
+        if !done[k] && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
+            && diverging_tail(&f.block, &me, true)
+            && let Some(t) = self_use_hidden(&f, &me, ret)
+        {
+            // (a type that names no region, or one whose calls name the fn's own lifetimes, `let _: *mut &'a () =
+            // bar::<'a>();`; another, `let _: &'a u8 = foo(x);` with the call's lifetime inferred or `foo::<'static>()`,
+            // is rustc's "concrete type differs from previous defining opaque type use" at that `let`)
+            if region_free(&t, 0) || own_lifetime_self_calls(&f, &me) {
+                if let Ok(syn) = crate::ast_types::tysyn(&t, None)
+                    && let Ok(t) = prog.resolve_env(&syn, &TyEnv { self_sid: prog.sigs[id as usize].impl_of, params: vec![], self_ty: prog.sigs[id as usize].self_ty })
+                    && !prog.has_param(t) && !has_hole_ty(t)
+                {
+                    prog.sigs[id as usize].ret = t;
+                    done[k] = true;
+                }
+            } else if let Some(at) = first_self_call_let(&f, &me)
+                && f.sig.generics.params.iter().any(|g| matches!(g, crate::parse::GParam::Lifetime(_)))
+            {
+                let it = &items[ii as usize];
+                return Err(format!("{}:{}: concrete type differs from previous defining opaque type use", it.line + at.line as usize - 1, at.col + 1));
+            }
+        }
+        if !done[k] && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret && diverging_tail(&f.block, &me, false) {
             // (`!` implements few traits: `-> impl Add<u32>` of `unimplemented!()` is "cannot add `u32` to `!`" at the
             // signature in 2024 (impl-trait/return-never-type.rs); before 2024 the fallback is `()`, and a bound `()`
             // lacks is E0277 for it while one only `()` has (`impl Default`) is the deny-by-default lint
@@ -6023,6 +6115,27 @@ fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool 
     }
 }
 
+/// An iterator item type to compare with the one an `impl Iterator<Item = X>` result names: written of primitives,
+/// references, slices, arrays and the program's or std's named types over them. No closures, trait objects or fn
+/// pointers (a coercion may stand between them), and, for the hidden type's (`!written`), no `i32` / `f64`: a literal's
+/// default, where rustc infers the integer type from the bound (`-> impl Iterator<Item = u8> { 0..3 }`)
+fn plain_item(prog: &Program, t: Ty, written: bool, depth: u32) -> bool {
+    depth < 16
+        && match t {
+            Ty::I32 | Ty::F64 => written,
+            Ty::I8 | Ty::I16 | Ty::I64 | Ty::Isize | Ty::I128 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize
+            | Ty::U128 | Ty::Bool | Ty::Unit | Ty::Char | Ty::F32 | Ty::Str => true,
+            Ty::Ref(_, t) | Ty::Array(t, _) | Ty::Slice(t) => plain_item(prog, *t, written, depth + 1),
+            Ty::Struct(sid) => {
+                // (by its definition's name: an instance's is its type's, `Option<u8>`)
+                let name = &prog.structs[prog.base_of(sid) as usize].name;
+                (prog.is_tuple(sid) || !name.contains(['{', '#']) && !name.starts_with("__"))
+                    && prog.structs[sid as usize].args.iter().all(|&a| plain_item(prog, a, written, depth + 1))
+            }
+            _ => false,
+        }
+}
+
 fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<String>> {
     // (a bound as a goal the solver may answer: the program's traits, the auto traits, and std's for the types
     // `implements` judges exactly (the solver believes its no only there); a std bound whose arguments are all
@@ -6040,6 +6153,25 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             n.to_string()
         };
         let tn = crate::traits::display_ty(prog, t);
+        // (std's `Iterator<Item = X>` of a hidden type whose items are another type, `-> impl Iterator<Item = &mut str>`
+        // of `self.0.iter_mut()` on a `Box<[u8]>` (iterators/rpit-method-chain-no-ice.rs))
+        if !user
+            && n == "Iterator"
+            && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
+            && let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
+            && name == "Item"
+            && let Ok(want) = prog.resolve_g(want, &[])
+            && plain_item(prog, want, true, 0)
+            && let Some(got) = prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
+            && plain_item(prog, got, false, 0)
+            && got != want
+        {
+            return Some(format!(
+                "{at}expected `{tn}` to be an iterator that yields `{}`, but it yields `{}` (E0271)",
+                crate::traits::display_ty(prog, want),
+                crate::traits::display_ty(prog, got)
+            ));
+        }
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
                 return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
@@ -21045,6 +21177,20 @@ fn bound_names_lt(b: &str) -> bool {
     false
 }
 
+/// Whether a fn's text ends its body with a literal value, `{ .. () }` / `{ 0 }` / `{ "s" }`: one whose type no type
+/// parameter is
+fn literal_tail(text: &str) -> bool {
+    let Some(inner) = text.trim_end().strip_suffix('}') else { return false };
+    // (the lines' comments left out, `() //~ ERROR mismatched types`)
+    let inner: Vec<&str> = inner.lines().map(|line| line.split("//").next().unwrap_or("")).collect();
+    let inner = inner.join("\n");
+    let inner = inner.trim_end();
+    let tail = inner[inner.rfind([';', '{', '}']).map_or(0, |k| k + 1)..].trim();
+    matches!(tail, "()" | "true" | "false")
+        || tail.len() > 1 && tail.starts_with('"') && tail.ends_with('"') && !tail[1..tail.len() - 1].contains('"')
+        || tail.bytes().next().is_some_and(|b| b.is_ascii_digit()) && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// The program's generic fns (not a trait's default methods, not a closure's body, not a dependency's) that no
 /// instance was requested of: one instance of each with a placeholder for each type parameter (Program::placeholder),
 /// as `zustc check` checks every fn. The ids requested
@@ -21181,7 +21327,13 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     }))
                 })
             });
-        let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
+        // (or one whose result is a type parameter its body gives a literal for, `-> T { () }`: an instance with `()`
+        // for T hides rustc's E0308 of the body (return/return-impl-trait.rs))
+        let literal_ret = || {
+            matches!(sig.ret, Ty::Param(_))
+                && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
+        };
+        let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -21193,15 +21345,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
-                if !moves && !statics && !env && !checks_unsized_result {
+                let literal = literal_ret();
+                if !moves && !statics && !env && !checks_unsized_result && !literal {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics, env)
+                (moves, statics, env, literal)
             }
-            None => (false, false, false),
+            None => (false, false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -21245,7 +21398,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let free_ret_ref = sig.impl_of.is_none() && sig.trait_of.is_none() && written_ref(p, sig.ret, 0);
         let calls_bound = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
             // (`Fn(..)` / `FnMut(..)` / `FnOnce(..)`: a call of the parameter is checked against the bound itself)
-            if matches!(b.as_str(), "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
+            // (by a path too, `std::marker::Sync`)
+            let marker = b.rsplit("::").next().unwrap_or(b).trim();
+            if matches!(marker, "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
                 return false;
             }
             // (nor where the bound's arguments name lifetimes (`F: FnLike<&'a isize, &'a isize>`): the call's types are
@@ -21476,6 +21631,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             if recheck_env {
                 g.recheck_env.insert(iid);
+            }
+            if recheck_ret {
+                g.recheck_ret.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);
@@ -29579,6 +29737,11 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
     fn returned(locals: &Locals<'_>, e: &Expr) -> bool {
         matches!(local(e).and_then(|n| lookup(locals, n)), Some(Local::Returned))
     }
+    // (a call of the fn itself, not shadowed by a local)
+    fn calls_me(locals: &Locals<'_>, e: &Expr, me: &str) -> bool {
+        matches!(e, Expr::Call(c, _) if matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == me))
+            && lookup(locals, me).is_none()
+    }
     fn condition_bindings<'a>(e: &'a Expr, locals: &mut Locals<'a>) {
         match e {
             Expr::Let(p, _) => locals.push((p, Local::Other)),
@@ -29600,7 +29763,8 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
             match st {
                 Stmt::Let(pat, ty, init, els, _) => {
                     if let (Some(t), Some(e)) = (ty, init) {
-                        if returned(locals, e) {
+                        // (a local holding the fn's result, or the call itself: `let x: Box<dyn A> = me();`)
+                        if returned(locals, e) || calls_me(locals, e, me) {
                             coerce(ret, t, binds);
                         } else if let (Expr::Ref(false, x), P::Ref(_, false, b)) = (e, t)
                             && returned(locals, x)
@@ -29609,9 +29773,7 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
                         }
                     }
                     let kind = match (pat, ty, init, els) {
-                        (Pat::Ident(false, _, _, None), None, Some(Expr::Call(c, _)), None)
-                            if matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == me)
-                                && lookup(locals, me).is_none() => Local::Returned,
+                        (Pat::Ident(false, _, _, None), None, Some(e), None) if calls_me(locals, e, me) => Local::Returned,
                         (Pat::Ident(false, _, _, None), Some(t), _, _) => Local::Written(t),
                         _ => Local::Other,
                     };

@@ -969,6 +969,16 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
 /// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`). None for
 /// another trait, or one of the program's of the name
 fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str]> {
+    // (a closure trait's, `Fn() -> dyn Debug`: its call methods only, whatever its signature names)
+    let head = bound.trim();
+    if let Some(k) = head.find('(')
+        && let name = head[..k].trim_end()
+        && !name.contains(['<', ' '])
+        && matches!(name.rsplit("::").next(), Some("Fn" | "FnMut" | "FnOnce"))
+        && !["Fn", "FnMut", "FnOnce"].iter().any(|n| prog.tdb.user.contains(*n))
+    {
+        return Some(&["call", "call_mut", "call_once"]);
+    }
     let tr = bound.split('<').next().unwrap_or(bound).trim();
     if prog.tdb.user.contains(tr) {
         return None;
@@ -1049,10 +1059,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env), fnmut_ret, where_bound, closure_param_bounds) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, closure_param_bounds) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1264,7 +1274,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
-    if recheck || recheck_static.is_some() || recheck_env {
+    if recheck || recheck_static.is_some() || recheck_env || recheck_ret {
         let kept = |e: &String| {
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
@@ -1273,6 +1283,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
+                // (a literal for a type parameter, `-> T { () }`)
+                || (recheck_ret && e.contains("mismatched types: expected `"))
                 || concrete_mismatch
                 || recheck_static == Some(false) && e.ends_with(RIGID_ASSOC_MISMATCH)
                 || e.contains(RIGID_UFCS_BOUND)
