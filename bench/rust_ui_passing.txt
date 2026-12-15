@@ -4166,10 +4166,12 @@ check-pass	impl-trait/in-trait/expeced-refree-to-map-to-reearlybound-ice-108580.
 compile-fail	impl-trait/in-trait/gat-outlives.rs
 compile-fail	impl-trait/in-trait/generics-mismatch.rs
 check-pass	impl-trait/in-trait/issue-102301.rs
+compile-fail	impl-trait/in-trait/issue-102571.rs
 check-pass	impl-trait/in-trait/late-bound-in-object-assocty.rs
 check-pass	impl-trait/in-trait/lifetime-in-associated-trait-bound.rs
 compile-fail	impl-trait/in-trait/mismatched-where-clauses.rs
 compile-fail	impl-trait/in-trait/missing-lt-outlives-in-rpitit-114274.rs
+compile-fail	impl-trait/in-trait/missing-static-bound-from-impl.rs
 check-pass	impl-trait/in-trait/nested-rpitit.rs
 compile-fail	impl-trait/in-trait/not-inferred-generic.rs
 compile-fail	impl-trait/in-trait/opaque-and-lifetime-mismatch.rs
@@ -4187,6 +4189,7 @@ compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn-with-nested.rs
 compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf-via-param.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf.rs
+compile-fail	impl-trait/in-trait/rpitit-mismatch-missing-item-name-issue-161915.rs
 compile-fail	impl-trait/in-trait/rpitit-shadowed-by-missing-adt.rs
 check-pass	impl-trait/in-trait/shorthand-projection-in-rpitit-bound.rs
 compile-fail	impl-trait/in-trait/sibling-function-constraint.rs

@@ -16144,3 +16144,45 @@ fn part162_calls_of_a_fn_in_its_own_body_for_other_arguments() {
         ("trait T {}\nimpl T for u8 {}\nfn wrap(c: bool, x: impl T) -> impl T {\n    if c {\n        return wrap(false, x);\n    }\n    x\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part163_impl_trait_results_of_trait_methods_in_generic_bodies() {
+    // (A trait method `fn create() -> impl Clone;` called on a parameter in a generic body gives the opaque
+    // `<T as P>::__rpitit_create`, bounded by the `impl`'s bounds: `let () = t.bar()`, `let _: u8 = T::create()` and
+    // `need::<C: Copy>(T::create())` are E0308/E0277, two parameters' results are told apart ("expected `impl Clone`
+    // (type parameter `T`), found `impl Clone` (type parameter `U`)"), and an `impl Fn()` without `+ 'static` is
+    // E0310 in a `Box<dyn Fn()>`. Accepted: uses its bounds allow (clone, Iterator's methods, Deref, Into, ==,
+    // `T: 'static`), a supertrait's method, a trait's default method, and an instance with a real type. Each as
+    // rustc 1.97, by line)
+    part118_cases(&[
+        ("trait Foo { fn bar(self) -> impl Clone; }\nfn foo<T: Foo>(t: T) {\n    let () = t.bar();\n}\n", Some((3, "mismatched types: expected `impl Clone`, found `()`")), Some((3, "mismatched types: expected `impl Clone`, found `()`"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P, U: P>() {\n    let _ = match true {\n        true => T::create(),\n        false => U::create(),\n    };\n}\n", Some((5, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)")), Some((5, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let _ = match true {\n        true => T::create(),\n        false => T::create(),\n    };\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let x = T::create();\n    let _y = x.clone();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let _y: u8 = T::create();\n}\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("trait O { fn f() -> impl Fn(); }\nfn a<T: O>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", Some((3, "the associated type `impl Fn()` may not live long enough (it must outlive `'static`)")), Some((3, "the associated type `impl Fn()` may not live long enough (it must outlive `'static`)"))),
+        ("trait O { fn f() -> impl Fn(); }\nfn a<T: O + 'static>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", None, None),
+        ("trait O { fn f() -> impl Fn() + 'static; }\nfn a<T: O>() -> Box<dyn Fn()> {\n    Box::new(T::f())\n}\n", None, None),
+        ("use std::fmt::Debug;\ntrait G { fn get(&self) -> impl Debug; }\nfn f<T: G>(t: &T) {\n    println!(\"{:?}\", t.get());\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) {\n    for x in t.it() {\n        let _: u8 = x;\n    }\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) {\n    for x in t.it() {\n        let _: u16 = x;\n    }\n}\n", Some((4, "mismatched types: expected `u16`, found `u8`")), Some((4, "mismatched types: expected `u16`, found `u8`"))),
+        ("trait P { fn create() -> impl Clone; }\nfn need<C: Clone>(_: C) {}\nfn f<T: P>() {\n    need(T::create());\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn need<C: Copy>(_: C) {}\nfn f<T: P>() {\n    need(T::create());\n}\n", Some((4, "the trait bound `impl Clone: Copy` is not satisfied")), Some((4, "the trait bound `impl Clone: Copy` is not satisfied"))),
+        ("use std::ops::Deref;\ntrait N { fn name(&self) -> impl Deref<Target = str>; }\nfn f<T: N>(t: &T) -> usize {\n    let s: &str = &*t.name();\n    s.len()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; fn dup(&self) { let a = Self::create(); let _b = a.clone(); } }\n", None, None),
+        ("trait P { fn create() -> impl Into<u8>; }\nfn f<T: P>() -> u8 {\n    T::create().into()\n}\n", None, None),
+        ("trait P { fn create() -> impl PartialEq; }\nfn f<T: P>() -> bool {\n    T::create() == T::create()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P, U: P>() {\n    let _v = vec![T::create(), U::create()];\n}\n", Some((3, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)")), Some((3, "mismatched types: expected `impl Clone` (type parameter `T`), found `impl Clone` (type parameter `U`)"))),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() -> impl Clone {\n    T::create()\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) -> u8 {\n    t.it().map(|x| x + 1).sum::<u8>()\n}\n", None, None),
+        ("trait I { fn it(&self) -> impl Iterator<Item = u8>; }\nfn f<T: I>(t: &T) -> u8 {\n    t.it().next().unwrap()\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\ntrait Q: P {}\nfn f<T: Q>() {\n    let x = T::create();\n    let _y = x.clone();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T>() where T: P {\n    let _: () = T::create();\n}\n", Some((3, "mismatched types: expected `()`, found `impl Clone`")), Some((3, "mismatched types: expected `()`, found `impl Clone`"))),
+        ("trait P { fn create() -> impl Sized; }\nfn f<T: P>() {\n    let _ = T::create();\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() {\n    let a = T::create();\n    let _b = a;\n    let _c = a;\n}\n", Some((5, "use of moved value: `a` (moved at 4:14)")), Some((5, "use of moved value: `a` (moved at 4:14)"))),
+        ("trait P { fn create() -> impl Copy; }\nfn f<T: P>() {\n    let a = T::create();\n    let _b = a;\n    let _c = a;\n}\n", None, None),
+        ("trait P { fn create() -> impl Clone; }\nfn f<T: P>() -> u8 {\n    T::create()\n}\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("trait P { fn create() -> impl Clone; }\nstruct S;\nimpl P for S { fn create() -> impl Clone { 1u8 } }\nfn f<T: P>() { let _x = T::create(); }\nfn g() { f::<S>(); }\n", None, None),
+        ("use std::fmt::Display;\ntrait P { fn create() -> impl Display; }\nfn f<T: P>() -> String {\n    format!(\"{}\", T::create())\n}\n", None, None),
+    ]);
+}
