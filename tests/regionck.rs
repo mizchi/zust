@@ -17066,3 +17066,90 @@ fn part170_fn_items_of_opaque_results_as_fn_pointers() {
         ("fn g(_f: fn() -> u8) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let hi = || 1u8;\n    g(hi);\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part171_async_blocks_and_impl_trait_results_through_one_type_parameter_and_vec() {
+    // (Each `async` block is a type of its own, as each `impl Trait` result and `async fn` future is: two of them where
+    // one type is wanted are E0308. At an `if` / `else` chain (from its last branch out: at the last branch's tail or
+    // the `else if` expression), `match` arms, an array's or a `vec![..]`'s elements, a local's assignment, and the
+    // arguments of parameters written as one type parameter (`fun<T>(x: T, y: T)`, without written type arguments).
+    // Not two different type parameters, an `impl Sized` parameter, boxed and pinned futures, the same result twice or
+    // a local closure's calls. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn a() -> impl Sized { 1u8 }\nfn b() -> impl Sized { 1u8 }\nfn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(a(), b()); }\n", Some((4, "mismatched types: expected `impl Sized`, found `impl Sized`")), Some((4, "mismatched types: expected `impl Sized`, found `impl Sized`"))),
+        ("async fn one() {}\nasync fn two() {}\nfn fun<F: std::future::Future<Output = ()>>(_f1: F, _f2: F) {}\npub fn f() { fun(one(), two()); }\n", Some((4, "mismatched types: expected `impl Future<Output = ()>`, found `impl Future<Output = ()>`")), Some((4, "mismatched types: expected `impl Future<Output = ()>`, found `impl Future<Output = ()>`"))),
+        ("fn fun<F: std::future::Future<Output = ()>>(_f1: F, _f2: F) {}\npub fn f() { fun(async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn f(c: bool) { let _x = if c { async {} } else { async {} }; }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("async fn one() {}\nasync fn two() {}\npub fn f() { let _v = vec![one(), two()]; }\n", Some((3, "mismatched types: expected `impl Future<Output = ()>`, found `impl Future<Output = ()>`")), Some((3, "mismatched types: expected `impl Future<Output = ()>`, found `impl Future<Output = ()>`"))),
+        ("pub fn f() { let _v = vec![async {}, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn f() { let _v = [async {}, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn f(x: u8) {\n    let _y = match x {\n        0 => async {},\n        _ => async {},\n    };\n}\n", Some((4, "`match` arms have incompatible types")), Some((4, "`match` arms have incompatible types"))),
+        ("pub fn f() {\n    let mut g = async {};\n    g = async {};\n    let _ = g;\n}\n", Some((3, "mismatched types: expected `async` block, found a different `async` block")), Some((3, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("fn a() -> impl Sized { 1u8 }\nfn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(a(), 1u8); }\n", Some((3, "mismatched types: expected `impl Sized`, found `u8`")), Some((3, "mismatched types: expected `impl Sized`, found `u8`"))),
+        ("fn a() -> impl Sized { 1u8 }\nfn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(1u8, a()); }\n", Some((3, "mismatched types: expected `u8`, found `impl Sized`")), Some((3, "mismatched types: expected `u8`, found `impl Sized`"))),
+        ("fn a() -> impl Sized { 1u8 }\nfn b() -> impl Sized { 1u8 }\nfn fun3<T>(_x: T, _y: T, _z: T) {}\npub fn f() { fun3(a(), a(), b()); }\n", Some((4, "mismatched types: expected `impl Sized`, found `impl Sized`")), Some((4, "mismatched types: expected `impl Sized`, found `impl Sized`"))),
+        ("fn fun<T>(_x: T, _y: T) {}\npub fn f() {\n    let x = async {};\n    let y = async {};\n    fun(x, y);\n}\n", Some((5, "mismatched types: expected `async` block, found a different `async` block")), Some((5, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("async fn one() {}\npub fn f(c: bool) {\n    let _x = if c { async {} } else { one() };\n}\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nfn fut() -> impl Future<Output = ()> { async {} }\nfn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(fut(), async {}); }\n", Some((4, "mismatched types: expected `impl Future<Output = ()>`, found `async` block")), Some((4, "mismatched types: expected `impl Future<Output = ()>`, found `async` block"))),
+        ("fn fun<T>(_x: T, _y: T) {}\npub async fn g() { fun(async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("fn fun<T>(_x: T, _y: T) {}\npub fn f() {\n    let c = || {\n        fun(async {}, async {});\n    };\n    c();\n}\n", Some((4, "mismatched types: expected `async` block, found a different `async` block")), Some((4, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("fn a() -> impl Sized { 1u8 }\nfn b() -> impl Sized { 1u8 }\npub fn f() { let _v = vec![a(), b()]; }\n", Some((3, "mismatched types: expected `impl Sized`, found `impl Sized`")), Some((3, "mismatched types: expected `impl Sized`, found `impl Sized`"))),
+        ("fn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(async { 1 }, async { 2 }); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("fn fun<T>(_w: u8, _x: T, _y: T) {}\npub fn f() { fun(0, async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn f(c: bool) {\n    let _x = if c {\n        async {}\n    } else if !c {\n        async {}\n    } else {\n        async {}\n    };\n}\n", Some((7, "`if` and `else` have incompatible types")), Some((7, "`if` and `else` have incompatible types"))),
+        ("fn a() -> impl Sized { 1u8 }\nfn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(a(), a()); }\n", None, None),
+        ("pub fn f() {\n    let a = async {};\n    let _v = vec![a];\n}\n", None, None),
+        ("fn two<A, B>(_a: A, _b: B) {}\npub fn f() { two(async {}, async {}); }\n", None, None),
+        ("use std::future::Future;\nuse std::pin::Pin;\nfn fun<T>(_x: T, _y: T) {}\npub fn f() {\n    fun::<Pin<Box<dyn Future<Output = ()>>>>(Box::pin(async {}), Box::pin(async {}));\n}\n", None, None),
+        ("use std::future::Future;\nuse std::pin::Pin;\npub fn f() {\n    let _v: Vec<Pin<Box<dyn Future<Output = ()>>>> = vec![Box::pin(async {}), Box::pin(async {})];\n}\n", None, None),
+        ("use std::future::Future;\nuse std::pin::Pin;\npub fn f(c: bool) {\n    let _x: Pin<Box<dyn Future<Output = ()>>> = if c { Box::pin(async {}) } else { Box::pin(async {}) };\n}\n", None, None),
+        ("pub fn f() {\n    for _ in 0..2 {\n        let g = async {};\n        let _ = g;\n    }\n}\n", None, None),
+        ("async fn one() {}\npub fn f(x: u8) {\n    let _y = match x {\n        0 => one(),\n        _ => one(),\n    };\n}\n", None, None),
+        ("pub fn f() {\n    let x = async { 1 };\n    let _ = x;\n}\n", None, None),
+        ("fn fun<T>(_x: T, _y: impl Sized) {}\npub fn f() { fun(async {}, async {}); }\n", None, None),
+        ("fn fun<T>(_x: T, _y: T) {}\npub fn f() {\n    let g = || async {};\n    fun(g(), g());\n}\n", None, None),
+        ("async fn one() {}\npub fn f() { let _v = vec![one(), one()]; }\n", None, None),
+        ("fn a() -> impl Sized { 1u8 }\npub fn f() { let _v = [a(), a()]; }\n", None, None),
+        ("pub fn f() {\n    let g = async {};\n    let h = g;\n    let _v = [h];\n}\n", None, None),
+        ("fn fun<T>(_x: T, _y: T) {}\npub fn f() { fun(1u8, 2u8); }\n", None, None),
+        ("pub fn f(c: bool) {\n    let _x = if c { async {}; 1 } else { 2 };\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part171_unconstrained_error_types_of_try_in_let_bound_closures_and_async_blocks() {
+    // (`?` converts the error with `From`, which does not choose the type it converts into: a closure without a written
+    // result, or an `async` block, that a `let` binds and nothing names after (but `let _ = c;`), whose tail and
+    // `return`s are all `Ok(..)` and whose `?`s are of `Err(..)` or the program's `-> Result<..>` fns, is E0282
+    // "type annotations needed" at its first `Ok(..)`. Not with `Ok::<T, E>`, a written result, a `return Err(..)`,
+    // a use that gives the type (an annotated `let`, an argument, the fn's tail, `.await`) or a closure passed where
+    // a bound gives it. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    let _ = c;\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let fut = async {\n        make_unit()?;\n        Ok(())\n    };\n    let _ = fut;\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("pub fn f() {\n    let _x = |a: (), b: ()| {\n        Err(a)?;\n        Ok(b)\n    };\n}\n", Some((4, "type annotations needed")), Some((4, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f(k: bool) {\n    let c = || {\n        if k {\n            return Ok(());\n        }\n        make_unit()?;\n        Ok(())\n    };\n    let _ = c;\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = || {\n        make_unit()?;\n        Ok(())\n    };\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = || Ok(make_unit()?);\n}\n", Some((3, "type annotations needed")), Some((3, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _fut = async move {\n        make_unit()?;\n        Ok(())\n    };\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    {\n        let _c = || {\n            make_unit()?;\n            Ok(())\n        };\n    }\n}\n", Some((6, "type annotations needed")), Some((6, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f(k: bool) {\n    if k {\n        let _c = || {\n            make_unit()?;\n            Ok(())\n        };\n    }\n}\n", Some((6, "type annotations needed")), Some((6, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = || {\n        make_unit()?;\n        make_unit()?;\n        Ok(1)\n    };\n}\n", Some((6, "type annotations needed")), Some((6, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\nstruct S;\nimpl S {\n    pub fn m(&self) {\n        let _c = || {\n            make_unit()?;\n            Ok(())\n        };\n    }\n}\n", Some((7, "type annotations needed")), Some((7, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub async fn g() {\n    let _fut = async {\n        make_unit()?;\n        Ok(())\n    };\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let fut = async {\n        make_unit()?;\n        Ok::<(), std::io::Error>(())\n    };\n    let _ = fut;\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = || -> Result<(), std::io::Error> {\n        make_unit()?;\n        Ok(())\n    };\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    let _r: Result<(), std::io::Error> = c();\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        if false {\n            return Err(std::io::Error::other(\"x\"));\n        }\n        Ok(())\n    };\n    let _ = c;\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\nfn run<F: Fn() -> Result<(), std::io::Error>>(_f: F) {}\npub fn f() {\n    run(|| {\n        make_unit()?;\n        Ok(())\n    });\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c: Box<dyn Fn() -> Result<(), std::io::Error>> = Box::new(|| {\n        make_unit()?;\n        Ok(())\n    });\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub async fn g() -> Result<(), std::io::Error> {\n    let fut = async {\n        make_unit()?;\n        Ok(())\n    };\n    fut.await\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = || {\n        let d = || -> Result<(), std::io::Error> {\n            make_unit()?;\n            Ok(())\n        };\n        let _ = d;\n        Ok::<(), std::io::Error>(())\n    };\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() -> Result<(), std::io::Error> {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    c()\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    let v: Vec<Box<dyn Fn() -> Result<(), std::io::Error>>> = vec![Box::new(c)];\n    let _ = v;\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    let _ = c;\n    let _r: Result<(), std::io::Error> = c();\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\nfn take(_r: Result<(), std::io::Error>) {}\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    take(c());\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let c = || {\n        make_unit()?;\n        Ok(())\n    };\n    println!(\"{:?}\", c() as Result<(), std::io::Error>);\n}\n", None, None),
+        ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = |e: std::io::Error| {\n        make_unit()?;\n        if false { Err(e)? }\n        Ok::<_, std::io::Error>(())\n    };\n}\n", None, None),
+    ]);
+}
