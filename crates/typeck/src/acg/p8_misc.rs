@@ -173,6 +173,7 @@ impl Cx<'_> {
             is_block: true,
             depth: self.scopes.len(),
             temps: self.temps.len(),
+            borrow_temps: self.bk.stmt_temps.len(),
             no_value: None,
         });
         if let Some(a) = hint {

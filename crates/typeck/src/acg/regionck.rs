@@ -3032,6 +3032,7 @@ impl Cx<'_> {
                 me.univ.push((v, "'_".to_string()));
                 v
             };
+            let universals = rg.univ.len();
             let mut tr = rg.instantiate(prog, t, codes(i), &lts, &targs, &mut el);
             // (a receiver of an impl whose self type has regions its header does not name (`impl<T: Buf> Buf for &mut
             // T`, whose `&'b self` is `&'b &'_ mut T`): `Self` is the receiver type's innermost, so its regions are
@@ -3049,6 +3050,16 @@ impl Cx<'_> {
                         rg.univ.truncate(u0);
                     }
                 }
+            }
+            // A generic pinned receiver can contain an associated type, as in
+            // `Pin<&mut State<F, F::Output>>`. When there are no written region
+            // codes, the normalized receiver supplies its implicit input slots.
+            if tr.is_none() && i == 0 && gsig.has_self && generic && codes(i).is_none()
+                && matches!(prog.pinned_reference(t), Some((true, _)))
+                && let Some(n) = count(prog, params[i].1, 0)
+            {
+                rg.univ.truncate(universals);
+                tr = Some((0..n).map(|_| el(&mut rg)).collect());
             }
             if let Some(tr) = &tr {
                 inputs.extend(tr.iter().copied().filter(|&v| v != STATIC && rg.univ.iter().any(|u| u.0 == v)));

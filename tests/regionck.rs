@@ -648,6 +648,17 @@ fn main() {
     assert!(errors.iter().any(|(_, message)| message.contains("not general enough")), "{errors:?}");
 }
 
+#[test]
+fn continue_ends_the_scrutinee_temporary() {
+    let source = include_str!("acg/temporary_guard_on_continue.rs");
+    let errors = check_ed(source, 2021);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let while_live = source.replace("continue;", "assert!(self.body_rx.is_none()); continue;");
+    let errors = check_ed(&while_live, 2021);
+    assert!(errors.iter().any(|(_, message)| message.contains("because it was mutably borrowed")), "{errors:?}");
+}
+
 /// check in an edition
 fn check_ed(src: &str, edition: u16) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() });

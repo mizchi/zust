@@ -2,6 +2,120 @@
 use zustc::{Options, Session};
 
 #[test]
+fn into_option_infers_the_payload_of_none_when_unique() {
+    let source = r#"
+struct Id;
+fn accept(parent: impl Into<Option<Id>>) {
+    let _ = parent.into();
+}
+fn main() { accept(None); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let ambiguous = source.replace("Into<Option<Id>>", "Into<Option<Option<Id>>>");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type annotations needed")), "{diagnostics:?}");
+}
+
+#[test]
+fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
+    let source = r#"
+trait CallOnce<T> {
+    type Output;
+    fn call_once(self, value: T) -> Self::Output;
+}
+impl<F: FnOnce(T) -> U, T, U> CallOnce<T> for F {
+    type Output = U;
+    fn call_once(self, value: T) -> U { self(value) }
+}
+struct Map<F>(F);
+impl<F: CallOnce<T>, T, E> CallOnce<Result<T, E>> for Map<F> {
+    type Output = Result<F::Output, E>;
+    fn call_once(self, value: Result<T, E>) -> Self::Output {
+        value.map(|value| self.0.call_once(value))
+    }
+}
+fn main() {
+    let n = 42;
+    let reference = &n;
+    let map = Map(move |_: u16| -> Box<&u32> { Box::new(reference) });
+    let result = map.call_once(Ok::<u16, u16>(5)).unwrap();
+    assert_eq!(**result, 42);
+}
+"#;
+    for edition in [2018, 2021] {
+        let diagnostics = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.is_empty(), "edition {edition}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn method_probe_checks_the_projected_predicate_before_following_deref() {
+    let source = r#"
+use std::{ops::DerefMut, pin::Pin};
+trait Readable {}
+impl<P: DerefMut> Readable for Pin<P> where P::Target: Readable {}
+trait Extension: Readable + Sized {
+    fn take(self, amount: u32) -> u32 { amount }
+}
+impl<T: Readable> Extension for T {}
+fn main() {
+    let mut value = Some(42u32);
+    assert_eq!(Pin::new(&mut value).take(), Some(42));
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let eligible = source.replace("fn main()", "impl Readable for Option<u32> {}\nfn main()")
+        .replace("take(), Some(42)", "take(7), 7");
+    let diagnostics = check(&eligible);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let missing = source.replace("fn main()", "fn require_readable<T: Readable>(_: T) {}\nfn main()")
+        .replace("assert_eq!(Pin::new(&mut value).take(), Some(42));", "require_readable(Pin::new(&mut value));");
+    let diagnostics = check(&missing);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Readable") && d.msg.contains("not satisfied")), "{diagnostics:?}");
+}
+
+#[test]
+fn trait_bound_method_borrows_its_receiver_after_the_argument() {
+    let source = r#"
+struct Counter(u32);
+trait Update {
+    fn count(&self) -> u32;
+    fn add(&mut self, delta: u32) -> &mut u32;
+}
+impl Update for Counter {
+    fn count(&self) -> u32 { self.0 }
+    fn add(&mut self, delta: u32) -> &mut u32 {
+        self.0 += delta;
+        &mut self.0
+    }
+}
+fn twice<T: Update>(mut value: T) -> u32 {
+    let result = value.add(value.count());
+    *result
+}
+fn main() { assert_eq!(twice(Counter(21)), 42); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let explicit = source.replace("value.add(value.count())", "T::add(&mut value, value.count())");
+    let diagnostics = check(&explicit);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+
+    let still_borrowed = source.replace("*result", "value.count(); *result");
+    let diagnostics = check(&still_borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}

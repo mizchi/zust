@@ -293,6 +293,8 @@ pub struct Bk {
     /// of their reservations: two-phase borrows (rustc's), taken once the arguments are evaluated (call_fn). `f(x, *x)`
     /// reads `*x` while it is reserved; `f(x, &*x)` conflicts when it is taken (E0502)
     pub arg_acts: Vec<(Ev, u32)>,
+    /// The receiver place of an implicit autoref spelled out by method lowering.
+    pub method_autoref: Option<usize>,
     /// The call being lowered takes its `&mut self` once its arguments are evaluated (activate): what the arguments
     /// borrow, shared loans too, is held until then (`s.take(s.get())`: E0502)
     pub hold_args: bool,
@@ -1804,14 +1806,21 @@ impl Bk {
         let mut drop_moved: Vec<u64> = vec![];
         if evs.iter().flatten().any(|e| matches!(e, Ev::Acc(_, Acc::Drop, _))) {
             let words = nl.div_ceil(64).max(1);
+            // A statement temporary can be absent on a branch that skips its initializer.
+            // Its conditional drop keeps loans live only after it was actually created.
+            let mut statement_drops = vec![0u64; words];
+            for &local in &self.drop_temps {
+                statement_drops[local as usize / 64] |= 1 << (local % 64);
+            }
             let step = |m: &mut Vec<u64>, e: &Ev| match e {
                 Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => m[p.local as usize / 64] |= 1 << (p.local % 64),
                 Ev::Acc(p, Acc::Write, _) if p.proj.is_empty() => m[p.local as usize / 64] &= !(1 << (p.local % 64)),
                 Ev::Bind(l, _) | Ev::Def(l, _) => m[*l as usize / 64] &= !(1 << (l % 64)),
+                Ev::Dead(l, _) => m[*l as usize / 64] |= statement_drops[*l as usize / 64] & (1 << (l % 64)),
                 _ => {}
             };
             let mut min: Vec<Option<Vec<u64>>> = vec![None; n];
-            min[0] = Some(vec![0u64; words]);
+            min[0] = Some(statement_drops.clone());
             let mut work = vec![0usize];
             let mut rounds = 0usize;
             let mut converged = true;
@@ -1860,7 +1869,7 @@ impl Bk {
                 }
                 evs[b] = keep;
             }
-            let mut moves = vec![0u64; words];
+            let mut moves = statement_drops;
             let mut drops = vec![0u64; words];
             for e in evs.iter().flatten() {
                 match e {
@@ -2131,6 +2140,7 @@ impl Bk {
                         Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => m[p.local as usize / 64] |= 1 << (p.local % 64),
                         Ev::Acc(p, Acc::Write, _) if p.proj.is_empty() => m[p.local as usize / 64] &= !(1 << (p.local % 64)),
                         Ev::Bind(l, _) | Ev::Def(l, _) => m[*l as usize / 64] &= !(1 << (l % 64)),
+                        Ev::Dead(l, _) if dm(*l) => m[*l as usize / 64] |= 1 << (l % 64),
                         _ => {}
                     }
                     moved_after.extend_from_slice(&m);
@@ -3745,14 +3755,14 @@ impl Cx<'_> {
         }
     }
 
-    /// A jump out of the scopes from `depth` on (`break` / `continue` out of a loop's body): their locals go out of
-    /// scope there, innermost first, as at their ends (bk_dead_scope). The scopes stay: the code after the jump is
-    /// not reached
-    pub(crate) fn bk_dead_exit(&mut self, depth: usize, sp: Sp) {
-        if !self.bk_on() || depth >= self.scopes.len() {
+    /// A jump drops locals and temporaries created after entering its target scope.
+    /// Keep the lists intact for other control-flow paths that can still use them.
+    pub(crate) fn bk_dead_exit(&mut self, depth: usize, borrow_temps: usize, sp: Sp) {
+        if !self.bk_on() {
             return;
         }
-        let ids: Vec<(u32, Ty)> = self.scopes[depth..].iter().rev().flat_map(|s| s.iter().rev()).filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
+        let ids: Vec<(u32, Ty)> = self.scopes.iter().skip(depth).rev().flat_map(|s| s.iter().rev())
+            .filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
             if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
@@ -3761,6 +3771,12 @@ impl Cx<'_> {
                 }
             }
             self.bk_ev(Ev::Dead(id, sp));
+        }
+        if let Some(temporaries) = self.bk.stmt_temps.get(borrow_temps..).filter(|temps| !temps.is_empty()) {
+            let temporaries = temporaries.to_vec();
+            for local in temporaries.into_iter().rev() {
+                self.bk_end_statement_temp(local, sp);
+            }
         }
         let temps: Vec<u32> = self.bk.scope_temps.iter().rev().filter(|x| x.0 >= depth).map(|x| x.1).collect();
         for id in temps {
@@ -4057,9 +4073,17 @@ impl Cx<'_> {
         let inherits = self.bk.locals[l as usize].refs
             && (quiet || !self.bk_owned_field_without_references(&p, t))
             && !self.bk.static_rooted(&p);
-        self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
-        if !quiet {
-            self.bk.src(Src::Loan(ln));
+        let event = Ev::Acc(p, Acc::Borrow(ln), sp);
+        if m && self.bk.method_autoref == Some(e as *const Expr as usize)
+            && let Some(reservation) = self.reserve_method_receiver(&event)
+        {
+            self.bk.add_activation(ln);
+            self.bk.arg_acts.push((event, reservation));
+        } else {
+            self.bk_ev(event);
+            if !quiet {
+                self.bk.src(Src::Loan(ln));
+            }
         }
         // (reborrowing through a reference also carries the loans the reference holds)
         if inherits {
@@ -4606,11 +4630,15 @@ impl Cx<'_> {
         }
         let ts: Vec<u32> = self.bk.stmt_temps.drain(mark..).collect();
         for t in ts {
-            if self.bk.drop_temps.contains(&t) {
-                self.bk_ev(Ev::Acc(BPlace { local: t, proj: vec![] }, Acc::Drop, super::SP));
-            }
-            self.bk_ev(Ev::Dead(t, super::SP));
+            self.bk_end_statement_temp(t, super::SP);
         }
+    }
+
+    fn bk_end_statement_temp(&mut self, local: u32, sp: Sp) {
+        if self.bk.drop_temps.contains(&local) {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Drop, sp));
+        }
+        self.bk_ev(Ev::Dead(local, sp));
     }
 
     /// Before a `for` loop's pattern is bound to an item: when it binds by `ref` (`for ref x in 0..3`), the item is a
@@ -5608,6 +5636,7 @@ impl Cx<'_> {
                     };
                     let moves_receiver = match prog.self_method_of(sid, m) {
                         Some(id) => by_value(id),
+                        None if m == "into" => prog.method_takes_self(pt, m),
                         None => prog.pinned_method_takes_self(pt, m)
                             || prog.self_default_method(sid, m).is_some_and(by_value),
                     };
