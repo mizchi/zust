@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797332435159,
+  "lastUpdate": 1797332445334,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -423836,6 +423836,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f6c0bb029590c2652af36d8ce960b87c99f3ddeb"
         },
         "date": 1797330416950,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 76.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.626,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4b3aa36f7f4af328459e6987da813ade957f01b",
+          "message": "Survey: write closed issues in issues.tsv as (N) (#2074)\n\nAlmost every row of cratebench/survey/issues.tsv named an issue that is\nclosed: the row stays after its fix lands, to name the fix, but the\nreports then showed the closed issue as the fix's tracking issue\n(#262 and #256 for reqwest's errors today).\n\nThe issue column is now N for an open issue, (N) for a closed one kept\nfor the record, or empty. A (N) row still names the fix; the reports\ncount it as having no open issue and show \"— (closed #N)\" (TODO.md:\n\"none yet (closed #N)\"), and the dashboard's table does the same. The\nhard-coded fixes for names zustc cannot find (#250, #254) are closed\ntoo. The by-issue tier table prints one line when no fix has an open\nissue. Rows: 50 of 52 are closed now; #28 and #144 stay open.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T19:45:53+09:00",
+          "tree_id": "183bcb7f84b035c0eae797293d27568bd6bf44f3",
+          "url": "https://github.com/mizchi/zust/commit/e4b3aa36f7f4af328459e6987da813ade957f01b"
+        },
+        "date": 1797332443900,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
