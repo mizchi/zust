@@ -20,6 +20,57 @@ fn main() { accept(None); }
 }
 
 #[test]
+fn function_pointer_associated_types_infer_borrowed_tuple_arguments() {
+    let source = r#"
+#[derive(Clone)]
+struct Text(usize);
+impl From<&str> for Text {
+    fn from(text: &str) -> Self { Text(text.len()) }
+}
+
+trait Signature {
+    type Return;
+}
+trait Signature1: Signature {
+    type Arg1;
+    fn call1(&self, value: &Self::Arg1) -> Self::Return;
+}
+
+impl<A, R> Signature for fn(A) -> R {
+    type Return = R;
+}
+impl<A: Clone, R> Signature1 for fn(A) -> R {
+    type Arg1 = A;
+    fn call1(&self, value: &A) -> R { self(value.clone()) }
+}
+
+struct Function<F>(F);
+trait Arguments<F: Signature> {
+    fn apply(self, function: &Function<F>) -> F::Return;
+}
+impl<A: Clone, R, F: Signature1<Arg1 = A, Return = R>> Arguments<F> for (&A,) {
+    fn apply(self, function: &Function<F>) -> R { function.0.call1(self.0) }
+}
+impl<F: Signature> Function<F> {
+    fn call<A: Arguments<F>>(&self, args: A) -> F::Return {
+        args.apply(self)
+    }
+}
+
+fn call(name: &str) -> usize {
+    let f: Function<fn(Text) -> usize> = Function(|text: Text| text.0);
+    f.call((&name.into(),))
+}
+
+fn main() {
+    assert_eq!(call("Rust"), 4);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {

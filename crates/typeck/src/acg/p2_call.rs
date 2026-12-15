@@ -9573,9 +9573,9 @@ impl Cx<'_> {
         }
     }
 
-    /// A trait bound can select the type of a unit struct or an empty Option argument.
+    /// A trait bound can select the type of a tuple, a unit struct, or an empty Option argument.
     #[cold]
-    fn unit_argument_type_from_bounds(
+    fn nominal_argument_type_from_bounds(
         &self, argument: &Expr, sig: &FnSig, sol: &[Option<Ty>], param: u8, result_hint: Option<Ty>,
     ) -> Option<Ty> {
         let (_, bounds) = sig.generics.get(param as usize)?;
@@ -9583,30 +9583,34 @@ impl Cx<'_> {
             return None;
         }
         let argument = strip_paren(argument);
-        let Expr::Path(None, path) = argument else { return None };
-        if path.segs.iter().any(|segment| !segment.args.is_empty())
-            || ident_of(path).is_some_and(|name| self.lookup(name).is_some())
-        {
-            return None;
-        }
-        let path = PPath::of(path);
-        if self.prog.fn_by_p(&path, self.self_sid).is_some() || self.const_of(argument).is_some() {
-            return None;
-        }
-        let empty_option = if path.segs.last().is_some_and(|segment| segment.name == "None") {
-            self.prog.variant_by_p(&path, self.self_sid).filter(|&(id, index)| {
-                self.prog.is_prelude_ty(Ty::Struct(id))
-                    && self.prog.structs[id as usize].name == "Option"
-                    && self.prog.structs[id as usize].variants[index].name == "None"
-            }).map(|(id, _)| id)
-        } else {
-            None
+        let (base, empty_option) = match argument {
+            Expr::Tuple(items) if !items.is_empty() => (self.prog.tuple_base(items.len()), false),
+            Expr::Path(None, path)
+                if path.segs.iter().all(|segment| segment.args.is_empty())
+                    && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) =>
+            {
+                let path = PPath::of(path);
+                if self.prog.fn_by_p(&path, self.self_sid).is_some() || self.const_of(argument).is_some() {
+                    return None;
+                }
+                let empty_option = if path.segs.last().is_some_and(|segment| segment.name == "None") {
+                    self.prog.variant_by_p(&path, self.self_sid).filter(|&(id, index)| {
+                        self.prog.is_prelude_ty(Ty::Struct(id))
+                            && self.prog.structs[id as usize].name == "Option"
+                            && self.prog.structs[id as usize].variants[index].name == "None"
+                    }).map(|(id, _)| id)
+                } else {
+                    None
+                };
+                let base = empty_option.or_else(|| {
+                    let id = self.prog.struct_by_p(&path, self.self_sid)?;
+                    let definition = &self.prog.structs[id as usize];
+                    (!definition.generics.is_empty() && self.prog.unit_structs.contains(&definition.name)).then_some(id)
+                })?;
+                (base, empty_option.is_some())
+            }
+            _ => return None,
         };
-        let base = empty_option.or_else(|| {
-            let id = self.prog.struct_by_p(&path, self.self_sid)?;
-            let definition = &self.prog.structs[id as usize];
-            (!definition.generics.is_empty() && self.prog.unit_structs.contains(&definition.name)).then_some(id)
-        })?;
 
         let mut names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
         let mut solved = sol.to_vec();
@@ -9622,7 +9626,7 @@ impl Cx<'_> {
         let mut result = None;
         for bound in bounds {
             let Some((trait_name, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
-            let standard_into = empty_option.is_some() && trait_name == "Into"
+            let standard_into = empty_option && trait_name == "Into"
                 && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From");
             if arguments.is_empty() || !(standard_into || self.prog.tdb.user.contains(&trait_name)) {
                 continue;
@@ -12244,7 +12248,7 @@ impl Cx<'_> {
                 }
             }
             if exp.is_none() && let Ty::Param(parameter) = pt
-                && let Some(ty) = self.unit_argument_type_from_bounds(a, &sig0, &sol, parameter, result_hint)
+                && let Some(ty) = self.nominal_argument_type_from_bounds(a, &sig0, &sol, parameter, result_hint)
             {
                 exp = Some(ty);
                 sol[parameter as usize] = Some(ty);

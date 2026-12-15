@@ -3559,6 +3559,7 @@ impl Cx<'_> {
             if !clause.exact || !clause.where_ok {
                 return None;
             }
+            self.infer_projection_parameters(clause, &mut substitutions);
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -4852,9 +4853,7 @@ impl Cx<'_> {
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'')
-                    || self.search.rigid_parameters.is_none() && !self.search.region_free && self.db.lt_traits.contains(&pred.tr)
-                {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'') {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
@@ -4865,7 +4864,14 @@ impl Cx<'_> {
                     if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) || self.isubst(*formal, sol, 0).is_some() {
                         continue;
                     }
-                    if let Some((actual, _)) = self.normalize_binding(subject, name, &pred.tr, Some(&args)) {
+                    let projection = if self.search.rigid_parameters.is_none() && !self.search.region_free
+                        && self.db.lt_traits.contains(&pred.tr)
+                    {
+                        self.closed_fn_binding(subject, name, &pred.tr, &args)
+                    } else {
+                        self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
+                    };
+                    if let Some(actual) = projection {
                         let mut inferred = sol.to_vec();
                         if mtch(self.p, *formal, actual, &mut inferred, false, 0)
                             && self.isubst(*formal, &inferred, 0) == Some(actual)
@@ -4881,6 +4887,29 @@ impl Cx<'_> {
             }
             open = remaining;
         }
+    }
+
+    // Generic fn pointer heads are tracked for region checking even when the
+    // actual signature has no regions. A region-independent binding can still
+    // guide the type of an argument in this case.
+    fn closed_fn_binding(&self, subject: Ty, member: &str, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let Ty::Fn(sig) = subject else { return None };
+        if !args.is_empty() || !self.p.types_without_lifetimes(sig.ret, 0)
+            || !sig.params.iter().all(|&ty| self.p.types_without_lifetimes(ty, 0))
+        {
+            return None;
+        }
+        let (owner, owner_args) = self.binding_trait(subject, member, tr, args)?;
+        if !owner_args.is_empty() || !self.db.clauses.get(owner)?.iter().all(|clause| {
+            clause.head.as_deref().is_none_or(|head| {
+                head.self_slots == [crate::types::R_FN] && head.lts.is_empty() && head.trait_lts.is_empty()
+                    && head.trait_args.is_empty() && head.outlives.is_empty() && head.ty_outlives.is_empty()
+            }) && clause.body.iter().all(|pred| pred.hr.is_none() && !pred.raw.contains('\''))
+        }) {
+            return None;
+        }
+        self.normalize(subject, member, Some(owner), Some(&[]))
+            .filter(|&ty| self.p.types_without_lifetimes(ty, 0))
     }
 
     /// t under the impl's parameters' solution, its associated types normalized by the solver (not by
