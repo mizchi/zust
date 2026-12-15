@@ -17833,3 +17833,72 @@ fn part177_one_type_of_values_with_diverging_values_and_their_own_bindings() {
         ("pub fn m() {\n    let _s = \"fn Ok\";\n    // struct Ok\n    let _c = || {\n        let _: () = Err(1u8)?;\n        Ok(())\n    };\n}\n", Some((6, "type annotations needed")), Some((6, "type annotations needed"))),
     ]);
 }
+
+#[test]
+fn part178_hidden_types_of_generic_fns_and_trait_defaults_against_their_bounds() {
+    // The hidden type of a generic fn's `impl Trait` result, or of a trait's default method's, that names none of
+    // the fn's parameters (`fn f<X>(_x: X) -> impl Foo { 1u8 }`) is asked for the result's bounds as a non-generic
+    // fn's is (E0277 at the signature); std's `Termination` of a program's type no impl names; and the errors of a
+    // body whose hidden type is not found (`self.b(|| 0)` with no method `b`): a method or a name it does not find
+    // (traits/issue-117794.rs, rfcs/rfc-1937-termination-trait/issue-103052-2.rs)
+    part118_cases(&[
+        ("pub trait Foo {}\npub trait T {\n    fn a(&self) -> impl Foo {\n        self.b(|| 0)\n    }\n}\n", Some((4, "no method named `b` found for type parameter `Self` in the current scope")), Some((4, "no method named `b` found for type parameter `Self` in the current scope"))),
+        ("pub trait Foo {}\npub trait T {\n    fn a(&self) -> impl Foo {\n        1u8\n    }\n}\n", Some((3, "the trait bound `u8: Foo` is not satisfied")), Some((3, "the trait bound `u8: Foo` is not satisfied"))),
+        ("pub trait Foo {}\npub fn f<X>(_x: X) -> impl Foo {\n    1u8\n}\n", Some((2, "the trait bound `u8: Foo` is not satisfied")), Some((2, "the trait bound `u8: Foo` is not satisfied"))),
+        ("pub trait Foo {}\npub trait T { fn f(&self) -> impl Foo { 1u8 } }\npub struct S;\nimpl T for S {}\npub fn g() { S.f(); }\n", Some((2, "the trait bound `u8: Foo` is not satisfied")), Some((2, "the trait bound `u8: Foo` is not satisfied"))),
+        ("pub fn f<X>(x: X) -> impl Sized {\n    x.foo()\n}\n", Some((2, "no method named `foo` found for type parameter `X` in the current scope")), Some((2, "no method named `foo` found for type parameter `X` in the current scope"))),
+        ("mod child {\n    trait Main {\n        fn main() -> impl std::process::Termination;\n    }\n    struct Something;\n    impl Main for () {\n        fn main() -> Something {\n            Something\n        }\n    }\n}\n", Some((7, "the trait bound `Something: Termination` is not satisfied")), Some((7, "the trait bound `Something: Termination` is not satisfied"))),
+        ("pub fn f<T>(_t: T) -> impl std::fmt::Display {\n    vec![1u8]\n}\n", Some((1, "`Vec<u8>` doesn't implement `Display`")), Some((1, "`Vec<u8>` doesn't implement `Display`"))),
+        ("pub fn f<T>(_t: T) -> impl Copy {\n    String::new()\n}\n", Some((1, "the trait bound `String: Copy` is not satisfied")), Some((1, "the trait bound `String: Copy` is not satisfied"))),
+        ("pub trait T {\n    fn a(&self) -> impl Sized {\n        self.missing()\n    }\n}\n", Some((3, "no method named `missing` found for type parameter `Self` in the current scope")), Some((3, "no method named `missing` found for type parameter `Self` in the current scope"))),
+        ("pub trait Foo {}\npub struct W<T>(T);\nimpl<T: Foo> Foo for W<T> {}\npub fn f<T>() -> impl Foo {\n    W(1u8)\n}\n", Some((4, "the trait bound `W<u8>: Foo` is not satisfied")), Some((4, "the trait bound `W<u8>: Foo` is not satisfied"))),
+        ("pub trait T {\n    fn a(&self) -> impl std::fmt::Debug {\n        struct N;\n        N\n    }\n}\n", Some((2, "`N` doesn't implement `Debug`")), Some((2, "`N` doesn't implement `Debug`"))),
+        ("pub trait Foo {}\npub trait T {\n    fn a<U>(&self, _u: U) -> impl Foo {\n        'c'\n    }\n}\n", Some((3, "the trait bound `char: Foo` is not satisfied")), Some((3, "the trait bound `char: Foo` is not satisfied"))),
+        ("pub fn f<T>(t: T) -> impl Sized {\n    let x = t;\n    undefined_fn(x)\n}\n", Some((3, "cannot find value `undefined_fn`")), Some((3, "cannot find value `undefined_fn`"))),
+        ("pub trait Foo {}\npub trait T {\n    fn a(&self) -> impl Foo + Send {\n        ()\n    }\n}\n", Some((3, "the trait bound `(): Foo` is not satisfied")), Some((3, "the trait bound `(): Foo` is not satisfied"))),
+        ("pub trait Foo {}\nimpl Foo for u8 {}\npub fn f<X>(_x: X) -> impl Foo {\n    1u8\n}\n", None, None),
+        ("pub trait Foo {}\npub fn f<X: Foo>(x: X) -> impl Foo {\n    x\n}\n", None, None),
+        ("pub trait Foo {}\nimpl Foo for u8 {}\npub trait T {\n    fn a(&self) -> impl Foo {\n        1u8\n    }\n}\n", None, None),
+        ("pub fn f<T>(_t: T) -> impl Iterator<Item = u8> {\n    vec![1u8].into_iter()\n}\n", None, None),
+        ("pub trait T {\n    fn a(&self) -> impl std::fmt::Display {\n        \"x\"\n    }\n}\n", None, None),
+        ("pub fn f<T: Default + std::fmt::Debug>() -> impl std::fmt::Debug {\n    T::default()\n}\n", None, None),
+        ("pub trait T {\n    fn b(&self) -> u8;\n    fn a(&self) -> impl Sized {\n        self.b()\n    }\n}\n", None, None),
+        ("pub trait T: Iterator {\n    fn a(self) -> impl Iterator<Item = Self::Item> where Self: Sized {\n        self.skip(1)\n    }\n}\n", None, None),
+        ("mod child {\n    trait Main {\n        fn main() -> impl std::process::Termination;\n    }\n    impl Main for () {\n        fn main() -> Result<(), String> {\n            Ok(())\n        }\n    }\n}\n", None, None),
+        ("pub fn f<T: Clone>(t: T) -> impl Fn() -> T {\n    move || t.clone()\n}\n", None, None),
+        ("pub trait T {\n    fn a(&self) -> impl std::future::Future<Output = u8> {\n        async move { 1 }\n    }\n}\n", None, None),
+        ("pub fn f<T>(_t: T) -> impl Sized {\n    match 1 {\n        0 => todo!(),\n        _ => 5u8,\n    }\n}\n", None, None),
+        ("pub trait T {\n    fn items(&self) -> Vec<u8>;\n    fn a(&self) -> impl Iterator<Item = u8> + '_ {\n        self.items().into_iter().map(|x| x + 1)\n    }\n}\n", None, None),
+        ("pub trait Foo {}\npub struct W<T>(T);\nimpl<T: Foo> Foo for W<T> {}\nimpl Foo for u8 {}\npub fn f<T>() -> impl Foo {\n    W(1u8)\n}\n", None, None),
+        ("pub fn f<T: std::fmt::Debug>(t: T) -> impl std::fmt::Debug {\n    (t, 1u8)\n}\n", None, None),
+        ("pub trait T {\n    fn a(&self) -> impl Clone {\n        std::rc::Rc::new(1)\n    }\n}\n", None, None),
+        ("pub fn f<T>(_t: T) -> impl Copy {\n    &0u8\n}\n", None, None),
+        ("pub trait T {\n    const N: usize;\n    fn a(&self) -> impl Sized {\n        [0u8; 4]\n    }\n}\n", None, None),
+        ("pub trait T {\n    fn a(&self) -> impl Sized {\n        let v: Vec<u8> = Vec::new();\n        v.len()\n    }\n}\n", None, None),
+        ("pub fn f<T: AsRef<str>>(t: T) -> impl Sized {\n    t.as_ref().len()\n}\n", None, None),
+        ("pub fn f<T: Into<u64>>(t: T) -> impl std::fmt::Debug {\n    let x: u64 = t.into();\n    x\n}\n", None, None),
+        ("pub trait Foo { fn go(&self) {} }\nimpl Foo for u8 {}\npub trait T {\n    fn a(&self) -> impl Foo {\n        let x = 1u8;\n        x.go();\n        x\n    }\n}\n", None, None),
+        ("pub fn f<T>(_t: T) -> impl Sized {\n    fn inner() -> u8 { 3 }\n    inner()\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part178_errors_of_bodies_whose_hidden_type_is_not_found() {
+    // A placeholder instance of a fn whose `impl Trait` result's hidden type is not found keeps its errors of a method
+    // or a name not found, of a placeholder or of a ground type (`n.nope()` of `n: u8` with no where clause of the
+    // fn's), and std's `Termination` of `()` holds
+    part118_cases(&[
+        ("pub trait T {\n    fn a(&self) -> impl Sized {\n        let n = 1u8;\n        n.nope();\n        self.b()\n    }\n}\n", Some((4, "no method `nope` on type `u8`")), Some((4, "no method `nope` on type `u8`"))),
+        ("pub trait Foo { fn nope(&self) -> u8; }\nimpl Foo for u8 { fn nope(&self) -> u8 { 0 } }\npub trait T {\n    fn a(&self) -> impl Sized where u8: Foo {\n        let n = 1u8;\n        n.nope()\n    }\n}\n", None, None),
+        ("pub fn f<T>(t: T) -> impl Sized {\n    let n = 1u8;\n    n.nope();\n    t.missing()\n}\n", Some((3, "no method `nope` on type `u8`")), Some((3, "no method `nope` on type `u8`"))),
+        ("pub trait Foo { fn go(&self) -> u8; }\npub fn f<T: Foo>(t: T) -> impl Sized {\n    t.go()\n}\n", None, None),
+        ("pub trait T {\n    fn b(&self) -> impl Sized { 1u8 }\n    fn a(&self) -> impl Sized { self.b() }\n}\n", None, None),
+        ("pub fn f<T>(t: T, n: u8) -> impl Sized {\n    if n == 0 { return; }\n    let _ = f(t, n - 1);\n}\n", None, None),
+        ("pub fn f<T: std::fmt::Display>(t: T) -> impl std::fmt::Display {\n    t\n}\n", None, None),
+        ("mod child {\n    trait Main {\n        fn main() -> impl std::process::Termination;\n    }\n    impl Main for () {\n        fn main() {}\n    }\n}\n", None, None),
+        ("pub fn f<T: Copy>(t: T) -> impl Fn() -> T {\n    move || t\n}\n", None, None),
+        ("pub trait Foo { fn go(&self) -> u8; }\npub trait T {\n    fn a(&self) -> impl Sized where Self: Foo {\n        self.go()\n    }\n}\n", None, None),
+        ("pub fn f<T: Clone>(v: Vec<T>) -> impl Iterator<Item = T> {\n    v.into_iter().map(|x| x.clone())\n}\n", None, None),
+        ("pub trait T {\n    fn a(&self) -> impl Sized {\n        unknown_fn()\n    }\n}\n", Some((3, "cannot find value `unknown_fn`")), Some((3, "cannot find value `unknown_fn`"))),
+    ]);
+}

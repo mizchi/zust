@@ -2305,6 +2305,13 @@ pub struct Insts {
     /// type holds there by the bound, whatever the impl's where clauses ask of the caller's placeholders
     /// (layout/normalization-failure.rs without its transmute)
     pub opaque_hidden: FxMap<Ty, Vec<String>>,
+    /// Set by session's placeholder_wave around its own request of a fn's placeholder instance: a generic fn's `impl
+    /// Trait` result whose hidden type the body does not give (most often for an error of the body, `self.b(|| 0)`
+    /// with no method `b` (traits/issue-117794.rs)) makes the instance with `!` for its result, not an error
+    pub opaque_fallback: bool,
+    /// The instances made so (opaque_fallback): acg::compile reports only their errors that do not depend on the
+    /// result, a method or a name the body does not find
+    pub opaque_unknown: FxSet<u32>,
 }
 
 /// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg)
@@ -2504,6 +2511,8 @@ impl Insts {
             kind_want: FxMap::default(),
             fx_log: vec![],
             opaque_hidden: FxMap::default(),
+            opaque_fallback: false,
+            opaque_unknown: FxSet::default(),
         }
     }
 
@@ -2907,6 +2916,7 @@ impl Insts {
         };
         // (a generic fn returning `impl Trait`: the type of this instance's body)
         let mut sig = sig;
+        let mut unknown = false;
         if let Some(body) = prog.opaque_generic.get(&base) {
             let env = TyEnv {
                 self_sid: sig.impl_of,
@@ -2926,10 +2936,17 @@ impl Insts {
                     }
                     sig.ret = t;
                 }
+                None if self.opaque_fallback && self.lenient => {
+                    sig.ret = Ty::Never;
+                    unknown = true;
+                }
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
             }
         }
         let id = self.n_fns + self.list.len() as u32;
+        if unknown {
+            self.opaque_unknown.insert(id);
+        }
         // (the check again of a fn whose first stopped at a type nothing decides, with `!` for it (acg's compile):
         // an instance the `!` reaches is made for its signature only, not checked, nor kept for a request after)
         let fallback = infer_fallback() && args.iter().any(|&t| prog.names_never(t, 0));

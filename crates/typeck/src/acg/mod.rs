@@ -1092,10 +1092,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, closure_param_bounds) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, closure_param_bounds, opaque_unknown) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned())
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1526,7 +1526,21 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
-    if placeholder && r.as_ref().is_err_and(|e| !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    // (a placeholder instance made with `!` for an `impl Trait` result whose hidden type its body does not give
+    // (Insts::opaque_unknown): only a method or a name the body does not find, which no result type changes. Not one
+    // of `!`, which the result's `!` may be)
+    let unfound = |e: &str| (e.contains("no method named `") || e.contains("no method `") || e.contains("cannot find value `") || e.ends_with("(E0599)") || e.ends_with("(E0425)")) && !e.contains("`!`");
+    if opaque_unknown && r.as_ref().is_err_and(|e| !unfound(e)) {
+        if regionck::debug() {
+            eprintln!("regionck: placeholder instance of an unknown result not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
+        }
+        let b = cx.b;
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+    }
+    // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
+    // a where clause of the fn's gives it the method)
+    let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#');
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
