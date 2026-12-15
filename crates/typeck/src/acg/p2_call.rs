@@ -14259,11 +14259,16 @@ impl Cx<'_> {
             Expr::Match(scrutinee, arms) => self.gen_match_type(scrutinee, arms, depth + 1),
             Expr::MethodCall(r, m, generic_args, arguments, _) => {
                 if m == "get_mut" && generic_args.is_empty() && arguments.is_empty()
-                    && let Some(Ty::Struct(pin)) = self.gen_ty(r, depth + 1)
-                    && self.prog.is_prelude_pin(pin)
-                    && let [reference @ Ty::Ref(true, _)] = self.prog.structs[pin as usize].args.as_slice()
+                    && let Some(known) = self.gen_ty(r, depth + 1)
+                    && let Ty::Struct(receiver) = self.strip_refs(known)
+                    && let [target] = self.prog.structs[receiver as usize].args.as_slice()
                 {
-                    return Some(*reference);
+                    if matches!(known, Ty::Struct(_)) && self.prog.is_prelude_pin(receiver) && matches!(target, Ty::Ref(true, _)) {
+                        return Some(*target);
+                    }
+                    if self.std_struct_name(receiver) == "Cursor" {
+                        return Some(Ty::Ref(true, intern(*target)));
+                    }
                 }
                 // (a method of a type parameter's bound whose declared result is one of Self's associated types,
                 // `s.serialize_map()` of `S: Serializer`: `S::SerializeMap`, whose own bounds choose its methods)
@@ -14283,10 +14288,19 @@ impl Cx<'_> {
                 let Some(mut t) = self.gen_ty(b, depth + 1) else {
                     let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) else { return None };
                     let base = self.prog.base_of(sid);
-                    if !self.prog.structs[base as usize].generics.is_empty() {
-                        return None;
+                    let declared = &self.prog.structs[base as usize];
+                    if declared.generics.is_empty() {
+                        return self.prog.structs[sid as usize].fields.iter().find(|x| x.0 == *f).map(|x| x.1);
                     }
-                    return self.prog.structs[sid as usize].fields.iter().find(|x| x.0 == *f).map(|x| x.1);
+                    // A concrete field of a generic method's self does not depend
+                    // on which types instantiate the receiver's parameters.
+                    if matches!(strip_paren(b), Expr::Path(None, path) if ident_of(path) == Some("self"))
+                        && self.self_sid.is_some_and(|owner| self.prog.base_of(owner) == base)
+                    {
+                        return declared.fields.iter().find(|x| x.0 == *f).map(|x| x.1)
+                            .filter(|&ty| !self.prog.has_param(ty) && !self.prog.mentions_assoc(ty));
+                    }
+                    return None;
                 };
                 while let Ty::Ref(_, i) = t {
                     t = *i;
@@ -14300,6 +14314,9 @@ impl Cx<'_> {
                 // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
                 let base = &self.prog.structs[sd.base? as usize];
                 let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
+                    return Some(ft);
+                }
                 let mut refs = vec![];
                 let mut b = ft;
                 while let Ty::Ref(m, i) = b {
