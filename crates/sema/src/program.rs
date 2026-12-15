@@ -1167,6 +1167,9 @@ pub struct Program {
     /// E0277 when unsized) and those declared `?Sized` (its placeholder may be unsized). The program's fns only
     pub fn_sized_gens: FxMap<u32, Vec<usize>>,
     pub fn_unsized_gens: FxMap<u32, Vec<usize>>,
+    /// A method of the program's impls: the impl's type parameters not declared `?Sized`, by their index in its
+    /// generics, which a call's types must make sized as the impl's own (`impl<T> VT for V<T>` takes no `V<str>`)
+    pub impl_sized_gens: FxMap<u32, Vec<usize>>,
     /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
     /// generics: a call's expected result may bind only those to an unsized type
     pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
@@ -1489,8 +1492,8 @@ pub struct Program {
     pub fnptr_impls: HashSet<(Option<Ty>, String)>,
     /// Supertraits (`trait Bar: Foo`)
     pub trait_supers: FxMap<String, Vec<String>>,
-    /// Sized supertraits, with true for an explicitly qualified builtin bound.
-    trait_sized_supers: FxMap<String, bool>,
+    /// Bounds on Self that can require Sized if they resolve to standard traits.
+    trait_sized_supers: FxMap<String, Vec<String>>,
     /// trait → its supertraits Copy / Clone (`trait Num: Copy`), which trait_supers leaves out
     pub trait_marker_supers: FxMap<String, Vec<String>>,
     /// The trait arguments of the impl a method of the program's is of (`impl Get<u64> for S`'s `get`: `u64`), when
@@ -3918,6 +3921,7 @@ impl Program {
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
+            impl_sized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
             tail_syn: FxMap::default(),
             nongeneric_struct_ids: Vec::new(),
@@ -4524,10 +4528,8 @@ impl Program {
             if let Some((_, supers)) = summary.trait_generics.iter().find(|(name, _)| name == "#supers") {
                 p.trait_supers.insert(trait_name.clone(), supers.clone());
             }
-            if let Some((_, markers)) = summary.trait_generics.iter().find(|(name, _)| name == "#sized_super")
-                && let [marker] = markers.as_slice()
-            {
-                p.trait_sized_supers.insert(trait_name.clone(), marker == "core::marker::Sized");
+            if let Some((_, markers)) = summary.trait_generics.iter().find(|(name, _)| name == "#sized_super") {
+                p.trait_sized_supers.insert(trait_name.clone(), markers.clone());
             }
             if let Some((parameters, supers)) = summary.trait_generics.iter()
                 .find(|(name, _)| name == "#supers_args").and_then(|(_, args)| args.split_first())
@@ -5812,17 +5814,24 @@ impl Program {
                 crate::lexer::ItemKind::TraitMember(h) => sums.get(h as usize).map_or(0, |h| 1 + h.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count()),
                 _ => 0,
             };
-            let sized_by = |bs: &[String]| {
-                bs.iter().any(|b| {
-                    matches!(b.split('<').next().unwrap_or(b).trim().path_tail().unwrap_or(""), "Sized" | "Clone" | "Copy" | "Default" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
-                        || p.bound_implies(b, &["Sized", "Clone", "Copy", "Default"], false, 0)
-                })
-            };
-            let un: Vec<usize> = own_unsized.iter().filter_map(|n| generics.iter().rposition(|g| &g.0 == n)).filter(|&k| !sized_by(&generics[k].1)).collect();
+            let un: Vec<usize> = own_unsized.iter().filter_map(|n| generics.iter().rposition(|g| &g.0 == n))
+                .filter(|&k| !generics[k].1.iter().any(|b| p.bound_implies_sized(b)))
+                .collect();
             // (a const parameter is no type: `__const` among its bounds)
             let sz: Vec<usize> = (owner.min(generics.len())..generics.len()).filter(|k| !un.contains(k) && !generics[*k].1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))).collect();
             if !sz.is_empty() {
                 p.fn_sized_gens.insert(fid, sz);
+            }
+            // (the impl's: those its header does not declare `?Sized`)
+            if let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind
+                && let Some(h) = sums.get(h as usize)
+            {
+                let sz: Vec<usize> = (0..owner.min(generics.len()))
+                    .filter(|&k| !h.adt_unsized.contains(&generics[k].0) && !generics[k].0.starts_with('\'') && !generics[k].1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)))
+                    .collect();
+                if !sz.is_empty() {
+                    p.impl_sized_gens.insert(fid, sz);
+                }
             }
             if !un.is_empty() {
                 p.fn_unsized_gens.insert(fid, un);
@@ -16495,6 +16504,25 @@ impl Program {
             || crate::traits::iterator_supertraits(name).is_some()
     }
 
+    fn standard_sized_bound(&self, name: &str) -> bool {
+        match name.trim_start_matches("::") {
+            "core::marker::Sized" | "std::marker::Sized"
+            | "core::convert::From" | "std::convert::From" | "core::convert::Into" | "std::convert::Into"
+            | "core::convert::TryFrom" | "std::convert::TryFrom" | "core::convert::TryInto" | "std::convert::TryInto"
+            | "core::str::FromStr" | "std::str::FromStr" | "core::iter::FromIterator" | "std::iter::FromIterator" => true,
+            "Sized" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator" => !self.user_traits.contains(name),
+            _ => false,
+        }
+    }
+
+    /// Whether a bound requires its subject to be Sized.
+    pub fn bound_implies_sized(&self, bound: &str) -> bool {
+        let name = bound.split('<').next().unwrap_or(bound).trim();
+        matches!(name.path_tail().unwrap_or(name), "Sized" | "Clone" | "Copy" | "Default")
+            || self.standard_sized_bound(name)
+            || self.bound_implies(bound, &["Sized", "Clone", "Copy", "Default"], false, 0)
+    }
+
     /// A bound b gives one of the traits `want`: itself, or through its supertraits. A trait zustc does not know (a
     /// std one's, `Fn(u8)`) gives them when `unknown` says so: as the caller's safe side is
     pub fn bound_implies(&self, b: &str, want: &[&str], unknown: bool, _depth: u32) -> bool {
@@ -16548,7 +16576,7 @@ impl Program {
             if self.tdb.auto_supers.get(tr).is_some_and(|ms| ms.iter().any(|m| want.contains(&m.as_str()))) {
                 return true;
             }
-            if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|&qualified| qualified || !self.user_traits.contains("Sized")) {
+            if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|bounds| bounds.iter().any(|bound| self.standard_sized_bound(bound))) {
                 return true;
             }
             match self.trait_supers.get(tr) {
@@ -21871,6 +21899,9 @@ impl Program {
         }
         if let Some(v) = self.fn_unsized_gens.get(&id) {
             h.add(&("unsized", v));
+        }
+        if let Some(v) = self.impl_sized_gens.get(&id) {
+            h.add(&("impl_sized", v));
         }
         if let Some(v) = self.fn_maybe_unsized.get(&id) {
             h.add(&("maybe_unsized", v));

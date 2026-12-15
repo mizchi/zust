@@ -9289,6 +9289,8 @@ compile-fail	trait-bounds/ice-unsized-struct-arg-issue-121612.rs
 compile-fail	trait-bounds/ice-unsized-struct-arg-issue2-121424.rs
 compile-fail	trait-bounds/ice-unsized-tuple-const-issue-121443.rs
 compile-fail	trait-bounds/impl-bound-with-references-error.rs
+compile-fail	trait-bounds/impl-derived-implicit-sized-bound-2.rs
+compile-fail	trait-bounds/impl-derived-implicit-sized-bound.rs
 compile-fail	trait-bounds/impl-missing-where-clause-lifetimes-from-trait.rs
 compile-fail	trait-bounds/issue-119530-sugg-from-fn.rs
 check-pass	trait-bounds/issue-75961.rs
@@ -9873,6 +9875,7 @@ compile-fail	type/type-arg-out-of-scope.rs
 compile-fail	type/type-ascription-instead-of-initializer.rs
 compile-fail	type/type-ascription-instead-of-statement-end.rs
 compile-fail	type/type-ascription-with-fn-call.rs
+compile-fail	type/type-check-defaults.rs
 compile-fail	type/type-check/assignment-expected-bool.rs
 compile-fail	type/type-check/assignment-in-if.rs
 compile-fail	type/type-check/cannot_infer_local_or_array.rs

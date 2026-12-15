@@ -5700,7 +5700,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     let mut self_outlives = vec![];
     let mut sup = vec![];
     let mut auto_supers = vec![];
-    let mut sized_super = None;
+    let mut sized_supers = Vec::new();
     // (the traits that bound an associated type of a supertrait, `trait B: A<T: C>`: `C@line:col`, for the cycle of
     // implied clauses through them, Program's E0391)
     let mut assoc_bound = vec![];
@@ -5723,17 +5723,19 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             {
                 auto_supers.push(name.to_string());
             }
-            if p.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) {
-                // The marker participates in Sized queries, separately from method lookup.
+            // Keep the identity of built-in traits that require a sized Self, including where-Self bounds.
+            if let Some(s) = p.segs.last()
+                && matches!(s.name.as_str(), "Sized" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
+            {
                 let marker = match p.segs.as_slice() {
-                    [_] if !p.global => Some("Sized"),
-                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") && module.name == "marker" => {
-                        Some("core::marker::Sized")
+                    [_] if !p.global => Some(s.name.clone()),
+                    [root, module, _] if matches!(root.name.as_str(), "core" | "std") => {
+                        Some(format!("core::{}::{}", module.name, s.name))
                     }
                     _ => None,
                 };
-                if marker.is_some() && sized_super != Some("core::marker::Sized") {
-                    sized_super = marker;
+                if let Some(marker) = marker && !sized_supers.contains(&marker) {
+                    sized_supers.push(marker);
                 }
             }
             let from_where = !supers.iter().any(|x| std::ptr::eq(x, b));
@@ -5821,8 +5823,8 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     if !assoc_bound.is_empty() {
         sm.trait_generics.push(("#assoc_bound_traits".to_string(), assoc_bound));
     }
-    if let Some(marker) = sized_super {
-        sm.trait_generics.push(("#sized_super".to_string(), vec![marker.to_string()]));
+    if !sized_supers.is_empty() {
+        sm.trait_generics.push(("#sized_super".to_string(), sized_supers));
     }
     if !msup.is_empty() {
         sm.trait_generics.push(("#marker_supers".to_string(), msup));

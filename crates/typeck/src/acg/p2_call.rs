@@ -12954,6 +12954,44 @@ impl Cx<'_> {
                 }
             }
         }
+        // (and an impl's parameter not declared `?Sized`: the impl is for sized ones only, `V(x).get()` of `impl<'a,
+        // T> VT for V<'a, T>` with `x: &str`, or of a trait's `Self` in its default method (trait-bounds/
+        // impl-derived-implicit-sized-bound.rs))
+        if let Some(ks) = self.prog.impl_sized_gens.get(&id) {
+            // (a trait's `Self` in its default method's placeholder instance is not sized unless a bound says so: a
+            // supertrait, or the method's `where Self: Sized`)
+            let unsized_self = |t: Ty| {
+                let Ty::Struct(s) = t else { return false };
+                let Some(bounds) = self.prog.structs[s as usize].placeholder.as_ref() else { return false };
+                self.prog.placeholder_owner(s).is_some_and(|(f, k)| k == 0 && self.prog.sigs[f as usize].trait_of.is_some())
+                    && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
+            };
+            // (not an impl for the parameter itself or a reference to it, `impl<T> Modify for T`: rustc's probe takes
+            // it for the receiver's reference then, `T = &mut Self` (borrowck/issue-93078.rs), which is sized)
+            let own_self = self.prog.sigs[id as usize].self_ty.map(|t| self.strip_refs(t));
+            for &k in ks {
+                if own_self == Some(Ty::Param(k as u8)) {
+                    continue;
+                }
+                if let Some(t) = sol0.get(k).copied().flatten()
+                    && (self.prog.maybe_unsized(t) || unsized_self(t))
+                {
+                    // (a method call: the probe leaves the impl out, rustc's E0599 at the receiver's type)
+                    if let Some((_, rt)) = recv {
+                        let kind = match rt {
+                            Ty::Ref(..) => "reference",
+                            Ty::Struct(s) if self.prog.structs[s as usize].is_enum => "enum",
+                            _ => "struct",
+                        };
+                        let name = self.prog.names[id as usize].rsplit("::").next().unwrap_or("");
+                        let rn = crate::traits::display_ty(self.prog, rt);
+                        return Err(self.at(span, format!("the method `{name}` exists for {kind} `{rn}`, but its trait bounds were not satisfied {}", super::RIGID_METHOD_BOUND)));
+                    }
+                    let n = crate::traits::display_ty(self.prog, t);
+                    return Err(self.at(span, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO)));
+                }
+            }
+        }
         // (the prelude's atomic intrinsics, on an integer, bool, char or pointer of 1, 2, 4 or 8 bytes: one atomic
         // instruction each, not a call. Their bodies are only what a value of another type would do)
         if let Some(op) = self.prog.names[id as usize].strip_prefix("__exr_atomic_") {
