@@ -16966,3 +16966,103 @@ fn part169_trait_paths_of_parameters_named_as_traits() {
         ("trait Marker {}\nimpl Marker for u32 {}\ntrait MyTrait {\n    fn foo(&self) -> impl Marker\n    where\n        Self: Sized,\n    {\n        0u32\n    }\n}\nimpl dyn MyTrait {\n    fn bar(&self) -> impl Marker {\n        MyTrait::foo(&\n            self)\n    }\n}\n", Some((13, "the trait bound `&dyn MyTrait: MyTrait` is not satisfied")), Some((13, "the trait bound `&dyn MyTrait: MyTrait` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn part170_fn_items_into_dyn_fn_objects() {
+    // (A fn item coerced to a closure-trait object, `Box<dyn Fn() -> u8>` of `Box::new(hi)` and the same through `&`,
+    // `Rc`, `Arc`, an `as` cast or a `vec![..]` element, has its signature compared with the object's: a result of
+    // another type is E0271 "expected `hi` to return `u8`, but it returns `u16`" at the value, an `impl Trait` or `async`
+    // result as written (`impl Sized`, `impl Future<Output = ()>`, ui/async-await/issue-98634.rs), a parameter of
+    // another type E0631 and another count E0593. A fn item returning a trait object or `Pin<Box<dyn Future>>` itself is
+    // accepted, as are fn pointers and the trait objects' own results. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn hi() -> impl Sized { std::ptr::null::<u8>() }\npub fn f() {\n    let b: Box<dyn Fn() -> Box<u8>> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `Box<u8>`, but it returns `impl Sized`")), Some((3, "expected `hi` to return `Box<u8>`, but it returns `impl Sized`"))),
+        ("type AsyncFnPtr = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>;\nasync fn test() {}\n#[allow(unused_must_use)]\npub fn f() {\n    Box::new(test) as AsyncFnPtr;\n}\n", Some((5, "expected `test` to return `Pin<Box<dyn Future<Output = ()>>>`, but it returns `impl Future<Output = ()>`")), Some((5, "expected `test` to return `Pin<Box<dyn Future<Output = ()>>>`, but it returns `impl Future<Output = ()>`"))),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let b: Box<dyn Fn() -> u8> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let b: &dyn Fn() -> u8 = &hi;\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi() -> u16 { 1 }\npub fn k() -> Box<dyn Fn() -> u8> {\n    Box::new(hi)\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let v: Vec<Box<dyn Fn() -> u8>> = vec![Box::new(hi)];\n    let _ = v;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi(_x: u16) -> u8 { 1 }\npub fn f() {\n    let b: Box<dyn Fn(u8) -> u8> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "type mismatch in function arguments: expected `u8`, found `u16`")), Some((3, "type mismatch in function arguments: expected `u8`, found `u16`"))),
+        ("fn hi(_x: u8, _y: u8) -> u8 { 1 }\npub fn f() {\n    let b: Box<dyn Fn(u8) -> u8> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "function is expected to take 1 argument, but it takes 2 arguments")), Some((3, "function is expected to take 1 argument, but it takes 2 arguments"))),
+        ("use std::rc::Rc;\nfn hi() -> u16 { 1 }\npub fn f() {\n    let b: Rc<dyn Fn() -> u8> = Rc::new(hi);\n    let _ = b;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let b: Box<dyn FnMut() -> u8> = Box::new(hi);\n    let c: Box<dyn FnOnce() -> u8> = Box::new(hi);\n    let _ = (b, c);\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("struct S;\nimpl S {\n    fn m() -> impl Sized { 1u8 }\n}\npub fn f() {\n    let b = Box::new(S::m) as Box<dyn Fn() -> u8>;\n    let _ = b;\n}\n", Some((6, "expected `m` to return `u8`, but it returns `impl Sized`")), Some((6, "expected `m` to return `u8`, but it returns `impl Sized`"))),
+        ("fn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let b: Box<dyn Fn() -> u8> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `impl Sized`")), Some((3, "expected `hi` to return `u8`, but it returns `impl Sized`"))),
+        ("fn hi() -> ! { panic!() }\npub fn f() {\n    let b: Box<dyn Fn() -> u8> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `!`")), Some((3, "expected `hi` to return `u8`, but it returns `!`"))),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let b: Box<dyn Fn() -> u8 + Send> = Box::new(hi);\n    let _ = b;\n}\n", Some((3, "expected `hi` to return `u8`, but it returns `u16`")), Some((3, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("fn hi() -> u8 { 1 }\npub fn f() {\n    let b: Box<dyn Fn() -> u8> = Box::new(hi);\n    let r: &dyn Fn() -> u8 = &hi;\n    let _ = (b, r);\n}\n", None, None),
+        ("fn id(x: u8) -> u8 { x }\npub fn f() {\n    let b: Box<dyn Fn(u8) -> u8> = Box::new(id);\n    let _ = b(1);\n}\n", None, None),
+        ("fn mk() -> Box<dyn Fn() -> u8> { Box::new(|| 1) }\npub fn f() {\n    let b: Box<dyn Fn() -> Box<dyn Fn() -> u8>> = Box::new(mk);\n    let _ = b;\n}\n", None, None),
+        ("fn unit() {}\npub fn f() {\n    let b: Box<dyn Fn()> = Box::new(unit);\n    let c: Box<dyn Fn() -> ()> = Box::new(unit);\n    let _ = (b, c);\n}\n", None, None),
+        ("use std::fmt::Debug;\nfn mk() -> Box<dyn Debug> { Box::new(1) }\npub fn f() {\n    let b: Box<dyn Fn() -> Box<dyn Debug>> = Box::new(mk);\n    let _ = b;\n}\n", None, None),
+        ("use std::future::Future;\nuse std::pin::Pin;\nfn cb() -> Pin<Box<dyn Future<Output = ()>>> { Box::pin(async {}) }\npub fn f() {\n    let b: Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()>>>> = Box::new(cb);\n    let _ = b;\n}\n", None, None),
+        ("fn name() -> &'static str { \"x\" }\nfn first(x: &u8) -> &u8 { x }\npub fn f() {\n    let b: Box<dyn Fn() -> &'static str> = Box::new(name);\n    let c: Box<dyn Fn(&u8) -> &u8> = Box::new(first);\n    let _ = (b, c);\n}\n", None, None),
+        ("fn hi() -> u16 { 1 }\npub fn f() {\n    let p: fn() -> u16 = hi;\n    let b: Box<dyn Fn() -> u16> = Box::new(p);\n    let _ = b;\n}\n", None, None),
+        ("fn ok() -> Result<u8, String> { Ok(1) }\npub fn f() {\n    let b: Box<dyn Fn() -> Result<u8, String>> = Box::new(ok);\n    let _ = b;\n}\n", None, None),
+        ("use std::rc::Rc;\nfn hi() -> u8 { 1 }\npub fn f() {\n    let b: Rc<dyn Fn() -> u8> = Rc::new(hi);\n    let c: Box<dyn FnMut() -> u8> = Box::new(hi);\n    let d: Box<dyn FnOnce() -> u8 + Send> = Box::new(hi);\n    let _ = (b, c, d);\n}\n", None, None),
+        ("struct S;\nimpl S {\n    fn m(&self) -> u8 { 1 }\n}\npub fn f() {\n    let b: Box<dyn Fn(&S) -> u8> = Box::new(S::m);\n    let _ = b;\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part170_fn_items_against_closure_bounds_of_calls_structs_and_enums() {
+    // (A fn item given for a parameter bounded by a closure trait, a call's `F: Fn() -> u8` or `impl Fn() -> u8`, or a
+    // struct's or enum variant's `struct S<F: Fn() -> u8> { f: F }` in a literal, a tuple constructor or a where
+    // clause, has its result compared with the bound's: E0271 for another type or an `impl Trait` / `async` result
+    // (ui/type-alias-impl-trait/issue-98604.rs, issue-98608.rs), E0631 for a parameter of another type. A bound whose
+    // result is a parameter of its own (`struct S<F: Fn() -> R, R>`, `fn take<F: Fn() -> R, R>`) takes the fn item's
+    // result, which also fills the struct's `R` that no field gives. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn hi() -> impl Sized { 1u8 }\nfn take<F: Fn() -> u8>(_f: F) {}\npub fn f() {\n    take(hi);\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`")), Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`"))),
+        ("async fn cb() {}\nfn take<F: Fn() -> u8>(_f: F) {}\npub fn f() {\n    take(cb);\n}\n", Some((4, "expected `cb` to return `u8`, but it returns `impl Future<Output = ()>`")), Some((4, "expected `cb` to return `u8`, but it returns `impl Future<Output = ()>`"))),
+        ("struct S<F: Fn() -> u8> { f: F }\nfn hi() -> u16 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("use std::future::Future;\nuse std::pin::Pin;\npub struct S<F: Fn() -> Pin<Box<dyn Future<Output = ()>>>> {\n    pub callback: F,\n}\nasync fn callback() {}\npub fn f() {\n    let s = S { callback };\n    let _ = s.callback;\n}\n", Some((8, "expected `callback` to return `Pin<Box<dyn Future<Output = ()>>>`, but it returns `impl Future<Output = ()>`")), Some((8, "expected `callback` to return `Pin<Box<dyn Future<Output = ()>>>`, but it returns `impl Future<Output = ()>`"))),
+        ("fn hi() -> impl Copy { 1u8 }\nstruct S<F: Fn() -> u8> { f: F }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `impl Copy`")), Some((4, "expected `hi` to return `u8`, but it returns `impl Copy`"))),
+        ("fn hi() -> impl Sized { 1u8 }\nfn take<F: Fn() -> R, R>(_f: F) {}\npub fn f() {\n    take(hi);\n}\n", None, None),
+        ("fn hi() -> impl Copy { 1u8 }\nfn take<F: Fn() -> R, R: Copy>(f: F) -> R { f() }\npub fn f() {\n    let _ = take(hi);\n}\n", None, None),
+        ("use std::future::Future;\nasync fn cb() {}\nfn take<F: Fn() -> Fut, Fut: Future<Output = ()>>(_f: F) {}\npub fn f() {\n    take(cb);\n}\n", None, None),
+        ("struct S<F: Fn() -> u8> { f: F }\nfn hi() -> u8 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("fn hi() -> impl Sized { 1u8 }\nfn take<F: FnOnce() -> T, T>(f: F) -> T { f() }\npub fn f() {\n    let _ = take(hi);\n    let _b: Box<dyn Fn() -> ()> = Box::new(|| { let _ = hi(); });\n}\n", None, None),
+        ("struct S<F> where F: Fn() -> u8 { f: F }\nfn hi() -> u16 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("struct S<F: std::ops::Fn() -> u8> { f: F }\nfn hi() -> u16 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("struct S<F: Fn() -> u8>(F);\nfn hi() -> u16 { 1 }\npub fn f() {\n    let s = S(hi);\n    let _ = s.0;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("enum E<F: Fn() -> u8> { A { f: F } }\nfn hi() -> u16 { 1 }\npub fn f() {\n    let e = E::A { f: hi };\n    let _ = e;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("struct S<F: Fn(u8) -> u8> { f: F }\nfn hi(_x: u16) -> u8 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "type mismatch in function arguments: expected `u8`, found `u16`")), Some((4, "type mismatch in function arguments: expected `u8`, found `u16`"))),
+        ("struct S<F: FnMut() -> u8> { f: F }\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = s.f;\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`")), Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`"))),
+        ("struct S<F: Fn() -> u8> { n: u8, f: F }\nfn hi() -> u16 { 1 }\npub fn f() {\n    let s = S { n: 1, f: hi };\n    let _ = (s.n, s.f);\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+        ("struct S<F: Fn() -> u8> { f: F }\nfn hi() -> u8 { 1 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn(u8) -> u8> { f: F }\npub fn f() {\n    let s = S { f: |x| x };\n    let _ = (s.f)(1);\n}\n", None, None),
+        ("struct S<F: Fn() -> R, R> { f: F }\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let s = S { f: hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn() -> Box<dyn std::fmt::Debug>> { f: F }\nfn hi() -> Box<dyn std::fmt::Debug> { Box::new(1) }\npub fn f() {\n    let s = S { f: hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn() -> u8> { f: F }\nimpl<F: Fn() -> u8> S<F> { fn new(f: F) -> Self { S { f } } }\nfn hi() -> u8 { 1 }\npub fn f() {\n    let s = S::new(hi);\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn() -> u8> { f: F }\nimpl<F: Fn() -> u8> S<F> { fn new(f: F) -> Self { S { f } } }\npub fn f() {\n    let s = S::new(|| 2);\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn() -> &'static str> { f: F }\nfn hi() -> &'static str { \"x\" }\npub fn f() {\n    let s = S { f: hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("struct S<F: Fn() -> u8> { f: F }\nmod m { pub fn hi() -> u8 { 1 } }\npub fn f() {\n    let s = S { f: m::hi };\n    let _ = (s.f)();\n}\n", None, None),
+        ("fn g(_f: impl Fn() -> u8) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    g(hi);\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`")), Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`"))),
+        ("fn g(_f: &dyn Fn() -> u8) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    g(&hi);\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`")), Some((4, "expected `hi` to return `u8`, but it returns `impl Sized`"))),
+        ("fn g(_f: Box<dyn Fn() -> u8>) {}\nfn hi() -> u16 { 1 }\npub fn f() {\n    g(Box::new(hi));\n}\n", Some((4, "expected `hi` to return `u8`, but it returns `u16`")), Some((4, "expected `hi` to return `u8`, but it returns `u16`"))),
+    ]);
+}
+
+#[test]
+fn part170_fn_items_of_opaque_results_as_fn_pointers() {
+    // (A fn item whose result is `impl Trait` or `async` is never a fn pointer of a written result: `let p: fn() -> u8
+    // = hi;` or `g(hi)` for `fn g(_f: fn() -> u8)` is E0308 "mismatched types: expected fn pointer `fn() -> u8`, found
+    // fn item `fn() -> impl Sized {hi}`". Not inside the fn itself, where the hidden type is known, nor for a local of
+    // the same name, a `_` result, a generic `fn() -> T` or a fn item of a written result. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let p: fn() -> u8 = hi;\n    let _ = p;\n}\n", Some((3, "mismatched types: expected fn pointer `fn() -> u8`, found fn item `fn() -> impl Sized {hi}`")), Some((3, "mismatched types: expected fn pointer `fn() -> u8`, found fn item `fn() -> impl Sized {hi}`"))),
+        ("fn g(_f: fn() -> u8) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    g(hi);\n}\n", Some((4, "mismatched types: expected fn pointer `fn() -> u8`, found fn item `fn() -> impl Sized {hi}`")), Some((4, "mismatched types: expected fn pointer `fn() -> u8`, found fn item `fn() -> impl Sized {hi}`"))),
+        ("async fn cb() {}\npub fn f() {\n    let p: fn() = cb;\n    let _ = p;\n}\n", Some((3, "mismatched types: expected fn pointer `fn() -> ()`, found fn item `fn() -> impl Future<Output = ()> {cb}`")), Some((3, "mismatched types: expected fn pointer `fn() -> ()`, found fn item `fn() -> impl Future<Output = ()> {cb}`"))),
+        ("fn hi() -> u8 { 1 }\npub fn f() {\n    let p: fn() -> u8 = hi;\n    let _ = p();\n}\n", None, None),
+        ("fn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let p: fn() -> _ = hi;\n    let _ = p;\n}\n", None, None),
+        ("fn hi() -> impl Sized {\n    let p: fn() -> u8 = hi;\n    let _ = p;\n    1u8\n}\npub fn f() { let _ = hi(); }\n", None, None),
+        ("fn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let hi = || 1u8;\n    let p: fn() -> u8 = hi;\n    let _ = p;\n}\n", None, None),
+        ("fn hi() -> impl Sized { 1u8 }\nfn g(_f: fn() -> u8) {}\npub fn f() {\n    let _ = hi;\n    g(|| 1);\n}\n", None, None),
+        ("type P = fn() -> u8;\nfn hi() -> u8 { 1 }\npub fn f() {\n    let p: P = hi;\n    let _ = p();\n}\n", None, None),
+        ("fn g<T>(_f: fn() -> T) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    g(hi);\n}\n", None, None),
+        ("fn g(_f: fn() -> u8) {}\nfn hi() -> u8 { 1 }\npub fn f() {\n    g(hi);\n}\n", None, None),
+        ("fn g(_f: fn(u8) -> u8) {}\nfn hi(x: u8) -> impl Sized { x }\npub fn f() {\n    g(hi);\n}\n", Some((4, "mismatched types: expected fn pointer `fn(u8) -> u8`, found fn item `fn(u8) -> impl Sized {hi}`")), Some((4, "mismatched types: expected fn pointer `fn(u8) -> u8`, found fn item `fn(u8) -> impl Sized {hi}`"))),
+        ("fn g(_f: fn() -> u8) {}\nfn hi() -> impl Sized { 1u8 }\npub fn f() {\n    let hi = || 1u8;\n    g(hi);\n}\n", None, None),
+    ]);
+}

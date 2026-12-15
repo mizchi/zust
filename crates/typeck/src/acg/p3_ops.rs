@@ -2277,6 +2277,9 @@ impl Cx<'_> {
             .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP, None, None);
         if let Ok((_, t)) = &r {
+            if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+                self.fn_items_for_adt_bounds(*t, Some(vi), args)?;
+            }
             self.rg_variant(*t, vi, args);
         }
         r
@@ -2442,6 +2445,9 @@ impl Cx<'_> {
             }
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
+        }
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
+            self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
         let inst = match inst.take() {
             Some(i) => i,
