@@ -360,8 +360,8 @@ fn use_end(sb: &[u8], b: usize, stop: usize) -> usize {
 /// left out (use_tree_bits): 1 Display, 2 Debug, then 4 LowerHex, 8 UpperHex, 16 Binary, 32 Octal, 64 LowerExp, 128
 /// UpperExp; a glob of a `fmt` path all. Only a name under a `fmt` path: a trait
 /// of the program's named Debug is not std's (Program::fmt_imports)
-fn fmt_imports(src: &str, items: &[SrcItem]) -> u8 {
-    use_imports(src, items, "fmt", |name| match name {
+fn fmt_imports(src: &str, decls: &[(usize, usize)]) -> u8 {
+    use_imports(src, decls, "fmt", |name| match name {
         "Display" => 1,
         "Debug" => 2,
         "LowerHex" => 4,
@@ -377,30 +377,44 @@ fn fmt_imports(src: &str, items: &[SrcItem]) -> u8 {
 /// Whether the items' `use` declarations (fn bodies' too) bring std's Borrow into scope: `use std::borrow::Borrow;`,
 /// `.. as _`, `core::borrow::{self, Borrow}`, a glob of a `borrow` path. Not a trait of the program's named Borrow
 /// (Program::borrow_imported)
-fn borrow_imported(src: &str, items: &[SrcItem]) -> bool {
-    use_imports(src, items, "borrow", |name| u16::from(name == "Borrow")) != 0
+fn borrow_imported(src: &str, decls: &[(usize, usize)]) -> bool {
+    use_imports(src, decls, "borrow", |name| u16::from(name == "Borrow")) != 0
 }
 
-/// The bits of the names under a path ending in `module` that the items' `use` declarations import (fn bodies' too), by
-/// each declaration's use tree, its comments left out (use_tree_bits); a glob of such a path all
-fn use_imports(src: &str, items: &[SrcItem], module: &str, bit: fn(&str) -> u16) -> u16 {
+/// The items' `use` declarations (fn bodies' too): each one's text after `use`, up to its `;` (not one in a comment),
+/// for use_imports
+fn use_decls(src: &str, items: &[SrcItem]) -> Vec<(usize, usize)> {
     let sb = src.as_bytes();
-    let mut mask = 0u16;
+    let mut out = vec![];
     for it in items {
         for &(a, b) in &it.idents {
             if b - a != 3 || sb.get(a as usize..b as usize) != Some(b"use") {
                 continue;
             }
-            // (the declaration, up to its `;` (not one in a comment), without its comments)
-            let end = use_end(sb, b as usize, it.end.min(sb.len()));
-            let text = blank_comments(src.get(b as usize..end).unwrap_or(""));
-            if !text.contains(module) {
-                continue;
-            }
-            let toks = use_tokens(&text);
-            let mut k = 0;
-            use_tree_bits(&toks, &mut k, &mut vec![], module, bit, &mut mask, 0);
+            out.push((b as usize, use_end(sb, b as usize, it.end.min(sb.len()))));
         }
+    }
+    out
+}
+
+/// The bits of the names under a path ending in `module` that the items' `use` declarations import (fn bodies' too), by
+/// each declaration's use tree, its comments left out (use_tree_bits); a glob of such a path all
+fn use_imports(src: &str, decls: &[(usize, usize)], module: &str, bit: fn(&str) -> u16) -> u16 {
+    let mut mask = 0u16;
+    for &(b, end) in decls {
+        // (the declaration without its comments: blanking them keeps the rest, so one whose text does not have the
+        // module's name is left out first)
+        let raw = src.get(b..end).unwrap_or("");
+        if !raw.contains(module) {
+            continue;
+        }
+        let text = blank_comments(raw);
+        if !text.contains(module) {
+            continue;
+        }
+        let toks = use_tokens(&text);
+        let mut k = 0;
+        use_tree_bits(&toks, &mut k, &mut vec![], module, bit, &mut mask, 0);
     }
     mask
 }
@@ -4211,23 +4225,26 @@ impl Session {
         // (the fmt traits the program's `use` declarations import, for `x.fmt(f)` of a type with both (#256): only when
         // the program calls a `fmt` method)
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
+        // (the program's `use` declarations, found once for the scans below)
+        let decls = std::cell::OnceCell::new();
+        let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         if src[..user_end].contains(".fmt") {
-            prog.fmt_imports = fmt_imports(&src, &items[..user]);
+            prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports & 3 != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
         if src[..user_end].contains("_assign") {
-            prog.op_assign_imports = use_imports(&src, &items[..user], "ops", crate::program::op_assign_trait_bit);
+            prog.op_assign_imports = use_imports(&src, decls(), "ops", crate::program::op_assign_trait_bit);
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
         if src[..user_end].contains("ops") {
-            prog.op_imports = use_imports(&src, &items[..user], "ops", crate::program::op_trait_bit);
+            prog.op_imports = use_imports(&src, decls(), "ops", crate::program::op_trait_bit);
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
         if src[..user_end].contains("borrow") {
-            prog.borrow_imported = borrow_imported(&src, &items[..user]);
+            prog.borrow_imported = borrow_imported(&src, decls());
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
@@ -4269,7 +4286,7 @@ impl Session {
         if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len())) {
+        if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len()), &ext_items) {
             return Err(e);
         }
         if let Some(e) = hidden_lt_elision_error(&sums, &src, &items, user, &ext_items) {
@@ -4281,7 +4298,7 @@ impl Session {
         if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if let Some(e) = false_global_bound_error(&prog, &sums, &src, &items, user) {
+        if let Some(e) = false_global_bound_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = global_pred_error(&prog, &sums, &src, &items, user) {
@@ -5036,18 +5053,20 @@ impl Session {
         }
         // (the program's trait and impl headers, which the two passes below read first: the summaries tell them from the
         // fns, so that those are passed over without their text read)
-        let heads: Vec<&SrcItem> = (0..user.min(items.len()).min(sums.len()))
+        let head_at: Vec<usize> = (0..user.min(items.len()).min(sums.len()))
             .filter(|&i| match items[i].kind {
                 ItemKind::ImplHeader | ItemKind::TraitHeader => true,
                 ItemKind::Normal => sums[i].impl_trait.is_some() || sums[i].trait_decl.is_some(),
                 _ => false,
             })
-            .map(|i| &items[i])
             .collect();
-        if let Some(e) = supertrait_lifetime_error(&src, &heads) {
+        let heads: Vec<&SrcItem> = head_at.iter().map(|&i| &items[i]).collect();
+        // (whether each is a dependency's)
+        let heads_ext: Vec<bool> = head_at.iter().map(|&i| ext_items.get(i) == Some(&true)).collect();
+        if let Some(e) = supertrait_lifetime_error(&src, &heads, &heads_ext) {
             return Err(e);
         }
-        if let Some(e) = where_projection_outlives_error(&src, &heads, &items, user) {
+        if let Some(e) = where_projection_outlives_error(&src, &heads, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = gat_binding_closure_error(&sums, &src, &items, user)? {
@@ -10484,8 +10503,12 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
             let text = src.get(it.start..it.end)?;
             // (only an item whose text starts so is one: read past the first 13 characters, `pub(crate)use`'s, of the
             // others)
-            let head: String = text.chars().filter(|c| !c.is_whitespace()).take(13).collect();
-            if !["pub(crate)use", "pubuse", "use"].iter().any(|p| head.starts_with(p)) {
+            // (as chars in place: most items are none, and a string for each was a copy of every item's head)
+            let mut head = ['\0'; 13];
+            for (slot, c) in head.iter_mut().zip(text.chars().filter(|c| !c.is_whitespace())) {
+                *slot = c;
+            }
+            if !["pub(crate)use", "pubuse", "use"].iter().any(|p| p.chars().zip(&head).all(|(a, &b)| a == b)) {
                 return None;
             }
             let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -23175,8 +23198,22 @@ fn self_outlives_trivially(member: &str, header: &str) -> bool {
 /// at the bound (regions/regions-normalize-in-where-clause-list.rs). `'static` outlives every lifetime; one outliving
 /// 'static must be it. Read from the headers' texts: an impl with lifetime parameters only, the one of the trait for the
 /// self type
-fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcItem], user: usize) -> Option<String> {
+///
+/// (the fns of a dependency (ext) are not looked at: they were checked when it was; its impls are read)
+fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     let tight = |t: &str| -> String { blank_comments(t).chars().filter(|c| !c.is_whitespace()).collect() };
+    // (the fns with such a where clause, and their heads: none, and no impl is read)
+    let fns: Vec<(&SrcItem, &str)> = items[..user.min(items.len())].iter().enumerate().filter_map(|(i, it)| {
+        if ext.get(i) == Some(&true) || !matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
+            return None;
+        }
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
+        (head.contains("where") && head.contains(" as ") && head.contains("fn ")).then_some((it, head))
+    }).collect();
+    if fns.is_empty() {
+        return None;
+    }
     // (the outlives pairs a header's generic list and where clause write: `'a:'b`, `'a:'b+'c`)
     fn outlives(t: &str) -> Vec<(String, String)> {
         let mut out = vec![];
@@ -23253,15 +23290,7 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
     if impls.is_empty() {
         return None;
     }
-    for it in &items[..user.min(items.len())] {
-        if !matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
-            continue;
-        }
-        let raw = src.get(it.start..it.end).unwrap_or("");
-        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
-        if !head.contains("where") || !head.contains(" as ") || !head.contains("fn ") {
-            continue;
-        }
+    for &(it, head) in &fns {
         let h = tight(head);
         let Some(w) = h.find("where") else { continue };
         let declared = outlives(&h);
@@ -23306,7 +23335,18 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
 /// two would have to be one, rustc's "cannot infer an appropriate lifetime .. due to conflicting requirements" at the
 /// self type (traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs). Read from the headers' texts, of traits and
 /// types with lifetime parameters only, and impls whose headers bound none of their lifetimes
-fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem]) -> Option<String> {
+///
+/// (the impls of a dependency (heads_ext) are not looked at: they were checked when it was; its traits and impls are
+/// read as the supertraits' and their impls)
+fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) -> Option<String> {
+    // (an impl of the crate's with a lifetime: none, and nothing is read)
+    let lifetimes = |it: &SrcItem| {
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        raw[..raw.find('{').unwrap_or(raw.len())].contains('\'')
+    };
+    if !heads.iter().zip(heads_ext).any(|(it, &dep)| !dep && lifetimes(it)) {
+        return None;
+    }
     // (a header's text without whitespace but between two identifier characters, comments blanked)
     fn norm(t: &str) -> String {
         let t = blank_comments(t);
@@ -23348,7 +23388,9 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem]) -> Option<String> {
     // (impls: trait name, its arguments, the self type's name, its arguments, the impl's lifetimes, the offset of the
     // self type in src)
     let mut impls: Vec<(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = vec![];
-    for it in heads {
+    // (whether each is a dependency's)
+    let mut impls_ext: Vec<bool> = vec![];
+    for (it, &dep) in heads.iter().zip(heads_ext) {
         let raw = src.get(it.start..it.end).unwrap_or("");
         let head_raw = &raw[..raw.find('{').unwrap_or(raw.len())];
         if !head_raw.contains('\'') {
@@ -23402,11 +23444,12 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem]) -> Option<String> {
             it.start + k + head_raw[k..].len() - head_raw[k..].trim_start().len()
         });
         impls.push((tr, targs, st, sargs, lts, at));
+        impls_ext.push(dep);
     }
     if traits.is_empty() {
         return None;
     }
-    for (tr, targs, st, sargs, lts, at) in &impls {
+    for (tr, targs, st, sargs, lts, at) in impls.iter().zip(&impls_ext).filter(|(_, dep)| !**dep).map(|(i, _)| i) {
         let Some((_, params, sups)) = traits.iter().find(|t| &t.0 == tr) else { continue };
         if params.len() != targs.len() {
             continue;
@@ -24013,7 +24056,9 @@ fn param_maybe_unsized(text: &str, n: &str) -> bool {
 /// the field's type well formed; the outlives requirements it infers for the definition come from references and
 /// other definitions' bounds, not from projections (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs). Not where
 /// 'a appears in the definition's other types, from which an outlives requirement may be inferred
-fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// (the definitions of a dependency (ext) are not looked at: they were checked when it was; its aliases and impls are
+/// read)
+fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::parse::{Bound, Fields, GArg, GParam, ItemKind, Ty as PTy};
     let n = user.min(items.len());
     let text = |i: usize| src.get(items[i].start..items[i].end);
@@ -24030,12 +24075,13 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
         let h = head(t);
         h.starts_with("type ") || h.starts_with("struct ") || h.starts_with("enum ")
     };
+    let dep = |i: usize| ext.get(i) == Some(&true);
     let mut named: Vec<&str> = vec![];
     for i in 0..n {
         if items[i].kind != crate::lexer::ItemKind::Normal {
             continue;
         }
-        let Some(t) = text(i).filter(|t| adt_like(t) && qualified(t)) else { continue };
+        let Some(t) = text(i).filter(|t| adt_like(t) && (!dep(i) || head(t).starts_with("type ")) && qualified(t)) else { continue };
         for part in t.split(" as ").skip(1) {
             let name = part.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
             let name = name.rsplit("::").next().unwrap_or(name);
@@ -24112,7 +24158,7 @@ fn adt_proj_wf_error(src: &str, items: &[SrcItem], user: usize) -> Option<String
     }
     let mut adts: Vec<(usize, crate::parse::Item)> = vec![];
     for i in 0..n {
-        if items[i].kind != crate::lexer::ItemKind::Normal {
+        if items[i].kind != crate::lexer::ItemKind::Normal || dep(i) {
             continue;
         }
         let Some(t) = text(i).filter(|t| adt_like(t)) else { continue };
@@ -25379,7 +25425,8 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
 /// (Copy, Clone, Debug, ...) or Iterator, when the type is made of std's scalars, `str`, String, Vec, Option, Box,
 /// shared references, tuples, arrays and the program's types, and the solver answers No; and of Sized, for `str`,
 /// slices and trait objects
-fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// (the items of a dependency's (ext) are not looked at: they were checked when it was)
+fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::lexer::ItemKind as LK;
     use crate::parse::{Bound, GParam, Generics, ItemKind as PK};
     const STD: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Iterator"];
@@ -25482,9 +25529,18 @@ fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: 
         }
         false
     };
+    // (the item a place is in: the items are in the order of their places)
+    let item_at = |w: usize| -> Option<usize> {
+        let k = user_items.partition_point(|it| it.start <= w);
+        let found = k.checked_sub(1).filter(|&k| w < user_items[k].end);
+        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && found != user_items.iter().position(|it| it.start <= w && w < it.end) {
+            panic!("internal: the item at {w} is not the first one around it");
+        }
+        found
+    };
     let mut cands: Vec<usize> = vec![];
     for &w in &wheres {
-        if clause_may_be_global(w + 5) && let Some(ii) = user_items.iter().position(|it| it.start <= w && w < it.end) && cands.last() != Some(&ii) {
+        if let Some(ii) = item_at(w) && ext.get(ii) != Some(&true) && cands.last() != Some(&ii) && clause_may_be_global(w + 5) {
             cands.push(ii);
         }
     }
