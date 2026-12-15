@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797336599715,
+  "lastUpdate": 1797336609557,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -512482,6 +512482,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/755d0e16f2501f2a582edaa58d31317485fcae22"
         },
         "date": 1797334598722,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.52,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6538,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9d6b9fed47a51237dc80bbd7871b13b2c6cbb8d0",
+          "message": "Preserve lexical blanket method selection across dependencies (#2076)\n\n* Keep lexical blanket trait selection through overload resolution\n\n* Defer import work to competing blanket traits\n\n* Reuse dependency source fingerprints for blanket imports\n\n* Check a second byte before comparing prelude patterns",
+          "timestamp": "2026-12-15T20:57:46+09:00",
+          "tree_id": "d64abd4924c127708a2851abcd21224fbea31700",
+          "url": "https://github.com/mizchi/zust/commit/9d6b9fed47a51237dc80bbd7871b13b2c6cbb8d0"
+        },
+        "date": 1797336608572,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
