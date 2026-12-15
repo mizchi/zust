@@ -6463,6 +6463,32 @@ fn trim_std_paths(s: &str) -> String {
     out
 }
 
+/// Whether a macro's arguments' text, its brackets included, has a `;` outside the brackets within it: `vec![x; n]`'s,
+/// not `vec![async { a; }]`'s
+fn top_level_semi(text: &str) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+    for c in text.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 1 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &mut Option<String>) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
     if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
@@ -6580,6 +6606,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
             }
         }
         fn kind(&self, e: &Expr, depth: u32) -> Option<K> {
+            self.kind_with(e, depth, &self.env)
+        }
+        // (the value's kind with these locals in scope)
+        fn kind_with(&self, e: &Expr, depth: u32, env: &FxMap<String, Option<K>>) -> Option<K> {
             if depth > 32 {
                 return None;
             }
@@ -6603,19 +6633,100 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                     let &(id, ..) = self.ops.get(name.as_str())?;
                     (id != self.me).then_some(K::Opaque(id))
                 }
-                Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() => match self.kind(x, depth + 1)? {
+                Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() => match self.kind_with(x, depth + 1, env)? {
                     K::Opaque(id) if self.ops.values().any(|o| o.0 == id && o.2.iter().any(|b| b == "Clone")) => Some(K::Opaque(id)),
                     _ => None,
                 },
-                Expr::Paren(x) => self.kind(x, depth + 1),
-                Expr::Block(None, false, b) => match b.stmts.last() {
-                    Some(Stmt::Expr(t, false)) => self.kind(t, depth + 1),
-                    _ => None,
-                },
+                Expr::Paren(x) => self.kind_with(x, depth + 1, env),
+                Expr::Block(None, false, b) => self.block_kind(b, depth + 1, env),
                 Expr::Lit(..) => lit_ty(e).map(K::Lit),
-                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => self.env.get(&p.segs[0].name).cloned().flatten(),
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => env.get(&p.segs[0].name).cloned().flatten(),
                 _ => None,
             }
+        }
+        // (a block's value: its tail's, with the block's own `let`s in scope, `{ let a = b; a }` is `b`'s. None for a
+        // block with an item of its own, which may name a result's fn)
+        fn block_kind(&self, b: &crate::parse::Block, depth: u32, env: &FxMap<String, Option<K>>) -> Option<K> {
+            let Some(Stmt::Expr(t, false)) = b.stmts.last() else { return None };
+            let lets = &b.stmts[..b.stmts.len() - 1];
+            if lets.iter().all(|st| matches!(st, Stmt::Expr(..))) {
+                return self.kind_with(t, depth + 1, env);
+            }
+            let mut inner = env.clone();
+            for st in lets {
+                match st {
+                    Stmt::Let(pat, ty, init, ..) => {
+                        let k = if ty.is_none() { init.as_ref().and_then(|e| self.kind_with(e, depth + 1, &inner)) } else { None };
+                        Self::unbind(&mut inner, pat);
+                        if let crate::parse::Pat::Ident(_, _, name, None) = pat {
+                            inner.insert(name.clone(), k);
+                        }
+                    }
+                    Stmt::Item(_) => return None,
+                    Stmt::Expr(..) => {}
+                }
+            }
+            self.kind_with(t, depth + 1, &inner)
+        }
+        // (the locals a pattern binds again, out of scope)
+        fn unbind(env: &mut FxMap<String, Option<K>>, p: &crate::parse::Pat) {
+            for (n, k) in env.iter_mut() {
+                if k.is_some() && crate::ast_closure::pat_binds_name_pub(p, n) {
+                    *k = None;
+                }
+            }
+        }
+        // (a match arm's value, with the names its pattern binds in scope: those it binds to a part of the scrutinee's
+        // value, `a` of `a => ..` or of `Some(a)` against `Some(b)`, have that part's kind, others none)
+        fn arm_kind(&self, a: &crate::parse::Arm, x: &Expr) -> Option<K> {
+            use crate::parse::Pat;
+            if matches!(a.pat, Pat::Wild | Pat::Lit(_) | Pat::Path(_) | Pat::Range(..)) {
+                return self.kind(&a.body, 0);
+            }
+            let mut env = self.env.clone();
+            Self::unbind(&mut env, &a.pat);
+            self.bind_parts(&mut env, &a.pat, x, 0);
+            self.kind_with(&a.body, 0, &env)
+        }
+        fn bind_parts(&self, env: &mut FxMap<String, Option<K>>, p: &crate::parse::Pat, v: &Expr, depth: u32) {
+            use crate::parse::Pat;
+            if depth > 8 {
+                return;
+            }
+            match (p, v) {
+                (_, Expr::Paren(v)) => self.bind_parts(env, p, v, depth + 1),
+                // (not a unit variant's or a constant's name, `None`)
+                (Pat::Ident(false, _, n, None), v) if !n.starts_with(char::is_uppercase) => {
+                    env.insert(n.clone(), self.kind(v, 0));
+                }
+                (Pat::TupleStruct(path, ps), Expr::Call(c, args))
+                    if ps.len() == args.len() && matches!(&**c, Expr::Path(None, q) if q.segs.last().map(|s| s.name.as_str()) == path.segs.last().map(|s| s.name.as_str())) =>
+                {
+                    for (p, a) in ps.iter().zip(args) {
+                        self.bind_parts(env, p, a, depth + 1);
+                    }
+                }
+                (Pat::Tuple(ps), Expr::Tuple(xs)) if ps.len() == xs.len() => {
+                    for (p, a) in ps.iter().zip(xs) {
+                        self.bind_parts(env, p, a, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // (a value of type `!`, which takes the type the others give: `panic!()` and its kin, a `return` / `break` /
+        // `continue`, or a block with one of them as a statement of its own)
+        fn diverges(e: &Expr) -> bool {
+            match e {
+                Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "todo" | "unimplemented" | "unreachable")),
+                Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
+                Expr::Paren(x) => Self::diverges(x),
+                Expr::Block(None, false, b) => Self::block_diverges(b),
+                _ => false,
+            }
+        }
+        fn block_diverges(b: &crate::parse::Block) -> bool {
+            b.stmts.iter().any(|st| matches!(st, Stmt::Expr(x, _) if Self::diverges(x)))
         }
         // (the traits a result's value has and the methods it has, when its bounds are all std traits whose methods
         // are known: theirs, their supertraits', and the ones every type has (`into`, `borrow`, `type_id`); none when a
@@ -6867,10 +6978,11 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
             let ps: Vec<String> = self.prog.sigs[*id as usize].params.iter().map(|&t| self.prog.tn(t)).collect();
             Some(format!("mismatched types: expected fn pointer `{}`, found fn item `fn({}) -> {text} {{{}}}` (E0308)", crate::parse::ty_text(t), ps.join(", "), s.name))
         }
-        // (an array's or a `vec!`'s elements, which have one type: the first's)
+        // (an array's or a `vec!`'s elements, which have one type: the first's that does not diverge)
         fn elements(&mut self, xs: &[Expr]) {
-            let first = self.kind(&xs[0], 0);
-            if let Some(k0) = first.clone() && let Some((x, k)) = xs[1..].iter().find_map(|x| {
+            let Some(i) = xs.iter().position(|x| !Self::diverges(x)) else { return };
+            let first = self.kind(&xs[i], 0);
+            if let Some(k0) = first.clone() && let Some((x, k)) = xs[i + 1..].iter().find_map(|x| {
                 let k = self.kind(x, 0);
                 self.differ(&first, &k).then(|| (x, k.unwrap()))
             }) {
@@ -6983,9 +7095,13 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                     // (rustc checks an `else if`'s own `if` first: from the last branch out, each branch against the
                     // value of the `else` after it, at the last branch's tail or at the `else if` expression)
                     if value && complete && !matches!(&**c, Expr::Let(..)) && let Some((last, firsts)) = branches.split_last() {
-                        let mut after = Self::tail(last).and_then(|e| self.kind(e, 0));
+                        let mut after = self.block_kind(last, 0, &self.env);
                         for (k, b) in firsts.iter().enumerate().rev() {
-                            let here = Self::tail(b).and_then(|e| self.kind(e, 0));
+                            // (a branch that diverges, `{ return; }`, has the type of the `else` after it)
+                            if Self::block_diverges(b) {
+                                continue;
+                            }
+                            let here = self.block_kind(b, 0, &self.env);
                             if self.differ(&here, &after) {
                                 let at = if k + 2 == branches.len() { Self::tail(last) } else { Some(elifs[k]) };
                                 if let Some(at) = at {
@@ -7021,9 +7137,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                             self.found = Some((a.pos, m));
                         }
                     }
-                    if value && let Some(a0) = arms.first() {
-                        let first = self.kind(&a0.body, 0);
-                        if first.is_some() && let Some(a) = arms[1..].iter().find(|a| self.differ(&first, &self.kind(&a.body, 0))) {
+                    // (the arms' values against the first's that does not diverge)
+                    if value && let Some(i) = arms.iter().position(|a| !Self::diverges(&a.body)) {
+                        let first = self.arm_kind(&arms[i], x);
+                        if first.is_some() && let Some(a) = arms[i + 1..].iter().find(|a| self.differ(&first, &self.arm_kind(a, x))) {
                             let body = match &a.body {
                                 Expr::Block(None, false, b) => Self::tail(b).unwrap_or(&a.body),
                                 b => b,
@@ -7183,7 +7300,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                 }
                 Expr::Array(xs) if xs.len() > 1 => self.elements(xs),
                 // (`vec![a, b]`, not `vec![x; n]`)
-                Expr::Macro(p, g, sp) if p.segs.last().is_some_and(|s| s.name == "vec") && !g.text.contains(';') => {
+                Expr::Macro(p, g, sp) if p.segs.last().is_some_and(|s| s.name == "vec") && !top_level_semi(&g.text) => {
                     if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) && xs.len() > 1 {
                         self.elements(&xs);
                     }
@@ -7265,7 +7382,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                         // (the arguments of parameters written as one type parameter, `fn fun<T>(x: T, y: T)`, have
                         // one type: the first's, when the call does not write the type arguments)
                         let mut by_param: Vec<(String, Option<K>)> = vec![];
-                        let turbofish = p.segs.iter().any(|s| !s.args.is_empty());
+                        // (`fun::<_>(..)` writes none of them)
+                        let turbofish = p.segs.iter().any(|s| s.args.iter().any(|a| !matches!(a, crate::parse::GArg::Ty(P::Infer))));
                         // (a type parameter's bounds: its own and its where clauses')
                         let bounds_of = |n: &str| -> Vec<&crate::parse::Bound> {
                             let mut out: Vec<&crate::parse::Bound> = vec![];
@@ -7314,6 +7432,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                                         break;
                                     }
                                     Some(_) => {}
+                                    // (an argument that diverges takes the type the next gives)
+                                    None if Self::diverges(a) => {}
                                     None => by_param.push((text, k)),
                                 }
                                 continue;
@@ -7340,13 +7460,24 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
             crate::ast_closure::each_child_pub(e, &mut |x| self.expr(x, true, depth + 1));
         }
     }
+    // (the program's items' sigs: an item's closures and `async` blocks have sigs of their own, and each item is read
+    // once, as the fn's own)
+    let mut sigs_of: FxMap<u32, Vec<u32>> = FxMap::default();
     for id in 0..prog.sigs.len() {
-        let Some(it) = prog.item_of.get(id).copied().flatten().filter(|&ii| ii < prog.prelude_from).and_then(|ii| items.get(ii as usize)) else { continue };
+        if let Some(ii) = prog.item_of.get(id).copied().flatten().filter(|&ii| ii < prog.prelude_from) {
+            sigs_of.entry(ii).or_default().push(id as u32);
+        }
+    }
+    let mut order: Vec<(u32, Vec<u32>)> = sigs_of.into_iter().collect();
+    order.sort_unstable_by_key(|(_, ids)| ids[0]);
+    for (ii, ids) in order {
+        let Some(it) = items.get(ii as usize) else { continue };
         // (only a body that names one of the results or writes `async`)
         if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) && !writes_async(it) {
             continue;
         }
         let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
+        let id = ids.iter().copied().find(|&j| prog.names[j as usize].rsplit("::").next() == Some(f.sig.name.as_str())).unwrap_or(ids[0]) as usize;
         let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
             GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
             GParam::Lifetime(_) => None,
@@ -7385,9 +7516,12 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
 /// non-generic fns written `-> Result<..>`
 fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     use crate::parse::{Block, Expr, GParam, Pat, Stmt};
-    // (`Ok(..)`, by that path alone)
+    // (`Ok(..)` or `Result::Ok(..)`, with no type arguments)
     fn ok_call(e: &Expr) -> bool {
-        matches!(e, Expr::Call(c, a) if a.len() == 1 && matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == "Ok" && p.segs[0].args.is_empty()))
+        let Expr::Call(c, a) = e else { return false };
+        let Expr::Path(None, p) = &**c else { return false };
+        let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+        a.len() == 1 && p.segs.iter().all(|s| s.args.is_empty()) && matches!(names.as_slice(), ["Ok"] | ["Result", "Ok"] | ["std" | "core", "result", "Result", "Ok"]) && !(p.global && names.len() == 1)
     }
     // (the expression names n: a path, or a word of a macro's arguments)
     fn names(e: &Expr, n: &str) -> bool {
@@ -7552,6 +7686,20 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
     }
     let closure = memchr::memchr_iter(b'|', user).any(|at| user[..at].ends_with(b"= ") || user[..at].ends_with(b"= move "));
     if !closure && !(prog.index.contains_key("__exr_async") && memchr::memmem::find(user, b"= async").is_some()) {
+        return None;
+    }
+    // (a program's own item named `Ok`, or one it imports by that name: its `Ok(..)` is not `Result`'s)
+    let user_text = std::str::from_utf8(user).unwrap_or_default();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if user_text.match_indices("Ok").any(|(at, _)| {
+        let (before, after) = (&user_text[..at], &user_text[at + 2..]);
+        if before.ends_with(word) || after.starts_with(word) {
+            return false;
+        }
+        let line = before.rsplit('\n').next().unwrap_or(before).trim_start();
+        let line = line.strip_prefix("pub").map_or(line, |l| l.trim_start_matches(|c: char| c != ' ' && c != '\t').trim_start());
+        line.starts_with("use ") || ["fn", "struct", "enum", "union", "const", "static", "type", "mod", "macro_rules!"].iter().any(|k| before.trim_end().ends_with(k) && !before.trim_end()[..before.trim_end().len() - k.len()].ends_with(word))
+    }) {
         return None;
     }
     let bound = |t: &str| t.contains("= |") || t.contains("= move |") || t.contains("= async");
