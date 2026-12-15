@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797347020663,
+  "lastUpdate": 1797347031123,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -425678,6 +425678,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/49556c5263b421c90e3dbf0e7d1ec60987b19fd3"
         },
         "date": 1797345006009,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88.462,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.82,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb79a735535d07e1b822e7914611ac8e1d2be095",
+          "message": "Support nested Future adapters and HTTP/2 static headers (#2080)\n\n* Infer shared outputs in conditional futures\n\n* Normalize the output of delegated pinned futures\n\n* Normalize outputs through fallible future adapters\n\n* Infer Future output bindings through nested adapters\n\n* Preserve borrow provenance through pinned Future projections\n\n* Infer opaque return types in the defining module\n\n* Evaluate static headers and const-generic string views",
+          "timestamp": "2026-12-15T23:51:26+09:00",
+          "tree_id": "7d29ad8640fc061341f80dd7905d16138c1c17a5",
+          "url": "https://github.com/mizchi/zust/commit/eb79a735535d07e1b822e7914611ac8e1d2be095"
+        },
+        "date": 1797347029892,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
