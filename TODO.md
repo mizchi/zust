@@ -13,27 +13,23 @@ crate survey: each fix is ranked by the share of the surveyed crates' downloads 
 markers is written by `cratebench/survey/survey.py` (CI rewrites it after each survey on main); the full ranking is in
 [CRATES_SUPPORT.md](CRATES_SUPPORT.md#what-to-fix-by-importance) and on the
 [dashboard](https://mizchi.github.io/zust/crates/). Pick the top row whose issue is open; a row without an issue
-needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)).
+needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)), and a row whose
+issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 10:27 UTC on `f6c0bb0`: 272 of 273 crates build (99.6% of their downloads); 4 errors in 1 packages.
+Survey of 2026-12-15 11:05 UTC on `e4b3aa3`: 272 of 273 crates build (99.6% of their downloads); 4 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | cannot infer an `impl Trait` return type | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 0 |
+| 1 | cannot infer an `impl Trait` return type | none yet (closed [#262](https://github.com/mizchi/zust/issues/262)) | 0.1% | 0 |
 | 2 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.1% | 0 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 0 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.1% | 0 |
 | 4 | type annotations needed for `…` | none yet | 0.1% | 0 |
 
-By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
+By issue, with its tier: no fix the survey needs has an open issue.
 
-| tier | issue | holds back | fixes | the largest |
-|---|---|---:|---:|---|
-| T2 | [#262](https://github.com/mizchi/zust/issues/262) | 0.1% | 1 | cannot infer an `impl Trait` return type |
-| T2 | [#256](https://github.com/mizchi/zust/issues/256) | 0.1% | 1 | methods zustc does not find (std methods the prelude lacks; lookup) |
-
-No issue yet, the next to file: cannot infer the return type of this closure; annotate it (`… (0.1%); type annotations needed for `…` (0.1%).
+No issue yet, the next to file: cannot infer an `impl Trait` return type (0.1%, closed #262); cannot infer the return type of this closure; annotate it (`… (0.1%); methods zustc does not find (std methods the prelude lacks; … (0.1%, closed #256); type annotations needed for `…` (0.1%).
 
 <!-- /crate-priorities -->
 
