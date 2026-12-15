@@ -2023,6 +2023,7 @@ pub struct Loop {
     pub is_block: bool,
     pub depth: usize,
     pub temps: usize,
+    pub borrow_temps: usize,
     /// a `while` / `for` loop (and a while's condition): the kind it names in E0571, for a `break` with a value
     /// (None: a `loop` or a labeled block, which `break v` may leave)
     pub no_value: Option<&'static str>,

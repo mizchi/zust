@@ -2585,14 +2585,13 @@ impl Cx<'_> {
                 self.presplit_loop(Some(cond), wbody);
                 self.b.ins().jump(header, &[]);
                 self.b.switch_to_block(header);
-                let t0 = self.temps.len();
+                let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
                 // (`'a: while break 'a {}`: the label is a target of `break` already in the condition (an unlabeled
                 // `break` or a `continue` there is not))
                 let label = self.pending_label.take();
                 if label.is_some() {
-                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, no_value: Some("while") });
+                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while") });
                 }
-                let bk0 = self.bk.stmt_temps.len();
                 let (c, ct) = self.expr(cond, Some(Ty::Bool))?;
                 if label.is_some() {
                     self.loops.pop();
@@ -2621,6 +2620,7 @@ impl Cx<'_> {
                     is_block: false,
                     depth: self.scopes.len(),
                     temps: t0,
+                    borrow_temps: bk0,
                     no_value: Some("while"),
                 });
                 let bk_t0 = self.bk.stmt_temps.len();
@@ -2657,6 +2657,7 @@ impl Cx<'_> {
                     is_block: false,
                     depth: self.scopes.len(),
                     temps: self.temps.len(),
+                    borrow_temps: self.bk.stmt_temps.len(),
                     no_value: None,
                 });
                 if let Some(a) = hint {
@@ -2768,10 +2769,9 @@ impl Cx<'_> {
                 }
                 let lp = &mut self.loops[li];
                 lp.breaks += 1;
-                let (t, d, tt) = (lp.brk, lp.depth, lp.temps);
+                let (t, d, tt, bt) = (lp.brk, lp.depth, lp.temps, lp.borrow_temps);
                 self.drop_for_exit(d, tt);
-                // (the locals of the scopes left go out of scope here: `loop { let x = 1; r = &x; break; }`)
-                self.bk_dead_exit(d, *pos);
+                self.bk_dead_exit(d, bt, *pos);
                 let args: Vec<Value> = args;
                 self.b.ins().jump(t, &args);
                 Ok(self.dead())
@@ -2782,9 +2782,9 @@ impl Cx<'_> {
                     return Err(self.at(*pos, "`continue` outside of a loop (or unknown label)".to_string()));
                 };
                 let lp = &self.loops[li];
-                let (t, d, tt) = (lp.cont, lp.depth, lp.temps);
+                let (t, d, tt, bt) = (lp.cont, lp.depth, lp.temps, lp.borrow_temps);
                 self.drop_for_exit(d, tt);
-                self.bk_dead_exit(d, *pos);
+                self.bk_dead_exit(d, bt, *pos);
                 self.b.ins().jump(t, &[]);
                 Ok(self.dead())
             }
