@@ -193,6 +193,14 @@
       "path": "docs/ja/reports/2026-12-14-14-trait-check-163.md",
       "role": "historical"
     },
+    "docs_reports_2026-12-15-01-gpui-dev-loop.en": {
+      "path": "docs/reports/2026-12-15-01-gpui-dev-loop.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-15-01-gpui-dev-loop.ja": {
+      "path": "docs/ja/reports/2026-12-15-01-gpui-dev-loop.md",
+      "role": "historical"
+    },
     "docs_reports_2026-12-15-01-trait-check-164.en": {
       "path": "docs/reports/2026-12-15-01-trait-check-164.md",
       "role": "historical"
@@ -505,6 +513,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-14-14-trait-check-163.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-15-01-gpui-dev-loop",
+      "topic": "The Japanese file docs/ja/reports/2026-12-15-01-gpui-dev-loop.md is a faithful translation of docs/reports/2026-12-15-01-gpui-dev-loop.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-15-01-gpui-dev-loop.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-15-01-gpui-dev-loop.ja"
       }
     },
     {
