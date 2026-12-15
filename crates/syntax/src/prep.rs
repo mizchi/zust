@@ -343,6 +343,98 @@ struct ChunkOut {
     text: String,
     pieces: Vec<(usize, String)>,
     fix: Vec<(u32, u32, i32)>,
+    /// What the macro spans of the chunk's input become (made with spans: a prepared interface's chunks): the body's,
+    /// then each piece's with the newline before it
+    spans: Option<ChunkSpans>,
+}
+
+/// A chunk's output spans as any source that holds the chunk takes them (ChunkOut::spans)
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChunkSpans {
+    body: RelFrag,
+    pieces: Vec<RelFrag>,
+}
+
+/// Spans (MacroSpans::frag) told by what they are in the chunk's input: each origin as the index of where it first
+/// appears there (in_pattern; ROOT: the source's root, which no input has), each location's line from the chunk's
+/// first line. Another source with the chunk and its input spans of the same pattern gets the same, its own origins
+/// put in (decode): preparation copies origins and carries them with its edits, the root where it writes text of its
+/// own, and reads none of them
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RelFrag {
+    changes: Vec<(u32, u32)>,
+    locs: Vec<(u32, i32, u32)>,
+    occs: Vec<(u32, i32, u32)>,
+}
+
+const ROOT: u32 = u32::MAX;
+
+/// The input spans of a chunk at start..end whose first line is `line1` (1-based): its origins in the order they
+/// first appear, and the hash of its pattern (RelFrag): 0 for one origin and no location, which is how a source
+/// without spans reads
+struct InPattern {
+    origins: Vec<crate::macro_spans::TokenOrigin>,
+    key: u64,
+}
+
+fn in_pattern(spans: &MacroSpans, sorted: (bool, bool), text: &str, start: usize, line1: u32) -> InPattern {
+    // (without the white space it ends with: the newline after a crate's text is the root's, which is another in a
+    // prepared interface's source than in a dependent's, and white space is no token whose origin preparation keeps
+    // apart from the text's)
+    let f = spans.frag_with(start, start + text.trim_end().len().max(1).min(text.len()), sorted);
+    let mut origins: Vec<crate::macro_spans::TokenOrigin> = vec![];
+    let mut changes: Vec<(u32, u32)> = Vec::with_capacity(f.changes.len());
+    for &(at, o) in &f.changes {
+        let i = match origins.iter().position(|&x| x == o) {
+            Some(i) => i,
+            None => {
+                origins.push(o);
+                origins.len() - 1
+            }
+        };
+        // (a change to the origin in effect says nothing: one source has it where another has not)
+        if changes.last().is_some_and(|&(_, p)| p == i as u32) {
+            continue;
+        }
+        changes.push((at, i as u32));
+    }
+    if changes.len() <= 1 && f.locs.is_empty() && f.occs.is_empty() {
+        return InPattern { origins, key: 0 };
+    }
+    let rel = |l: &[(u32, u32, u32)]| l.iter().map(|&(at, line, col)| (at, line as i64 - line1 as i64, col)).collect::<Vec<_>>();
+    let mut h = crate::key::KeyHasher::new();
+    h.add(&changes);
+    h.add(&rel(&f.locs));
+    h.add(&rel(&f.occs));
+    InPattern { origins, key: (h.finish() as u64) | 1 }
+}
+
+/// An output fragment told by the chunk's input (RelFrag); None if it has an origin that is neither in the input nor
+/// the root
+fn encode_frag(f: &crate::macro_spans::SpanFrag, origins: &[crate::macro_spans::TokenOrigin], root: crate::macro_spans::TokenOrigin, line1: u32) -> Option<RelFrag> {
+    let mut changes = Vec::with_capacity(f.changes.len());
+    for &(at, o) in &f.changes {
+        let i = match origins.iter().position(|&x| x == o) {
+            Some(i) => i as u32,
+            None if o == root => ROOT,
+            None => return None,
+        };
+        changes.push((at, i));
+    }
+    let rel = |l: &[(u32, u32, u32)]| l.iter().map(|&(at, line, col)| (at, (line as i64 - line1 as i64) as i32, col)).collect::<Vec<_>>();
+    Some(RelFrag { changes, locs: rel(&f.locs), occs: rel(&f.occs) })
+}
+
+/// What encode_frag told, with this source's origins and lines; None if it names an origin the input has not
+fn decode_frag(r: &RelFrag, origins: &[crate::macro_spans::TokenOrigin], root: crate::macro_spans::TokenOrigin, line1: u32) -> Option<crate::macro_spans::SpanFrag> {
+    let mut changes = Vec::with_capacity(r.changes.len());
+    for &(at, i) in &r.changes {
+        changes.push((at, if i == ROOT { root } else { *origins.get(i as usize)? }));
+    }
+    let abs = |l: &[(u32, i32, u32)]| -> Option<Vec<(u32, u32, u32)>> {
+        l.iter().map(|&(at, d, col)| Some((at, u32::try_from(line1 as i64 + d as i64).ok()?, col))).collect()
+    };
+    Some(crate::macro_spans::SpanFrag { changes, locs: abs(&r.locs)?, occs: abs(&r.occs)? })
 }
 
 /// A dependency crate's prepared interface: its chunks' results, by (chunk hash, hash of what encloses it), from
@@ -391,6 +483,27 @@ impl Rmeta {
                 num(&mut b, c as u64);
                 num(&mut b, d as i64 as u64);
             }
+            match &o.spans {
+                None => num(&mut b, 0),
+                Some(sp) => {
+                    num(&mut b, 1 + sp.pieces.len() as u64);
+                    for f in std::iter::once(&sp.body).chain(&sp.pieces) {
+                        num(&mut b, f.changes.len() as u64);
+                        for &(at, i) in &f.changes {
+                            num(&mut b, at as u64);
+                            num(&mut b, i as u64);
+                        }
+                        for l in [&f.locs, &f.occs] {
+                            num(&mut b, l.len() as u64);
+                            for &(at, d, col) in l {
+                                num(&mut b, at as u64);
+                                num(&mut b, d as i64 as u64);
+                                num(&mut b, col as u64);
+                            }
+                        }
+                    }
+                }
+            }
         }
         b
     }
@@ -421,7 +534,27 @@ impl Rmeta {
             for _ in 0..num(&mut at)? {
                 fix.push((num(&mut at)? as u32, num(&mut at)? as u32, num(&mut at)? as i64 as i32));
             }
-            out.insert(k, ChunkOut { text: t, pieces, fix });
+            let mut frags = vec![];
+            for _ in 0..num(&mut at)? {
+                let mut f = RelFrag::default();
+                for _ in 0..num(&mut at)? {
+                    f.changes.push((num(&mut at)? as u32, num(&mut at)? as u32));
+                }
+                for l in [&mut f.locs, &mut f.occs] {
+                    for _ in 0..num(&mut at)? {
+                        l.push((num(&mut at)? as u32, num(&mut at)? as i64 as i32, num(&mut at)? as u32));
+                    }
+                }
+                frags.push(f);
+            }
+            let spans = (!frags.is_empty()).then(|| {
+                let body = frags.remove(0);
+                ChunkSpans { body, pieces: frags }
+            });
+            if spans.as_ref().is_some_and(|sp| sp.pieces.len() != pieces.len()) {
+                return None;
+            }
+            out.insert(k, ChunkOut { text: t, pieces, fix, spans });
         }
         (at == b.len()).then_some(Rmeta { out })
     }
@@ -1573,6 +1706,17 @@ fn blank_signatures(s: &[u8], toks: &[(u8, usize, usize)], kind: &[u8], blank: &
 /// Splits the result of preprocessing per chunk (lines: each chunk's start line (0-based), the last is the total line count).
 /// None if the number of lines does not match the input
 fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) -> Option<Vec<Option<ChunkOut>>> {
+    split_out_with_spans(p, lines, fix, want, None).map(|(outs, _)| outs)
+}
+
+/// A wanted chunk's output spans (split_out_with_spans): its body's, and each piece's from the newline before it
+type AbsChunkSpans = (crate::macro_spans::SpanFrag, Vec<crate::macro_spans::SpanFrag>);
+
+/// split_out, and with the output's spans each wanted chunk's (AbsChunkSpans)
+#[allow(clippy::type_complexity)]
+fn split_out_with_spans(
+    p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool], spans: Option<&MacroSpans>,
+) -> Option<(Vec<Option<ChunkOut>>, Vec<Option<AbsChunkSpans>>)> {
     let total = lines[lines.len() - 1];
     let b = p.text.as_bytes();
     let mut nls: Vec<usize> = vec![];
@@ -1586,7 +1730,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
         Some(info) => {
             let sep = *nls.get(total - 1)?;
             let t = &p.text[sep + 1..p.text.len().checked_sub(1)?];
-            let mut pieces: Vec<(usize, String)> = vec![];
+            let mut pieces: Vec<(usize, String, usize)> = vec![];
             let mut at = 0usize;
             let tb = t.as_bytes();
             for &(line, nl) in info {
@@ -1599,7 +1743,8 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
                     }
                     e += 1;
                 }
-                pieces.push((line, t[at..e].to_string()));
+                // (and where it starts in the text, at the newline before it)
+                pieces.push((line, t[at..e].to_string(), sep + at));
                 at = e + 1;
             }
             (sep, pieces)
@@ -1616,15 +1761,19 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
     }
     let line_start = |l: usize| -> usize { if l == 0 { 0 } else { nls[l - 1] + 1 } };
     let mut outs: Vec<Option<ChunkOut>> = vec![];
+    let mut frags: Vec<Option<AbsChunkSpans>> = vec![];
+    let sorted = spans.map_or((true, true), MacroSpans::locations_sorted);
     for j in 0..lines.len() - 1 {
         if !want[j] {
             outs.push(None);
+            frags.push(None);
             continue;
         }
         let (l0, l1) = (lines[j], lines[j + 1]);
         let a = line_start(l0);
         let e = if l1 >= total { body_end } else { line_start(l1) };
-        outs.push(Some(ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![] }));
+        outs.push(Some(ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![], spans: None }));
+        frags.push(spans.map(|sp| (sp.frag_with(a, e, sorted), vec![])));
     }
     // (The moved items and the column fixes go to the chunk whose lines hold them, found by its first line: in their
     // order, as each chunk read all of them before)
@@ -1632,7 +1781,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
         let j = lines.partition_point(|&x| x <= l).checked_sub(1)?;
         (j + 1 < lines.len() && l < lines[j + 1]).then_some(j)
     };
-    for (line, t) in &tail {
+    for (line, t, at) in &tail {
         let Some(j) = chunk_of(*line) else { continue };
         let Some(c) = outs[j].as_mut() else { continue };
         // (Not used if a moved item runs past the end of the chunk)
@@ -1640,6 +1789,9 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
             return None;
         }
         c.pieces.push((*line - lines[j], t.clone()));
+        if let (Some(sp), Some(f)) = (spans, frags[j].as_mut()) {
+            f.1.push(sp.frag_with(*at, at + 1 + t.len(), sorted));
+        }
     }
     for &(fl, col, cum) in fix {
         let l = fl as usize - 1;
@@ -1648,7 +1800,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
             c.fix.push(((l - lines[j]) as u32, col, cum));
         }
     }
-    Some(outs)
+    Some((outs, frags))
 }
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
@@ -2267,7 +2419,7 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     if !memo.rmeta.is_empty()
         && !needs_scope_source
         && !memo.keep_first
-        && let Some((text, fx, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from)?
+        && let Some((text, fx, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from, None)?
     {
         if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
             let mut f2 = vec![];
@@ -2334,6 +2486,39 @@ pub(crate) fn prep_with_spans(
     }
     let start = file_start(src);
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    // (the dependencies' prepared interfaces, their chunks' output spans with them, as prep takes them without spans)
+    let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
+    if !memo.rmeta.is_empty() && !needs_scope_source && !memo.keep_first {
+        let src1 = start.as_deref().unwrap_or(src);
+        let mut out = spans.clone();
+        if let Some((text, fx, _)) = prep_reusing(src1, crates, cfg, &memo.rmeta, memo.rmeta_from, Some(&mut out))? {
+            if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
+                let mut f2 = vec![];
+                let mut sp2 = spans.clone();
+                let p = prep_full_with_spans(src1, crates, &mut f2, cfg, Some(&mut sp2), scope_lines, memo.expanded)?;
+                let full = marked_with_spans(p, Some(&mut sp2));
+                sp2.normalize();
+                let by_line = |f: &[(u32, u32, i32)]| {
+                    let mut f = f.to_vec();
+                    f.sort_by_key(|x| x.0);
+                    f
+                };
+                if full != text || by_line(&f2) != by_line(&fx) || sp2 != out {
+                    if let Ok(p) = std::env::var("ZUSTC_PREP_VERIFY_DUMP") {
+                        let _ = std::fs::write(format!("{p}.rmeta"), &text);
+                        let _ = std::fs::write(format!("{p}.full"), &full);
+                        let _ = std::fs::write(format!("{p}.rmeta.spans"), out.to_text().replace(' ', "\n"));
+                        let _ = std::fs::write(format!("{p}.full.spans"), sp2.to_text().replace(' ', "\n"));
+                    }
+                    let what = if full != text { "text" } else if sp2 != out { "macro spans" } else { "column shifts" };
+                    return Err(format!("internal: preprocessing with the dependencies' prepared interfaces differs from the full preprocessing ({what})").into());
+                }
+            }
+            fix.extend(fx);
+            *spans = out;
+            return Ok(text);
+        }
+    }
     if memo.spec_keep || memo.spec_real.is_some() {
         return spec_prep(start.as_deref().unwrap_or(src), crates, fix, cfg, memo, Some(spans), scope_lines);
     }
@@ -2568,12 +2753,40 @@ fn assemble(outs: &[&ChunkOut], lines: &[usize], len: usize) -> (String, Vec<(u3
     (text, fx)
 }
 
+/// The spans of what assemble makes of the chunks' outputs (each one's AbsChunkSpans): the bodies in order, then
+/// each piece from the newline before it, and the newline after the last one the root's (the marks are the
+/// caller's to insert)
+fn assemble_spans(outs: &[&ChunkOut], frags: &[crate::macro_spans::SpanFrag], pieces: &[(usize, &crate::macro_spans::SpanFrag)], like: &MacroSpans) -> MacroSpans {
+    let mut sp = like.empty_like();
+    let mut at = 0usize;
+    for (o, f) in outs.iter().zip(frags) {
+        sp.push_frag(at, f);
+        at += o.text.len();
+    }
+    if !pieces.is_empty() {
+        for &(len, f) in pieces {
+            sp.push_frag(at, f);
+            at += 1 + len;
+        }
+        sp.push_origin(at, like.root_origin());
+    }
+    sp
+}
+
 /// A crate's interface preprocessed with its dependencies' prepared ones (src: the dependencies' interfaces, then
-/// its own last, from line `from` (0-based) on): its chunks' results. None when that cannot be used
+/// its own last, from line `from` (0-based) on): its chunks' results. None when that cannot be used. With spans
+/// (src's, where its crates' texts carry their own), the chunks' output spans too
 pub fn rmeta(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize) -> R<Option<Rmeta>> {
+    rmeta_with_spans(src, crates, cfg, deps, from, None)
+}
+
+pub fn rmeta_with_spans(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize, spans: Option<MacroSpans>,
+) -> R<Option<Rmeta>> {
     let renamed = std_renames(src);
     let src: &str = renamed.as_deref().unwrap_or(src);
-    let Some((_, _, made)) = prep_reusing(src, crates, cfg, deps, 0)? else { return Ok(None) };
+    let mut spans = spans;
+    let Some((_, _, made)) = prep_reusing(src, crates, cfg, deps, 0, spans.as_mut())? else { return Ok(None) };
     let out = made.into_iter().filter(|&(line, _, _)| line >= from).map(|(_, k, o)| (k, o)).collect();
     Ok(Some(Rmeta { out }))
 }
@@ -2584,9 +2797,12 @@ type Reused = (String, Vec<(u32, u32, i32)>, Vec<(usize, (u64, u64), ChunkOut)>)
 /// Preprocessing that takes the chunks the dependencies' prepared interfaces hold (from line `from` (0-based) on)
 /// as they are: the other chunks are preprocessed in a source where those are skeletons (as prep_inc does with the
 /// unchanged ones). (text, column shifts, the chunks preprocessed here: (start line, key, result)); Ok(None) if it
-/// cannot be used (the caller preprocesses the whole)
+/// cannot be used (the caller preprocesses the whole). With spans (src's), they become the text's, as
+/// prep_full_with_spans and marked_with_spans make them (normalized), and a chunk is taken only with its output
+/// spans, for input spans of the same pattern (InPattern)
 fn prep_reusing(
     src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize,
+    spans: Option<&mut MacroSpans>,
 ) -> R<Option<Reused>> {
     let (starts, balanced) = chunk_starts(src, &mut None);
     if !balanced {
@@ -2602,11 +2818,18 @@ fn prep_reusing(
     }
     lines.push(line + count_nl(&sb[at..]) + 1);
     let nchunk = starts.len();
-    let text_of = |j: usize| -> &str {
-        let e = if j + 1 < nchunk { starts[j + 1].0 } else { src.len() };
-        &src[starts[j].0..e]
-    };
+    let end_of = |j: usize| if j + 1 < nchunk { starts[j + 1].0 } else { src.len() };
+    let text_of = |j: usize| -> &str { &src[starts[j].0..end_of(j)] };
     let hs: Vec<u64> = (0..nchunk).map(|j| fnv(FNV0, text_of(j).as_bytes())).collect();
+    // (each chunk's input spans: what its key adds, and the origins its output's are told by)
+    let pats: Vec<InPattern> = match spans.as_deref() {
+        Some(sp) => {
+            let sorted = sp.locations_sorted();
+            (0..nchunk).map(|j| in_pattern(sp, sorted, text_of(j), starts[j].0, lines[j] as u32 + 1)).collect()
+        }
+        None => vec![],
+    };
+    let key_of = |j: usize| (hs[j], starts[j].1 ^ pats.get(j).map_or(0, |p| p.key));
     // (the delimiters must match chunk by chunk, as in prep_inc: a skeleton keeps a chunk's)
     let mut open: Vec<u8> = vec![];
     for j in 0..nchunk {
@@ -2634,37 +2857,71 @@ fn prep_reusing(
     }
     names.sort();
     let free = item_free(&defs, &names);
-    // (a chunk a dependency holds: its result, and the skeleton that stands for it)
+    let root = spans.as_deref().map(MacroSpans::root_origin);
+    // (a chunk a dependency holds: its result, and the skeleton that stands for it; with spans, its output spans told
+    // by its input's)
     let mut reused: Vec<Option<(&ChunkOut, String)>> = Vec::with_capacity(nchunk);
+    let mut reused_spans: Vec<Option<AbsChunkSpans>> = (0..nchunk).map(|_| None).collect();
     for j in 0..nchunk {
-        let hit = (lines[j] >= from).then(|| deps.iter().find_map(|d| d.out.get(&(hs[j], starts[j].1)))).flatten();
+        let hit = (lines[j] >= from).then(|| deps.iter().find_map(|d| d.out.get(&key_of(j)))).flatten();
+        let hit = match (hit, root) {
+            (Some(o), Some(root)) => {
+                let line1 = lines[j] as u32 + 1;
+                let origins = &pats[j].origins;
+                let got = o.spans.as_ref().and_then(|sp| {
+                    let body = decode_frag(&sp.body, origins, root, line1)?;
+                    let pieces = sp.pieces.iter().map(|f| decode_frag(f, origins, root, line1)).collect::<Option<Vec<_>>>()?;
+                    Some((body, pieces))
+                });
+                match got {
+                    Some(g) => {
+                        reused_spans[j] = Some(g);
+                        Some(o)
+                    }
+                    None => None,
+                }
+            }
+            (hit, _) => hit,
+        };
         reused.push(hit.and_then(|o| {
             let (sk, _, keeps) = skeleton(text_of(j), &names, &free);
             (!keeps).then_some((o, sk))
         }));
+        if reused[j].is_none() {
+            reused_spans[j] = None;
+        }
     }
     let missing: Vec<bool> = reused.iter().map(Option::is_none).collect();
     let mut made: Vec<Option<ChunkOut>> = (0..nchunk).map(|_| None).collect();
+    let mut made_spans: Vec<Option<AbsChunkSpans>> = (0..nchunk).map(|_| None).collect();
     if missing.iter().any(|&m| m) {
         let mut red = String::with_capacity(src.len() / 2);
+        // (the reduced source's spans: a preprocessed chunk's own, from the input's, at its place there)
+        let mut red_spans = spans.as_deref().map(MacroSpans::empty_like);
         for (j, r) in reused.iter().enumerate() {
             match r {
                 Some((_, sk)) => red.push_str(sk),
-                None => red.push_str(text_of(j)),
+                None => {
+                    if let (Some(rs), Some(sp)) = (red_spans.as_mut(), spans.as_deref()) {
+                        rs.copy_into_tail(red.len(), sp, starts[j].0, text_of(j).len());
+                    }
+                    red.push_str(text_of(j))
+                }
             }
         }
         let mut f = vec![];
         // Only the current crate uses its item positions for aggregate trait lookup.
         // An interface being prepared for storage has no current-crate callers.
-        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from), false) {
+        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, red_spans.as_mut(), Some(from), false) {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
         if p.keeps_scope_source() {
             return Ok(None);
         }
-        let Some(got) = split_out(&p, &lines, &f, &missing) else { return Ok(None) };
+        let Some((got, frags)) = split_out_with_spans(&p, &lines, &f, &missing, red_spans.as_ref()) else { return Ok(None) };
         made = got;
+        made_spans = frags;
     }
     let mut outs: Vec<&ChunkOut> = Vec::with_capacity(nchunk);
     for j in 0..nchunk {
@@ -2675,7 +2932,51 @@ fn prep_reusing(
         }
     }
     let (text, fx) = assemble(&outs, &lines, src.len());
-    let made = made.into_iter().enumerate().filter_map(|(j, o)| o.map(|o| (lines[j], (hs[j], starts[j].1), o))).collect();
+    if let (Some(sp), Some(root)) = (spans, root) {
+        let mut bodies = Vec::with_capacity(nchunk);
+        let mut pieces: Vec<(usize, &crate::macro_spans::SpanFrag)> = vec![];
+        for j in 0..nchunk {
+            let Some((body, ps)) = reused_spans[j].as_ref().or(made_spans[j].as_ref()) else { return Ok(None) };
+            if ps.len() != outs[j].pieces.len() {
+                return Ok(None);
+            }
+            bodies.push(body.clone());
+            for (f, (_, t)) in ps.iter().zip(&outs[j].pieces) {
+                pieces.push((t.len(), f));
+            }
+        }
+        let mut out = assemble_spans(&outs, &bodies, &pieces, sp);
+        // (the marks assemble wrote before the pieces, each after the newline before its piece: inserted text, which
+        // takes the origin at the piece's start, as marked_with_spans gives it)
+        if !pieces.is_empty() {
+            let mut edits = Vec::with_capacity(pieces.len());
+            let mut at: usize = outs.iter().map(|o| o.text.len()).sum();
+            let mut k = 0;
+            for (j, o) in outs.iter().enumerate() {
+                for (l, t) in &o.pieces {
+                    edits.push((at + 1, at + 1, hoist_mark(lines[j] + l).len()));
+                    at += 1 + t.len();
+                    k += 1;
+                }
+            }
+            debug_assert_eq!(k, pieces.len());
+            out.rewrite(edits);
+        }
+        out.normalize();
+        // (the outputs made here, told by their inputs for a prepared interface: none if one cannot be)
+        for j in 0..nchunk {
+            if let (Some(o), Some((body, ps))) = (made[j].as_mut(), made_spans[j].as_ref()) {
+                let line1 = lines[j] as u32 + 1;
+                let origins = &pats[j].origins;
+                o.spans = encode_frag(body, origins, root, line1).and_then(|body| {
+                    let pieces = ps.iter().map(|f| encode_frag(f, origins, root, line1)).collect::<Option<Vec<_>>>()?;
+                    Some(ChunkSpans { body, pieces })
+                });
+            }
+        }
+        *sp = out;
+    }
+    let made = made.into_iter().enumerate().filter_map(|(j, o)| o.map(|o| (lines[j], key_of(j), o))).collect();
     Ok(Some((text, fx, made)))
 }
 
@@ -2725,11 +3026,77 @@ mod tests {
         let src = format!("{own}\n{a}\n");
         let crates: Vec<String> = ["a", ":a=a"].iter().map(|x| x.to_string()).collect();
         let from = own.matches('\n').count() + 1;
-        let (text, fx, made) = prep_reusing(&src, &crates, None, &[r], from).unwrap().unwrap();
+        let (text, fx, made) = prep_reusing(&src, &crates, None, &[r], from, None).unwrap().unwrap();
         assert!(made.iter().all(|m| m.0 < from), "a dependency chunk was preprocessed again");
         let mut f2 = vec![];
         assert_eq!(text, marked(prep_full(&src, &crates, &mut f2, None).unwrap()));
         assert_eq!(fx, f2);
+    }
+
+    /// With macro spans: a dependency chunk's output spans, taken from its prepared interface and told by the
+    /// dependent's input spans, are those the full preparation gives (normalized), its contexts, a hoisted item's and
+    /// a proc-macro location included, also read back from the interface's bytes
+    #[test]
+    fn prepared_interface_spans_are_the_full_preparations() {
+        use super::{Rmeta, marked_with_spans, prep_full_with_spans, prep_reusing, rmeta_with_spans};
+        use crate::macro_spans::MacroSpans;
+        // (a hoisted item, whose piece carries the macro's context; proc-macro locations where nothing is hoisted:
+        // the full preparation's locations do not follow the rename of a hoisted fn's calls)
+        let hoisting = "pub mod a {\npub fn f() -> u8 {\n    fn g() -> u8 { S(1).0 }\n    g()\n}\npub struct S(pub u8);\npub fn h() -> u8 { S(2).0 }\n}\n";
+        let plain = "pub mod a {\npub fn f() -> u8 { 1 }\npub struct S(pub u8);\npub fn h() -> u8 { S(2).0 }\n}\n";
+        for (a, located) in [(hoisting, false), (plain, true)] {
+            // (the dependency's own spans: a 2018 macro's tokens in g's and h's bodies, proc-macro locations)
+            let mut sa = MacroSpans::new(2021);
+            let e = sa.expansion(2018, true);
+            for (at, _) in a.match_indices("S(") {
+                if a[..at].ends_with("{ ") {
+                    sa.replace(at, 4, 4, [(0, e.into())]);
+                }
+            }
+            if located {
+                sa.set_proc_locations(vec![(a.find("1 }").unwrap(), 2, 19), (a.find("pub struct").unwrap(), 3, 0)]);
+            }
+            // (its interface, as ws_rmetas makes it: from a root none of the texts has)
+            let canon = format!("{a}\n");
+            let mut rs = MacroSpans::new(0);
+            rs.append(0, a.len(), 2021, Some(&sa));
+            rs.append_proc_locations(0, a.len(), 0, &sa);
+            let r = rmeta_with_spans(&canon, &["a".to_string()], None, &[], 0, Some(rs)).unwrap().unwrap();
+            assert!(!r.is_empty());
+            let r = std::sync::Arc::new(Rmeta::from_bytes(&r.to_bytes()).unwrap());
+            let own = "fn main() { let _ = a::f() + a::h(); }\n";
+            let src = format!("{own}\n{a}\n");
+            let crates: Vec<String> = ["a", ":a=a"].iter().map(|x| x.to_string()).collect();
+            let from = own.matches('\n').count() + 1;
+            // (the dependent's: its own root, of an edition of its own or the dependency's, the dependency's text after
+            // its own lines)
+            for own_edition in [2021, 2024] {
+                let mut joined = MacroSpans::new(own_edition);
+                let start = own.len() + 1;
+                joined.append(start, a.len(), 2021, Some(&sa));
+                joined.append_proc_locations(start, a.len(), from as u32, &sa);
+                let mut got = joined.clone();
+                let (text, fx, made) = prep_reusing(&src, &crates, None, &[r.clone()], from, Some(&mut got)).unwrap().unwrap();
+                assert!(made.iter().all(|m| m.0 < from), "a dependency chunk was preprocessed again");
+                let mut f2 = vec![];
+                let mut want = joined.clone();
+                let p = prep_full_with_spans(&src, &crates, &mut f2, None, Some(&mut want), Some(from), false).unwrap();
+                assert_eq!(p.moved.is_some(), !located);
+                let full = marked_with_spans(p, Some(&mut want));
+                want.normalize();
+                assert_eq!(text, full);
+                let by_line = |f: &[(u32, u32, i32)]| {
+                    let mut f = f.to_vec();
+                    f.sort_by_key(|x| x.0);
+                    f
+                };
+                assert_eq!(by_line(&fx), by_line(&f2));
+                assert_eq!(got.to_text(), want.to_text());
+                assert_eq!(got, want);
+                assert!(want.has_macro_context());
+                assert_eq!(want.has_proc_locations(), located);
+            }
+        }
     }
 
     /// chunk_range: a chunk starts at the start of a line that holds nothing but white space before the item, also

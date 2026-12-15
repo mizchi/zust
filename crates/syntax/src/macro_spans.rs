@@ -229,6 +229,15 @@ impl ScopeOffsets {
 
 type Locations = Vec<(usize, u32, u32)>;
 
+/// The spans of a piece of a source (MacroSpans::frag), by offset from its start: (offset, origin) with the origin at
+/// 0 first, and the locations and occurrences as (offset, line, column)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpanFrag {
+    pub changes: Vec<(u32, TokenOrigin)>,
+    pub locs: Vec<(u32, u32, u32)>,
+    pub occs: Vec<(u32, u32, u32)>,
+}
+
 /// One of a round's disjoint replacements, with the locations of its tokens: (start, old length, new length, the
 /// locations and the occurrences, by offset in the new text)
 pub(crate) type LocatedEdit = (usize, usize, usize, Locations, Locations);
@@ -811,6 +820,77 @@ impl MacroSpans {
             let last = from.partition_point(|&(at, _, _)| at < start + len);
             locations.extend(from[first..last].iter().map(|&(at, line, col)| (dest + at - start, line, col)));
         }
+    }
+
+    /// The same root, expansion count and location tracking, with no changes or locations: spans built piece by piece
+    /// (push_frag), or a source made of some of this one's pieces (copy_into_tail)
+    pub(crate) fn empty_like(&self) -> Self {
+        Self { root: self.root, next_expansion: self.next_expansion, track_locations: self.track_locations, ..Self::new(0) }
+    }
+
+    /// The origin of the text no change covers
+    pub(crate) fn root_origin(&self) -> TokenOrigin {
+        self.root
+    }
+
+    /// The spans of start..end, by offset from start: the origin at start, then each change in the range; the
+    /// locations in it, their lines as they are
+    pub(crate) fn frag(&self, start: usize, end: usize) -> SpanFrag {
+        self.frag_with(start, end, self.locations_sorted())
+    }
+
+    /// frag, told whether the locations and the occurrences are in order (locations_sorted, asked once for many)
+    pub(crate) fn frag_with(&self, start: usize, end: usize, sorted: (bool, bool)) -> SpanFrag {
+        let from = self.changes.partition_point(|&(at, _)| at <= start);
+        let to = self.changes.partition_point(|&(at, _)| at < end).max(from);
+        let mut changes = Vec::with_capacity(to - from + 1);
+        changes.push((0u32, self.at(start)));
+        changes.extend(self.changes[from..to].iter().map(|&(at, o)| ((at - start) as u32, o)));
+        let located = |l: &Locations, sorted: bool| -> Vec<(u32, u32, u32)> {
+            if sorted {
+                let a = l.partition_point(|&(at, _, _)| at < start);
+                let b = l.partition_point(|&(at, _, _)| at < end).max(a);
+                l[a..b].iter().map(|&(at, line, col)| ((at - start) as u32, line, col)).collect()
+            } else {
+                // (out of order: a hoisted item's, which the full preparation lists after the text's, in its order)
+                l.iter().filter(|&&(at, _, _)| start <= at && at < end).map(|&(at, line, col)| ((at - start) as u32, line, col)).collect()
+            }
+        };
+        let (a, b) = sorted;
+        SpanFrag { changes, locs: located(&self.proc_locations, a), occs: located(&self.occurrences, b) }
+    }
+
+    /// Whether the locations and the occurrences are each in the order of their offsets
+    pub(crate) fn locations_sorted(&self) -> (bool, bool) {
+        let sorted = |l: &Locations| l.windows(2).all(|w| w[0].0 <= w[1].0);
+        (sorted(&self.proc_locations), sorted(&self.occurrences))
+    }
+
+    /// A fragment (frag) put at dest, past everything already here
+    pub(crate) fn push_frag(&mut self, dest: usize, f: &SpanFrag) {
+        self.changes.extend(f.changes.iter().map(|&(at, o)| (dest + at as usize, o)));
+        self.proc_locations.extend(f.locs.iter().map(|&(at, line, col)| (dest + at as usize, line, col)));
+        self.occurrences.extend(f.occs.iter().map(|&(at, line, col)| (dest + at as usize, line, col)));
+    }
+
+    /// An origin from `at` on, past everything already here
+    pub(crate) fn push_origin(&mut self, at: usize, origin: TokenOrigin) {
+        self.changes.push((at, origin));
+    }
+
+    /// The same spans with no change that repeats the origin before it, and of several changes at one offset only the
+    /// last (the one `at` reads): the form every preparation gives, whichever way it was made
+    pub(crate) fn normalize(&mut self) {
+        let mut out: Vec<(usize, TokenOrigin)> = Vec::with_capacity(self.changes.len());
+        for &(at, o) in &self.changes {
+            while out.last().is_some_and(|&(a, _)| a == at) {
+                out.pop();
+            }
+            if out.last().map_or(self.root, |&(_, p)| p) != o {
+                out.push((at, o));
+            }
+        }
+        self.changes = out;
     }
 
     pub(crate) fn reconstructed(&self, len: usize, tokens: Vec<(usize, TokenOrigin)>) -> Self {

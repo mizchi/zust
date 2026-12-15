@@ -3296,7 +3296,7 @@ impl Session {
 
     /// The prepared interfaces (prep::rmeta) of the crates `need` marks, in dependency order: each one's interface
     /// preprocessed after its dependencies' (as a dependent's source has them, unpruned), their chunks taken from
-    /// theirs. None for a crate whose text or a dependency's carries macro spans (prep_with_spans prepares those whole)
+    /// theirs, with their texts' macro spans
     fn ws_rmetas(
         &self, crates: &[CrateSpec], loaded: &[Option<(String, crate::srcmap::SrcMap)>], dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         order: &[usize], all_deps: &dyn Fn(usize) -> Vec<usize>, need: &[bool], out_dir: &std::path::Path,
@@ -3308,19 +3308,31 @@ impl Session {
             }
             let deps = all_deps(j);
             let text_of = |k: usize| dep_loaded[k].as_ref().or(loaded[k].as_ref());
-            if deps.iter().chain(std::iter::once(&j)).any(|&k| text_of(k).is_none_or(|t| t.1.macro_spans.is_some())) {
+            if deps.iter().chain(std::iter::once(&j)).any(|&k| text_of(k).is_none()) {
                 continue;
             }
             // (as ws_source joins them, each interface and a newline. Without its own text and the newline after it: a
             // chunk starts at a line's first token after another token only, and the first one's would take that line)
+            // (and their spans, each text's own contexts and proc-macro locations, as ws_source joins those, from a root
+            // that is none of theirs: what a chunk's output spans are is then told by its input's, wherever the root's
+            // text is (prep::rmeta_with_spans))
             let mut src = String::new();
-            for &k in &deps {
-                src.push_str(&text_of(k).unwrap().0);
+            let mut spans = crate::macro_spans::MacroSpans::new(0);
+            let mut lines_before = 0u32;
+            let mut from = 0usize;
+            for &k in deps.iter().chain(std::iter::once(&j)) {
+                let (t, m) = text_of(k).unwrap();
+                if k == j {
+                    from = n_lines(&src) as usize;
+                }
+                spans.append(src.len(), t.len(), crates[k].edition.unwrap_or(self.opts.edition), m.macro_spans.as_ref());
+                if let Some(ms) = &m.macro_spans {
+                    spans.append_proc_locations(src.len(), t.len(), lines_before, ms);
+                }
+                src.push_str(t);
                 src.push('\n');
+                lines_before += n_lines(t) + 1;
             }
-            let from = n_lines(&src) as usize;
-            src.push_str(&text_of(j).unwrap().0);
-            src.push('\n');
             let mut names: Vec<String> = deps.iter().chain(std::iter::once(&j)).map(|&k| crates[k].name.clone()).collect();
             names.extend(externs_of(crates, loaded, dep_loaded, j, &deps, self.opts.edition));
             let c = &crates[j];
@@ -3329,6 +3341,8 @@ impl Session {
             // (kept in out_dir/<name>.rmeta: the key of what it was made from, then it (prep::Rmeta::to_bytes))
             let mut h = KeyHasher::new();
             h.add(&self.cid);
+            h.add("with spans");
+            h.add(&spans.key());
             h.add(&src);
             h.add(&names);
             h.add(&format!("{cfg:?}"));
@@ -3342,7 +3356,7 @@ impl Session {
                 }
             }
             let dep_rmeta: Vec<_> = deps.iter().filter_map(|&k| out[k].clone()).collect();
-            out[j] = crate::prep::rmeta(&src, &names, Some(&cfg), &dep_rmeta, from)?.map(std::sync::Arc::new);
+            out[j] = crate::prep::rmeta_with_spans(&src, &names, Some(&cfg), &dep_rmeta, from, Some(spans))?.map(std::sync::Arc::new);
             if let (false, Some(r)) = (self.opts.no_cache, &out[j]) {
                 let mut b = key.to_vec();
                 b.extend_from_slice(&r.to_bytes());
