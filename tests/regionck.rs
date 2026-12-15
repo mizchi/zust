@@ -16238,7 +16238,9 @@ fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
     // with bounds) are its impl's by position: an impl with as many and the same bounds must use them as the trait does,
     // so `fn foo<'a: 'static>(&'a self)` for `fn foo<'a: 'static, 'late>(&'late self)` is E0308 "method not compatible
     // with trait" at the impl's fn, `impl Trait` results too (impl-trait/in-trait/do-not-imply-from-trait-impl.rs), and
-    // two early-bound lifetimes used the other way round E0623 "lifetime mismatch". Each as rustc 1.97, by line)
+    // two early-bound lifetimes used the other way round E0623 "lifetime mismatch". A GAT predicate on a type that names
+    // its lifetime (`&'a (): 'static`) and an outlives that only a projection's well-formedness gives (`<&'a &'b () as
+    // P>::X`) are not compared. Each as rustc 1.97, by line)
     part118_cases(&[
         ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where 'x: 'b; }\n", None, None),
         ("trait Tr<'t> { type X<'a> where 'a: 't; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", None, None),
@@ -16275,5 +16277,7 @@ fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
         ("trait Foo { fn foo<'a: 'static, 'late>(&'late self) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static, 'l>(&'l self) -> impl Sized { 0 } }\nfn g(s: &str) { let _ = s.foo(); }\n", None, None),
         ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized + 'static { *x } }\n", None, None),
         ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> u8; }\nstruct S<'s>(&'s u8);\nimpl<'s> Foo for S<'s> { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x + *self.0 } }\n", None, None),
+        ("trait Tr {\n    type X<'a> where &'a (): 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where &'a (): 'static, 'a: 'x;\n}\n", None, None),
+        ("trait P { type X; }\nimpl<T> P for T { type X = (); }\ntrait F {\n    fn f<'a, 'b>(x: &'a u8, y: &'b u8)\n        -> <&'a &'b () as P>::X;\n}\nimpl F for () {\n    fn f<'x, 'y>(x: &'y u8, y: &'x u8)\n        -> <&'x &'y () as P>::X { () }\n}\n", None, None),
     ]);
 }

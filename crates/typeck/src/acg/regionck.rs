@@ -7802,9 +7802,14 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> Option<&'static
     // (lifetimes bounded by one another or by 'static are early-bound: the impl's are the declaration's by their
     // places among them, which E0195 compares, with the same bounds (`fn foo<'a: 'static>(&'a self)` for `fn foo<'a:
     // 'static, 'late>(&'late self)`: the declaration's `&'late Self` does not outlive the impl's `&'static Self`,
-    // impl-trait/in-trait/do-not-imply-from-trait-impl.rs). Not compared with other bounds)
+    // impl-trait/in-trait/do-not-imply-from-trait-impl.rs). Not compared with other bounds. An outlives that only the
+    // well-formedness of a projection's self type gives (`#wf`: `'b: 'a` of `<&'a &'b () as P>::X`) does not make its
+    // lifetimes early-bound (RSigSyn::bounds_lifetime), and is left out)
+    fn declared(r: &RSigSyn) -> impl Iterator<Item = (u8, u8)> + '_ {
+        r.outlives.iter().copied().filter(|&(a, b)| !r.derived.iter().any(|d| d.0 == "#wf" && d.1 == a && d.2 == b))
+    }
     let early = |r: Option<&RSigSyn>| -> Vec<u8> {
-        let mut v: Vec<u8> = r.map(|r| r.outlives.iter().flat_map(|&(a, b)| [a, b]).filter(|&c| c != R_STATIC).collect()).unwrap_or_default();
+        let mut v: Vec<u8> = r.map(|r| declared(r).flat_map(|(a, b)| [a, b]).filter(|&c| c != R_STATIC).collect()).unwrap_or_default();
         v.sort_unstable();
         v.dedup();
         v
@@ -7815,8 +7820,8 @@ pub fn impl_sig_mismatch(prog: &Program, decl: u32, imp: u32) -> Option<&'static
     }
     if !de.is_empty() {
         let to_d = |c: u8| if c == R_STATIC { Some(R_STATIC) } else { me.iter().position(|&x| x == c).map(|k| de[k]) };
-        let mut mo: Vec<(u8, u8)> = mr.map(|r| r.outlives.iter().filter_map(|&(a, b)| Some((to_d(a)?, to_d(b)?))).collect()).unwrap_or_default();
-        let mut d_o: Vec<(u8, u8)> = dr.map(|r| r.outlives.clone()).unwrap_or_default();
+        let mut mo: Vec<(u8, u8)> = mr.map(|r| declared(r).filter_map(|(a, b)| Some((to_d(a)?, to_d(b)?))).collect()).unwrap_or_default();
+        let mut d_o: Vec<(u8, u8)> = dr.map(|r| declared(r).collect()).unwrap_or_default();
         mo.sort_unstable();
         mo.dedup();
         d_o.sort_unstable();

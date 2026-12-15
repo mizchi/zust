@@ -21622,10 +21622,12 @@ fn names_word(text: &str, w: &str) -> bool {
 
 /// A generic associated type's lifetimes and the outlives among them its text writes, inline (`<'a: 'b>`) or in its
 /// where clause (`where 'a: 'b + 'c`): (lifetime names in order, (from, to, offset in the text) with `'static` as -1,
-/// whether one names a lifetime not its own (the trait's, the impl's), which is left out)
+/// whether one names a lifetime not its own (the trait's, the impl's), which is left out, or a type predicate names a
+/// lifetime in its type (`&'a (): 'static`, which gives `'a: 'static`), which is not read)
 fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
     let mut names = vec![];
     let mut raw: Vec<(String, String, usize)> = vec![];
+    let mut typed = false;
     let Some(lt) = t.find('<') else { return (names, vec![], false) };
     let mut depth = 0i32;
     let mut gt = None;
@@ -21660,6 +21662,7 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
                 // (at the bound, as rustc points: `'a2` of `'b2: 'a2`)
                 if let Some(c) = part.find(':') {
                     let l = part[..c].trim();
+                    typed |= !l.starts_with('\'') && l.contains('\'');
                     if l.starts_with('\'') {
                         let mut at = c + 1;
                         for b in part[c + 1..].split('+') {
@@ -21697,7 +21700,7 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
         _ => Some(names.iter().position(|x| x == n).map_or(-2, |k| k as i32)),
     };
     let rel: Vec<(i32, i32, usize)> = raw.iter().filter_map(|(a, b, o)| Some((idx(a)?, idx(b)?, *o))).collect();
-    let outer = rel.len() < raw.len() || rel.iter().any(|&(a, b, _)| a == -2 || b == -2);
+    let outer = typed || rel.len() < raw.len() || rel.iter().any(|&(a, b, _)| a == -2 || b == -2);
     (names, rel, outer)
 }
 
