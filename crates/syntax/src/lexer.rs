@@ -3746,17 +3746,17 @@ impl<'a> StableHoist<'a> {
     /// The suffix of the i-th nested name, None where it keeps the position's. dup: another item has its name. A name
     /// that has a suffix takes no second one, but where it is another's too: `fn imp` in a nested `fn imp`, which
     /// the outer one's rename gave the outer one's name
-    fn suffix(&mut self, nested: &[(Vec<u8>, usize, u8)], i: usize, dup: bool) -> Option<Vec<u8>> {
-        let (n, b, _) = &nested[i];
+    /// (same: the nested items of its name, (their number, their block) in order; n its name, b its block)
+    fn suffix(&mut self, same: &[(usize, usize)], i: usize, dup: bool, n: &[u8], b: usize) -> Option<Vec<u8>> {
         if stable_hoisted(n) && !dup {
             return None;
         }
-        let h = self.path(*b)?;
+        let h = self.path(b)?;
         // (its number among the blocks of this path with an item of this name, `{ struct Bar; } { struct Bar; }`)
         let mut seen: Vec<usize> = vec![];
-        for (m, c, _) in &nested[..i] {
-            if m == n && c != b && !seen.contains(c) && self.path(*c) == Some(h) {
-                seen.push(*c);
+        for &(_, c) in same.iter().take_while(|x| x.0 < i) {
+            if c != b && !seen.contains(&c) && self.path(c) == Some(h) {
+                seen.push(c);
             }
         }
         let mut v = h;
@@ -5026,7 +5026,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         0
     };
     // トップレベルのアイテムの名前 (入れ子のアイテムを外に出すとぶつかるもの)
-    let mut top_names: Vec<Vec<u8>> = vec![];
+    let mut top_names: LSet<&[u8]> = LSet::default();
     let mut k = 0;
     while k < toks.len() {
         let t = tok(k);
@@ -5043,7 +5043,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             if depth == 0 && nest == 0 && matches!(t, b"fn" | b"struct" | b"enum" | b"const" | b"static" | b"union" | b"trait" | b"type") && k + 1 < toks.len() {
                 let nk = if t == b"static" && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
                 if nk < toks.len() && toks[nk].0 == 0 {
-                    top_names.push(tok(nk).to_vec());
+                    top_names.insert(tok(nk));
                 }
             }
             let in_body = fn_bodies.last().is_some_and(|&(d, _)| depth > d);
@@ -5446,11 +5446,18 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     let mut rename_ns: Vec<u8> = vec![];
     let mut existing_names: Option<LSet<&[u8]>> = None;
     let mut stable_names = StableHoist::new(s, &toks, if owner_names.is_none() { crates } else { &[] });
+    // (each name's nested items, (their number, their block) in order: a crate's text has hundreds of them)
+    let mut same_name: LMap<&[u8], Vec<(usize, usize)>> = LMap::default();
+    for (j, (m, c, _)) in nested_names.iter().enumerate() {
+        same_name.entry(m.as_slice()).or_default().push((j, *c));
+    }
+    let mut body_close: Option<LMap<usize, usize>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
+        let same = &same_name[n.as_slice()];
         // (an item of a crate's item: named from its place, whether or not another has its name here)
-        let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        let stable = stable_names.suffix(&nested_names, i, dup);
+        let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice());
+        let stable = stable_names.suffix(same, i, dup, n, *b);
         if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
@@ -5473,18 +5480,28 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             None
         };
-        if let Some((open, close)) = bodies.iter().find(|x| x.0 == *b).copied().or_else(|| close_of(*b).map(|c| (*b, c))) {
+        let body_close = body_close.get_or_insert_with(|| {
+            let mut m = LMap::default();
+            for &(open, close) in &bodies {
+                m.entry(open).or_insert(close);
+            }
+            m
+        });
+        if let Some((open, close)) = body_close.get(b).map(|&c| (*b, c)).or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
             // Items with the same original name in one scope can occupy separate namespaces.
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
-            let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
+            let first = same.iter().find(|x| x.1 == *b).map_or(i, |x| x.0);
             match &stable {
                 Some(suffix) => nn.extend_from_slice(suffix),
                 None => nn.extend_from_slice(format!("__h{first}").as_bytes()),
             }
             // Avoid capturing any identifier already present in a declaration or a use.
+            // (the new name has `__h` and ends in a digit or `_`: only such identifiers can be it)
             let existing = existing_names.get_or_insert_with(|| toks.iter().filter(|t| t.0 == 0)
-                .map(|&(_, a, b)| &s[a..b]).collect());
+                .map(|&(_, a, b)| &s[a..b])
+                .filter(|w| w.last().is_some_and(|c| c.is_ascii_digit() || *c == b'_') && w.windows(3).any(|x| x == b"__h"))
+                .collect());
             while existing.contains(nn.as_slice()) { nn.push(b'_'); }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
@@ -5500,12 +5517,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             .map(|r| r.2.as_slice()).collect();
         let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern, &|k| !item_pattern(k)) };
         let mut local_toks = vec![false; toks.len()];
+        let unscoped_names: LSet<&[u8]> = renames.iter().filter(|r| !lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
         for k in 0..toks.len() {
             if !(toks[k].0 == 0 && tok(k) == b"let") {
                 continue;
             }
             let nk = if k + 1 < toks.len() && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
-            if nk >= toks.len() || toks[nk].0 != 0 || !renames.iter().any(|r| !lifted_anons.contains(&r.0) && r.2.as_slice() == tok(nk)) {
+            if nk >= toks.len() || toks[nk].0 != 0 || !unscoped_names.contains(tok(nk)) {
                 continue;
             }
             // A constructor or a path in a pattern refers to the item, including on subsequent
@@ -5698,14 +5716,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (a type's name, also as a crate's sources have it after their items took the crate's name, `zmij__Table`
         // (`const EXTRA_SHIFT: usize = ExpShiftTable::EXTRA_SHIFT;` in a fn of zmij's): a part of it starts in upper case)
         let type_name = |n: &[u8]| (0..n.len()).any(|i| n[i].is_ascii_uppercase() && (i == 0 || (i >= 2 && &n[i - 2..i] == b"__")));
-        let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
+        let members: LSet<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
         let member_ref = |k: usize| {
-            !members.is_empty()
-                && members.contains(&tok(k))
-                && k >= 3
+            k >= 3
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
                 && toks[k - 3].0 == 0
+                && members.contains(tok(k))
                 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
         };
         let mut variant_ref = |k: usize| {
@@ -5724,19 +5741,34 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 && variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
                     .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k)))
         };
-        for (ri, r) in renames.iter().enumerate() {
-            let anon_local = lifted_anons.contains(&r.0);
-            let mut k = r.0 + 1;
-            while k < r.1 {
+        // (each block once, with the names its renames change: a crate's text has hundreds of renames, many in one
+        // block. A token's candidates are in the order of the renames, as `at`'s sort keeps them)
+        let mut blocks: Vec<(usize, usize, LMap<&[u8], Vec<usize>>)> = vec![];
+        {
+            let mut block_at: LMap<usize, usize> = LMap::default();
+            for (ri, r) in renames.iter().enumerate() {
+                let e = *block_at.entry(r.0).or_insert_with(|| {
+                    blocks.push((r.0, r.1, LMap::default()));
+                    blocks.len() - 1
+                });
+                blocks[e].2.entry(r.2.as_slice()).or_default().push(ri);
+            }
+        }
+        for (open, close, names) in &blocks {
+            let anon_local = lifted_anons.contains(open);
+            for k in open + 1..*close {
+                if toks[k].0 != 0 {
+                    continue;
+                }
+                let Some(ris) = names.get(tok(k)) else { continue };
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
                 // Labels and lifetime parameters have their own namespace, including raw labels.
                 let before = &s[..toks[k].1];
-                if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
+                if !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
                     && !number_suffix(s, toks[k].1) && !after_path(k) && !variant_ref(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
-                    at.push((k, ri));
+                    at.extend(ris.iter().map(|&ri| (k, ri)));
                 }
-                k += 1;
             }
         }
         // (同じトークンに複数あれば、その位置を囲むいちばん内側の block のもの: Rust の名前の見え方と同じ。
