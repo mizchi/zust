@@ -1097,7 +1097,7 @@ pub fn cpu_count() -> usize { 1 }
 /// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
 fn compiler_id() -> Key {
     let mut h = KeyHasher::new();
-    h.add("session-5");
+    h.add("session-6");
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut buf = [0u8; 256];
@@ -3969,6 +3969,7 @@ impl Session {
             where_all.insert(ii, all);
         }
         prog.finish_const_callable_layouts()?;
+        prog.finish_layout_projections()?;
         let read_all = |ii: usize| -> bool { where_all.get(&ii).copied().unwrap_or(true) };
         // (a fn's where clauses on what is not a parameter under a binder of their own, `fn need<T>() where for<'a> &'a
         // T: Foo<'static>`, from its header's text: obligations of its calls, the binder's lifetimes placeholders

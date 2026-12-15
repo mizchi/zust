@@ -8935,23 +8935,31 @@ impl Cx<'_> {
                 }
                 let mut cands: Vec<Vec<Ty>> = vec![];
                 let mut forwarded = Vec::new();
-                for (ci, (_, bs)) in cg.iter().enumerate() {
-                    if cargs[ci] != st {
+                let mut referents = Vec::new();
+                let mut referent = st;
+                while let Ty::Ref(_, inner) = referent {
+                    referent = *inner;
+                    referents.push(referent);
+                }
+                for (&caller, (_, bs)) in cargs.iter().zip(cg) {
+                    if caller != st && !referents.contains(&caller) {
                         continue;
                     }
                     for cb in bs {
                         let Some((n, ys)) = crate::ast_summary::bound_args(cb) else { continue };
-                        let direct = n == tr && ys.len() == want.len();
-                        let forwards = n != tr && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
+                        let direct = caller == st && n == tr && ys.len() == want.len();
+                        let forwards = (caller != st || n != tr) && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
                             clauses.iter().any(|clause| clause.body.iter().any(|pred| pred.tr == n && pred.args.is_some()))
                         });
                         if (direct || forwards)
-                            && let Some(args) = ys.iter().map(|y| self.prog.resolve_env(y, &self.env).ok()).collect::<Option<Vec<Ty>>>()
+                            && let Some(args) = ys.iter().map(|y| {
+                                self.prog.resolve_env_bound_type(y, cg, &self.env).ok()
+                            }).collect::<Option<Vec<Ty>>>()
                         {
                             if direct {
                                 cands.push(args);
                             } else {
-                                forwarded.push((n, args));
+                                forwarded.push((caller, n, args));
                             }
                         }
                     }
@@ -8960,8 +8968,8 @@ impl Cx<'_> {
                 if cands.is_empty() && !forwarded.is_empty() {
                     let types: Vec<_> = sol.iter().map(|&ty| ty.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
                     let partial: Vec<_> = want.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
-                    cands.extend(forwarded.iter().filter_map(|(name, args)| {
-                        self.prog.tdb.infer_bound_args_in(self.prog, st, &tr, &partial, Some((st, name, args)))
+                    cands.extend(forwarded.iter().filter_map(|(caller, name, args)| {
+                        self.prog.tdb.infer_bound_args_in(self.prog, st, &tr, &partial, Some((*caller, name, args)))
                     }));
                 }
                 cands.dedup();
@@ -9167,7 +9175,8 @@ impl Cx<'_> {
     /// Fill explicit holes and omitted arguments from the selected impl, through
     /// any forwarding predicates, using already known associated projections.
     #[cold]
-    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], expressions: Option<(&[&Expr], usize)>) {
+    fn args_from_partial_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], expressions: Option<(&[&Expr], usize)>) -> bool {
+        let mut learned = false;
         let declaration = std::cell::OnceCell::new();
         let names = std::cell::OnceCell::new();
         for (subject, (_, bounds)) in sig.generics.iter().enumerate() {
@@ -9221,10 +9230,12 @@ impl Cx<'_> {
                 let Some(inferred) = inferred else { continue };
                 let mut inferred_sol = sol.to_vec();
                 if formals.iter().zip(inferred).all(|(&formal, actual)| self.prog.match_ty_exact(formal, actual, &mut inferred_sol)) {
+                    learned |= sol != inferred_sol.as_slice();
                     sol.copy_from_slice(&inferred_sol);
                 }
             }
         }
+        learned
     }
 
     /// Recover the receiver's type in the caller's generic declaration.
@@ -9802,7 +9813,11 @@ impl Cx<'_> {
             self.prog.infer_callable_assoc_args(&sig.generics, &mut sol);
         }
         if sol.iter().any(|s| s.is_none_or(|ty| has_hole(self.prog, ty))) {
-            self.args_from_partial_bounds(&sig, &mut sol, expressions.map(|(args, skip, _)| (args, skip)));
+            if self.args_from_partial_bounds(&sig, &mut sol, expressions.map(|(args, skip, _)| (args, skip)))
+                && sol.iter().any(|slot| slot.is_none_or(|ty| has_hole(self.prog, ty)))
+            {
+                self.solve_assoc_bounds(&sig, &mut sol);
+            }
             // A trait method's receiver can supply a callable whose Fn bound
             // names a parameter left unsolved by the method's arguments and result.
             let callable_receiver = match sig.self_ty {
@@ -11202,6 +11217,24 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// Keep the selected supertrait's arguments when its associated type is a closure input.
+    #[cold]
+    fn inherited_callback_inputs(&self, sig: &FnSig, trait_name: &str, sol: &mut [Option<Ty>], inputs: &mut [Ty], bound: &str) {
+        if self.prog.trait_ngen.get(trait_name).and_then(|&count| sol.get(..count)).is_some_and(|args| args.contains(&None)) {
+            self.args_from_caller_bounds(sig, sol);
+        }
+        let Some((_, syntax, _)) = crate::ast_summary::parse_fn_bound(bound) else { return };
+        let names: Vec<_> = sig.generics.iter().map(|param| param.0.as_str()).collect();
+        let arguments: Vec<_> = sol.iter().enumerate().map(|(i, ty)| ty.unwrap_or(Ty::Param(i as u8))).collect();
+        for (input, syntax) in inputs.iter_mut().zip(syntax) {
+            if matches!(*input, Ty::Assoc(assoc) if assoc.base == Ty::Param(0))
+                && let Some(ty) = self.prog.signature_projection(sig, &syntax, &names, &arguments)
+            {
+                *input = ty;
+            }
+        }
+    }
+
     /// `parse(F) -> Result<F::Output, E>` can determine the type of a generic function item
     /// when the expected result fixes the output of the trait's callable blanket impl.
     fn projected_callable_hint(&self, sig: &FnSig, param: Ty, expected: Ty) -> Option<Ty> {
@@ -12104,7 +12137,7 @@ impl Cx<'_> {
                 }
             }
             // `F: Fn(A) -> B` の引数にクロージャを渡すなら、A / B をクロージャの型の手がかりにする
-            let fbt = self.fn_bound_with_text(&sig0, pt);
+            let mut fbt = self.fn_bound_with_text(&sig0, pt);
             // A caller's bound can fix a closure's input even when the
             // selected impl's receiver does not name the type parameter.
             if let Some((inputs, _, _)) = &fbt
@@ -12113,6 +12146,14 @@ impl Cx<'_> {
                 && inputs.iter().any(|&ty| self.prog.has_param(self.prog.partial_subst(ty, &sol)))
             {
                 self.impl_args_from_caller_bound(&sig0, &mut sol);
+            }
+            if let Some((inputs, _, bound)) = &mut fbt
+                && let Some(trait_name) = sig0.trait_of.as_deref()
+                && self.prog.trait_super_args.contains_key(trait_name)
+                && matches!(strip_paren(a), Expr::Closure(..))
+                && inputs.iter().any(|input| matches!(input, Ty::Assoc(assoc) if assoc.base == Ty::Param(0)))
+            {
+                self.inherited_callback_inputs(&sig0, trait_name, &mut sol, inputs, bound);
             }
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
             if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
