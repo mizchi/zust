@@ -9473,7 +9473,7 @@ impl Cx<'_> {
         }
     }
 
-    /// A trait bound can select the instance of a bare unit struct passed to a generic parameter.
+    /// A trait bound can select the type of a unit struct or an empty Option argument.
     #[cold]
     fn unit_argument_type_from_bounds(
         &self, argument: &Expr, sig: &FnSig, sol: &[Option<Ty>], param: u8, result_hint: Option<Ty>,
@@ -9490,13 +9490,23 @@ impl Cx<'_> {
             return None;
         }
         let path = PPath::of(path);
-        let base = self.prog.struct_by_p(&path, self.self_sid)?;
-        let definition = &self.prog.structs[base as usize];
-        if definition.generics.is_empty() || !self.prog.unit_structs.contains(&definition.name)
-            || self.prog.fn_by_p(&path, self.self_sid).is_some() || self.const_of(argument).is_some()
-        {
+        if self.prog.fn_by_p(&path, self.self_sid).is_some() || self.const_of(argument).is_some() {
             return None;
         }
+        let empty_option = if path.segs.last().is_some_and(|segment| segment.name == "None") {
+            self.prog.variant_by_p(&path, self.self_sid).filter(|&(id, index)| {
+                self.prog.is_prelude_ty(Ty::Struct(id))
+                    && self.prog.structs[id as usize].name == "Option"
+                    && self.prog.structs[id as usize].variants[index].name == "None"
+            }).map(|(id, _)| id)
+        } else {
+            None
+        };
+        let base = empty_option.or_else(|| {
+            let id = self.prog.struct_by_p(&path, self.self_sid)?;
+            let definition = &self.prog.structs[id as usize];
+            (!definition.generics.is_empty() && self.prog.unit_structs.contains(&definition.name)).then_some(id)
+        })?;
 
         let mut names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
         let mut solved = sol.to_vec();
@@ -9512,14 +9522,31 @@ impl Cx<'_> {
         let mut result = None;
         for bound in bounds {
             let Some((trait_name, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
-            if arguments.is_empty() || !self.prog.tdb.user.contains(&trait_name) {
+            let standard_into = empty_option.is_some() && trait_name == "Into"
+                && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From");
+            if arguments.is_empty() || !(standard_into || self.prog.tdb.user.contains(&trait_name)) {
                 continue;
             }
             let arguments = arguments.iter().map(|argument| {
                 let ty = self.prog.resolve_g(argument, &names).ok()?;
                 Some(self.prog.partial_subst(ty, &solved))
             }).collect::<Option<Vec<_>>>()?;
-            if let Some(ty) = self.prog.tdb.infer_nominal_bound_subject(self.prog, base, &trait_name, &arguments) {
+            let inferred = if standard_into {
+                match arguments.as_slice() {
+                    [target @ Ty::Struct(id)] if self.prog.base_of(*id) == base
+                        && !self.prog.has_param(*target) && !self.prog.names_placeholder(*target, 0) =>
+                    {
+                        let [item] = self.prog.structs[*id as usize].args.as_slice() else { continue };
+                        // From<T> for Option<T> also accepts a None when T is itself Option.
+                        // If the payload has that same nominal head, the two choices remain ambiguous.
+                        (!matches!(item, Ty::Struct(id) if self.prog.base_of(*id) == base)).then_some(*target)
+                    }
+                    _ => None,
+                }
+            } else {
+                self.prog.tdb.infer_nominal_bound_subject(self.prog, base, &trait_name, &arguments)
+            };
+            if let Some(ty) = inferred {
                 if result.is_some_and(|previous| previous != ty) {
                     return None;
                 }

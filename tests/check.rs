@@ -2,6 +2,24 @@
 use zustc::{Options, Session};
 
 #[test]
+fn into_option_infers_the_payload_of_none_when_unique() {
+    let source = r#"
+struct Id;
+fn accept(parent: impl Into<Option<Id>>) {
+    let _ = parent.into();
+}
+fn main() { accept(None); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let ambiguous = source.replace("Into<Option<Id>>", "Into<Option<Option<Id>>>");
+    let diagnostics = check(&ambiguous);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("type annotations needed")), "{diagnostics:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
