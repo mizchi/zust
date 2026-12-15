@@ -1680,6 +1680,22 @@ pub fn std_renames(src: &str) -> Option<String> {
     // (src's tokens, when a name is to be renamed or a `use` is read)
     let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
     let scopes_base: std::cell::OnceCell<UseScopesBase> = std::cell::OnceCell::new();
+    // (what follows each `mod` and `as` keyword, the words around it no identifier's: where a local module of a
+    // rename's module name is declared or imported. Found once for every rename that asks, not again for each)
+    let module_tails: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
+    let module_tails = || module_tails.get_or_init(|| {
+        let mut tails = vec![];
+        for keyword in ["mod", "as"] {
+            for at in memchr::memmem::find_iter(b, keyword.as_bytes()) {
+                let end = at + keyword.len();
+                if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
+                    continue;
+                }
+                tails.push(src[end..].trim_start());
+            }
+        }
+        tails
+    });
     for &(m, name, to) in STD_RENAMES {
         if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc }) || !src.contains(name) {
             continue;
@@ -1692,22 +1708,18 @@ pub fn std_renames(src: &str) -> Option<String> {
         if !crate::lexer::may_have_module_function(src, m, name) && !has_imports {
             continue;
         }
-        let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
-            let end = at + keyword.len();
-            if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
-                return false;
-            }
-            let tail = src[end..].trim_start();
+        let local_module = module_tails().iter().any(|tail| {
             let starts_with_name = |name| tail.strip_prefix(name).is_some_and(|rest| rest.bytes().next().is_none_or(|c| !is_id(c)));
             tail.starts_with("/*") || tail.starts_with("//") || starts_with_name(m)
                 || (m == "mpsc" && ["std", "core", "alloc"].into_iter().any(starts_with_name))
-        }));
+        });
         let scoped = (has_imports || local_module)
             .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize(b)))), src, m, name));
         let cur = std::mem::take(&mut out);
         let cb = cur.as_bytes();
         let mut i = 0;
-        while let Some(k) = cur[i..].find(name) {
+        let finder = memchr::memmem::Finder::new(name);
+        while let Some(k) = finder.find(&cb[i..]) {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));

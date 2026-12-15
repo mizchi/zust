@@ -187,6 +187,9 @@ pub struct Analysis {
     pub encl: Mutex<FxMap<u32, Vec<(Expr, bool)>>>,
     /// 関数ごとのシグネチャのハッシュ (0 はまだ: キーを作るたびに参照先のシグネチャをたどり直さない)
     pub sig_keys: Mutex<Vec<Key>>,
+    /// The program's non-generic type aliases, for the keys of the fns that read a constant (fn_key_r): made at the
+    /// first such key, not again for each
+    pub aliases_key: std::sync::OnceLock<Key>,
     /// 依存するクレートのテキストの範囲と、そこから見えるクレート (CrateCtx::dep_ranges)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The definitions of the program's associated types (not the prelude's), for the functions' cache keys: all of
@@ -4441,6 +4444,18 @@ impl Session {
             // items for each impl and supertrait is dear in a program of many impls)
             let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
                 .filter_map(|(ti, ts)| ts.trait_decl.as_deref().map(|d| (ti, d))).collect();
+            // (of each declaration, the bounds its header writes on `Self`, made at the first impl that asks for them:
+            // not again for each impl and supertrait)
+            let decl_heads: Vec<std::cell::OnceCell<String>> = trait_decls.iter().map(|_| std::cell::OnceCell::new()).collect();
+            let decl_head = |k: usize| -> &str {
+                decl_heads[k].get_or_init(|| {
+                    let ti = trait_decls[k].0;
+                    let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
+                    // (the bounds on `Self` alone: `trait A<T: From<u8>>: From<u16>` writes `From<u16>`, and
+                    // `T: From<u8>` is the parameter's)
+                    header_self_bounds(h.split('{').next().unwrap_or(""))
+                })
+            };
             for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
                 let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
                 let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -4557,14 +4572,10 @@ impl Session {
                     }
                     // (a supertrait written with arguments, `trait UInt: From<u8>`: the recorded name has lost them,
                     // and `u16: From` of any argument is not the goal (the prelude's `From` holds only String's impls))
-                    let with_args: Vec<(String, bool)> = trait_decls.iter().filter(|&&(_, d)| d == tr || supers.iter().any(|x| x == d)).flat_map(|&(ti, decl)| {
+                    let with_args: Vec<(String, bool)> = trait_decls.iter().enumerate().filter(|&(_, &(_, d))| d == tr || supers.iter().any(|x| x == d)).flat_map(|(k, &(_, decl))| {
                         let mut found = vec![];
                         let params = prog.trait_parameters(decl);
-                        let h = blank_comments(src.get(items[ti].start..items[ti].end).unwrap_or(""));
-                        // (the bounds on `Self` alone: `trait A<T: From<u8>>: From<u16>` writes `From<u16>`, and
-                        // `T: From<u8>` is the parameter's)
-                        let h = header_self_bounds(h.split('{').next().unwrap_or(""));
-                        let h = h.as_str();
+                        let h = decl_head(k);
                         let open = format!("{sup}<");
                         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
                         // (the depth of `<` at a place: one nested in another bound's arguments, `PartialEq<u16>` in
@@ -5051,7 +5062,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -14299,7 +14310,7 @@ impl Session {
     fn fn_key_r(&self, a: &Analysis, id: usize, closed: Option<&[bool]>, check: bool) -> Key {
         // (the program's non-generic type aliases: a constant's cast through one (`257u32 as Lane`) changes its
         // value, and a function that uses the constant, when the alias does. Order-independent)
-        let aliases = || {
+        let aliases = || *a.aliases_key.get_or_init(|| {
             let mut k: Key = 0;
             for (n, (g, t)) in &a.prog.aliases {
                 if g.is_empty() {
@@ -14310,7 +14321,7 @@ impl Session {
                 }
             }
             k
-        };
+        });
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
