@@ -182,6 +182,18 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
     }
     let Some(m) = e.find("mismatched types: expected `") else { return false };
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
+    // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
+    // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
+    // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,
+    // rpitit-mismatch-missing-item-name-issue-161915). Not where a coercion may go to a trait object, nor with a hole)
+    let hole = |t: &str| {
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
+            w == "_" || (w.len() > 1 && w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    if tys.len() == 2 && tys.iter().any(|t| t.contains(crate::types::RPITIT_PREFIX)) && tys.iter().all(|t| !t.contains("dyn ") && !hole(t)) {
+        return true;
+    }
     // (the placeholders named: `T#`)
     let names = |t: &str| -> Vec<String> {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).filter_map(|w| w.strip_suffix('#')).map(str::to_string).collect()
@@ -1477,6 +1489,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
+    let r = if placeholder { r.map_err(|e| cx.prog.rpitit_shown(e)) } else { r };
     let r = if placeholder { r.map_err(|e| e.replace(" #)", ")").replace(" #>", ">").replace(" #,", ",").replace("#`", "`").replace("#>", ">").replace("#,", ",").replace("#:", ":")) } else { r };
     let r = r.map_err(|e| if solved(&e) {
         e.replace(crate::traits::SOLVED_NO, "(E0277)")

@@ -16260,6 +16260,47 @@ impl Program {
         Some((target, error))
     }
 
+    /// A message with each placeholder of the hidden associated type of a trait method's `impl Trait` result
+    /// (ast_summary's RPITIT_PREFIX, `<T# as Original>::__rpitit_f#`) shown as rustc shows it, by the bounds the trait
+    /// writes (`impl Fn()`)
+    pub fn rpitit_shown(&self, m: String) -> String {
+        if !m.contains(crate::types::RPITIT_PREFIX) {
+            return m;
+        }
+        let g = self.structs.assoc_placeholders.lock().unwrap();
+        // (each one the message names: its name, how it is shown, and its type parameter)
+        let mut found: Vec<(String, String, String)> = Vec::new();
+        for (&s, (base, b, name)) in &g.1 {
+            if !name.starts_with(crate::types::RPITIT_PREFIX) {
+                continue;
+            }
+            let full = &self.structs[s as usize].name;
+            if !m.contains(full.trim_end_matches('#')) {
+                continue;
+            }
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            let tr = tr.path_tail().unwrap_or(tr);
+            let Some(decl) = self.assoc_bounds.get(&(tr.to_string(), name.clone())) else { continue };
+            // (the Sized ast_summary puts last when the `impl` does not write `?Sized`)
+            let n = if decl.len() > 1 && decl.last().is_some_and(|x| x == "Sized") { decl.len() - 1 } else { decl.len() };
+            let shown: Vec<String> = decl[..n].iter().map(|x| crate::traits::bound_text(x).replace("? ", "?").replace(" (", "(").replace("( ", "(").replace(" )", ")")).collect();
+            let param = self.structs[*base as usize].name.trim_end_matches('#').to_string();
+            found.push((full.clone(), format!("impl {}", shown.join(" + ")), param));
+        }
+        let mut m = m;
+        for (full, shown, param) in &found {
+            // (two of them shown alike, `T::create()` for `U::create()`: each with its type parameter, as rustc's
+            // note has it, "expected associated type `impl Form` (type parameter `T`)")
+            let alike = found.iter().any(|(f, s, _)| f != full && s == shown);
+            if alike && param.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                let with = format!("`{shown}` (type parameter `{param}`)");
+                m = m.replace(&format!("`{full}`"), &with).replace(&format!("`{}`", full.trim_end_matches('#')), &with);
+            }
+            m = m.replace(full.as_str(), shown).replace(full.trim_end_matches('#'), shown);
+        }
+        m
+    }
+
     /// A placeholder's associated type (`<T# as MyTrait>::Output` with `T: MyTrait` and `trait MyTrait { type Output;
     /// }`): a placeholder of its own, made once, bounded as the trait declares it. None where no bound's trait
     /// declares it, or the bound binds it (`T: Iterator<Item = u32>`)

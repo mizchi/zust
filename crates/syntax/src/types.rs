@@ -800,6 +800,9 @@ pub const CONST_GENERIC: &str = "__const";
 pub const CONST_LEN_BASE: u32 = 0xFFFF_FF00;
 /// The placeholder type name of an `impl Trait` in return position
 pub const IMPL_RET: &str = "impl Trait";
+/// The name of the hidden associated type of a trait's method `fn f() -> impl Tr;` (its result through a type
+/// parameter), before the method's name
+pub const RPITIT_PREFIX: &str = "__rpitit_";
 /// A return value of `impl Trait` that is not a closure (`-> impl Iterator<Item = u32>`): decided by the body's type inference
 /// SigSyn::ret_from's mark for a result `impl Trait`
 pub const OPAQUE_FROM: u64 = 1 << 62;
