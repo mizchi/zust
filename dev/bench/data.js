@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797300334712,
+  "lastUpdate": 1797300345158,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -506546,6 +506546,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1fb87c81c9e29daf6fdf16769a37a82882d6ae7c"
         },
         "date": 1797297891133,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1684,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.03,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6502,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "27178a3edfd67b835c80b314171cddee9615125b",
+          "message": "Preserve receiver and conversion bounds in Reqwest's dependencies (#2058)\n\n* Lower str methods after resolving Deref targets\n\n* Preserve referent borrows in pinned object calls\n\n* Support reflexive TryFrom in qualified calls\n\n* Keep qualified conversion errors tied to their declared bounds\n\n* Select applicable methods for boxed trait objects",
+          "timestamp": "2026-12-15T10:46:41+09:00",
+          "tree_id": "41fa875b9c79753c3d73e9a73fc4ace2ed9916aa",
+          "url": "https://github.com/mizchi/zust/commit/27178a3edfd67b835c80b314171cddee9615125b"
+        },
+        "date": 1797300343820,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
