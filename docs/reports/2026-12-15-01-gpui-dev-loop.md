@@ -150,7 +150,7 @@ The two together, lean debug info and crates of 100 views:
 
 ## zago
 
-zago does not build the app. On the way, three of its bugs were found and fixed:
+zago does not build the app yet. On the way, four of its bugs were found and fixed:
 
 - **A dependency's own toolchain file.** convert_case 0.10 (a build dependency of derive_more) has a
   `rust-toolchain.toml` that pins 1.83.0. zago runs rustc in each package's directory, and rustup's `rustc` proxy
@@ -169,6 +169,11 @@ zago does not build the app. On the way, three of its bugs were found and fixed:
   operand starts, a closure's `|..|` is now passed whole; `||` is passed as two tokens, so its second `|` is not
   taken for another list's start (libm's `select_once! { init: || { .. }, call: |f: Func| .. }`, which the first
   form of this fix broke). `tests/probe/macro_expr_closure_params.rs` gives rustc's output.
+- **`cfg_select!` arms that are expressions.** gpui_platform 0.3 picks the platform with `cfg_select! { target_os =
+  "macos" => Rc::new(..), .. }`, arms without braces, which rustc 1.100 takes and zustc did not (`no rules of
+  cfg_select! matched this call`). An arm is now `pred => { .. }` or `pred => expr,`, and an expression of more than
+  one token stays one expression: `2 * cfg_select! { _ => 1 + 2 }` is 6, as in rustc (`expand_select` in
+  `crates/syntax/src/cfg.rs`; `tests/probe/cfg_select_expr_arms.rs`).
 
 A panic in the type checker (`Option<..>` without a `Some` variant, `p4_methods.rs`) stopped one `zago check` of the
 whole graph; it is an error now. It did not happen again in the later runs.
