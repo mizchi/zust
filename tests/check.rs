@@ -74,6 +74,50 @@ fn main() {}
 }
 
 #[test]
+fn trait_object_bindings_resolve_closed_type_aliases() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+mod error {
+    pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+}
+type Expanded = Pin<Box<dyn Future<Output = Result<u32, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
+type Named = Pin<Box<dyn Future<Output = Result<u32, error::BoxError>> + Send>>;
+fn into_alias(f: Expanded) -> Named { f }
+fn expand_alias(f: Named) -> Expanded { f }
+fn main() {}
+"#;
+    let check = |text| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let different_auto_traits = source.replace("Error + Send + Sync>>>", "Error + Send>>>");
+    let different_regions = r#"
+use std::future::Future;
+use std::pin::Pin;
+type Long = &'static str;
+type Short<'a> = &'a str;
+type Named<'a> = Pin<Box<dyn Future<Output = Short<'a>> + 'a>>;
+fn convert<'a>(f: Named<'a>) -> Pin<Box<dyn Future<Output = Long> + 'a>> { f }
+fn main() {}
+"#;
+    let different_principals = r#"
+use std::pin::Pin;
+mod left { pub trait Future { type Output; } }
+mod right { pub trait Future { type Output; } }
+type ResultAlias = Result<u32, ()>;
+type Left = Pin<Box<dyn left::Future<Output = ResultAlias>>>;
+type Right = Pin<Box<dyn right::Future<Output = Result<u32, ()>>>>;
+fn convert(f: Left) -> Right { f }
+fn main() {}
+"#;
+    for invalid in [&different_auto_traits, different_regions, different_principals] {
+        let diagnostics = check(invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn higher_ranked_object_arguments_do_not_erase_borrows_during_inference() {
     let source = r#"
 trait Output {}

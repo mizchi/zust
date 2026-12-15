@@ -13888,6 +13888,13 @@ impl Cx<'_> {
                     }
                 }
                 let (id, sig) = self.callee(f)?;
+                if self.prog.names[id as usize] == "__core_replace"
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                    && let [destination, _] = args.as_slice()
+                    && let Ty::Ref(true, original) = self.gen_ty(destination, depth + 1)?
+                {
+                    return Some(*original);
+                }
                 if let Ty::Assoc(projection) = sig.ret
                     && let Ty::Param(owner) = projection.base
                 {
@@ -13952,7 +13959,15 @@ impl Cx<'_> {
             {
                 self.gen_bound_assoc_ret(x, true, depth + 1)
             }
-            Expr::MethodCall(r, m, ..) => {
+            Expr::Match(scrutinee, arms) => self.gen_match_type(scrutinee, arms, depth + 1),
+            Expr::MethodCall(r, m, generic_args, arguments, _) => {
+                if m == "get_mut" && generic_args.is_empty() && arguments.is_empty()
+                    && let Some(Ty::Struct(pin)) = self.gen_ty(r, depth + 1)
+                    && self.prog.is_prelude_pin(pin)
+                    && let [reference @ Ty::Ref(true, _)] = self.prog.structs[pin as usize].args.as_slice()
+                {
+                    return Some(*reference);
+                }
                 // (a method of a type parameter's bound whose declared result is one of Self's associated types,
                 // `s.serialize_map()` of `S: Serializer`: `S::SerializeMap`, whose own bounds choose its methods)
                 if let Some(t) = self.gen_bound_assoc_ret(e, false, depth) {
@@ -14003,6 +14018,43 @@ impl Cx<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Keep the declared type when every reachable match arm returns a variant field directly.
+    fn gen_match_type(&self, scrutinee: &Expr, arms: &[crate::parse::Arm], depth: u32) -> Option<Ty> {
+        let ty @ Ty::Struct(sid) = self.gen_ty(scrutinee, depth)? else { return None };
+        if !self.prog.has_param(ty) {
+            return None;
+        }
+        let base = self.prog.base_of(sid);
+        let definition = &self.prog.structs[base as usize];
+        let arguments = &self.prog.structs[sid as usize].args;
+        let mut result = None;
+        for arm in arms {
+            if super::diverges(&arm.body) || super::p1_expr::diverging_tail(&arm.body)
+                || self.lets.get(&(&arm.body as *const Expr as usize)) == Some(&Ty::Never)
+            {
+                continue;
+            }
+            let Pat::TupleStruct(path, fields) = &arm.pat else { return None };
+            let Expr::Path(None, returned) = strip_paren(&arm.body) else { return None };
+            let binding = ident_of(returned)?;
+            let index = fields.iter().position(|field| matches!(field, Pat::Ident(false, _, name, None) if name == binding))?;
+            let (owner, variant) = self.variant_on(path, ty)?;
+            if self.prog.base_of(owner) != base {
+                return None;
+            }
+            let variant = definition.variants.get(variant)?;
+            if variant.fields.len() != fields.len() || fields.iter().any(|field| matches!(field, Pat::Rest)) {
+                return None;
+            }
+            let ty = self.prog.subst(variant.fields.get(index)?.1, arguments);
+            if result.is_some_and(|previous| previous != ty) {
+                return None;
+            }
+            result = Some(ty);
+        }
+        result
     }
 
     /// gen_ty of a call of fn id: OPAQUE for an opaque result type, the declared type when it names no type parameter

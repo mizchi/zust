@@ -2658,6 +2658,7 @@ impl Cx<'_> {
     pub fn same(&self, span: Sp, got: Ty, want: Ty) -> R<()> {
         if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want)
             || matches!((got, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected))
+            || self.prog.same_dyn_alias_type(got, want)
         {
             Ok(())
         } else {

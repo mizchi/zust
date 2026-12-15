@@ -913,7 +913,7 @@ impl TraitDb {
                     db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
-            if matches!(self_ty, Some(Ty::Struct(_))) && args.as_ref().is_some_and(Vec::is_empty) {
+            if matches!(self_ty, Some(Ty::Struct(_))) && args.is_some() {
                 let signatures: Vec<_> = body.iter().filter_map(|predicate| {
                     let Ty::Param(index) = predicate.ty else { return None };
                     if !matches!(predicate.tr.as_str(), "Fn" | "FnMut" | "FnOnce") || db.user.contains(&predicate.tr) {
@@ -2299,12 +2299,20 @@ impl TraitDb {
         Some((clause.self_ty?, clause.n, signatures.get(&clause.item)?))
     }
 
-    pub(crate) fn impl_head_predicates(&self, tr: &str, subject: Ty, args: &[Ty], generics: usize) -> Option<&[Pred]> {
+    pub(crate) fn has_nominal_callable_bounds(&self) -> bool {
+        !self.nominal_callable_bounds.is_empty()
+    }
+
+    pub(crate) fn impl_head_bounds(
+        &self, tr: &str, subject: Ty, args: &[Ty], generics: usize,
+    ) -> Option<(&[Pred], &[(u8, &'static crate::types::FnTy)])> {
         let mut candidates = self.clauses.get(tr)?.iter().filter(|clause| {
             clause.self_ty == Some(subject) && clause.args.as_deref() == Some(args) && clause.n == generics
         });
         let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
-        (clause.exact && clause.where_ok).then_some(clause.body.as_slice())
+        let callables = self.nominal_callable_bounds.get(tr).and_then(|by_item| by_item.get(&clause.item))
+            .map(Vec::as_slice).unwrap_or(&[]);
+        (clause.exact && clause.where_ok).then_some((clause.body.as_slice(), callables))
     }
 
     /// The signature of a unique callable blanket impl whose trait arguments

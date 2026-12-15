@@ -1425,7 +1425,7 @@ pub struct Program {
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
     /// arbitrary_receiver_method
-    pub pin_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub pin_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -3414,6 +3414,24 @@ impl Program {
         }
         out.sort();
         out
+    }
+
+    fn pin_trait_hidden(&self, tr: &str) -> bool {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        let Some(position) = SCOPE_ITEM.with(|item| item.get())
+            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+        if source.is_empty() || position.0 == 0 || position.0 > self.own_last_line {
+            return false;
+        }
+        let (names, scopes) = self.pin_trait_scopes.get_or_init(|| {
+            let names = self.pin_named_traits();
+            let refs: Vec<_> = names.iter().take(63).map(String::as_str).collect();
+            let scopes = if refs.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
+            (names, scopes)
+        });
+        let Ok(bit) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { return false };
+        bit < 63 && scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
     }
 
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
@@ -19427,7 +19445,9 @@ impl Program {
             // (`dyn A<T>`: each parameter's mark becomes its argument's text, or the parameter's name where the
             // program cannot write it, as before the marks)
             Ty::Dyn(s) if s.contains(PMARK) => {
-                let r = crate::parse::rewrite_tokens(s, &mut |k, toks| {
+                let projected = self.subst_dyn_projections(s, args);
+                let text = projected.as_deref().unwrap_or(s);
+                let r = crate::parse::rewrite_tokens(text, &mut |k, toks| {
                     let (i, n) = dyn_param_mark(&toks[k].text)?;
                     Some(match *args.get(i as usize)? {
                         Ty::Param(HOLE) => "_".to_string(),
@@ -19442,7 +19462,7 @@ impl Program {
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
                 });
-                r.map_or(t, |r| Ty::Dyn(intern_str(&r)))
+                r.or(projected).map_or(t, |r| Ty::Dyn(intern_str(&r)))
             }
             Ty::Struct(sid) if self.has_param(t) => {
                 let sd = &self.structs[sid as usize];
@@ -19745,11 +19765,16 @@ impl Program {
     }
 
     fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
-        use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+        use crate::parse::{Bound, ItemKind, Ty as PTy};
         let f = crate::parse::parse_file(&format!("type __B = dyn {s};")).ok()?;
         let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };
-        let Some(Bound::Trait(_, p)) = bs.first() else { return None };
-        let seg = p.segs.last()?;
+        let Some(Bound::Trait(_, path)) = bs.first() else { return None };
+        Some((path.segs.last()?.name.clone(), self.dyn_trait_parts(path)?))
+    }
+
+    fn dyn_trait_parts(&self, path: &crate::parse::Path) -> Option<Vec<(Option<String>, Ty)>> {
+        use crate::parse::{GArg, Ty as PTy};
+        let seg = path.segs.last()?;
         let ty = |t: &PTy| self.resolve_with(&crate::ast_types::tysyn(t, None).ok()?, &|_| None).ok();
         let mut out = vec![];
         if let Some((ps, r)) = &seg.fn_args {
@@ -19777,7 +19802,75 @@ impl Program {
                 GArg::Const(_) => return None,
             }
         }
-        Some((seg.name.clone(), out))
+        Some(out)
+    }
+
+    /// Compare a spelling mismatch caused by aliases inside a closed trait object.
+    /// Region-bearing arguments still need their written identity or a region proof.
+    #[cold]
+    pub fn same_dyn_alias_type(&self, a: Ty, b: Ty) -> bool {
+        self.same_dyn_alias_type_at(a, b, false, 0)
+    }
+
+    fn same_dyn_alias_type_at(&self, a: Ty, b: Ty, inside_object: bool, depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        if a == b && !inside_object {
+            return true;
+        }
+        let nested = |a, b| self.same_dyn_alias_type_at(a, b, inside_object, depth + 1);
+        match (a, b) {
+            (Ty::Dyn(a), Ty::Dyn(b)) => self.same_closed_dyn_arguments(a, b, depth + 1),
+            (Ty::Struct(a), Ty::Struct(b)) if self.base_of(a) == self.base_of(b) => {
+                let base = self.base_of(a);
+                if inside_object && (self.is_placeholder(a) || self.is_async_fut(a) || self.is_closure(base)
+                    || self.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()))
+                {
+                    return false;
+                }
+                let a = &self.structs[a as usize].args;
+                let b = &self.structs[b as usize].args;
+                a.len() == b.len() && a.iter().zip(b).all(|(&left, &right)| nested(left, right))
+            }
+            (Ty::Ref(m, a), Ty::Ref(n, b)) if !inside_object => m == n && nested(*a, *b),
+            (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && nested(*a, *b),
+            (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => nested(*a, *b),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && n < CONST_LEN_BASE && nested(*a, *b),
+            _ => a == b && (!inside_object || self.types_without_lifetimes(a, 0)),
+        }
+    }
+
+    fn same_closed_dyn_arguments(&self, a: &str, b: &str, depth: u32) -> bool {
+        use crate::parse::{Bound, ItemKind, Ty as PTy};
+        if depth > 24 || [a, b].iter().any(|s| s.contains('\'') || s.contains(PMARK)) {
+            return false;
+        }
+        let ((a, a_send, a_sync), (b, b_send, b_sync)) = (crate::types::dyn_autos(a), crate::types::dyn_autos(b));
+        if (a_send, a_sync) != (b_send, b_sync) {
+            return false;
+        }
+
+        let parse = |text| {
+            let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+            let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
+            let Bound::Trait(false, path) = bounds.pop()? else { return None };
+            if !bounds.is_empty() || path.segs.is_empty() || path.segs.iter().any(|seg| seg.fn_args.is_some()) {
+                return None;
+            }
+            if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
+                return None;
+            }
+            Some(path)
+        };
+        let (Some(a), Some(b)) = (parse(a), parse(b)) else { return false };
+        if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
+        a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
+            ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+        })
     }
 
     /// A trait's name written as a type behind a pointer before the 2021 edition (`Box<X>`, `&A<T>`): its trait object,
@@ -19924,21 +20017,67 @@ impl Program {
         }
         crate::parse::rewrite_tokens(s, &mut |k, toks| {
             let t = &toks[k];
-            // (not the trait's name, a path's segment, an associated type's binding nor a keyword)
-            if k == 0 || toks[k - 1].text == ":" || toks.get(k + 1).is_some_and(|n| n.text == ":" || n.text == "=") {
+            let following = toks.get(k + 1);
+            let projection = following.is_some_and(|n| n.text == ":" && n.joint)
+                && toks.get(k + 2).is_some_and(|n| n.text == ":");
+            // Keep the written spelling of projections with their own arguments.
+            // In particular, a GAT can use a lifetime bound by the callable.
+            let projection_with_args = projection && toks.get(k + 4).is_some_and(|n| matches!(n.text.as_str(), "<" | ":"));
+            if k == 0 || toks[k - 1].text == ":" || projection && t.text == "Self" || projection_with_args
+                || following.is_some_and(|n| n.text == "=" || n.text == ":" && !projection)
+            {
                 return None;
             }
             if matches!(t.text.as_str(), "dyn" | "mut" | "const" | "fn" | "for" | "impl" | "as" | "where" | "unsafe" | "extern") {
                 return None;
             }
-            // (a name the env gives, before a mark: a generic parameter named like one is that parameter; a mark that
-            // names nothing here stays as it is)
             match names(&t.text)? {
                 Ty::Param(HOLE) => None,
+                Ty::Param(i) if projection => Some(format!("<{PMARK}{i}_{}>", t.text)),
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
+                ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
+                _ if projection => None,
                 ty => self.dyn_src(ty, &t.text),
             }
         })
+    }
+
+    /// Normalize the marked receiver of an unqualified projection before substituting the rest of the object.
+    fn subst_dyn_projections(&self, text: &str, args: &[Ty]) -> Option<String> {
+        use crate::parse::TokKind;
+        if !text.contains("> ::") && !text.contains(">::") {
+            return None;
+        }
+        let tokens = crate::parse::tokenize(text).ok()?;
+        // Leave objects containing a const expression out of this type-only rewrite.
+        if tokens.iter().any(|token| matches!(token.text.as_str(), "{" | ";")) {
+            return None;
+        }
+        let mut output = String::new();
+        let mut copied = 0;
+        for (position, window) in tokens.windows(6).enumerate() {
+            let [open, base, close, first, second, member] = window else { continue };
+            if open.text != "<" || close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
+                || member.kind != TokKind::Ident || member.is_raw()
+                || tokens.get(position + 6).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
+            {
+                continue;
+            }
+            let Some(receiver) = dyn_param_mark(&base.text).and_then(|(index, _)| args.get(index as usize)).copied() else { continue };
+            if self.has_param(receiver) {
+                continue;
+            }
+            let Some(ty) = self.assoc_of(receiver, &member.text).filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            let Some(ty) = self.dyn_src(ty, "") else { continue };
+            output.push_str(&text[copied..open.lo as usize]);
+            output.push_str(&ty);
+            copied = member.lo as usize + member.text.len();
+        }
+        if copied == 0 {
+            return None;
+        }
+        output.push_str(&text[copied..]);
+        Some(output)
     }
 
     /// A type spelling that resolves back to `t`, with internal names for placeholders and type parameters.
@@ -21361,7 +21500,6 @@ impl Program {
         };
         // (a trait the call's module surely does not have in scope is passed over, as rustc's probe does, whatever its
         // position in the group)
-        let hidden = |tr: &str| self.hidden_traits(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0;
         let mut chosen = None;
         let mut ambiguous = false;
         for &id in group {
@@ -21371,7 +21509,7 @@ impl Program {
             let Some(trait_name) = self.sigs[id as usize].impl_trait.as_deref() else {
                 return Ok(Some(id));
             };
-            if hidden(trait_name) {
+            if self.pin_trait_hidden(trait_name) {
                 continue;
             }
             let (_, first_trait) = chosen.get_or_insert((id, trait_name));

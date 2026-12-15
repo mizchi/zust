@@ -10598,7 +10598,7 @@ fn panic_tail(e: &Expr) -> bool {
 /// whether a closure body ends by diverging in a way that makes `()` its return type: a `loop` with no `break`, a
 /// `return`, or a `panic!`-like macro when a `return;` elsewhere says the type is `()` (a bare `|| panic!()` stays
 /// open: passed to `fn f<R: Tr>(_: impl Fn() -> R)` rustc's fallback is `!`, not `()`)
-fn diverging_tail(e: &Expr) -> bool {
+pub(super) fn diverging_tail(e: &Expr) -> bool {
     fn has_break(e: &Expr) -> bool {
         let mut found = false;
         crate::ast_closure::each_child_pub(e, &mut |c| found |= matches!(c, Expr::Break(..)) || has_break(c));
