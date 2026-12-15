@@ -4092,7 +4092,9 @@ run-pass	impl-header-lifetime-elision/path-underscore.rs
 run-pass	impl-header-lifetime-elision/ref-underscore.rs
 compile-fail	impl-header-lifetime-elision/trait-elided.rs
 run-pass	impl-header-lifetime-elision/trait-underscore.rs
+compile-fail	impl-trait/apit/arg-position-impl-trait-too-long.rs
 compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
+compile-fail	impl-trait/associated-type-cycle.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
@@ -4103,6 +4105,7 @@ check-pass	impl-trait/closure-calling-parent-fn.rs
 run-pass	impl-trait/closure-in-impl-trait-arg.rs
 check-pass	impl-trait/closure-in-type.rs
 compile-fail	impl-trait/confusing-lifetime-error-issue-79033.rs
+compile-fail	impl-trait/cross-return-site-inference.rs
 build-pass	impl-trait/defined-by-trait-resolution.rs
 check-pass	impl-trait/defining-use-uncaptured-non-universal-region-2.rs
 compile-fail	impl-trait/diagnostics/fully-qualified-path-impl-trait.rs
@@ -4124,6 +4127,7 @@ check-pass	impl-trait/explicit-generic-args-with-impl-trait/issue-87718.rs
 compile-fail	impl-trait/explicit-generic-args-with-impl-trait/not-enough-args.rs
 compile-fail	impl-trait/extra-impl-in-trait-impl.rs
 check-pass	impl-trait/fallback.rs
+compile-fail	impl-trait/fallback_inference.rs
 compile-fail	impl-trait/feature-self-return-type.rs
 check-pass	impl-trait/fresh-lifetime-from-bare-trait-obj-114664.rs
 compile-fail	impl-trait/impl-generic-mismatch.rs
@@ -4170,6 +4174,7 @@ compile-fail	impl-trait/in-trait/opaque-in-impl-is-opaque.rs
 check-pass	impl-trait/in-trait/opaque-in-impl.rs
 check-pass	impl-trait/in-trait/outlives-in-nested-rpit.rs
 compile-fail	impl-trait/in-trait/refine-captures.rs
+compile-fail	impl-trait/in-trait/refine-err.rs
 compile-fail	impl-trait/in-trait/refine-resolution-errors.rs
 compile-fail	impl-trait/in-trait/return-dont-satisfy-bounds.rs
 check-pass	impl-trait/in-trait/reveal.rs
@@ -4178,7 +4183,9 @@ compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn-with-nested.rs
 compile-fail	impl-trait/in-trait/rpitit-duplicate-associated-fn.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf-via-param.rs
 compile-fail	impl-trait/in-trait/rpitit-hidden-types-self-implied-wf.rs
+compile-fail	impl-trait/in-trait/rpitit-shadowed-by-missing-adt.rs
 check-pass	impl-trait/in-trait/shorthand-projection-in-rpitit-bound.rs
+compile-fail	impl-trait/in-trait/sibling-function-constraint.rs
 check-pass	impl-trait/in-trait/sized-rpits-dont-need-pointer-like.rs
 compile-fail	impl-trait/in-trait/span-bug-issue-121457.rs
 check-pass	impl-trait/in-trait/success.rs
@@ -4227,6 +4234,7 @@ compile-fail	impl-trait/issues/issue-84073.rs
 compile-fail	impl-trait/issues/issue-84919.rs
 compile-fail	impl-trait/issues/issue-86642.rs
 compile-fail	impl-trait/issues/issue-87295.rs
+compile-fail	impl-trait/issues/issue-87450.rs
 compile-fail	impl-trait/issues/issue-88236-2.rs
 compile-fail	impl-trait/issues/issue-88236.rs
 compile-fail	impl-trait/issues/issue-92305.rs
@@ -4244,12 +4252,14 @@ check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unrelated.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs
 compile-fail	impl-trait/must_outlive_least_region_or_bound.rs
+compile-fail	impl-trait/name-mentioning-macro.rs
 check-pass	impl-trait/needs_least_region_or_bound.rs
 check-pass	impl-trait/nested-return-type.rs
 check-pass	impl-trait/nested-return-type3.rs
 compile-fail	impl-trait/nested-return-type4.rs
 compile-fail	impl-trait/nested-rpit-hrtb-2.rs
 compile-fail	impl-trait/nested-rpit-hrtb.rs
+compile-fail	impl-trait/nested-rpit-not-iterator-ice-159559.rs
 check-pass	impl-trait/nested-rpit-with-anonymous-lifetimes.rs
 compile-fail	impl-trait/no-trait.rs
 run-pass	impl-trait/not_general_enough_regression_106630.rs
@@ -4297,6 +4307,7 @@ run-pass	impl-trait/region-escape-via-bound-contravariant-closure.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant.rs
 compile-fail	impl-trait/region-escape-via-bound.rs
 compile-fail	impl-trait/rpit-not-sized.rs
+compile-fail	impl-trait/rpit/early_bound.rs
 check-pass	impl-trait/rpit/inherits-lifetime.rs
 check-pass	impl-trait/rpit/unit-impl-default-36379.rs
 compile-fail	impl-trait/stashed-diag-issue-121504.rs

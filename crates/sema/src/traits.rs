@@ -4738,6 +4738,24 @@ impl Cx<'_> {
                 return if matches!(tr, "Display" | "Iterator") { Ans::No } else { Ans::Yes };
             }
         }
+        // (std's collections, Option, Result, arrays and slices: never Display. A type of std's is Display only by
+        // an impl of std's, which has none for these, and no impl of the program's can be one (`-> impl Display` of
+        // `vec![1]`, "`Vec<{integer}>` doesn't implement `std::fmt::Display`"))
+        if tr == "Display" && raw.trim() == tr
+            && (matches!(t, Ty::Array(..) | Ty::Slice(_))
+                || matches!(t, Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "Vec" | "Option" | "Result" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")))
+        {
+            return Ans::No;
+        }
+        // (a scalar, `str`, or a reference to one: never an iterator, nor IntoIterator (std's impls of it are for its
+        // collections, references to them and iterators): `-> impl IntoIterator<Item = impl IntoIterator>` of `[a]`
+        // for `a: &u8` (impl-trait/nested-rpit-not-iterator-ice-159559.rs))
+        if matches!(tr, "Iterator" | "IntoIterator") && raw.trim() == tr && !self.db.user.contains(tr) {
+            let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str);
+            if scalar(t) || matches!(t, Ty::Ref(_, i) if scalar(*i)) {
+                return Ans::No;
+            }
+        }
         // (not `()` below: implements knows few of std's impls for it (`(): Default`, `(): Debug` say no); scalars it judges
         // exactly, checked against rustc for each of these traits)
         let judged = t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)
