@@ -7950,12 +7950,46 @@ impl Cx<'_> {
                 None => self.trait_default(tr, &name, t).filter(|&d| user(d)),
             }
         });
-        let Some(id) = named.or_else(|| self.prog.prim_self_method(t, &name)).or_else(|| match t {
+        let Some(mut id) = named.or_else(|| self.prog.prim_self_method(t, &name)).or_else(|| match t {
             Ty::Box(_) if boxed_num(t) => self.prog.prim_self_method(leaf(t), &name),
             _ => None,
         }) else {
             return Ok(None);
         };
+        if matches!(t, Ty::Box(_)) {
+            let overload_key = self.prog.names[id as usize].split('#').next().unwrap_or(&self.prog.names[id as usize]);
+            let overloads = self.prog.overloads.get(overload_key);
+            let sig = &self.prog.sigs[id as usize];
+            // Normal autoref cannot make a Pin. When several traits dispatch
+            // on a boxed object, check their bounds before choosing an autoref.
+            if matches!(sig.params.first(), Some(Ty::Struct(pin)) if self.prog.is_prelude_pin(*pin))
+                || matches!(t, Ty::Box(Ty::Dyn(_))) && overloads.is_some() && sig.impl_trait.is_some()
+                    && !self.prog.impl_bounds_hold(id, t)
+            {
+                let candidate = overloads.into_iter().flatten().copied().find(|&candidate| {
+                    let sig = &self.prog.sigs[candidate as usize];
+                    let Some(owner @ Ty::Box(_)) = sig.self_ty else { return false };
+                    let mut solution = vec![None; sig.generics.len()];
+                    sig.has_self && matches!(sig.params.first(), Some(Ty::Box(_) | Ty::Ref(_, Ty::Box(_))))
+                        && self.explicit_trait.as_ref().is_none_or(|(written, tr)| {
+                            written.as_str() != method || sig.impl_trait.as_deref() == Some(tr.as_str())
+                        })
+                        && self.prog.match_ty_exact(owner, t, &mut solution)
+                        && self.prog.impl_sized_args_fit(candidate, &solution)
+                        && self.prog.impl_bounds_hold(candidate, t)
+                });
+                let Some(candidate) = candidate else { return Ok(None) };
+                id = candidate;
+            }
+            if self.user_code && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
+                && std::iter::successors(self.peek(recv), |ty| match *ty {
+                    Ty::Ref(_, inner) => Some(*inner),
+                    _ => None,
+                }).any(|ty| matches!(ty, Ty::Ref(false, _)))
+            {
+                return err(expr_start(recv), "cannot borrow data in a `&` reference as mutable (E0596)");
+            }
+        }
         // The prelude's borrowed Box iterator methods forward to the target's methods.
         // Use normal autoderef for these calls, including objects and wrappers that have their own `next`.
         if matches!(t, Ty::Box(_))
