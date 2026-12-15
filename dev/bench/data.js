@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797377920958,
+  "lastUpdate": 1797377931774,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -519160,6 +519160,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/223cd14b914264e259bb0ea17363800b4c54ea4a"
         },
         "date": 1797375690992,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2205,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "10bbbf2e76c61a98af1827878ecc9b9a1fbb4542",
+          "message": "Build wasm-bindgen 0.2.130 for wasm32 with zago (#2098)\n\n* Support panic_any payloads through the panic runtime\n\n* Infer the element of Box slice into_vec calls\n\n* Resolve associated functions supplied by supertraits\n\n* Keep lifetimes apart from macro-local value names\n\n* Infer closure types from declared trait bounds and root constants\n\n* Infer direct generic call results before selecting Into impls\n\n* Support transferring Rc ownership through raw pointers\n\n* Infer raw pointer cast targets from generic call results\n\n* Allow opaque Wasm addresses of C functions with aggregate signatures\n\n* Drop trailing commas when expanding cfg_attr\n\n* Protect the Wasm wasm-bindgen library build in CI\n\n* Verify the generated wasm-bindgen export and descriptor",
+          "timestamp": "2026-12-16T08:23:24+09:00",
+          "tree_id": "5d22b4c3b9768e042ac9f5ea07102c5acebc5a76",
+          "url": "https://github.com/mizchi/zust/commit/10bbbf2e76c61a98af1827878ecc9b9a1fbb4542"
+        },
+        "date": 1797377930607,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
