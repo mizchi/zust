@@ -18,18 +18,16 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 11:38 UTC on `755d0e1`: 272 of 273 crates build (99.6% of their downloads); 4 errors in 1 packages.
+Survey of 2026-12-15 12:11 UTC on `9d6b9fe`: 272 of 273 crates build (99.6% of their downloads); 2 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | cannot infer an `impl Trait` return type | none yet (closed [#262](https://github.com/mizchi/zust/issues/262)) | 0.1% | 0 |
-| 2 | cannot infer the return type of this closure; annotate it (`…`) | none yet | 0.1% | 0 |
-| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.1% | 0 |
-| 4 | type annotations needed for `…` | none yet | 0.1% | 0 |
+| 1 | cannot infer an `impl Trait` return type | none yet (closed [#262](https://github.com/mizchi/zust/issues/262)) | 0.2% | 0 |
+| 2 | type annotations needed for `…` | none yet | 0.2% | 0 |
 
 By issue, with its tier: no fix the survey needs has an open issue.
 
-No issue yet, the next to file: cannot infer an `impl Trait` return type (0.1%, closed #262); cannot infer the return type of this closure; annotate it (`… (0.1%); methods zustc does not find (std methods the prelude lacks; … (0.1%, closed #256); type annotations needed for `…` (0.1%).
+No issue yet, the next to file: cannot infer an `impl Trait` return type (0.2%, closed #262); type annotations needed for `…` (0.2%).
 
 <!-- /crate-priorities -->
 
