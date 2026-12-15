@@ -38,6 +38,11 @@ pub(super) struct DepBodies {
 /// How many bodies of one dependency may be found needed before none of its bodies is left out
 const MAX_KEEP: usize = 16;
 
+/// A crate's record of the bodies its checks needed (BodyRecord::with_kept), beside the builds' `<crate>.bodies`
+pub(super) fn check_keeps_path(out_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    out_dir.join(format!("{name}.check-bodies").as_str())
+}
+
 /// The record's first line (another one, from another version, is read as empty)
 const HEADER: &str = "zust dropped bodies 1";
 
@@ -54,8 +59,8 @@ pub(super) fn enabled() -> bool {
 /// The fingerprint of a dependency's interface text
 pub(super) fn text_fp(t: &str) -> Key {
     let mut h = KeyHasher::new();
-    h.add("bodies-1");
-    h.add(t);
+    h.add("bodies-2");
+    h.add(&crate::key::text_key(t.as_bytes()));
     h.finish()
 }
 
@@ -108,6 +113,34 @@ impl BodyRecord {
             }
         }
         rec
+    }
+
+    /// The record a zago check reads: the builds' with the bodies its checks found they needed kept (`keeps`, the
+    /// crate's `<crate>.check-bodies`, written by the checks alone (check_one): a check reads every own fn, the dead
+    /// ones a build does not compile too, and the dependency fns they call)
+    pub(super) fn with_kept(mut self, keeps: &BodyRecord) -> BodyRecord {
+        for (name, d) in &mut self.deps {
+            if let Some(k) = keeps.deps.get(name).filter(|k| k.fp == d.fp) {
+                d.keep_all |= k.keep_all;
+                if d.keep_all {
+                    d.drop.clear();
+                }
+                d.drop.retain(|p| !k.keep.contains(p));
+            }
+        }
+        self
+    }
+
+    /// `other`'s kept bodies added to this record's (of a dependency whose text changed: those of the new text alone)
+    pub(super) fn add_keeps(&mut self, other: &BodyRecord) {
+        for (name, n) in &other.deps {
+            let d = self.deps.entry(name.clone()).or_insert_with(|| DepBodies { fp: n.fp, ..DepBodies::default() });
+            if d.fp != n.fp {
+                *d = DepBodies { fp: n.fp, ..DepBodies::default() };
+            }
+            d.keep_all |= n.keep_all;
+            d.keep.extend(n.keep.iter().copied());
+        }
     }
 
     /// The places of the bodies to leave out of the dependency `name`, if its interface text (of fingerprint fp) is
@@ -362,5 +395,43 @@ mod tests {
         assert!(may_need_a_body(Some(105), 50));
         assert!(may_need_a_body(None, 50));
         assert_eq!(err_line("crate `x`: 105:8"), None);
+    }
+
+    #[test]
+    fn checks_keep_what_they_needed() {
+        // (the builds' record, and what the checks found they needed: of serde's text a, and of memchr's older text)
+        let mut builds = BodyRecord::default();
+        builds.deps.insert("serde".into(), dep("a", &[(3, 0), (3, 1), (10, 0)]));
+        builds.deps.insert("memchr".into(), dep("b", &[(1, 0)]));
+        builds.deps.insert("itoa".into(), dep("c", &[(2, 0)]));
+        let mut keeps = BodyRecord::default();
+        let mut found = BodyRecord::default();
+        let mut s = DepBodies { fp: text_fp("a"), ..DepBodies::default() };
+        s.keep.insert(place(3, 1));
+        found.deps.insert("serde".into(), s);
+        found.deps.insert("memchr".into(), DepBodies { fp: text_fp("b0"), keep_all: true, ..DepBodies::default() });
+        found.deps.insert("itoa".into(), DepBodies { fp: text_fp("c"), keep_all: true, ..DepBodies::default() });
+        keeps.add_keeps(&found);
+        // (written and read back as the record is)
+        let dir = std::env::temp_dir().join(format!("zust-check-bodies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = check_keeps_path(&dir, "app");
+        keeps.write(&p);
+        let keeps = BodyRecord::read(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+        let read = builds.clone().with_kept(&keeps);
+        let set = read.places("serde", text_fp("a")).unwrap();
+        assert!(set.len() == 2 && !set.contains(&place(3, 1)));
+        // (memchr's keeps were of another text: its bodies are left out as the builds leave them out; itoa's are all kept)
+        assert_eq!(read.places("memchr", text_fp("b")).map(|s| s.len()), Some(1));
+        assert!(read.places("itoa", text_fp("c")).is_none());
+        // (the builds' record is not changed by the checks')
+        assert_eq!(builds.places("serde", text_fp("a")).map(|s| s.len()), Some(3));
+        // (keeps of a new text replace those of the old one)
+        let mut more = BodyRecord::default();
+        more.deps.insert("serde".into(), DepBodies { fp: text_fp("a2"), keep: [place(5, 0)].into_iter().collect(), ..DepBodies::default() });
+        let mut keeps = keeps;
+        keeps.add_keeps(&more);
+        assert!(keeps.deps["serde"].fp == text_fp("a2") && keeps.deps["serde"].keep.len() == 1);
     }
 }

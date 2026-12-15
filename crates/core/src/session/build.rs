@@ -2018,8 +2018,8 @@ impl Session {
     fn stub_items_key(&self, text: &str) -> String {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
-        h.add("stub items");
-        h.add(text);
+        h.add("stub items 2");
+        h.add(&crate::key::text_key(text.as_bytes()));
         key_hex(h.finish())
     }
 }
@@ -2963,14 +2963,17 @@ impl Session {
         Some((text, map, inputs.env))
     }
 
-    /// Keeps a crate's loading for the next build (cached_load): not one that depends on more than its files and
-    /// variables (SrcMap::volatile), nor one whose file changed while it was read (`loaded_at`, as the workspace stamp)
+    /// Keeps a crate's loading for the next build (cached_load): not one whose file changed while it was read
+    /// (`loaded_at`, as the workspace stamp). Also one that `env!` / `include!` made (SrcMap::volatile, serde's and
+    /// thiserror's `include!(concat!(env!("OUT_DIR"), "/private.rs"))`): what those read is in the key, the crate's
+    /// variables (its CrateSpec), those of the process it read (`env`) and the files it included (SrcMap::included),
+    /// by their stamps
     #[allow(clippy::too_many_arguments)]
     fn write_load_cache(
         &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, text: &str, map: &crate::srcmap::SrcMap,
         env: Vec<(String, Option<String>)>, loaded_at: std::time::SystemTime,
     ) {
-        if map.volatile {
+        if map.volatile && std::env::var_os("ZUSTC_NO_VOLATILE_LOAD_CACHE").is_some() {
             let _ = std::fs::remove_file(path);
             return;
         }
@@ -3357,8 +3360,12 @@ impl Session {
         // nothing. A diagnostic not in the crate's own lines may come of a body left out (one that only an own fn the
         // build did not compile calls, a dead one): the crate is checked again with every body, whose diagnostics are
         // the check's. Not for an editor's check (marks: zago check alone))
-        let record = (marks.is_some() && bodies::enabled())
-            .then(|| bodies::BodyRecord::read(out_dir.join(format!("{}.bodies", crates[i].name).as_str()).as_path()));
+        // (with the bodies earlier checks found they needed kept: bodies::check_keeps_path)
+        let keeps_path = bodies::check_keeps_path(out_dir, &crates[i].name);
+        let record = (marks.is_some() && bodies::enabled()).then(|| {
+            bodies::BodyRecord::read(out_dir.join(format!("{}.bodies", crates[i].name).as_str()).as_path())
+                .with_kept(&bodies::BodyRecord::read(keeps_path.as_path()))
+        });
         // (the reach without the bodies left out (Reach::part) with them; the whole one without)
         let full = (prune.0, prune.1.map(|(full, _)| full));
         let part = (prune.0, prune.1.map(|(full, part)| if record.is_some() { part.unwrap_or(full) } else { full }));
@@ -3381,8 +3388,24 @@ impl Session {
                     eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
                 }
             }
+            // (the bodies left out near those diagnostics, by the left-out text's lines: kept by the next checks if the
+            // check with every body does not have them (BodyRecord::needed, as a build finds them))
+            let mut needed = bodies::BodyRecord::default();
+            if let Some(rec) = &record {
+                for d in diags.iter().filter(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
+                    needed.add_keeps(&rec.needed(Some(d.line).filter(|&l| l > 0), &self.ctx.deps, &self.ctx.dep_ranges));
+                }
+            }
             src = self.ws_source(crates, loaded, dep_loaded, full, i, deps, None);
             diags = self.check(&src);
+            let own_lines = self.ctx.own_lines as usize;
+            if !self.opts.no_cache && !needed.deps.is_empty()
+                && !diags.iter().any(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines))
+            {
+                let mut kept = bodies::BodyRecord::read(keeps_path.as_path());
+                kept.add_keeps(&needed);
+                kept.write(keeps_path.as_path());
+            }
         }
         if let Some(p) = &marks {
             let _ = self.save_check_cache(p.as_path(), !diags.is_empty());
@@ -3916,10 +3939,12 @@ impl Session {
         // (with the reach that leaves out the bodies the record does, if it leaves out any: Reach)
         let mut reach_of: Vec<Option<(Vec<(usize, usize)>, Option<Vec<(usize, usize)>>)>> = vec![None; crates.len()];
         let mut dep_items_all: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
-        let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
-        let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = loaded.clone();
+        // (prepared below for the crates a stale one needs (need): their texts are megabytes, copied only for the others)
+        let prepare = reuse && !stale.is_empty();
+        let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
+        let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         self.ws_expanded = vec![false; crates.len()];
-        if reuse && !stale.is_empty() {
+        if prepare {
             let t2 = now_ns();
             let mut pm_workers = crate::pm::Workers::default();
             let mut need = vec![false; crates.len()];
@@ -3933,6 +3958,10 @@ impl Session {
                     need[j] = true;
                     need_dep[j] = true;
                 }
+            }
+            for k in (0..crates.len()).filter(|&k| !need[k]) {
+                own_v[k] = loaded[k].clone();
+                dep_v[k] = loaded[k].clone();
             }
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
             let mut location_exports = vec![None; crates.len()];
@@ -3950,7 +3979,8 @@ impl Session {
                 if !need[i] || (checking && (prep_err[i].is_some() || all_deps(i).iter().any(|&j| prep_err[j].is_some()))) {
                     continue;
                 }
-                let (text, map) = loaded[i].clone().unwrap();
+                // (the text as loaded, copied only where an expansion needs it: a kept one reads its key)
+                let (text, map) = loaded[i].as_ref().map(|(t, m)| (t.as_str(), m.clone())).unwrap();
                 let dependencies = all_deps(i);
                 let mut dd = String::new();
                 let mut macro_editions = Vec::new();
@@ -4094,7 +4124,8 @@ impl Session {
                 let mut rk = KeyHasher::new();
                 kh.add(&self.cid);
                 rk.add(&self.cid);
-                kh.add(&text);
+                // (the text by its key (text_keys): it is megabytes)
+                kh.add(&text_keys[i]);
                 kh.add(&dd);
                 rk.add(&dd);
                 if !macro_reexports.is_empty() {
@@ -4293,9 +4324,9 @@ impl Session {
                 } else if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
                     && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
                 {
-                    text.clone()
+                    text.to_string()
                 } else {
-                    let mut full = text.clone();
+                    let mut full = text.to_string();
                     full.push_str(marker);
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
@@ -4320,7 +4351,7 @@ impl Session {
                                 }
                                 result
                             }
-                            None => text.clone(),
+                            None => text.to_string(),
                         };
                         if crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()) && own.contains("use") {
                             // Libraries were wrapped in a module for the backend. Resolve their paths from
@@ -4437,7 +4468,15 @@ impl Session {
                 // (the record of the bodies the crate's builds leave out (session/bodies.rs): read by build_one, and by
                 // check_one for zago check. The reach reads only the signatures of the fns whose bodies it leaves out)
                 let body_path = out_dir.join(format!("{}.bodies", crates[i].name).as_str());
-                let body_bytes = (!self.opts.no_cache && bodies::enabled()).then(|| std::fs::read(body_path.as_path()).unwrap_or_default());
+                // (a check's: with the bodies earlier checks needed kept, BodyRecord::with_kept, as check_one reads it)
+                let keeps_path = bodies::check_keeps_path(out_dir, &crates[i].name);
+                let body_bytes = (!self.opts.no_cache && bodies::enabled()).then(|| {
+                    let mut b = std::fs::read(body_path.as_path()).unwrap_or_default();
+                    if checking && !b.is_empty() {
+                        b.extend(std::fs::read(keeps_path.as_path()).unwrap_or_default());
+                    }
+                    b
+                });
                 let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref()));
                 // (a kept reach found from words that cover own's is the reach; else one is found from its words and
                 // own's (from own's alone where it has many own has not: what was written and taken away))
@@ -4470,7 +4509,13 @@ impl Session {
                 let made = kept.is_none() || verify_reach;
                 let reach = if made {
                     let sig = match &body_bytes {
-                        Some(b) if !b.is_empty() => self.sig_only_items(crates, &deps, &dep_v, &dep_items, &bodies::BodyRecord::read(body_path.as_path())),
+                        Some(b) if !b.is_empty() => {
+                            let mut rec = bodies::BodyRecord::read(body_path.as_path());
+                            if checking {
+                                rec = rec.with_kept(&bodies::BodyRecord::read(keeps_path.as_path()));
+                            }
+                            self.sig_only_items(crates, &deps, &dep_v, &dep_items, &rec)
+                        }
                         _ => None,
                     };
                     let hashed = |r: Vec<(usize, usize)>| -> Vec<(usize, usize, Key)> {

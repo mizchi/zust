@@ -1378,19 +1378,12 @@ impl Session {
         }
         let mut keys: Vec<Key> = self.used.iter().copied().collect();
         keys.sort_unstable();
-        let mut entries: Vec<(Key, Vec<u8>)> = vec![];
-        for k in keys {
-            let v = match self.mem.get(&k) {
-                Some(v) => v.clone(),
-                None => match self.disk.get(k) {
-                    Some(v) => v.to_vec(),
-                    None => continue,
-                },
-            };
-            entries.push((k, v));
-        }
-        let refs: Vec<(Key, &[u8])> = entries.iter().map(|(k, v)| (*k, &v[..])).collect();
+        // (each entry's bytes where they are, in memory or in the file read: written from there)
+        let refs: Vec<(Key, &[u8])> = keys.into_iter()
+            .filter_map(|k| Some((k, self.mem.get(&k).map(|v| &v[..]).or_else(|| self.disk.get(k))?)))
+            .collect();
         let n = crate::build_cache::BuildCache::save(path, &refs)?;
+        drop(refs);
         self.used.clear();
         Ok(n)
     }
@@ -1411,22 +1404,13 @@ impl Session {
         }
         let mut keys: Vec<Key> = self.used.iter().copied().collect();
         keys.sort_unstable();
-        let mut entries: Vec<(Key, Vec<u8>)> = vec![];
-        for k in keys {
-            if self.disk.get(k).is_some() {
-                continue;
-            }
-            let v = match self.mem.get(&k) {
-                Some(v) => v.clone(),
-                None => match self.disk_check.get(k) {
-                    Some(v) => v.to_vec(),
-                    None => continue,
-                },
-            };
-            entries.push((k, v));
-        }
-        let refs: Vec<(Key, &[u8])> = entries.iter().map(|(k, v)| (*k, &v[..])).collect();
+        // (each entry's bytes where they are, in memory or in the marks read: written from there)
+        let refs: Vec<(Key, &[u8])> = keys.into_iter()
+            .filter(|&k| self.disk.get(k).is_none())
+            .filter_map(|k| Some((k, self.mem.get(&k).map(|v| &v[..]).or_else(|| self.disk_check.get(k))?)))
+            .collect();
         let n = crate::build_cache::BuildCache::save(path, &refs)?;
+        drop(refs);
         self.used.clear();
         Ok(n)
     }
@@ -5116,7 +5100,8 @@ impl Session {
             }
             self.sum_keep = Some(k);
         } else {
-            drop_in_parallel(sums, 2048);
+            // (freed beside what follows: thousands of them, each of many parts)
+            drop_aside(sums);
         }
         Ok(a)
     }
@@ -5148,32 +5133,6 @@ fn in_parallel<T: Sync, R: Send>(xs: &[T], min: usize, f: impl Fn(&T) -> R + Syn
         }
         out
     })
-}
-
-/// Drops v on a few scoped threads for many elements (an analysis's summaries, each of many allocations)
-fn drop_in_parallel<T: Send>(mut v: Vec<T>, min: usize) {
-    let threads = work_threads(v.len(), min);
-    if threads <= 1 {
-        return;
-    }
-    let n = v.len();
-    let chunk = n.div_ceil(threads);
-    // SAFETY: v forgets its elements first, keeping its buffer; each is then dropped once, by its part's thread (a
-    // panic in a drop leaves the rest of its part undropped). v frees the buffer alone after
-    unsafe {
-        v.set_len(0);
-        let base = v.as_mut_ptr();
-        let parts: Vec<&mut [T]> = (0..n).step_by(chunk).map(|lo| std::slice::from_raw_parts_mut(base.add(lo), chunk.min(n - lo))).collect();
-        // (each joined: a thread the scope alone waits for may not have exited yet, and single_threaded counts it)
-        std::thread::scope(|scope| {
-            let hs: Vec<_> = parts.into_iter().map(|part| scope.spawn(move || std::ptr::drop_in_place(part as *mut [T]))).collect();
-            for h in hs {
-                if let Err(e) = h.join() {
-                    std::panic::resume_unwind(e);
-                }
-            }
-        });
-    }
 }
 
 /// Point to an associated type definition when it provided the conflicting value.
