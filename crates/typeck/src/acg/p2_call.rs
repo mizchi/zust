@@ -10552,6 +10552,26 @@ impl Cx<'_> {
             .filter(|(n, xs)| n == tr && !xs.is_empty())
             .filter_map(|(_, xs)| xs.iter().map(|x| self.prog.resolve_g(x, &names).ok().map(|x| self.prog.subst(x, &types))).collect())
             .collect();
+        if wanted.is_empty() && !self.prog.trait_super_args.is_empty() {
+            // A concrete instantiation uses the trait arguments inherited from
+            // its parameter bound, even when the type has several impls.
+            let resolve = |bound: &str| {
+                let (name, inner) = bound.split_once('<').unwrap_or((bound, ""));
+                let args = crate::program::written_type_args(inner.trim_end().strip_suffix('>').unwrap_or(inner));
+                let written = self.prog.super_written(name.trim(), &args, tr)?;
+                let (_, args) = crate::ast_summary::bound_args(&written)?;
+                args.iter().map(|arg| self.prog.resolve_g(arg, &names).ok().map(|ty| self.prog.subst(ty, &types))).collect::<Option<Vec<Ty>>>()
+            };
+            let mut inherited = bounds.iter().filter_map(|bound| resolve(bound));
+            let wanted = inherited.next()?;
+            if inherited.any(|args| args != wanted) { return None; }
+            let mut selected = fit.iter().copied().filter(|id| {
+                self.prog.impl_fn_targs.get(id).is_some_and(|args| *args == wanted)
+                    || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, &wanted))
+            });
+            let id = selected.next()?;
+            return selected.next().is_none().then_some(id);
+        }
         let [wanted] = &wanted[..] else { return None };
         let heads = self.prog.impl_targs.get(tr)?;
         let by_args = |c: u32| {

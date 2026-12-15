@@ -223,6 +223,36 @@ fn main() { assert_eq!(().extract(), 42); }
 }
 
 #[test]
+fn where_self_supertrait_selects_the_bound_method_impl() {
+    let source = r#"
+#[derive(Clone)]
+struct Value(u32);
+#[derive(Clone)]
+struct Object<T>(T);
+#[derive(Clone)]
+struct Widget(Object<Value>);
+impl AsRef<Object<Value>> for Widget {
+    fn as_ref(&self) -> &Object<Value> { &self.0 }
+}
+impl AsRef<Value> for Widget {
+    fn as_ref(&self) -> &Value { &self.0.0 }
+}
+impl AsRef<Widget> for Widget {
+    fn as_ref(&self) -> &Widget { self }
+}
+trait Cast where Self: AsRef<Value> {}
+impl Cast for Widget {}
+fn convert<T: Cast>(value: &T) -> Value { value.as_ref().clone() }
+fn main() {
+    let widget = Widget(Object(Value(42)));
+    assert_eq!(convert(&widget).0, 42);
+}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
