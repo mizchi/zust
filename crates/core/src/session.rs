@@ -5720,8 +5720,12 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 Some(crate::parse::Stmt::Expr(crate::parse::Expr::Macro(p, _, _), _)) => {
                     matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable"))
                 }
-                // (a call of a closure with no value, `(|| {})()`)
-                Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), false)) if args.is_empty() => {
+                // The unit fallback applies when inference has no value for
+                // the call. An explicit return can give a closure with no
+                // tail expression a concrete result.
+                Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), false))
+                    if args.is_empty() && r.is_none_or(|ty| matches!(ty, Ty::Unit | Ty::Never) || has_hole_ty(ty)) =>
+                {
                     let mut callee = &**callee;
                     while let crate::parse::Expr::Paren(inner) = callee {
                         callee = inner;

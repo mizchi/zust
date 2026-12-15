@@ -16308,6 +16308,7 @@ fn part166_impl_trait_results_of_unit_closure_calls_slice_into_iter_and_divergin
         ("pub fn f() -> impl Copy { (|| { let _x = 1; })() }\n", None, None),
         ("pub fn f() -> impl Copy { (|| 1u8)() }\n", None, None),
         ("pub fn f() -> impl Clone { (|| String::new())() }\n", None, None),
+        ("pub fn f() -> Result<impl std::fmt::Display, ()> { (|| { return Ok(42u32); })() }\n", None, None),
         ("pub fn foo<'a>() -> impl Sized + 'a {\n    let _: () = foo::<'a>();\n    loop {}\n}\n", None, None),
         ("pub fn foo() -> impl Sized {\n    let _: () = foo();\n    loop {}\n}\n", None, None),
         ("pub fn foo() -> impl Sized {\n    let _: u8 = foo();\n    loop {}\n}\n", None, None),
