@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797330426889,
+  "lastUpdate": 1797332424456,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -219419,6 +219419,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.457,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4b3aa36f7f4af328459e6987da813ade957f01b",
+          "message": "Survey: write closed issues in issues.tsv as (N) (#2074)\n\nAlmost every row of cratebench/survey/issues.tsv named an issue that is\nclosed: the row stays after its fix lands, to name the fix, but the\nreports then showed the closed issue as the fix's tracking issue\n(#262 and #256 for reqwest's errors today).\n\nThe issue column is now N for an open issue, (N) for a closed one kept\nfor the record, or empty. A (N) row still names the fix; the reports\ncount it as having no open issue and show \"— (closed #N)\" (TODO.md:\n\"none yet (closed #N)\"), and the dashboard's table does the same. The\nhard-coded fixes for names zustc cannot find (#250, #254) are closed\ntoo. The by-issue tier table prints one line when no fix has an open\nissue. Rows: 50 of 52 are closed now; #28 and #144 stay open.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T19:45:53+09:00",
+          "tree_id": "183bcb7f84b035c0eae797293d27568bd6bf44f3",
+          "url": "https://github.com/mizchi/zust/commit/e4b3aa36f7f4af328459e6987da813ade957f01b"
+        },
+        "date": 1797332422026,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 144.553,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.04,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 22.411,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 61.1,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 33.555,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.398,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 146.576,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 819.829,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 619.777,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.838,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 74.07,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 280.439,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 65.617,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.023,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.565,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 633.501,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4047.54,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.934,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 99.864,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.01,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.52,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 71.929,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 175.065,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 55.111,
             "unit": "ms"
           }
         ]
