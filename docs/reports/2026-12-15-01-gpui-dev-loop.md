@@ -23,7 +23,8 @@ In short:
 - **zago checks the whole graph now, gpui and the app included, but cannot build it yet.** Four of its bugs were
   fixed on the way (below); before them, gpui was not reached. Of the 415 crates, 271 check without errors, 50 more
   have errors only in their dependencies' code (gpui among them: none in its own 104k lines), and 94 have errors (864,
-  a lower bound), most in ash, x11rb-protocol and num-complex. ZAGO_BUILD_SHORT
+  a lower bound), most in ash, x11rb-protocol and num-complex. `zago build` from nothing stops at sha1_smol, one of
+  the 94, after 14 min.
 
 ## What was built
 
@@ -181,8 +182,9 @@ zago does not build the app yet. On the way, four of its bugs were found and fix
 A panic in the type checker (`Option<..>` without a `Some` variant, `p4_methods.rs`) stopped one `zago check` of the
 whole graph; it is an error now. It did not happen again in the later runs.
 
-`zago check` of the 10-view app, after the four fixes (18 min on its own, 1.2 cores on average; `cargo check` of the
-same graph, its build scripts and proc macros built, takes 49 s):
+`zago check` of the 10-view app, after the four fixes (27 min beside the workspace's tests; the run before the last
+fix, which did not reach gpui_platform and the app, took 18 min on its own, 1.2 cores on average. `cargo check` of
+the same graph, its build scripts and proc macros built, takes 49 s):
 
 | crates | |
 |---:|---|
@@ -192,7 +194,7 @@ same graph, its build scripts and proc macros built, takes 49 s):
 | 94 | errors: 864, a lower bound (zustc checks a function only up to its first error) |
 | 50 | errors only in the code of their dependencies, already reported for those (zago shows an error once): none in their own sources. gpui, its platform and renderer crates, the app, tiny-skia, resvg, cosmic-text, wgpu, wgpu-core, wgpu-hal and the wayland crates are among them |
 
-So gpui's own 104k lines give zustc's checker nothing to stop at; what stops it is below gpui. The four crates of
+So no error is in gpui's own 104k lines: what zustc's checker stops at is below gpui. The four crates of
 gpui's own workspace that have errors have one or two each: gpui_scheduler (`cannot find type Drain`, in slab),
 gpui_util (`no method as_array on type [u8]`), http_client (`cannot infer type parameter K`, twice) and sum_tree (a
 borrow error).
@@ -216,7 +218,10 @@ unsatisfied trait bounds 29 (6), missing methods 28 (18; `as_array` on `[u8]` in
 far past them: generated FFI (ash, x11rb), color management (moxcms), text shaping and fonts (harfrust, skrifa),
 images.
 
-ZAGO_BUILD
+`zago build` of the 10-view app from an empty target directory (`python3 bench/gpui_bench.py --tools zago --cold
+--sizes 10`) fails after 843 s at sha1_smol, one of the 94 (`no method named eq found for (u32, &[u8])`), with zago
+at 4.7 GiB and a target directory of 1.7 GiB. Before the fixes it failed at tiny-skia's expansion after 306 s. The
+edit loop with zago cannot be timed until the graph builds.
 
 ## What is left
 

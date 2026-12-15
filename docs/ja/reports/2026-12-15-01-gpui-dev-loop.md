@@ -24,7 +24,7 @@ crates.io に出ているもの。もっと小さいグラフでの zago と car
 - **zago はグラフ全体を check できるようになった (gpui とアプリも)。ビルドはまだできない。** 途中で zago の
   バグを四つ直した (下)。直す前は gpui まで届かなかった。415 クレートのうち 271 はエラーなし、さらに 50 は依存先の
   コードのエラーだけ (gpui もその一つで、自身の 10.4 万行にはない)、94 にエラーがある (864、下限)。多いのは ash、
-  x11rb-protocol、num-complex。ZAGO_BUILD_SHORT
+  x11rb-protocol、num-complex。何もない所からの `zago build` は、94 の一つ sha1_smol で 14 分後に止まる。
 
 ## 作ったもの
 
@@ -185,8 +185,9 @@ zago はまだアプリをビルドできない。途中で、そのバグを四
 型検査器の panic (`Some` のヴァリアントのない `Option<..>`、`p4_methods.rs`) が、グラフ全体の `zago check` を一度
 止めた。今はエラーになる。その後の実行では起きなかった。
 
-四つを直した後の、ビュー 10 のアプリの `zago check` (単独で 18 分、平均 1.2 コア。同じグラフの `cargo check` は、
-ビルドスクリプトと proc macro がビルド済みで 49 s):
+四つを直した後の、ビュー 10 のアプリの `zago check` (ワークスペースのテストの横で 27 分。最後の修正の前の実行は、
+gpui_platform とアプリに届かず、単独で 18 分、平均 1.2 コア。同じグラフの `cargo check` は、ビルドスクリプトと
+proc macro がビルド済みで 49 s):
 
 | クレート | |
 |---:|---|
@@ -196,7 +197,7 @@ zago はまだアプリをビルドできない。途中で、そのバグを四
 | 94 | エラー: 864、下限 (zustc は関数をその最初のエラーまでしか検査しない) |
 | 50 | 依存先のコードのエラーだけで、それはその依存先で報告済み (zago はエラーを一度だけ出す): 自身のソースにはない。gpui、そのプラットフォームとレンダラーのクレート、アプリ、tiny-skia、resvg、cosmic-text、wgpu、wgpu-core、wgpu-hal、wayland のクレートがここに入る |
 
-つまり、gpui 自身の 10.4 万行には zustc の検査器が止まる所がない。止めているのは gpui の下にあるもの。gpui の
+つまり、gpui 自身の 10.4 万行にはエラーがない: zustc の検査器が止まる所は gpui の下にある。gpui の
 ワークスペースのクレートでエラーがある四つは、それぞれ一つか二つ: gpui_scheduler (`cannot find type Drain`、slab
 の中)、gpui_util (`no method as_array on type [u8]`)、http_client (`cannot infer type parameter K` が二つ)、
 sum_tree (借用のエラー)。
@@ -220,7 +221,10 @@ sum_tree (借用のエラー)。
 のスタックはそのずっと先まで届く: 生成された FFI (ash、x11rb)、色管理 (moxcms)、テキストのシェーピングとフォント
 (harfrust、skrifa)、画像。
 
-ZAGO_BUILD
+空のターゲットディレクトリーからのビュー 10 のアプリの `zago build` (`python3 bench/gpui_bench.py --tools zago
+--cold --sizes 10`) は、843 s 後に 94 の一つ sha1_smol で失敗する (`no method named eq found for (u32, &[u8])`)。
+zago は 4.7 GiB、ターゲットディレクトリーは 1.7 GiB。直す前は 306 s 後に tiny-skia の展開で失敗していた。グラフが
+ビルドできるまで、zago での編集のループは計れない。
 
 ## 残っていること
 
