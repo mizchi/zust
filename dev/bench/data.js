@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797362301778,
+  "lastUpdate": 1797362311089,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -516563,6 +516563,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/eff99cccd161a396fc6dd45f5782eba38071027b"
         },
         "date": 1797360644713,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb853d84006217353272cd301dc51f6f8e9c52e6",
+          "message": "Survey: name the issues of reqwest's errors in issues.tsv (#2091)\n\nreqwest 0.13.5 lists 15 errors since #2082. Seven of them now have an\nopen issue in the survey's reports, where the report showed none or a\nclosed one:\n\n- std's `BorrowMut` impls, which tokio-util's `FramedRead` needs: #2087\n  (the `poll_next` error, before the general \"no method\" row of #256)\n- `.into()` / `.try_into()` on a capture without `move`: #2088\n- `&mut guard` not deref-coerced to a `&mut` parameter with an\n  inference variable: #2089 (before the general \"mismatched types\" row\n  of #259)\n- `None` for a parameter bounded by `Into<Option<X>>`: #2090\n- the \"calls on a value of an opaque type\" message, which names #144:\n  added to #144's row\n\nA test checks the rows against the survey's messages, and that a\n`RefCell`'s missing `borrow_mut` stays with #256. The generated reports\nare left to CI.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T04:04:10+09:00",
+          "tree_id": "ae542ebd69e7cd1e2b4fc840ea9d3bd77adb31f8",
+          "url": "https://github.com/mizchi/zust/commit/bb853d84006217353272cd301dc51f6f8e9c52e6"
+        },
+        "date": 1797362309866,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
