@@ -8494,6 +8494,14 @@ impl Program {
             while let Ty::Ref(_, i) = b {
                 b = *i;
             }
+            // Box<T> implements AsRef<T>, including unsized slices.
+            if let Ty::Box(target) = b && !self.user_traits.contains("AsRef")
+                && inner.strip_prefix('<').and_then(|want| want.strip_suffix('>'))
+                    .and_then(|want| crate::ast_summary::ty_of_text(want, None))
+                    .is_some_and(|want| self.resolve(&want) == Ok(*target))
+            {
+                return true;
+            }
             // (std's String / Vec / PathBuf, not a program's type of the name)
             let name = match b {
                 Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
