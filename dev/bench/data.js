@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797310038350,
+  "lastUpdate": 1797310047180,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -421128,6 +421128,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.514,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d3ad6fb01b50a94aea68257de3054cd542bd417",
+          "message": "Infer callback types through associated and forwarded trait bounds (#2064)\n\n* Link blanket adapter projections to their callable result\n\n* Infer extension trait arguments from caller and callback bounds\n\n* Infer callback inputs through trait impls with built-in bindings",
+          "timestamp": "2026-12-15T13:37:32+09:00",
+          "tree_id": "92c6095dddf89a076b556809ad6a957ac477a14f",
+          "url": "https://github.com/mizchi/zust/commit/6d3ad6fb01b50a94aea68257de3054cd542bd417"
+        },
+        "date": 1797310046117,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.548,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.535,
             "unit": "%"
           }
         ]
