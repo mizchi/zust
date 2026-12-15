@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797377910954,
+  "lastUpdate": 1797377920958,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -430031,6 +430031,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.009,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "10bbbf2e76c61a98af1827878ecc9b9a1fbb4542",
+          "message": "Build wasm-bindgen 0.2.130 for wasm32 with zago (#2098)\n\n* Support panic_any payloads through the panic runtime\n\n* Infer the element of Box slice into_vec calls\n\n* Resolve associated functions supplied by supertraits\n\n* Keep lifetimes apart from macro-local value names\n\n* Infer closure types from declared trait bounds and root constants\n\n* Infer direct generic call results before selecting Into impls\n\n* Support transferring Rc ownership through raw pointers\n\n* Infer raw pointer cast targets from generic call results\n\n* Allow opaque Wasm addresses of C functions with aggregate signatures\n\n* Drop trailing commas when expanding cfg_attr\n\n* Protect the Wasm wasm-bindgen library build in CI\n\n* Verify the generated wasm-bindgen export and descriptor",
+          "timestamp": "2026-12-16T08:23:24+09:00",
+          "tree_id": "5d22b4c3b9768e042ac9f5ea07102c5acebc5a76",
+          "url": "https://github.com/mizchi/zust/commit/10bbbf2e76c61a98af1827878ecc9b9a1fbb4542"
+        },
+        "date": 1797377919721,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 85.294,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 67.647,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 77.143,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.054,
             "unit": "%"
           }
         ]
