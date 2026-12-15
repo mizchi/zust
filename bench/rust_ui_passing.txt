@@ -8434,6 +8434,7 @@ run-pass	self/self-as-trait-call-in-method-body.rs
 check-pass	self/self-ctor-nongeneric.rs
 compile-fail	self/self-ctor.rs
 run-pass	self/self-impl-2.rs
+compile-fail	self/self-impl.rs
 check-pass	self/self-in-method-body-resolves.rs
 run-pass	self/self-in-mut-slot-immediate-value.rs
 compile-fail	self/self-infer.rs
@@ -8927,6 +8928,7 @@ compile-fail	suggestions/issue-102354.rs
 compile-fail	suggestions/issue-102892.rs
 compile-fail	suggestions/issue-102972.rs
 compile-fail	suggestions/issue-103112.rs
+compile-fail	suggestions/issue-103646.rs
 compile-fail	suggestions/issue-104086-suggest-let.rs
 compile-fail	suggestions/issue-104287.rs
 compile-fail	suggestions/issue-104327.rs
@@ -9133,6 +9135,7 @@ compile-fail	suggestions/suggest-remove-refs-6.rs
 compile-fail	suggestions/suggest-ret-on-async-w-late.rs
 compile-fail	suggestions/suggest-slice-swap.rs
 compile-fail	suggestions/suggest-split-at-mut.rs
+compile-fail	suggestions/suggest-std-when-using-type.rs
 compile-fail	suggestions/suggest-swap.rs
 compile-fail	suggestions/suggest-swapping-self-ty-and-trait-edition-2021.rs
 compile-fail	suggestions/suggest-swapping-self-ty-and-trait.rs
@@ -9943,6 +9946,7 @@ compile-fail	typeck/ice-unexpected-region-123863.rs
 compile-fail	typeck/ice-with-expr-not-struct-127332.rs
 compile-fail	typeck/impl-for-nonexistent-type-error-8767.rs
 compile-fail	typeck/incorrect-self-type-in-trait-impl-48276.rs
+compile-fail	typeck/index-out-of-bounds-on-partial-cmp-ice-114056.rs
 run-pass	typeck/inference-method-chain-diverging-fallback.rs
 compile-fail	typeck/invalid-stashed-level-issue-121812.rs
 compile-fail	typeck/isize-usize-mismatch-error.rs

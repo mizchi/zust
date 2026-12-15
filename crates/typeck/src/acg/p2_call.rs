@@ -5120,7 +5120,29 @@ impl Cx<'_> {
             let sname = self.prog.structs[sid as usize].name.clone();
             // (only an associated function of the name, or a trait's default one: rustc's note)
             if self.prog.method(sid, &name).or_else(|| self.prog.default_method(sid, &name)).is_some_and(|d| !self.prog.sigs[d as usize].has_self) {
+                // (of a type parameter's bound, `c.nya()` with `T: Cat` and `fn nya();`: no method of the name for
+                // the parameter, in a placeholder instance whose environment is its bounds)
+                if rigid && self.user_code && prog.is_placeholder(sid) && !prog.blanket.contains_key(&name) {
+                    let tn = crate::traits::display_ty(prog, t);
+                    return err(SP, format!("no method named `{name}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND));
+                }
                 return err(SP, format!("`{sname}::{name}` is an associated function, not a method"));
+            }
+            // (`p.to_string()` of a type of the program's that nothing makes Display, in a placeholder instance whose
+            // environment is its parameters' bounds: ToString's blanket impl over Display is the only way to it)
+            if name == "to_string" && rigid && self.user_code && margs.is_empty() && prog.holds_placeholder(t, 0) {
+                let b = prog.base_of(sid);
+                let bn = &prog.structs[b as usize].name;
+                if prog.struct_item.get(b as usize).is_some_and(|&ii| ii < prog.prelude_from)
+                    && !prog.has_deref(sid) && !prog.has_deref(b)
+                    && !prog.blanket_traits.contains("Display") && !prog.blanket_traits.contains("ToString")
+                    && !prog.blanket.contains_key("to_string") && !prog.blanket.contains_key("fmt")
+                    && !prog.impls.contains(&(b, "Display".to_string())) && !prog.impls.contains(&(b, "ToString".to_string()))
+                    && !prog.index.contains_key(&format!("{bn}::__ref_fmt"))
+                    && !self.bounds_may_give(t, &name)
+                {
+                    return err(SP, format!("`{}` doesn't implement `std::fmt::Display` {}", crate::traits::display_ty(prog, t), super::RIGID_METHOD_BOUND));
+                }
             }
             return err(SP, format!("no method named `{name}` found for `{sname}`"));
         };
@@ -5139,6 +5161,12 @@ impl Cx<'_> {
         let id = text_as_ref.unwrap_or(id);
         let sname = self.prog.structs[sid as usize].name.clone();
         if !self.prog.sigs[id as usize].has_self {
+            // (of a type parameter's bound, `c.nya()` with `T: Cat` and `fn nya();`: no method of the name for the
+            // parameter, in a placeholder instance whose environment is its bounds)
+            if rigid && self.user_code && prog.is_placeholder(sid) && !prog.blanket.contains_key(&name) {
+                let tn = crate::traits::display_ty(prog, Ty::Struct(sid));
+                return err(SP, format!("no method named `{name}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND));
+            }
             return err(SP, format!("`{sname}::{name}` is an associated function, not a method"));
         }
         // (a `&mut self` method of what a `Deref` with no `DerefMut` reaches (`rc.set(0, 0)` with `rc: Rc<Point>`):
@@ -7003,6 +7031,9 @@ impl Cx<'_> {
             }
         }
         let _ = expected;
+        if named.is_none() && let Some(m) = self.unmet_cmp_method(rt, method, want) {
+            return Err(self.at(pos, m));
+        }
         self.cmp_method_as_op(recv, method, arg).map(Some)
     }
 

@@ -2042,6 +2042,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // (E0599: a receiver that surely lacks the trait, `P` with no PartialOrd or `P<N>` of a derived one with an N
+        // that has none)
+        if self.explicit_trait.is_none()
+            && let Some(t) = self.peek(&**receiver)
+            && let Some(m) = self.unmet_cmp_method(t, &name, trait_name)
+        {
+            return Err(self.at(span.at, m));
+        }
         let (v, t) = self.operand(&**receiver, None, true)?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         let (ra, rt) = self.ord_addr(v, t);

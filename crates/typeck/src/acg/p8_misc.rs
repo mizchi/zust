@@ -568,10 +568,25 @@ impl Cx<'_> {
                     let derived = self.prog.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Clone"));
                     let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
                     let tn = self.prog.tn(pt);
-                    return err(SP, if derived {
-                        format!("the method `clone` exists for {what} `{tn}`, but its trait bounds were not satisfied (E0599)")
+                    // (in a placeholder instance whose environment is its parameters' bounds (no where clause, which
+                    // may give `P<T>: Clone`), the solver's when no argument decides it: a type of the program's with
+                    // no Clone impl at all, or a derived one for an argument that is a parameter's placeholder whose
+                    // bounds have no Clone)
+                    let code = if !self.env_rigid || !self.prog.holds_placeholder(pt, 0) {
+                        "(E0599)"
+                    } else if !derived && !self.prog.impls.contains(&(b, "Clone".to_string())) && !self.prog.blanket_traits.contains("Clone") {
+                        super::RIGID_METHOD_BOUND
+                    } else if derived
+                        && self.prog.structs[sid as usize].args.iter().any(|&a| matches!(a, Ty::Struct(p) if self.prog.is_placeholder(p) && self.prog.placeholder_owner(p).is_some()) && self.not_clone(a, 1))
+                    {
+                        super::RIGID_METHOD_BOUND
                     } else {
-                        format!("no method named `clone` found for {what} `{tn}` in the current scope (E0599)")
+                        "(E0599)"
+                    };
+                    return err(SP, if derived {
+                        format!("the method `clone` exists for {what} `{tn}`, but its trait bounds were not satisfied {code}")
+                    } else {
+                        format!("no method named `clone` found for {what} `{tn}` in the current scope {code}")
                     });
                 }
             }
@@ -1338,6 +1353,7 @@ impl Cx<'_> {
             self.env.self_ty = Some(st);
         }
         let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
+        self.const_depth += 1;
         let r = match ce {
             Expr::Block(_, _, body) if infer_locals => {
                 let ((lets, _, _), margs, texts) = crate::ast_infer::infer_const(prog, &self.env, body, want);
@@ -1356,6 +1372,7 @@ impl Cx<'_> {
             }
             _ => self.expr(ce, want),
         }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
+        self.const_depth -= 1;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         if let Some(ps) = saved_params {

@@ -1212,6 +1212,9 @@ pub struct Program {
     /// the names the program's `use` declarations write (fn bodies' too): a value of one is imported, not undeclared,
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
+    /// The float modules the program's `use` declarations name (1 `f32`, 2 `f64`; read only where the source writes a
+    /// `::consts::` path): `f32::consts::PI` is the module's then, E0223 otherwise
+    pub float_mod_uses: u8,
     /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
     /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
@@ -3931,6 +3934,7 @@ impl Program {
             ambiguous_consts: FxSet::default(),
             unbounded_blankets: FxSet::default(),
             use_names: FxSet::default(),
+            float_mod_uses: 0,
             std_fn_imports: vec![],
             fmt_imports: 0,
             fmt_scopes: vec![],

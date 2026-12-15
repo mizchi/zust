@@ -4892,8 +4892,13 @@ fn generic_methods_require_the_receiver_traits() {
     let missing = "trait Other {}\ntrait HasMethod { fn run(&self); }\nfn f<T: Other>(arg: T) { arg.run(); }\nfn main() {}";
     let errors = check(missing);
     assert!(errors.iter().any(|d| d.msg.contains("no method named `run` found for type parameter `T`")), "{errors:?}");
+    // (rustc 1.97's words: a reference to the parameter has Ord's `cmp` by its impl for `&A`, whose bound is unmet;
+    // the parameter itself has no method of the name)
     let comparison = "fn f<T>(a: &T, b: &T) -> std::cmp::Ordering { a.cmp(b) }\nfn main() {}";
     let errors = check(comparison);
+    assert!(errors.iter().any(|d| d.msg.contains("the method `cmp` exists for reference `&T`, but its trait bounds were not satisfied")), "{errors:?}");
+    let by_value = "fn f<T>(a: T, b: T) -> std::cmp::Ordering { a.cmp(&b) }\nfn main() {}";
+    let errors = check(by_value);
     assert!(errors.iter().any(|d| d.msg.contains("no method named `cmp` found for type parameter `T`")), "{errors:?}");
     let comparison = comparison.replace("fn f<T>", "fn f<T: Ord>");
     assert!(check(&comparison).is_empty(), "{:?}", check(&comparison));
