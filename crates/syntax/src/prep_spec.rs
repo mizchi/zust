@@ -405,6 +405,7 @@ pub(crate) fn start(
     let status = Arc::new(AtomicU8::new(0));
     let flag = status.clone();
     let handle = std::thread::spawn(move || {
+        let t0 = std::env::var_os("ZUSTC_PREP_PROF").map(|_| std::time::Instant::now());
         let mut spans = spans_in.clone();
         let ((result, out_dir_read), env_reads) = crate::cfg::recording_env_reads(|| {
             crate::cfg::recording_out_dir_read(true, || {
@@ -417,6 +418,7 @@ pub(crate) fn start(
                 })
             })
         });
+        let t1 = t0.map(|t| (t, t.elapsed()));
         let clear = reports_clear() && !out_dir_read && env_reads.is_empty();
         let real: Real = result.map(|(text, fix, lint, scope)| (text, fix, spans, lint, scope));
         let same = clear && match &real {
@@ -430,6 +432,9 @@ pub(crate) fn start(
         let forced = std::env::var("ZUSTC_PREP_SPEC_MISS").ok();
         let same = same && forced.is_none();
         let clear = clear && forced.as_deref() != Some("full");
+        if let Some((t, prep)) = t1 {
+            eprintln!("prep: the full preparation {:.1} ms, compared {:.1} ms", prep.as_secs_f64() * 1e3, (t.elapsed() - prep).as_secs_f64() * 1e3);
+        }
         flag.store(if same { 1 } else { 2 }, Ordering::Release);
         let record = match &real {
             Ok((text, fix, spans, None, scope)) if clear && spans_recordable(spans.as_ref()) => Some(PrepRecord {

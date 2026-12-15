@@ -21,6 +21,7 @@ pub mod macro_spans;
 pub mod macro_text;
 pub mod newlines;
 pub mod parse;
+pub mod penc;
 pub mod pm;
 pub mod prelude;
 mod prelude_names;

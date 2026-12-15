@@ -144,7 +144,10 @@ pub(crate) fn prep_full_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
     module_scope_lines: Option<usize>, input_expanded: bool,
 ) -> R<Prep> {
+    // (ZUSTC_PREP_PROF: each pass's time)
+    let mut lap = PassLaps::new();
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
+    lap.lap("thread_local");
     let s1: &str = match &tl {
         Some(t) => t.as_str(),
         None => src,
@@ -162,6 +165,7 @@ pub(crate) fn prep_full_with_spans(
         }
         (out, aliases)
     };
+    lap.lap("expand");
     let s2: &str = match &expanded {
         Some(t) => t.as_str(),
         None => s1,
@@ -182,16 +186,20 @@ pub(crate) fn prep_full_with_spans(
     }
     let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
+    lap.lap("scope, aliases");
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
     let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut()) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
+    lap.lap("raw mods");
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
     let qualified = lexer::qualify_glob_variants_with_spans(s2, crates, fix, spans.as_deref_mut());
     let s2: &str = qualified.as_deref().unwrap_or(s2);
+    lap.lap("glob variants");
     let flat = lexer::flatten_modules_fix_with_spans(s2, crates, fix, spans.as_deref_mut());
+    lap.lap("flatten");
     let s3: &str = match &flat {
         Some(t) => t.as_str(),
         None => s2,
@@ -271,24 +279,55 @@ pub(crate) fn prep_full_with_spans(
         }
         if has_mod { lexer::flatten_modules_fix_with_spans(&body, crates, fix, spans.as_deref_mut()).unwrap_or(body) } else { body }
     });
+    lap.lap("hoist");
     let s4: &str = match &hoisted {
         Some(t) => t.as_str(),
         None => s3,
     };
     let has_paths = s4.contains("::");
     let text = crate::ctors::rewrite_ctor_values_with_spans(s4, has_paths, spans.as_deref_mut());
+    lap.lap("ctors");
     // Only shorthand projections such as I::Output need the SliceIndex bound's argument.
     let text = if has_paths {
         crate::slice_index::qualify_outputs_with_spans(text.as_deref().unwrap_or(s4), spans.as_deref_mut()).or(text)
     } else {
         text
     }.unwrap_or_else(|| s4.to_owned());
+    lap.lap("slice index");
     let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
     let module_scope_source = scope_source.map(|source| {
         let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
         Box::new(ModuleScopeSource { source, offsets })
     });
     Ok(Prep { text, moved, expanded_lint_source, module_scope_source })
+}
+
+/// (ZUSTC_PREP_PROF) The time of each of prep_full's passes, on stderr
+struct PassLaps(Option<(u64, String)>);
+
+impl PassLaps {
+    fn new() -> Self {
+        PassLaps(std::env::var_os("ZUSTC_PREP_PROF").map(|_| (now_ns(), String::new())))
+    }
+    fn lap(&mut self, name: &str) {
+        if let Some((t, out)) = &mut self.0 {
+            let now = now_ns();
+            out.push_str(&format!(" {name} {:.1}", (now - *t) as f64 / 1e6));
+            *t = now;
+        }
+    }
+}
+
+impl Drop for PassLaps {
+    fn drop(&mut self) {
+        if let Some((_, out)) = &self.0 {
+            eprintln!("prep_full (ms):{out}");
+        }
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// The start of a source file without a byte order mark and a shebang line (`#!/usr/bin/env ..`, blanked to keep the

@@ -478,6 +478,36 @@ impl Clone for AdtTable {
     }
 }
 
+/// As Clone: the elements (not the ones `replace` took out) and the instance tables
+impl crate::penc::PEnc for AdtTable {
+    fn penc(&self, w: &mut Vec<u8>) {
+        let v = self.v.lock().unwrap();
+        crate::penc::put_var(w, v.len() as u64);
+        for e in v.iter() {
+            // SAFETY: the elements are live until the table drops (see AdtElem)
+            unsafe { &*e.0 }.penc(w);
+        }
+        self.inst.penc(w);
+        self.tuples.penc(w);
+        self.placeholders.penc(w);
+        self.assoc_placeholders.penc(w);
+        self.any_placeholder.penc(w);
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        use crate::penc::PEnc;
+        let mut t = AdtTable::new();
+        for _ in 0..r.len()? {
+            t.push(StructDef::pdec(r)?);
+        }
+        t.inst = PEnc::pdec(r)?;
+        t.tuples = PEnc::pdec(r)?;
+        t.placeholders = PEnc::pdec(r)?;
+        t.assoc_placeholders = PEnc::pdec(r)?;
+        t.any_placeholder = PEnc::pdec(r)?;
+        Some(t)
+    }
+}
+
 impl AdtTable {
     fn new() -> Self {
         AdtTable {
@@ -979,6 +1009,14 @@ pub struct CloneMutex<T>(pub Mutex<T>);
 impl<T: Clone> Clone for CloneMutex<T> {
     fn clone(&self) -> Self {
         CloneMutex(Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+impl<T: crate::penc::PEnc> crate::penc::PEnc for CloneMutex<T> {
+    fn penc(&self, w: &mut Vec<u8>) {
+        self.0.penc(w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        crate::penc::PEnc::pdec(r).map(CloneMutex)
     }
 }
 impl<T> std::ops::Deref for CloneMutex<T> {
@@ -25960,3 +25998,6 @@ mod adt_table_tests {
         assert_eq!(copy[id as usize].name, "Filled");
     }
 }
+
+#[path = "program_penc.rs"]
+mod penc_impl;

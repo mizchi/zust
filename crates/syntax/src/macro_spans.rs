@@ -996,3 +996,6 @@ impl MacroSpans {
         }));
     }
 }
+
+#[path = "macro_spans_penc.rs"]
+mod penc_impl;

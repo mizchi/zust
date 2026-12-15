@@ -1321,6 +1321,12 @@ pub struct Session {
     /// the build read (prog_fp), and the last analysis's fingerprint: a program is kept when two analyses in a row
     /// build the same, so opening a file pays nothing for it
     prog_keep: Option<ProgKeep>,
+    /// (a workspace crate's analysis, Session::analyze) Where its program is kept between builds (`<crate>.prog`: the
+    /// last one built, by what its build read, prog_disk_key), read in place of building one that reads the same
+    prog_path: Option<std::path::PathBuf>,
+    /// The program the analysis built, to be written to prog_path once the analysis stands (the prediction of its
+    /// preparation found right)
+    prog_write: Option<(std::path::PathBuf, Key, Program)>,
     /// (a workspace crate's analysis, Session::analyze) The summaries of the keys its last analysis read
     /// (`<crate>.sum-keys`), decoded from the caches on threads of their own while the front runs: (the keys read,
     /// each one's summary and the hash of its bytes, for a fn's). The summaries' loop takes them in place of decoding
@@ -1347,7 +1353,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1584,6 +1590,10 @@ impl Session {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
         let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
+        // (ZUSTC_NO_PROG_CACHE: the program is built every time)
+        if !self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
+            self.prog_path = Some(path.with_extension("prog"));
+        }
         // (the summaries of the keys the last analysis read, decoded beside the front)
         let keys_path = path.with_extension("sum-keys");
         // (ZUSTC_NO_SUM_PREFETCH: none)
@@ -1617,6 +1627,8 @@ impl Session {
                 eprintln!("prep: the prediction missed; analyzed again");
             }
             drop(r);
+            // (the program of the prediction's analysis is not kept)
+            self.prog_write = None;
             let (externs, cfg_err, cfg_checked, calls, expanded) = before;
             (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
             self.sel.prep.set_calls(calls);
@@ -1629,6 +1641,10 @@ impl Session {
         self.sel.prep.spec_record = None;
         if let Some(rec) = self.sel.prep.spec_new.take() {
             self.write_aside(path, move || rec.to_bytes());
+        }
+        self.prog_path = None;
+        if let Some((path, key, prog)) = self.prog_write.take() {
+            self.write_aside(path, move || encode_program(key, &prog));
         }
         let deps = &mut self.sel.deps;
         if deps.fresh || deps.kept.keys().any(|k| !deps.used.contains(k)) {
@@ -3465,11 +3481,24 @@ impl Session {
         let ol = self.ctx.own_lines as usize;
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
+        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
+        // (a workspace crate's: the program its last build built, when that build read the same)
+        let disk_key = prog_fp.filter(|_| self.prog_path.is_some()).map(|f| prog_disk_key(f, self.cid, &self.opts));
+        let kept = match (kept, &self.prog_path, disk_key) {
+            (None, Some(p), Some(k)) => {
+                let read = decode_program(p, k);
+                if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+                    eprintln!("program: {}", if read.is_some() { "read" } else { "built" });
+                }
+                read
+            }
+            (kept, _, _) => kept,
+        };
+        let built = kept.is_none();
         let mut prog = match kept {
             Some(p) => p,
             None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
@@ -3515,11 +3544,32 @@ impl Session {
                     }
                 })?,
         };
+        // (ZUSTC_PROG_ROUNDTRIP: the program built is the one its encoding decodes to, which encodes to the same bytes
+        // (in another order where a map's iteration order differs))
+        if built && std::env::var_os("ZUSTC_PROG_ROUNDTRIP").is_some() {
+            let b = encode_program(0, &prog);
+            let p = read_program(&b, 0).expect("internal: a program's encoding does not decode");
+            let again = encode_program(0, &p);
+            let histogram = |b: &[u8]| b.iter().fold([0usize; 256], |mut h, &x| {
+                h[x as usize] += 1;
+                h
+            });
+            if again.len() != b.len() || histogram(&again) != histogram(&b) {
+                panic!("internal: a program decoded from its encoding encodes differently");
+            }
+            if again != b && std::env::var_os("ZUSTC_PROG_ROUNDTRIP_LOG").is_some() {
+                eprintln!("program: decoded in another order ({} of {} bytes alike)", again.iter().zip(&b).take_while(|(x, y)| x == y).count(), b.len());
+            }
+            prog = p;
+        }
         if let (Some(k), Some(f)) = (&mut self.prog_keep, prog_fp) {
             if k.last == f && k.prog.as_ref().is_none_or(|(fp, _)| *fp != f) {
                 k.prog = Some((f, prog.clone()));
             }
             k.last = f;
+        }
+        if built && let (Some(p), Some(k)) = (&self.prog_path, disk_key) {
+            self.prog_write = Some((p.clone(), k, prog.clone()));
         }
         if archive {
             for sig in &mut prog.sigs {
@@ -10577,6 +10627,55 @@ fn decode_refs_memo(b: &[u8]) -> Option<FxMap<Key, (Vec<u32>, Vec<u32>, Vec<u32>
         m.insert(k, (x, y, z));
     }
     (at == b.len()).then_some(m)
+}
+
+/// The key of a program kept on disk: what its build read (prog_fp), by this compiler, for this target
+fn prog_disk_key(prog_fp: Key, cid: Key, opts: &Options) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("program-1");
+    h.add(&prog_fp);
+    h.add(&cid);
+    h.add(format!("{:?}", opts.target).as_str());
+    h.add(&opts.opt);
+    h.add(&opts.test);
+    h.finish()
+}
+
+const PROGRAM_MAGIC: &[u8] = b"zust-program\n";
+
+/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), and its PEnc encoding
+fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
+    let mut w = Vec::with_capacity(1 << 20);
+    w.extend_from_slice(PROGRAM_MAGIC);
+    w.extend_from_slice(&key.to_le_bytes());
+    crate::penc::PEnc::penc(prog, &mut w);
+    w
+}
+
+fn read_program(b: &[u8], key: Key) -> Option<Program> {
+    let rest = b.strip_prefix(PROGRAM_MAGIC)?;
+    let (k, rest) = rest.split_at_checked(16)?;
+    if k != key.to_le_bytes() {
+        return None;
+    }
+    let mut r = crate::penc::PRd::new(rest);
+    let p = <Program as crate::penc::PEnc>::pdec(&mut r)?;
+    r.at_end().then_some(p)
+}
+
+/// The program kept at `path` if it is the one of `key`
+fn decode_program(path: &std::path::Path, key: Key) -> Option<Program> {
+    // (its key first: a program of another key is not read whole)
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
+    f.read_exact(&mut head).ok()?;
+    if head[..PROGRAM_MAGIC.len()] != *PROGRAM_MAGIC || head[PROGRAM_MAGIC.len()..] != key.to_le_bytes() {
+        return None;
+    }
+    let mut b = head.to_vec();
+    f.read_to_end(&mut b).ok()?;
+    read_program(&b, key)
 }
 
 fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {

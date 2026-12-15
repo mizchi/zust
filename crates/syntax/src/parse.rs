@@ -6225,3 +6225,6 @@ fn future_output_bound(bs: &[Bound]) -> Option<Ty> {
         _ => None,
     })
 }
+
+#[path = "parse_penc.rs"]
+mod penc_impl;

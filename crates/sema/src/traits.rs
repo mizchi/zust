@@ -5358,3 +5358,6 @@ mod tests {
         }
     }
 }
+
+#[path = "traits_penc.rs"]
+mod penc_impl;

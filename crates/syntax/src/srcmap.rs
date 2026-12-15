@@ -1797,3 +1797,6 @@ mod missing_mod_tests {
 fn fs_name(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
+
+#[path = "srcmap_penc.rs"]
+mod penc_impl;

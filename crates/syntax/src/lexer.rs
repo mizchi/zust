@@ -11113,3 +11113,6 @@ mod raw_mod_tests {
         assert_eq!(super::rename_raw_mods(src).as_deref(), Some("mod __rmod_ref { pub struct R; }\nuse crate::__rmod_ref::R;\nfn r#match() {}\n"));
     }
 }
+
+#[path = "lexer_penc.rs"]
+mod penc_impl;
