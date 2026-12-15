@@ -3826,8 +3826,13 @@ impl Session {
                 .collect();
         }
         resolve_opaque(&mut prog, &src, &items)?;
-        if let Some(e) = opaque_identity_error(&prog, &src, &items) {
+        // (a use of a moved result is borrowck's error, which rustc reports after the type check's: as late_err)
+        let mut moved = None;
+        if let Some(e) = opaque_identity_error(&prog, &src, &items, &mut moved) {
             return Err(e);
+        }
+        if late_err.is_none() {
+            late_err = moved;
         }
         if let Some(e) = unconstrained_try_error(&prog, &src, &items) {
             return Err(e);
@@ -6396,7 +6401,38 @@ fn opaque_auto_trait_cycle(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
 /// opaque-type-error.rs). An `async` block is a type of its own too (by its position), against another or a result
 /// at the same places; and the arguments of a fn's parameters written as one type parameter (`fun<T>(x: T, y: T)`)
 /// and a `vec![..]`'s elements are values that must have one type (async-await/coroutine-desc.rs)
-fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
+/// A type's text with the paths of std's items trimmed to their names, as rustc shows them: `impl std::fmt::Debug` is
+/// `impl Debug`
+fn trim_std_paths(s: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let rest = rest.strip_prefix("::").filter(|r| r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")).unwrap_or(rest);
+        let skip = s.len() - rest.len();
+        let at_word = i == 0 || !s[..i].ends_with(|c: char| word(c) || c == ':');
+        if at_word && (rest.starts_with("std::") || rest.starts_with("core::") || rest.starts_with("alloc::")) {
+            let mut j = skip;
+            loop {
+                let end = j + s[j..].find(|c: char| !word(c)).unwrap_or(s.len() - j);
+                if s[end..].starts_with("::") {
+                    j = end + 2;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &mut Option<String>) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
     if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
         return None;
@@ -6441,6 +6477,19 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
         return None;
     }
     let result_names: FxSet<_> = ops.keys().filter_map(|name| name.rsplit("::").next()).collect();
+    // (`Iterator`'s methods, stable and not, and `IntoIterator`'s, which every iterator has)
+    const ITERATOR_METHODS: &[&str] = &[
+        "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip", "intersperse", "intersperse_with",
+        "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while", "take_while", "map_while", "skip", "take", "scan",
+        "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref", "collect", "try_collect", "collect_into", "partition",
+        "partition_in_place", "is_partitioned", "try_fold", "try_for_each", "fold", "reduce", "try_reduce", "all", "any", "find", "find_map",
+        "try_find", "position", "rposition", "max", "min", "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned",
+        "cycle", "array_chunks", "sum", "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le", "gt", "ge",
+        "is_sorted", "is_sorted_by", "is_sorted_by_key", "into_iter",
+    ];
+    // (an extern crate's traits may add methods to every type, as the program's own blanket impls may)
+    let user_text = src.get(..user_end).unwrap_or(src);
+    let extern_crates = user_text.contains("extern crate");
     #[derive(Clone, PartialEq)]
     enum K {
         // (the result of the fn with this id)
@@ -6463,11 +6512,24 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
         // (the fn's written result, when it is a type a result cannot be: not an `impl`, `Self` or a type parameter)
         ret: Option<String>,
         found: Option<(crate::parse::Pos, String)>,
+        // (the program's own text, before the prelude's: a method of a blanket impl of its traits is named there)
+        user: &'a str,
+        extern_crates: bool,
+        // (the first use of a moved result: borrowck's error, after the type check's)
+        moved: Option<(crate::parse::Pos, String)>,
     }
     impl W<'_> {
+        // (std's words for a trait a value does not have: Display's names its path)
+        fn unmet(t: &str, tr: &str) -> String {
+            match tr {
+                "Display" => format!("`{t}` doesn't implement `std::fmt::Display`"),
+                _ => crate::traits::not_held(t, tr),
+            }
+        }
+        // (a result's type as rustc shows it: the written `impl` with std's paths trimmed, `impl Debug`)
         fn shown(&self, k: &K) -> String {
             match k {
-                K::Opaque(id) => self.ops.values().find(|o| o.0 == *id).map(|o| o.1.clone()).unwrap_or_default(),
+                K::Opaque(id) => self.ops.values().find(|o| o.0 == *id).map(|o| trim_std_paths(&o.1)).unwrap_or_default(),
                 K::Async(_) => "async block".into(),
                 K::Lit(t) => t.clone(),
             }
@@ -6545,13 +6607,205 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                     "Eq" => (&["Eq", "PartialEq"], &["eq", "ne"]),
                     "PartialOrd" => (&["PartialOrd", "PartialEq"], &["eq", "ne", "partial_cmp", "lt", "le", "gt", "ge"]),
                     "Ord" => (&["Ord", "PartialOrd", "Eq", "PartialEq"], &["eq", "ne", "partial_cmp", "lt", "le", "gt", "ge", "cmp", "max", "min", "clamp"]),
-                    "Default" | "Send" | "Sync" | "Unpin" | "Sized" | "UnwindSafe" | "RefUnwindSafe" => (&[], &[]),
+                    "Default" => (&["Default"], &[]),
+                    "Sized" => (&["Sized"], &[]),
+                    "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" => (&[], &[]),
+                    "Iterator" | "FusedIterator" => (&["Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "DoubleEndedIterator" => (&["DoubleEndedIterator", "Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "ExactSizeIterator" => (&["ExactSizeIterator", "Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "IntoIterator" => (&["IntoIterator"], &["into_iter"]),
+                    "Fn" => (&["Fn", "FnMut", "FnOnce"], &["call", "call_mut", "call_once"]),
+                    "FnMut" => (&["FnMut", "FnOnce"], &["call_mut", "call_once"]),
+                    "FnOnce" => (&["FnOnce"], &["call_once"]),
+                    "AsRef" => (&["AsRef"], &["as_ref"]),
+                    "AsMut" => (&["AsMut"], &["as_mut"]),
+                    "ToString" => (&["ToString"], &["to_string"]),
+                    "Error" => (&["Error", "Debug", "Display"], &["source", "description", "cause", "provide", "fmt", "to_string"]),
+                    "Future" => (&["Future", "IntoFuture"], &["poll", "into_future"]),
+                    "IntoFuture" => (&["IntoFuture"], &["into_future"]),
                     _ => return None,
                 };
                 traits.extend_from_slice(t);
                 methods.extend_from_slice(m);
+                match b.as_str() {
+                    "DoubleEndedIterator" => methods.extend_from_slice(&["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"]),
+                    "ExactSizeIterator" => methods.extend_from_slice(&["len", "is_empty"]),
+                    _ => {}
+                }
             }
             Some((traits, methods))
+        }
+        // (the traits a method of `Iterator` asks of the iterator besides: `rev`'s `Self: DoubleEndedIterator`)
+        fn method_needs(name: &str) -> &'static [&'static str] {
+            match name {
+                "rev" => &["DoubleEndedIterator"],
+                "rposition" => &["ExactSizeIterator", "DoubleEndedIterator"],
+                "cycle" => &["Clone"],
+                _ => &[],
+            }
+        }
+        // (a bound of a program's fn's parameter that an argument, a result whose bounds are all known, does not have:
+        // E0277 at the argument, with std's words. Only std's traits whose impls a result has by its bounds alone; the
+        // auto traits leak the hidden type's)
+        fn unmet_bound(&self, x: &Expr, bounds: &[&crate::parse::Bound]) -> Option<String> {
+            const JUDGED: &[&str] = &["Copy", "Clone", "Debug", "Display", "Hash", "PartialEq", "Eq", "PartialOrd", "Ord", "Default", "Iterator",
+                "DoubleEndedIterator", "ExactSizeIterator", "IntoIterator", "Error", "Future", "IntoFuture", "AsRef", "AsMut", "ToString"];
+            let (id, traits, _) = self.hidden_by(x)?;
+            for b in bounds {
+                let crate::parse::Bound::Trait(false, p) = b else { continue };
+                let Some(seg) = p.segs.last() else { continue };
+                let n = seg.name.as_str();
+                if !JUDGED.contains(&n) || traits.contains(&n) || n == "ToString" && traits.contains(&"Display") || self.prog.tdb.user.contains(n) {
+                    continue;
+                }
+                let n = if n == "IntoIterator" { "Iterator" } else { n };
+                return Some(format!("{} (E0277)", Self::unmet(&self.shown(&K::Opaque(id)), n)));
+            }
+            None
+        }
+        // (the arguments a format string's `{}` / `{:?}` take, against the results' Display / Debug: E0277 at the
+        // argument, or at the string for a name it captures (`{x}`). Not a string with a `{:.*}`, which takes two)
+        fn format_args(&mut self, lit: &Expr, args: &[Expr]) {
+            let Expr::Lit(text, _) = lit else { return };
+            let Some(body) = text.strip_prefix('"').and_then(|b| b.strip_suffix('"')) else { return };
+            if body.contains(".*") {
+                return;
+            }
+            let mut positional: Vec<&Expr> = vec![];
+            let mut named: Vec<(&str, &Expr)> = vec![];
+            for a in args {
+                match a {
+                    Expr::Assign(l, r, _) if matches!(&**l, Expr::Path(None, p) if p.segs.len() == 1) => {
+                        let Expr::Path(None, p) = &**l else { continue };
+                        named.push((p.segs[0].name.as_str(), &**r));
+                    }
+                    a => positional.push(a),
+                }
+            }
+            let (mut k, mut next) = (0usize, 0usize);
+            let bytes = body.as_bytes();
+            while k < bytes.len() {
+                if bytes[k] == b'{' && bytes.get(k + 1) == Some(&b'{') || bytes[k] == b'}' && bytes.get(k + 1) == Some(&b'}') {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] != b'{' {
+                    k += 1;
+                    continue;
+                }
+                let Some(end) = body[k + 1..].find('}') else { return };
+                let inner = &body[k + 1..k + 1 + end];
+                k += end + 2;
+                let (arg, spec) = inner.split_once(':').unwrap_or((inner, ""));
+                let arg = arg.trim();
+                let need = if spec.ends_with('?') {
+                    "Debug"
+                } else if spec.ends_with(['x', 'X', 'o', 'b', 'e', 'E', 'p']) {
+                    continue;
+                } else {
+                    "Display"
+                };
+                let x = if arg.is_empty() {
+                    next += 1;
+                    positional.get(next - 1).copied()
+                } else if let Ok(n) = arg.parse::<usize>() {
+                    positional.get(n).copied()
+                } else {
+                    named.iter().find(|(n, _)| *n == arg).map(|(_, e)| *e)
+                };
+                let kind = match x {
+                    Some(x) => self.kind(x, 0),
+                    None if !arg.is_empty() && arg.chars().all(|c| c.is_alphanumeric() || c == '_') => self.env.get(arg).cloned().flatten(),
+                    None => None,
+                };
+                let Some(K::Opaque(id)) = kind else { continue };
+                let Some((traits, _)) = self.known(id) else { continue };
+                if !traits.contains(&need) {
+                    let m = format!("{} (E0277)", Self::unmet(&self.shown(&K::Opaque(id)), need));
+                    self.report(x.unwrap_or(lit), m);
+                    return;
+                }
+            }
+        }
+        // (a local holding a result whose bounds give no Copy, moved by a `let` or as a call's argument at the
+        // block's own level, and used after in the block: E0382 at the use, which rustc's borrowck has whatever the
+        // hidden type. Up to a `let` that binds the name again or an assignment to it)
+        fn moved_then_used(&mut self, b: &crate::parse::Block, j: usize) {
+            use crate::parse::Pat;
+            let path_name = |e: &Expr| match e {
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.clone()),
+                _ => None,
+            };
+            let moved = match &b.stmts[j] {
+                Stmt::Let(pat, _, Some(init), None, _) if !matches!(pat, Pat::Wild) => path_name(init).filter(|n| !crate::ast_closure::pat_binds_name_pub(pat, n)),
+                Stmt::Expr(Expr::Call(c, args), _) if matches!(&**c, Expr::Path(..)) => args.iter().find_map(path_name),
+                _ => None,
+            };
+            let Some(x) = moved else { return };
+            let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned() else { return };
+            let Some((traits, _)) = self.known(id) else { return };
+            if traits.contains(&"Copy") {
+                return;
+            }
+            // (a use, at its place, and whether it borrows: `&x`, or `x.m()` of a method that takes `&self` / `&mut self`)
+            enum U {
+                Used(crate::parse::Pos, bool),
+                Stop,
+                No,
+            }
+            fn uses(e: &Expr, x: &str, depth: u32) -> U {
+                if depth > 64 {
+                    return U::Stop;
+                }
+                let is_x = |e: &Expr| matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x);
+                const BY_REF: &[&str] = &["clone", "fmt", "eq", "ne", "partial_cmp", "cmp", "lt", "le", "gt", "ge", "hash", "next", "next_back", "to_string",
+                    "as_ref", "as_mut", "len", "is_empty", "size_hint", "by_ref", "nth", "nth_back", "poll", "borrow", "borrow_mut", "type_id", "to_owned",
+                    "try_fold", "try_for_each", "find", "find_map", "position", "rposition", "any", "all", "rfind", "try_rfold", "source"];
+                match e {
+                    Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x => return U::Used(p.pos, false),
+                    Expr::Ref(_, v) if is_x(v) => return U::Used(crate::parse::expr_pos(e), true),
+                    Expr::MethodCall(v, m, _, _, _) if is_x(v) && BY_REF.contains(&m.as_str()) => return U::Used(crate::parse::expr_pos(v), true),
+                    Expr::Assign(l, _, _) if matches!(&**l, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x) => return U::Stop,
+                    Expr::Let(p, _) | Expr::For(_, p, _, _) if crate::ast_closure::pat_binds_name_pub(p, x) => return U::Stop,
+                    Expr::Match(_, arms) if arms.iter().any(|a| crate::ast_closure::pat_binds_name_pub(&a.pat, x)) => return U::Stop,
+                    Expr::Closure(_, ps, ..) if ps.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, x)) => return U::Stop,
+                    Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) if binds_name(b, x) => return U::Stop,
+                    Expr::While(_, _, b) | Expr::For(_, _, _, b) if binds_name(b, x) => return U::Stop,
+                    Expr::If(_, t, _) if binds_name(t, x) => return U::Stop,
+                    _ => {}
+                }
+                let mut r = U::No;
+                crate::ast_closure::each_child_pub(e, &mut |c| {
+                    if matches!(r, U::No) {
+                        r = uses(c, x, depth + 1);
+                    }
+                });
+                r
+            }
+            for st in &b.stmts[j + 1..] {
+                let (e, rebinds) = match st {
+                    Stmt::Let(pat, _, init, els, _) => {
+                        if els.as_ref().is_some_and(|b| binds_name(b, &x)) {
+                            return;
+                        }
+                        (init.as_ref(), crate::ast_closure::pat_binds_name_pub(pat, &x))
+                    }
+                    Stmt::Expr(e, _) => (Some(e), false),
+                    Stmt::Item(_) => (None, false),
+                };
+                match e.map_or(U::No, |e| uses(e, &x, 0)) {
+                    U::Used(at, borrow) => {
+                        let m = format!("{} of moved value: `{x}` (E0382)", if borrow { "borrow" } else { "use" });
+                        self.moved.get_or_insert((at, m));
+                        return;
+                    }
+                    U::Stop => return,
+                    U::No => {}
+                }
+                if rebinds {
+                    return;
+                }
+            }
         }
         // (the result whose value `e` is, when its bounds are all known)
         fn hidden_by(&self, e: &Expr) -> Option<(u32, Vec<&'static str>, Vec<&'static str>)> {
@@ -6661,6 +6915,9 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         }
                     }
                     Stmt::Item(_) => {}
+                }
+                if self.found.is_none() && self.moved.is_none() {
+                    self.moved_then_used(b, j);
                 }
             }
             self.env = saved;
@@ -6785,7 +7042,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                     return;
                 }
                 Expr::Return(Some(x), _) => self.returned(x),
-                Expr::Binary(op, l, _, _) => {
+                Expr::Binary(op, l, r, _) => {
                     let tr = match op.as_str() {
                         "+" => "Add",
                         "-" => "Sub",
@@ -6805,6 +7062,28 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         let m = format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.shown(&K::Opaque(id)));
                         self.report(e, m);
                     }
+                    // (a comparison of a result with a value of another type, where the result's bound compares it
+                    // with itself alone (`impl PartialEq`, not `impl PartialEq<u8>`), or a typed literal's type with
+                    // a result: E0308 at the right side)
+                    if matches!(tr, "PartialEq" | "PartialOrd") {
+                        let (lk, rk) = (self.kind(l, 0), self.kind(r, 0));
+                        let typed_lit = |x: &Expr| match x {
+                            Expr::Lit(t, _) => !t.starts_with(|c: char| c.is_ascii_digit()) || ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"].iter().any(|s| t.ends_with(s)),
+                            _ => false,
+                        };
+                        let wrong = match (&lk, &rk) {
+                            (Some(K::Opaque(a)), Some(b @ (K::Opaque(_) | K::Lit(_)))) if K::Opaque(*a) != *b => {
+                                let text = self.ops.values().find(|o| o.0 == *a).map(|o| o.1.as_str()).unwrap_or("");
+                                self.known(*a).is_some_and(|(t, _)| t.contains(&tr)) && !text.contains("PartialEq<") && !text.contains("PartialOrd<")
+                            }
+                            (Some(K::Lit(_)), Some(K::Opaque(_))) => typed_lit(l),
+                            _ => false,
+                        };
+                        if wrong && let (Some(a), Some(b)) = (lk, rk) {
+                            let m = self.mismatch(&a, &b);
+                            self.report(r, m);
+                        }
+                    }
                 }
                 Expr::AssignOp(op, l, _, _) => {
                     if let Some((id, ..)) = self.hidden_by(l) {
@@ -6820,12 +7099,36 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         self.report(e, m);
                     }
                 }
-                Expr::MethodCall(x, name, _, _, _) => {
-                    if let Some((id, _, methods)) = self.hidden_by(x)
-                        && !methods.contains(&name.as_str())
-                        && !self.src.contains(&format!("fn {name}"))
+                Expr::MethodCall(x, name, _, _, sp) => {
+                    if let Some((id, traits, methods)) = self.hidden_by(x)
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("fn {name}"))
                     {
-                        let m = format!("no method named `{name}` found for opaque type `{}` in the current scope (E0599)", self.shown(&K::Opaque(id)));
+                        let t = self.shown(&K::Opaque(id));
+                        let m = if !methods.contains(&name.as_str()) {
+                            // (std's words for an iterator's method of a value that is not one, and for `to_string`
+                            // without Display)
+                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "max" | "min");
+                            Some(if !shared && ITERATOR_METHODS.contains(&name.as_str()) && !traits.contains(&"Iterator") {
+                                format!("`{t}` is not an iterator (E0599)")
+                            } else if name == "to_string" && !traits.contains(&"Display") {
+                                format!("`{t}` doesn't implement `std::fmt::Display` (E0599)")
+                            } else {
+                                format!("no method named `{name}` found for opaque type `{t}` in the current scope (E0599)")
+                            })
+                        } else {
+                            Self::method_needs(name).iter().find(|n| !traits.contains(n)).map(|n| format!("{} (E0277)", Self::unmet(&t, n)))
+                        };
+                        // (at the method's name)
+                        if let Some(m) = m && self.found.is_none() {
+                            self.found = Some((if sp.at.line != 0 { sp.at } else { crate::parse::expr_pos(e) }, m));
+                        }
+                    }
+                }
+                // (a cast of a result: no result is a primitive type to rustc)
+                Expr::Cast(x, t) if !matches!(&**t, P::Infer) => {
+                    if let Some(k @ K::Opaque(_)) = self.kind(x, 0) {
+                        let m = format!("non-primitive cast: `{}` as `{}` (E0605)", self.shown(&k), crate::parse::ty_text(t));
                         self.report(e, m);
                     }
                 }
@@ -6841,8 +7144,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         self.report(e, m);
                     }
                 }
-                Expr::Call(c, _) if matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && self.env.contains_key(&p.segs[0].name)) => {
-                    if let Some((id, ..)) = self.hidden_by(c) {
+                Expr::Call(c, _) if !matches!(&**c, Expr::Path(..)) || matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && self.env.contains_key(&p.segs[0].name)) => {
+                    if let Some((id, traits, _)) = self.hidden_by(c) && !traits.iter().any(|t| t.starts_with("Fn")) {
                         let m = format!("expected function, found `{}` (E0618)", self.shown(&K::Opaque(id)));
                         self.report(e, m);
                     }
@@ -6852,6 +7155,54 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                 Expr::Macro(p, g, sp) if p.segs.last().is_some_and(|s| s.name == "vec") && !g.text.contains(';') => {
                     if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) && xs.len() > 1 {
                         self.elements(&xs);
+                    }
+                }
+                // (std's format macros: the arguments' Display / Debug)
+                Expr::Macro(p, g, sp) if p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "println" | "print" | "eprintln" | "eprint" | "format" | "panic" | "write" | "writeln" | "format_args" | "todo" | "unimplemented" | "unreachable" | "assert") => {
+                    let n = p.segs[0].name.as_str();
+                    if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) {
+                        let skip = match n {
+                            "write" | "writeln" | "assert" => 1,
+                            _ => 0,
+                        };
+                        // (before 2021 a lone string of `panic!` and its kin is no format string)
+                        let lone = matches!(n, "panic" | "assert" | "todo" | "unimplemented" | "unreachable");
+                        if let Some((lit, rest)) = xs.get(skip..).and_then(|r| r.split_first()) && !(lone && rest.is_empty()) {
+                            self.format_args(lit, rest);
+                        }
+                        for x in &xs {
+                            self.expr(x, true, depth + 1);
+                        }
+                    }
+                    return;
+                }
+                // (`matches!(x, pat)`: a pattern of a shape against a result)
+                Expr::Macro(p, g, sp) if p.segs.len() == 1 && p.segs[0].name == "matches" => {
+                    let text = g.text.as_str();
+                    if let Some(inner) = text.get(1..text.len().saturating_sub(1)) {
+                        let mut depth_b = 0i32;
+                        let comma = inner.char_indices().find(|&(_, c)| {
+                            match c {
+                                '(' | '[' | '{' => depth_b += 1,
+                                ')' | ']' | '}' => depth_b -= 1,
+                                _ => {}
+                            }
+                            c == ',' && depth_b == 0
+                        }).map(|(k, _)| k);
+                        if let Some(c) = comma
+                            && !inner[..c].contains(['"', '\''])
+                            && let Ok(x) = crate::parse::parse_expr(&inner[..c])
+                            && let Some(k @ K::Opaque(_)) = self.kind(&x, 0)
+                            && let Some((pat, _)) = crate::parse::parse_pat_guard(inner[c + 1..].trim())
+                            && Self::shaped(&pat)
+                        {
+                            let lead = inner[c + 1..].len() - inner[c + 1..].trim_start().len();
+                            let at = crate::parse::pos_at(text, 1 + c + 1 + lead, sp.at);
+                            let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                            if self.found.is_none() {
+                                self.found = Some((at, m));
+                            }
+                        }
                     }
                 }
                 Expr::Assign(l, r, _) => {
@@ -6868,7 +7219,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                 }
                 Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())))
+                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
                         && !pattern_shadows(self.f, &name)
                         && let Some(&g) = self.prog.index.get(name.as_str())
                         && let Some(sig) = self.prog.sigs.get(g as usize)
@@ -6884,6 +7235,43 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         // one type: the first's, when the call does not write the type arguments)
                         let mut by_param: Vec<(String, Option<K>)> = vec![];
                         let turbofish = p.segs.iter().any(|s| !s.args.is_empty());
+                        // (a type parameter's bounds: its own and its where clauses')
+                        let bounds_of = |n: &str| -> Vec<&crate::parse::Bound> {
+                            let mut out: Vec<&crate::parse::Bound> = vec![];
+                            for g in &f.sig.generics.params {
+                                if let GParam::Ty(m, bs, _) = g && m == n {
+                                    out.extend(bs.iter());
+                                }
+                            }
+                            for (t, bs) in &f.sig.generics.preds {
+                                if let P::Path(None, q) = t && q.segs.len() == 1 && q.segs[0].name == n && q.segs[0].args.is_empty() {
+                                    out.extend(bs.iter());
+                                }
+                            }
+                            out
+                        };
+                        for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
+                            if turbofish {
+                                break;
+                            }
+                            let unmet = match pt {
+                                P::Impl(bs) => self.unmet_bound(a, &bs.iter().collect::<Vec<_>>()),
+                                P::Path(None, q) if q.segs.len() == 1 && q.segs[0].args.is_empty() && tps.contains(&q.segs[0].name.as_str()) => self.unmet_bound(a, &bounds_of(&q.segs[0].name)),
+                                P::Ref(_, m, inner) => match (&**inner, a) {
+                                    (P::Path(None, q), Expr::Ref(am, x)) if am == m && q.segs.len() == 1 && q.segs[0].args.is_empty() && tps.contains(&q.segs[0].name.as_str()) => self.unmet_bound(x, &bounds_of(&q.segs[0].name)),
+                                    (P::Impl(bs), Expr::Ref(am, x)) if am == m => self.unmet_bound(x, &bs.iter().collect::<Vec<_>>()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(m) = unmet {
+                                self.report(a, m);
+                                break;
+                            }
+                        }
+                        if self.found.is_some() {
+                            return;
+                        }
                         for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
                             let text = crate::parse::ty_text(pt);
                             if !turbofish && tps.contains(&text.as_str()) {
@@ -6940,12 +7328,18 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
             !words.iter().any(|w| matches!(*w, "impl" | "Self" | "_" | "__AsyncFut") || tps.contains(w))
         });
         let shadow = ops.keys().copied().filter(|n| pattern_shadows(&f, n)).collect();
-        let mut w = W { prog, src, items, ops: &ops, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None };
+        let mut w = W { prog, src, items, ops: &ops, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
         w.block(&f.block, true, 0);
-        if let Some((p, m)) = w.found {
-            // (an item hoisted out of a fn body: at the line it was written on)
+        // (an item hoisted out of a fn body: at the line it was written on)
+        let at = |p: crate::parse::Pos, m: String| {
             let line = it.line + p.line as usize - 1;
-            return Some(format!("{}:{}: {m}", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
+            format!("{}:{}: {m}", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1)
+        };
+        if let Some((p, m)) = w.found {
+            return Some(at(p, m));
+        }
+        if moved.is_none() && let Some((p, m)) = w.moved {
+            *moved = Some(at(p, m));
         }
     }
     None
