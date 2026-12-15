@@ -2088,9 +2088,14 @@ fn workspace_cached_expansion_keeps_macro_spans() {
         session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("build {k}: {e}"));
         let (out, err, code) = run(&target.join("app"), &dir, 0);
         assert_eq!((out.as_str(), code), (format!("{k}\n").as_str(), Some(0)), "build {k}: {err}");
-        // (the library's expansion is cached, with its spans on the line after the key)
-        let cached = std::fs::read_to_string(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
-        assert!(cached.lines().nth(1).is_some_and(|spans| spans.contains("2021.")), "build {k}: {}", &cached[..cached.len().min(300)]);
+        // (the library's expansion is cached, with its spans after the key: a line of their lengths, then the own
+        // text's spans in their byte form)
+        let cached = std::fs::read(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
+        let mut parts = cached.splitn(3, |&c| c == b'\n').skip(1);
+        let (lengths, rest) = (std::str::from_utf8(parts.next().unwrap()).unwrap(), parts.next().unwrap());
+        let own: usize = lengths.split(' ').next().unwrap().parse().unwrap_or_else(|e| panic!("build {k}: {lengths:?}: {e}"));
+        let spans = zustc::macro_spans::MacroSpans::from_bytes(&rest[..own]).unwrap_or_else(|| panic!("build {k}: the spans do not read back")).to_text();
+        assert!(spans.contains("2021."), "build {k}: {}", &spans[..spans.len().min(300)]);
         let modified = std::fs::metadata(target.join("wrapper.prep")).and_then(|m| m.modified()).unwrap();
         if k > 0 {
             assert_eq!(Some(modified), written, "build {k}: the library's expansion was made again, not read from its cache");

@@ -28,7 +28,7 @@ pub struct PrepRecord {
     pub(crate) scope: Option<Box<ModuleScopeSource>>,
 }
 
-const MAGIC: &[u8] = b"zust-pspec-1\n";
+const MAGIC: &[u8] = b"zust-pspec-2\n";
 
 impl PrepRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -42,7 +42,7 @@ impl PrepRecord {
         let spans = |b: &mut Vec<u8>, s: &Option<MacroSpans>| match s {
             Some(s) => {
                 b.push(1);
-                put(b, s.to_text().as_bytes());
+                put(b, &s.to_bytes());
             }
             None => b.push(0),
         };
@@ -91,7 +91,12 @@ impl PrepRecord {
         let spans = |b: &mut &[u8]| -> Option<Option<MacroSpans>> {
             match take(b, 1)?[0] {
                 0 => Some(None),
-                1 => Some(Some(MacroSpans::from_text(&text(b)?)?)),
+                1 => {
+                    let n = usize::try_from(u64_of(b)?).ok()?;
+                    let (x, rest) = (b.get(..n)?, b.get(n..)?);
+                    *b = rest;
+                    Some(Some(MacroSpans::from_bytes(x)?))
+                }
                 _ => None,
             }
         };

@@ -478,6 +478,23 @@ impl Analysis {
 /// takes four independent multiply-rotate lanes of 8 bytes each (about half the instructions of KeyHasher's two
 /// mixes per word); the lanes, the tail and the length then go through KeyHasher. Not cryptographic: the object
 /// is zustc's own output.
+/// The first line of b and what follows it, without the newline
+fn split_line(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let nl = memchr::memchr(b'\n', b)?;
+    Some((&b[..nl], &b[nl + 1..]))
+}
+
+/// The macro spans of a crate's expansion cache (`<crate>.prep`), as its writer puts them after the key (and the proc
+/// locations' header): a line of the two lengths, `{own} {interface}`, then the own text's spans and the interface's in
+/// their byte form (MacroSpans::to_bytes, nothing for none). Those and what follows them
+fn prep_spans(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (line, rest) = split_line(b)?;
+    let (own, stub) = std::str::from_utf8(line).ok()?.split_once(' ')?;
+    let (own, stub): (usize, usize) = (own.parse().ok()?, stub.parse().ok()?);
+    let end = own.checked_add(stub)?;
+    Some((rest.get(..own)?, rest.get(own..end)?, rest.get(end..)?))
+}
+
 fn object_hash(b: &[u8]) -> crate::key::Key {
     crate::key::text_key(b)
 }
@@ -4208,25 +4225,24 @@ impl Session {
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
-                let old_prep = cache_expansion.then(|| std::fs::read_to_string(pp.as_path()).ok()).flatten();
+                let old_prep = cache_expansion.then(|| std::fs::read(pp.as_path()).ok()).flatten();
                 if let Some(old) = old_prep.as_deref() {
-                    if let Some((k, rest)) = old.split_once('\n') {
-                        if k == pkey {
-                            // (with macro spans: the own text's and the interface's, each on a line of its own (empty for
-                            // none), before the texts)
+                    if let Some((k, rest)) = split_line(old) {
+                        if k == pkey.as_bytes() {
+                            // (with macro spans: the own text's and the interface's (prep_spans), before the texts)
                             let (has_spans, rest) = if track_proc_locations && !track_macro_spans {
-                                rest.strip_prefix("proc locations\n").map_or((false, rest), |rest| (true, rest))
+                                rest.strip_prefix(b"proc locations\n").map_or((false, rest), |rest| (true, rest))
                             } else {
                                 (track_macro_spans, rest)
                             };
                             let (spans_ok, own_spans, stub_spans, rest) = match has_spans {
                                 false => (true, None, None, rest),
-                                true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
-                                    Some((own, (stub, rest))) => {
-                                        let read = |t: &str| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_text(t).map(Some) };
+                                true => match prep_spans(rest) {
+                                    Some((own, stub, rest)) => {
+                                        let read = |t: &[u8]| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_bytes(t).map(Some) };
                                         // (a dependency's own spans, unless it is compiled here too: none is read of
                                         // them (ws_source reads its interface's). A large crate's are megabytes)
-                                        let own = if compiled[i] { own } else { "" };
+                                        let own = if compiled[i] { own } else { &[][..] };
                                         match (read(own), read(stub)) {
                                             (Some(o), Some(s)) => (true, o, s, rest),
                                             _ => (false, None, None, rest),
@@ -4236,6 +4252,7 @@ impl Session {
                                 },
                             };
                             if spans_ok
+                                && let Ok(rest) = std::str::from_utf8(rest)
                                 && let Some((own_len, rest)) = rest.split_once('\n')
                                 && let Some((exports_len, body)) = rest.split_once('\n')
                                 && let (Ok(own_len), Ok(exports_len)) = (own_len.parse::<usize>(), exports_len.parse::<usize>())
@@ -4275,18 +4292,19 @@ impl Session {
                     let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
                     let (rk, rest) = input.split_once('\n')?;
                     let (pk, before) = rest.split_once('\n')?;
-                    let (k, rest) = old.split_once('\n')?;
+                    let (k, rest) = split_line(old)?;
+                    let k = std::str::from_utf8(k).ok()?;
                     // (with macro spans, or proc macros' locations under their header: the own text's and the
-                    // interface's, a line each. The interface is made again)
-                    let proc_spans = !track_macro_spans && track_proc_locations && rest.starts_with("proc locations\n");
-                    let rest = if proc_spans { &rest["proc locations\n".len()..] } else { rest };
+                    // interface's (prep_spans). The interface is made again)
+                    let proc_spans = !track_macro_spans && track_proc_locations && rest.starts_with(b"proc locations\n");
+                    let rest = if proc_spans { &rest[b"proc locations\n".len()..] } else { rest };
                     let (own_spans, rest) = if track_macro_spans || proc_spans {
-                        let (own, rest) = rest.split_once('\n')?;
-                        let (_, rest) = rest.split_once('\n')?;
-                        (if own.is_empty() { None } else { Some(crate::macro_spans::MacroSpans::from_text(own)?) }, rest)
+                        let (own, _, rest) = prep_spans(rest)?;
+                        (if own.is_empty() { None } else { Some(crate::macro_spans::MacroSpans::from_bytes(own)?) }, rest)
                     } else {
                         (None, rest)
                     };
+                    let rest = std::str::from_utf8(rest).ok()?;
                     let (own_len, rest) = rest.split_once('\n')?;
                     let (exports_len, body) = rest.split_once('\n')?;
                     let (own_len, exports_len) = (own_len.parse::<usize>().ok()?, exports_len.parse::<usize>().ok()?);
@@ -4422,16 +4440,20 @@ impl Session {
                     (text, stub_map)
                 });
                 if cache_expansion {
-                    let spans = if track_macro_spans || map.macro_spans.is_some() {
-                        let header = if track_macro_spans { "" } else { "proc locations\n" };
-                        let text = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(String::new(), crate::macro_spans::MacroSpans::to_text);
-                        let stub_spans = stub.as_ref().map_or_else(String::new, |(_, map)| text(map));
-                        format!("{header}{}\n{stub_spans}\n", text(&map))
-                    } else {
-                        String::new()
-                    };
+                    let mut file = format!("{pkey}\n").into_bytes();
+                    if track_macro_spans || map.macro_spans.is_some() {
+                        if !track_macro_spans {
+                            file.extend_from_slice(b"proc locations\n");
+                        }
+                        let bytes = |m: &crate::srcmap::SrcMap| m.macro_spans.as_ref().map_or(vec![], crate::macro_spans::MacroSpans::to_bytes);
+                        let (own_spans, stub_spans) = (bytes(&map), stub.as_ref().map_or_else(Vec::new, |(_, map)| bytes(map)));
+                        file.extend_from_slice(format!("{} {}\n", own_spans.len(), stub_spans.len()).as_bytes());
+                        file.extend_from_slice(&own_spans);
+                        file.extend_from_slice(&stub_spans);
+                    }
                     let stub_text = stub.as_ref().map_or("", |(text, _)| text.as_str());
-                    let _ = std::fs::write(pp.as_path(), format!("{pkey}\n{spans}{}\n{}\n{exp}{stub_text}{generated_exports}", exp.len(), generated_exports.len()));
+                    file.extend_from_slice(format!("{}\n{}\n{exp}{stub_text}{generated_exports}", exp.len(), generated_exports.len()).as_bytes());
+                    let _ = std::fs::write(pp.as_path(), file);
                     if can_splice {
                         let _ = std::fs::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
                     }

@@ -37,6 +37,18 @@ mod tests {
         assert!(MacroSpans::from_text("x").is_none());
         assert!(MacroSpans::from_text("1 2021.0.2").is_none());
         assert!(MacroSpans::from_text("0 2024.0.0").is_none());
+        // (the byte form: the same spans, an edition with no code among them)
+        let mut odd = spans.clone();
+        let e = odd.expansion(2099, false);
+        odd.replace(60, 1, 1, [(0, TokenOrigin { context: e, metavariable: Some(other) })]);
+        for s in [&spans, &odd, &MacroSpans::new(2018)] {
+            let bytes = s.to_bytes();
+            let back = MacroSpans::from_bytes(&bytes).unwrap();
+            assert_eq!(back.to_text(), s.to_text());
+            assert_eq!(back.key(), s.key());
+            assert!(MacroSpans::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        }
+        assert_ne!(spans.key(), odd.key());
     }
 
     /// The places of tokens follow a round of replacements (each with its own tokens' places), read back from the text
@@ -54,6 +66,8 @@ mod tests {
         let back = MacroSpans::from_text(&text).unwrap();
         assert_eq!(back.to_text(), text);
         assert_eq!((back.proc_location(14), back.occurrence(10)), (Some((2, 9)), Some((5, 1))));
+        let back = MacroSpans::from_bytes(&spans.to_bytes()).unwrap();
+        assert_eq!(back.to_text(), text);
         spans.truncate(12);
         assert_eq!((spans.proc_location(14), spans.occurrence(10)), (None, Some((5, 1))));
     }
@@ -278,11 +292,81 @@ fn location_at(locations: &Locations, offset: usize) -> Option<(u32, u32)> {
     Some((line, col))
 }
 
+/// A context in a word: the edition, the expansion and whether it is external (key_words)
+fn context_word(c: Context) -> u64 {
+    c.edition as u64 | (c.expansion as u64) << 16 | (c.external as u64) << 48
+}
+
+/// An origin's words for a hash: its context with whether a metavariable follows, and the metavariable's (0 for none)
+fn origin_words(o: TokenOrigin) -> (u64, u64) {
+    (context_word(o.context) | (o.metavariable.is_some() as u64) << 49, o.metavariable.map_or(0, context_word))
+}
+
 impl Hash for MacroSpans {
+    /// The root, the changes and the next expansion's id, as one 128-bit key (key): a dependency's spans have hundreds of
+    /// thousands of changes, which a field-by-field hash of their bytes takes many times as long over
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.root.hash(h);
-        self.changes.hash(h);
-        self.next_expansion.hash(h);
+        h.write_u128(self.key());
+    }
+}
+
+/// The edition of a context in the byte form (MacroSpans::to_bytes): its code in the flags (bits 3..6), 7 for one
+/// written after them in full
+const EDITIONS: [u16; 4] = [2015, 2018, 2021, 2024];
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn zigzag(d: i64) -> u64 {
+    ((d << 1) ^ (d >> 63)) as u64
+}
+
+fn unzigzag(v: u64) -> i64 {
+    (v >> 1) as i64 ^ -((v & 1) as i64)
+}
+
+/// The byte form's reader (MacroSpans::from_bytes): its bytes and where it is
+struct Bytes<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Bytes<'_> {
+    #[inline]
+    fn byte(&mut self) -> Option<u8> {
+        let c = *self.b.get(self.at)?;
+        self.at += 1;
+        Some(c)
+    }
+
+    #[inline]
+    fn varint(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let c = self.byte()?;
+            v |= ((c & 0x7f) as u64) << shift;
+            if c < 0x80 {
+                return Some(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+    }
+
+    fn edition(&mut self, code: u8) -> Option<u16> {
+        match code {
+            0..=3 => Some(EDITIONS[code as usize]),
+            7 => Some(u16::from_le_bytes([self.byte()?, self.byte()?])),
+            _ => None,
+        }
     }
 }
 
@@ -366,6 +450,126 @@ impl MacroSpans {
             }
         }
         out
+    }
+
+    /// The root, the changes and the next expansion's id as one key (what Hash writes): their words through four
+    /// multiply-rotate lanes (as base's text_key), then the lanes and the count through KeyHasher
+    pub fn key(&self) -> u128 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut lanes: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+        let mix = |x: &mut u64, w: u64| *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+        for &(at, o) in &self.changes {
+            let (w0, w1) = origin_words(o);
+            mix(&mut lanes[0], at as u64);
+            mix(&mut lanes[1], w0);
+            mix(&mut lanes[2], w1);
+            mix(&mut lanes[3], at as u64 ^ w0.rotate_left(17));
+        }
+        let mut h = crate::key::KeyHasher::new();
+        h.add(&lanes);
+        h.add(&origin_words(self.root));
+        h.add(&self.next_expansion);
+        h.add(&(self.changes.len() as u64));
+        h.finish()
+    }
+
+    /// The byte form kept in the expansion cache (`<crate>.prep`) and the speculation's record (`<crate>.pspec`), all
+    /// that to_text writes, in a fraction of its bytes and of the time to read it back (from_bytes): varints, each change
+    /// as its offset and its expansion from the last change's, and its edition by a code in its flags
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 5 * self.changes.len() + 6 * (self.proc_locations.len() + self.occurrences.len()));
+        // (a context's flags: bit 0 external, bits 3..6 its edition's code; and an origin's, bit 1 with a metavariable
+        // and bit 2 the metavariable's external)
+        let code = |e: u16| EDITIONS.iter().position(|&x| x == e).map_or(7, |i| i as u8);
+        let explicit = |out: &mut Vec<u8>, e: u16| {
+            if code(e) == 7 {
+                out.extend_from_slice(&e.to_le_bytes());
+            }
+        };
+        let origin = |out: &mut Vec<u8>, o: TokenOrigin, last: &mut u32| {
+            let c = o.context;
+            let m = o.metavariable;
+            out.push(c.external as u8 | (m.is_some() as u8) << 1 | (m.is_some_and(|m| m.external) as u8) << 2 | code(c.edition) << 3);
+            explicit(out, c.edition);
+            put_varint(out, zigzag(c.expansion as i64 - *last as i64));
+            *last = c.expansion;
+            if let Some(m) = m {
+                out.push(code(m.edition));
+                explicit(out, m.edition);
+                put_varint(out, zigzag(m.expansion as i64 - c.expansion as i64));
+            }
+        };
+        let mut last = 0u32;
+        put_varint(&mut out, self.next_expansion as u64);
+        origin(&mut out, self.root, &mut last);
+        put_varint(&mut out, self.changes.len() as u64);
+        let mut prev = 0u64;
+        for &(at, o) in &self.changes {
+            put_varint(&mut out, zigzag(at as i64 - prev as i64));
+            prev = at as u64;
+            origin(&mut out, o, &mut last);
+        }
+        for locations in [&self.proc_locations, &self.occurrences] {
+            put_varint(&mut out, locations.len() as u64);
+            let mut prev = 0u64;
+            for &(at, line, col) in locations {
+                put_varint(&mut out, zigzag(at as i64 - prev as i64));
+                prev = at as u64;
+                put_varint(&mut out, line as u64);
+                put_varint(&mut out, col as u64);
+            }
+        }
+        out
+    }
+
+    /// The spans to_bytes wrote, or None if the bytes are not such
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Bytes { b, at: 0 };
+        let origin = |r: &mut Bytes<'_>, last: &mut u32| -> Option<TokenOrigin> {
+            let f = r.byte()?;
+            let edition = r.edition(f >> 3)?;
+            let expansion = u32::try_from(*last as i64 + unzigzag(r.varint()?)).ok()?;
+            *last = expansion;
+            let context = Context { edition, expansion, external: f & 1 != 0 };
+            let metavariable = if f & 2 != 0 {
+                let code = r.byte()?;
+                let edition = r.edition(code)?;
+                let m = u32::try_from(expansion as i64 + unzigzag(r.varint()?)).ok()?;
+                Some(Context { edition, expansion: m, external: f & 4 != 0 })
+            } else {
+                None
+            };
+            Some(TokenOrigin { context, metavariable })
+        };
+        let mut last = 0u32;
+        let next_expansion = u32::try_from(r.varint()?).ok().filter(|&n| n > 0)?;
+        let root = origin(&mut r, &mut last)?;
+        let n = usize::try_from(r.varint()?).ok()?;
+        let mut changes = Vec::with_capacity(n.min(b.len()));
+        let mut at = 0u64;
+        for _ in 0..n {
+            at = u64::try_from(at as i64 + unzigzag(r.varint()?)).ok()?;
+            changes.push((usize::try_from(at).ok()?, origin(&mut r, &mut last)?));
+        }
+        let mut located = || -> Option<Locations> {
+            let n = usize::try_from(r.varint()?).ok()?;
+            let mut out = Vec::with_capacity(n.min(b.len()));
+            let mut at = 0u64;
+            for _ in 0..n {
+                let next = u64::try_from(at as i64 + unzigzag(r.varint()?)).ok()?;
+                if !out.is_empty() && next <= at {
+                    return None;
+                }
+                at = next;
+                let line = u32::try_from(r.varint()?).ok().filter(|&line| line > 0)?;
+                let col = u32::try_from(r.varint()?).ok()?;
+                out.push((usize::try_from(at).ok()?, line, col));
+            }
+            Some(out)
+        };
+        let proc_locations = located()?;
+        let occurrences = located()?;
+        (r.at == b.len()).then_some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false, scope_offsets: None })
     }
 
     /// The spans to_text wrote, or None if the text is not such
