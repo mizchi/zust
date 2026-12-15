@@ -16229,3 +16229,56 @@ fn part164_trait_path_calls_and_impl_trait_results_under_references() {
         ("trait MyTrait { fn foo(&self) -> u32; }\nstruct Outer;\nimpl MyTrait for Outer { fn foo(&self) -> u32 { 42 } }\nimpl dyn MyTrait { fn other(&self) -> u32 { 1 } }\nfn k1() { let o = Outer; let d: (&dyn MyTrait, u8) = (&o, 1); let e = d.0; e.other(); }\nfn k2() { let o = Outer; let d: (&dyn MyTrait, u8) = (&o, 1); let _ = d; }\nfn k3() { let o = Outer; let d: (&dyn MyTrait,) = (&o,); d.0.other(); }\nfn k4() { let o = Outer; let x: &dyn MyTrait = &o; let d: (&dyn MyTrait, u8) = (x, 1); d.0.other(); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
+    // (An impl's GAT `where 'a: 'x` of its own lifetime and one of the impl's is E0276 unless the trait's GAT has such
+    // a predicate (`'a: 't`) or the impl's implies it (`'x: 'a`, `Self: 'a` with Self = `&'x _`), and `'a: 'static`
+    // likewise (impl-trait/in-trait/bad-item-bound-within-rpitit.rs). A trait method's early-bound lifetimes (those
+    // with bounds) are its impl's by position: an impl with as many and the same bounds must use them as the trait does,
+    // so `fn foo<'a: 'static>(&'a self)` for `fn foo<'a: 'static, 'late>(&'late self)` is E0308 "method not compatible
+    // with trait" at the impl's fn, `impl Trait` results too (impl-trait/in-trait/do-not-imply-from-trait-impl.rs), and
+    // two early-bound lifetimes used the other way round E0623 "lifetime mismatch". A GAT predicate on a type that names
+    // its lifetime (`&'a (): 'static`) and an outlives that only a projection's well-formedness gives (`<&'a &'b () as
+    // P>::X`) are not compared. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where 'x: 'b; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where 'a: 't; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where Self: 'a; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a> = &'a u8 where 'a: 'static; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s: 'static> Tr for S<'s> { type X<'a> = &'a u8 where 'a: 's; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a> = &'a u8 where 's: 'a, Self: 'a; }\n", None, None),
+        ("trait Tr { type X<'a, T> where Self: 'a, T: 'a; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> { type X<'a, T> = &'a T where T: 'a, 'a: 's; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a> where Self: 'a; fn f(&self) -> Self::X<'_>; }\nstruct S<'s>(&'s u8);\nimpl<'s> Tr for S<'s> {\n    type X<'a> = &'a u8\n    where\n        'a: 's;\n    fn f(&self) -> Self::X<'_> { self.0 }\n}\n", Some((6, "impl has stricter requirements than trait")), Some((6, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nimpl<'a, I: 'a + Iterable> Iterable for &'a I {\n    type Item<'b> = I::Item<'a>\n    where\n        'b: 'a;\n}\n", Some((9, "impl has stricter requirements than trait")), Some((9, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nstruct S<'x>(&'x u8);\nimpl<'x> Iterable for S<'x> {\n    type Item<'b> = &'b u8\n    where\n        'b: 'x;\n}\n", Some((10, "impl has stricter requirements than trait")), Some((10, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nimpl<'a> Iterable for &'a u8 {\n    type Item<'b> = &'b u8\n    where\n        'b: 'a;\n}\n", Some((9, "impl has stricter requirements than trait")), Some((9, "impl has stricter requirements than trait"))),
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where Self: 'b; }\n", None, None),
+        ("pub trait Iterable { type Item<'a> where Self: 'a; }\nimpl<'x> Iterable for &'x u8 { type Item<'b> = &'b u8 where 'x: 'b, Self: 'b; }\n", None, None),
+        ("trait Tr { type X<'a, 'b> where 'a: 'b; }\nstruct S;\nimpl Tr for S { type X<'a, 'b> = &'a &'b u8 where 'b: 'a; }\n", Some((3, "impl has stricter requirements than trait")), Some((3, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a, 'b> where 'a: 'b; }\nstruct S;\nimpl Tr for S { type X<'a, 'b> = &'b &'a u8 where 'a: 'b; }\n", None, None),
+        ("trait Tr<'t> { type X<'a> where 'a: 't, Self: 'a; }\nstruct S;\nimpl<'x> Tr<'x> for S { type X<'a> = &'a u8 where 'a: 'x; }\n", None, None),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n    fn first(&self) -> Option<Self::Item<'_>>;\n}\nimpl<T> Iterable for Vec<T> {\n    type Item<'a> = &'a T where T: 'a;\n    fn first(&self) -> Option<&T> { self.get(0) }\n}\nfn f<I: Iterable>(i: &I) -> bool { i.first().is_some() }\n", None, None),
+        ("pub trait Iterable {\n    type Item<'a>\n    where\n        Self: 'a;\n}\nstruct W<'w, T>(&'w T);\nimpl<'w, T> Iterable for W<'w, T> {\n    type Item<'a> = &'a T\n    where\n        'a: 'w,\n        T: 'a;\n}\n", Some((10, "impl has stricter requirements than trait")), Some((10, "impl has stricter requirements than trait"))),
+        ("trait Tr { type X<'a>: Copy where Self: 'a; }\nimpl<'x> Tr for &'x str { type X<'b> = &'b str where 'b: 'x, 'x: 'b; }\n", Some((2, "impl has stricter requirements than trait")), Some((2, "impl has stricter requirements than trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> u8;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> u8 {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self, x: &'a u8) -> u8 {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> impl Sized;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> impl Sized {\n        0\n    }\n}\n", Some((5, "method not compatible with trait")), Some((5, "method not compatible with trait"))),
+        ("trait MkStatic { fn mk_static(self) -> &'static str; }\nimpl MkStatic for &'static str { fn mk_static(self) -> &'static str { self } }\ntrait Foo {\n    fn foo<'a: 'static, 'late>(&'late self) -> impl MkStatic;\n}\nimpl Foo for str {\n    fn foo<'a: 'static>(&'a self) -> impl MkStatic + 'static {\n        self\n    }\n}\n", Some((7, "method not compatible with trait")), Some((7, "method not compatible with trait"))),
+        ("trait Foo { fn foo<'a: 'static>(&'a self) -> u8; }\nimpl Foo for str { fn foo<'a: 'static>(&'a self) -> u8 { 0 } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8; }\nimpl Foo for str { fn foo<'a: 'static, 'l>(&'l self, x: &'a u8) -> u8 { *x } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self, x: &'a u8) -> u8; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'a u8; }\nstruct S;\nimpl F for S { fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'x u8 { x } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'a u8; }\nstruct S;\nimpl F for S { fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'y u8 { y } }\n", None, None),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> &'b u8; }\nstruct S;\nimpl F for S {\n    fn f<'x, 'y: 'x>(&self, x: &'x u8, y: &'y u8) -> &'x u8 { x }\n}\n", Some((4, "lifetime mismatch")), Some((4, "lifetime mismatch"))),
+        ("trait F { fn f<'a, 'b: 'a>(&self, x: &'a u8, y: &'b u8) -> u8; }\nstruct S;\nimpl F for S {\n    fn f<'x, 'y: 'x>(&self, x: &'y u8, y: &'x u8) -> u8 { *x + *y }\n}\n", Some((4, "lifetime mismatch")), Some((4, "lifetime mismatch"))),
+        ("trait Foo { fn foo<'a>(&'a self) -> u8 where 'a: 'static; }\nimpl Foo for str { fn foo<'a>(&'a self) -> u8 where 'a: 'static { 0 } }\n", None, None),
+        ("trait Foo { fn foo<'a, 'late>(&'late self, x: &'a u8) -> u8 where 'a: 'static; }\nimpl Foo for str {\n    fn foo<'a>(&'a self, x: &'a u8) -> u8 where 'a: 'static { *x }\n}\n", Some((3, "method not compatible with trait")), Some((3, "method not compatible with trait"))),
+        ("trait Foo { fn foo<'a: 'static, 'late>(&'late self) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static, 'l>(&'l self) -> impl Sized { 0 } }\nfn g(s: &str) { let _ = s.foo(); }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized + 'static { *x } }\n", None, None),
+        ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> u8; }\nstruct S<'s>(&'s u8);\nimpl<'s> Foo for S<'s> { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x + *self.0 } }\n", None, None),
+        ("trait Tr {\n    type X<'a> where &'a (): 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where &'a (): 'static, 'a: 'x;\n}\n", None, None),
+        ("trait Tr {\n    type X<'a> where std::marker::PhantomData<&'a ()>: 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where std::marker::PhantomData<&'a ()>: 'static, 'a: 'x;\n}\n", None, None),
+        ("trait P { type X; }\nimpl<T> P for T { type X = (); }\ntrait F {\n    fn f<'a, 'b>(x: &'a u8, y: &'b u8)\n        -> <&'a &'b () as P>::X;\n}\nimpl F for () {\n    fn f<'x, 'y>(x: &'y u8, y: &'x u8)\n        -> <&'x &'y () as P>::X { () }\n}\n", None, None),
+    ]);
+}

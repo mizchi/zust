@@ -21622,10 +21622,12 @@ fn names_word(text: &str, w: &str) -> bool {
 
 /// A generic associated type's lifetimes and the outlives among them its text writes, inline (`<'a: 'b>`) or in its
 /// where clause (`where 'a: 'b + 'c`): (lifetime names in order, (from, to, offset in the text) with `'static` as -1,
-/// whether one names a lifetime not its own (the trait's, the impl's), which is left out)
+/// whether one names a lifetime not its own (the trait's, the impl's), which is left out, or a type predicate names a
+/// lifetime in its type (`&'a (): 'static`, which gives `'a: 'static`), which is not read)
 fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
     let mut names = vec![];
     let mut raw: Vec<(String, String, usize)> = vec![];
+    let mut typed = false;
     let Some(lt) = t.find('<') else { return (names, vec![], false) };
     let mut depth = 0i32;
     let mut gt = None;
@@ -21647,19 +21649,25 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
     let mut preds = |s: &str, base: usize, raw: &mut Vec<(String, String, usize)>| {
         let mut start = 0;
         let mut d = 0i32;
+        let mut colon = None;
         let bytes = s.as_bytes();
         for i in 0..=s.len() {
             let c = bytes.get(i).copied();
             match c {
-                Some(b'<' | b'(' | b'[') => d += 1,
-                Some(b'>' | b')' | b']') => d -= 1,
+                Some(b'<' | b'(' | b'[' | b'{') => d += 1,
+                Some(b'>') if i > 0 && bytes[i - 1] == b'-' => {}
+                Some(b'>' | b')' | b']' | b'}') => d -= 1,
+                Some(b':') if d == 0 && (i == 0 || bytes[i - 1] != b':') && bytes.get(i + 1) != Some(&b':') => {
+                    colon.get_or_insert(i);
+                }
                 _ => {}
             }
             if c.is_none() || (c == Some(b',') && d == 0) {
                 let part = &s[start..i];
                 // (at the bound, as rustc points: `'a2` of `'b2: 'a2`)
-                if let Some(c) = part.find(':') {
+                if let Some(c) = colon.take().map(|c| c - start) {
                     let l = part[..c].trim();
+                    typed |= !l.starts_with('\'') && l.contains('\'');
                     if l.starts_with('\'') {
                         let mut at = c + 1;
                         for b in part[c + 1..].split('+') {
@@ -21690,14 +21698,22 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
         let we = t[ws..].find(';').map_or(t.len(), |k| ws + k);
         preds(&t[ws..we], ws, &mut raw);
     }
-    let idx = |n: &str| if n == "'static" { Some(-1) } else { names.iter().position(|x| x == n).map(|k| k as i32) };
+    // ('static is -1, and a lifetime not the GAT's own (the impl's or the trait's) -2)
+    let idx = |n: &str| match n {
+        "'static" => Some(-1),
+        "'_" => None,
+        _ => Some(names.iter().position(|x| x == n).map_or(-2, |k| k as i32)),
+    };
     let rel: Vec<(i32, i32, usize)> = raw.iter().filter_map(|(a, b, o)| Some((idx(a)?, idx(b)?, *o))).collect();
-    let outer = rel.len() < raw.len();
+    let outer = typed || rel.len() < raw.len() || rel.iter().any(|&(a, b, _)| a == -2 || b == -2);
     (names, rel, outer)
 }
 
 /// E0276 for a generic associated type: the offset in the impl's text of an outlives between its own lifetimes that
-/// the trait's declaration does not imply (by the lifetimes' places; the same number of them)
+/// the trait's declaration does not imply (by the lifetimes' places; the same number of them), or of one of its own
+/// outliving a lifetime of the impl's (`where 'b: 'a` in `impl<'a, I> Iterable for &'a I`): the declaration's `where
+/// Self: 'a` gives only what outlives its own lifetimes, so that holds only when it makes the own one 'static
+/// (impl-trait/in-trait/bad-item-bound-within-rpitit.rs)
 fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
     let (dn, drel, d_outer) = gat_outlives(&blank_comments(decl));
     let (mn, mrel, _) = gat_outlives(&blank_comments(imp));
@@ -21724,7 +21740,9 @@ fn gat_stricter_outlives(decl: &str, imp: &str) -> Option<usize> {
         }
         false
     };
-    mrel.iter().find(|&&(a, b, _)| !implied(a, b)).map(|x| x.2)
+    // (a lifetime of the impl's outliving one of its own may be given by the declaration's `where Self: 'a`, and two
+    // of the impl's by its header: not compared)
+    mrel.iter().find(|&&(a, b, _)| a != -2 && !implied(a, b)).map(|x| x.2)
 }
 
 /// The where clause of an item's header text: (subject, bounds) of each predicate, split at depth 0 (None: no where)

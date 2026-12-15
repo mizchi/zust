@@ -525,8 +525,8 @@ pub fn compile(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin
         let user = prog.item_of.get(b as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
         if user && prog.sigs[b as usize].impl_trait.is_some() {
             if let Some(d) = regionck::trait_decl_of(prog, b) {
-                if regionck::impl_sig_mismatch(prog, d, b) {
-                    return Err(format!("{}:{}: `impl` item signature doesn't match `trait` item signature (E0308)", origin.line_base + 1, origin.first_col + 1));
+                if let Some(msg) = regionck::impl_sig_mismatch(prog, d, b) {
+                    return Err(format!("{}:{}: {msg}", origin.line_base + 1, origin.first_col + 1));
                 }
             }
         }
