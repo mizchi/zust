@@ -3,7 +3,8 @@
 Date: 2026-12-15
 
 How long a gpui application takes to set up and to rebuild after an edit, and how both grow with the app, with cargo
-(rustc's incremental debug builds) and with zago. gpui 0.3.0 is Zed's UI framework as published on crates.io.
+(rustc's incremental debug builds) and with zago. gpui 0.3.0 is Zed's UI framework as published on crates.io. The
+edit loop of zago and cargo on smaller graphs is in [2026-12-10-01](2026-12-10-01-dev-loop-bench.md).
 
 In short:
 
@@ -19,8 +20,10 @@ In short:
 - **What helps most** is less debug info (`debug = "line-tables-only"`, none for dependencies): 2.0 s becomes 1.3 s
   for the small app, the binary 600 MB becomes 116 MB, the linker's 2.7 GiB becomes 1 GiB. mold in place of rustc's
   own LLD changes little in time; it uses less memory.
-- **zago cannot build gpui yet.** Two of its problems were fixed on the way (below). Of the 415 crates of the graph,
-  271 check without errors and 95 have errors (867, a lower bound); gpui itself is not reached.
+- **zago checks the whole graph now, gpui and the app included, but cannot build it yet.** Four of its bugs were
+  fixed on the way (below); before them, gpui was not reached. Of the 415 crates, 271 check without errors, 50 more
+  have errors only in their dependencies' code (gpui among them: none in its own 104k lines), and 94 have errors (864,
+  a lower bound), most in ash, x11rb-protocol and num-complex. ZAGO_BUILD_SHORT
 
 ## What was built
 
@@ -178,38 +181,47 @@ zago does not build the app yet. On the way, four of its bugs were found and fix
 A panic in the type checker (`Option<..>` without a `Some` variant, `p4_methods.rs`) stopped one `zago check` of the
 whole graph; it is an error now. It did not happen again in the later runs.
 
-`zago check` of the 10-view app then (15 min, 1.3 cores on average):
+`zago check` of the 10-view app, after the four fixes (18 min on its own, 1.2 cores on average; `cargo check` of the
+same graph, its build scripts and proc macros built, takes 49 s):
 
 | crates | |
 |---:|---|
-| 415 | in the graph (zago builds several versions of a crate: skrifa, read-fonts, fontdb, harfrust) |
-| 271 | checked without errors |
-| 95 | with errors: 867, a lower bound (zustc checks a function only up to its first error) |
-| 6 | not checked: tiny-skia cannot be expanded (`no rules of blend_fn__zm0! matched this call`: its `blend_fn!` is defined in highp.rs and in lowp.rs, and the renaming of the two goes wrong), and resvg, gpui, gpui_renderer_wgpu, gpui_platform_linux, gpui_platform and the app need it |
+| 415 | in the graph, and the app (zago builds several versions of some crates: skrifa, read-fonts, fontdb, harfrust) |
+| 0 | not checked. Before the fixes: 6 (tiny-skia could not be expanded, and resvg, gpui, gpui_renderer_wgpu, gpui_platform_linux, gpui_platform and the app need it) |
+| 271 | no errors |
+| 94 | errors: 864, a lower bound (zustc checks a function only up to its first error) |
+| 50 | errors only in the code of their dependencies, already reported for those (zago shows an error once): none in their own sources. gpui, its platform and renderer crates, the app, tiny-skia, resvg, cosmic-text, wgpu, wgpu-core, wgpu-hal and the wayland crates are among them |
+
+So gpui's own 104k lines give zustc's checker nothing to stop at; what stops it is below gpui. The four crates of
+gpui's own workspace that have errors have one or two each: gpui_scheduler (`cannot find type Drain`, in slab),
+gpui_util (`no method as_array on type [u8]`), http_client (`cannot infer type parameter K`, twice) and sum_tree (a
+borrow error).
 
 Where the errors are:
 
-| crate | errors | the first |
+| crate | errors | most of them |
 |---|---:|---|
-| x11rb-protocol | 304 | `no method named binary_search_by_key found for VecDeque<..>`; most are mismatched types of its generated enums |
+| x11rb-protocol | 304 | mismatched types (300), in its generated enums |
 | ash | 184 | `a pointer to an extern fn that takes or returns a struct by value is not supported` (171): Vulkan's function tables |
-| num-complex | 82 | `cannot find value usize::new (unsupported path)` in its macros |
-| jiff | 38 | `the trait bound StdFmtWrite<&mut Formatter>: fmt::Write is not satisfied` |
-| accesskit_consumer | 26 | mismatched types, borrow errors |
+| num-complex | 82 | `cannot find value .. (unsupported path)` (70), from its macros (`usize::new`) |
+| jiff | 38 | `the trait bound StdFmtWrite<&mut Formatter>: fmt::Write is not satisfied` (20) |
+| accesskit_consumer | 26 | lifetime and borrow errors (21) |
 | zbus_utils, zvariant_utils | 31 | `format argument must be a string literal` |
-| 89 more | 202 | |
+| 87 more | 199 | |
 
 By kind: mismatched types 382 (28 crates), extern fn pointers with struct arguments 171 (1), unsupported paths 79 (7),
-unsatisfied trait bounds 29 (6), missing methods 29 (21; `as_array` on `[u8]` in gpui_util, `make_ascii_lowercase` on
-`[u8]` in smol_str), unsupported SIMD intrinsics 7 (3: moxcms, pathfinder_simd). The crate survey
+unsatisfied trait bounds 29 (6), missing methods 28 (18; `as_array` on `[u8]` in gpui_util, `make_ascii_lowercase` on
+`[u8]` in smol_str), unsupported SIMD intrinsics 7 (3: aes, moxcms, pathfinder_simd). The crate survey
 ([CRATES_SUPPORT.md](../../CRATES_SUPPORT.md)) builds 272 of crates.io's 273 top crates, but a GUI stack reaches
 far past them: generated FFI (ash, x11rb), color management (moxcms), text shaping and fonts (harfrust, skrifa),
-images. ZAGO_COLD
+images.
+
+ZAGO_BUILD
 
 ## What is left
 
-- zago: the 95 crates above, from the ones that hold back the most (tiny-skia's two `blend_fn!`, ash's extern fn
-  pointers, x11rb-protocol's generated enums), until gpui itself is checked. Then gpui's own 104k lines.
+- zago: the 94 crates above, from the ones that hold back the most (ash's extern fn pointers, x11rb-protocol's
+  generated enums, num-complex's paths), until the whole graph checks; then the build.
 - The edit loop of a large gpui app under cargo is dominated by two things zust is meant to remove: rebuilding the
   whole crate after an edit of a type, and linking a binary of 0.6-2 GB. Once zago builds gpui, this benchmark
   (`python3 bench/gpui_bench.py --tools cargo,zago`) shows how far it gets.

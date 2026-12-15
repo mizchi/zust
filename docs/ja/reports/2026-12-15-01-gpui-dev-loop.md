@@ -4,7 +4,8 @@
 
 gpui のアプリケーションの準備と、編集の後のビルドにどれだけかかるか、そしてアプリが大きくなるとそれがどう伸びるか
 を、cargo (rustc のインクリメンタルなデバッグビルド) と zago で測った。gpui 0.3.0 は Zed の UI フレームワークで、
-crates.io に出ているもの。
+crates.io に出ているもの。もっと小さいグラフでの zago と cargo の編集のループは
+[2026-12-10-01](2026-12-10-01-dev-loop-bench.md) にある。
 
 要点:
 
@@ -20,7 +21,10 @@ crates.io に出ているもの。
 - **一番効く**のはデバッグ情報を減らすこと (`debug = "line-tables-only"`、依存クレートはなし): 小さいアプリで
   2.0 sが 1.3 sに、バイナリーは 600 MB が 116 MB に、リンカーの 2.7 GiB が 1 GiB になる。rustc 自身の LLD の
   代わりに mold を使っても時間はほとんど変わらない。メモリーは少なくて済む。
-- ZAGO_SUMMARY
+- **zago はグラフ全体を check できるようになった (gpui とアプリも)。ビルドはまだできない。** 途中で zago の
+  バグを四つ直した (下)。直す前は gpui まで届かなかった。415 クレートのうち 271 はエラーなし、さらに 50 は依存先の
+  コードのエラーだけ (gpui もその一つで、自身の 10.4 万行にはない)、94 にエラーがある (864、下限)。多いのは ash、
+  x11rb-protocol、num-complex。ZAGO_BUILD_SHORT
 
 ## 作ったもの
 
@@ -150,4 +154,78 @@ body の編集のどれだけがリンクか。リンカーとして、それが
 - (ビュー 1000 の 3 回の繰り返しの 1 回目の横で zustc のリリースビルドが動いていた。中央値はそのまま使い、その
   実行の cold のビルド 86.7 sは使っていない。)
 
-ZAGO_SECTION
+## zago
+
+zago はまだアプリをビルドできない。途中で、そのバグを四つ見つけて直した:
+
+- **依存クレート自身のツールチェーンのファイル。** convert_case 0.10 (derive_more のビルド依存) には 1.83.0 を
+  固定する `rust-toolchain.toml` がある。zago は各パッケージのディレクトリーで rustc を動かし、rustup の `rustc`
+  プロキシはディレクトリーからツールチェーンを選ぶので、rustup が 1.83.0 をインストールし、それは 1.100.1 が書いた
+  rlib を読めなかった (E0514)。cargo の下では、プロキシがツールチェーンの `bin` を PATH の先頭に置くので、どの rustc
+  も cargo を始めたものになる。zago も今は同じことをする: `RUSTC` がなければ、自身のディレクトリーが選ぶ rustc の
+  `<sysroot>/bin/rustc` を動かす (`crates/zago/src/build_script.rs`)。
+- **モジュールで定義した標準マクロの名前。** rustc-demangle 0.1.28 は `mod v0` で `macro_rules! write` を定義し
+  (そこで `write!` を禁じるため)、lib.rs は `mod v0;` の後で `write!` を呼ぶ。zustc はモジュールの定義をクレート全体
+  のものとしていた: `cannot find macro write`。今は定義のスコープが rustc と同じ: そのモジュールの中 (`#[macro_use]
+  mod` なら、その後も)、ルートではその場所の後、それ以外では標準のマクロ (`crates/syntax/src/macros.rs` の
+  `rename_shadowed_macros`。`tests/probe/macro_shadow_std_scope.rs` は rustc の出力を出す)。これで backtrace、
+  gpui_scheduler、gpui の他のクレートが check に届くようになった。
+- **`$f:expr` としての、引数が複数のクロージャー。** tiny-skia 0.12 は `blend_fn!(clear, |_, _, _, _| ..)` を
+  呼び、zustc はフラグメントをクロージャーの最初のコンマで終えていた: `no rules of blend_fn__zm0! matched this
+  call`。オペランドが始まる所では、クロージャーの `|..|` を丸ごと渡すようにした。`||` は二つのトークンとして渡す
+  ので、その二つ目の `|` を別のリストの始まりとは取らない (libm の `select_once! { init: || { .. }, call: |f:
+  Func| .. }`。この修正の最初の形はこれを壊した)。`tests/probe/macro_expr_closure_params.rs` は rustc の出力を
+  出す。
+- **式である `cfg_select!` のアーム。** gpui_platform 0.3 は `cfg_select! { target_os = "macos" => Rc::new(..),
+  .. }` でプラットフォームを選ぶ。波括弧のないアームで、rustc 1.100 は受け付け、zustc は受け付けなかった (`no rules
+  of cfg_select! matched this call`)。アームは今は `pred => { .. }` か `pred => expr,` で、二つ以上のトークンの式は
+  一つの式のまま: `2 * cfg_select! { _ => 1 + 2 }` は rustc と同じく 6 (`crates/syntax/src/cfg.rs` の
+  `expand_select`。`tests/probe/cfg_select_expr_arms.rs`)。
+
+型検査器の panic (`Some` のヴァリアントのない `Option<..>`、`p4_methods.rs`) が、グラフ全体の `zago check` を一度
+止めた。今はエラーになる。その後の実行では起きなかった。
+
+四つを直した後の、ビュー 10 のアプリの `zago check` (単独で 18 分、平均 1.2 コア。同じグラフの `cargo check` は、
+ビルドスクリプトと proc macro がビルド済みで 49 s):
+
+| クレート | |
+|---:|---|
+| 415 | グラフにあるもの、とアプリ (zago はいくつかのクレートを複数のバージョンでビルドする: skrifa、read-fonts、fontdb、harfrust) |
+| 0 | check されないもの。直す前は 6 (tiny-skia を展開できず、resvg、gpui、gpui_renderer_wgpu、gpui_platform_linux、gpui_platform、アプリがそれに依存する) |
+| 271 | エラーなし |
+| 94 | エラー: 864、下限 (zustc は関数をその最初のエラーまでしか検査しない) |
+| 50 | 依存先のコードのエラーだけで、それはその依存先で報告済み (zago はエラーを一度だけ出す): 自身のソースにはない。gpui、そのプラットフォームとレンダラーのクレート、アプリ、tiny-skia、resvg、cosmic-text、wgpu、wgpu-core、wgpu-hal、wayland のクレートがここに入る |
+
+つまり、gpui 自身の 10.4 万行には zustc の検査器が止まる所がない。止めているのは gpui の下にあるもの。gpui の
+ワークスペースのクレートでエラーがある四つは、それぞれ一つか二つ: gpui_scheduler (`cannot find type Drain`、slab
+の中)、gpui_util (`no method as_array on type [u8]`)、http_client (`cannot infer type parameter K` が二つ)、
+sum_tree (借用のエラー)。
+
+エラーのある所:
+
+| クレート | エラー | 大半 |
+|---|---:|---|
+| x11rb-protocol | 304 | 生成された列挙型での型の不一致 (300) |
+| ash | 184 | `a pointer to an extern fn that takes or returns a struct by value is not supported` (171): Vulkan の関数テーブル |
+| num-complex | 82 | マクロからの `cannot find value .. (unsupported path)` (70) (`usize::new`) |
+| jiff | 38 | `the trait bound StdFmtWrite<&mut Formatter>: fmt::Write is not satisfied` (20) |
+| accesskit_consumer | 26 | ライフタイムと借用のエラー (21) |
+| zbus_utils、zvariant_utils | 31 | `format argument must be a string literal` |
+| 他の 87 | 199 | |
+
+種類別: 型の不一致 382 (28 クレート)、構造体を引数に取る extern fn のポインター 171 (1)、未対応のパス 79 (7)、
+満たされないトレイト境界 29 (6)、ないメソッド 28 (18。gpui_util の `[u8]` の `as_array`、smol_str の `[u8]` の
+`make_ascii_lowercase`)、未対応の SIMD の組み込み関数 7 (3: aes、moxcms、pathfinder_simd)。クレートの調査
+([CRATES_SUPPORT.md](../../../CRATES_SUPPORT.md)) は crates.io の上位 273 クレートのうち 272 をビルドするが、GUI
+のスタックはそのずっと先まで届く: 生成された FFI (ash、x11rb)、色管理 (moxcms)、テキストのシェーピングとフォント
+(harfrust、skrifa)、画像。
+
+ZAGO_BUILD
+
+## 残っていること
+
+- zago: 上の 94 クレート、一番多く止めているものから (ash の extern fn のポインター、x11rb-protocol の生成された
+  列挙型、num-complex のパス)、グラフ全体が check を通るまで。それからビルド。
+- cargo の下での大きな gpui アプリの編集のループは、zust がなくそうとしている二つで占められている: 型を編集した後の
+  クレート全体の作り直しと、0.6-2 GB のバイナリーのリンク。zago が gpui をビルドできるようになれば、このベンチ
+  マーク (`python3 bench/gpui_bench.py --tools cargo,zago`) がどこまで行くかを示す。
