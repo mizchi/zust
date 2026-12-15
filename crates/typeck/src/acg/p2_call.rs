@@ -8934,8 +8934,10 @@ impl Cx<'_> {
                 if n != tr || ys.len() != want.len() {
                     continue;
                 }
-                if let Some(a) = ys.iter().map(|y| self.prog.resolve_g(y, &cn).ok().map(|t| self.prog.subst(t, &cargs))).collect::<Option<Vec<Ty>>>() {
-                    cands.push(a);
+                if let Some(args) = ys.iter().map(|arg| {
+                    self.prog.resolve_impl_bound_ty(arg, &cn, cg, None).ok().map(|ty| self.prog.subst(ty, &cargs))
+                }).collect::<Option<Vec<Ty>>>() {
+                    cands.push(args);
                 }
             }
         }
