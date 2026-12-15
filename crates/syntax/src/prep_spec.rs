@@ -29,6 +29,10 @@ pub struct PrepRecord {
     /// What the passes to the modules' flattening made of the input, when the passes after them read nothing else of
     /// it (prep::prep_full_staged): the next build's prediction is verified in two stages beside each other
     pub(crate) mid: Option<Mid>,
+    /// The renames std_renames made of the raw source that the input is (prep::std_renames_edits: each one's place in
+    /// the input and its index in lexer::STD_RENAMES; none: the input is the raw source): the next build predicts its
+    /// input from its raw source by them (predict_renamed). None when not known
+    pub(crate) renames: Option<Vec<(u32, u8)>>,
 }
 
 /// The text, the column shifts and the spans after the passes to the modules' flattening (prep::prep_to_flattened)
@@ -39,7 +43,7 @@ pub(crate) struct Mid {
     pub(crate) spans: Option<MacroSpans>,
 }
 
-const MAGIC: &[u8] = b"zust-pspec-3\n";
+const MAGIC: &[u8] = b"zust-pspec-4\n";
 
 impl PrepRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -92,6 +96,17 @@ impl PrepRecord {
                 put(&mut b, mid.text.as_bytes());
                 fix_into(&mut b, &mid.fix);
                 spans(&mut b, &mid.spans);
+            }
+            None => b.push(0),
+        }
+        match &self.renames {
+            Some(renames) => {
+                b.push(1);
+                b.extend_from_slice(&(renames.len() as u64).to_le_bytes());
+                for &(at, k) in renames {
+                    b.extend_from_slice(&at.to_le_bytes());
+                    b.push(k);
+                }
             }
             None => b.push(0),
         }
@@ -160,7 +175,28 @@ impl PrepRecord {
             1 => Some(Mid { text: text(&mut b)?, fix: fix_of(&mut b)?, spans: spans(&mut b)? }),
             _ => return None,
         };
-        b.is_empty().then_some(PrepRecord { key, input, spans_in, text: text_out, fix, spans_out, scope, mid })
+        let renames = match take(&mut b, 1)?[0] {
+            0 => None,
+            1 => {
+                let n = usize::try_from(u64_of(&mut b)?).ok()?;
+                let mut renames = Vec::with_capacity(n.min(b.len() / 5));
+                for _ in 0..n {
+                    let at = u32_of(&mut b)?;
+                    let k = take(&mut b, 1)?[0];
+                    (usize::from(k) < crate::lexer::STD_RENAMES.len()).then_some(())?;
+                    renames.push((at, k));
+                }
+                Some(renames)
+            }
+            _ => return None,
+        };
+        // (in order, apart, each in the input)
+        let len = |k: u8| crate::lexer::STD_RENAMES[usize::from(k)].2.len();
+        let ok = renames.as_deref().is_none_or(|r| {
+            r.windows(2).all(|w| w[0].0 as usize + len(w[0].1) <= w[1].0 as usize)
+                && r.iter().all(|&(at, k)| input.len().checked_sub(at as usize).is_some_and(|left| left >= len(k)))
+        });
+        (b.is_empty() && ok).then_some(PrepRecord { key, input, spans_in, text: text_out, fix, spans_out, scope, mid, renames })
     }
 }
 
@@ -179,6 +215,77 @@ pub(crate) struct Predicted {
     pub(crate) fix: Vec<(u32, u32, i32)>,
     pub(crate) spans: Option<MacroSpans>,
     pub(crate) scope: Option<Box<ModuleScopeSource>>,
+}
+
+/// std_renames' result predicted from a raw source (prep::guess_renamed), and the preparation of it predicted: the
+/// raw source, and the predictions of the preparation's result and of its first passes'
+pub(crate) struct Guess {
+    pub(crate) raw: String,
+    pub(crate) predicted: Predicted,
+    pub(crate) mid: Option<Predicted>,
+}
+
+/// The renames to verify beside the preparation (start, start_split): the raw source, and where to send its tokens
+/// when std_renames reads them (the session's scans of the raw source read them too)
+pub(crate) struct Stage0 {
+    pub(crate) raw: String,
+    pub(crate) tokens: std::sync::mpsc::Sender<Option<Arc<Vec<(u8, usize, usize)>>>>,
+}
+
+/// std_renames' renames of the source a preparation is given: known (none when not), or to verify (Stage0)
+pub(crate) type Renames = Result<Option<Vec<(u32, u8)>>, Stage0>;
+
+/// The thread verifying the renames: std_renames of the raw source, and the raw source (Stage0's tokens sent)
+type Stage0Thread = std::thread::JoinHandle<(String, Option<(String, Vec<(u32, u8)>)>)>;
+
+fn start_stage0(renames: Renames) -> (Option<Vec<(u32, u8)>>, Option<Stage0Thread>) {
+    match renames {
+        Ok(given) => (given, None),
+        Err(s0) => {
+            let prof = std::env::var_os("ZUSTC_PREP_PROF").is_some();
+            let h = std::thread::spawn(move || {
+                let t0 = prof.then(std::time::Instant::now);
+                let toks = std::cell::OnceCell::new();
+                let r = crate::prep::std_renames_edits(&s0.raw, &toks);
+                let _ = s0.tokens.send(toks.into_inner());
+                if let Some(t0) = t0 {
+                    eprintln!("prep: the renames {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+                }
+                (s0.raw, r)
+            });
+            (None, Some(h))
+        }
+    }
+}
+
+/// The renames' verification joined (given: the renames when none ran): Ok(the renames of src) when std_renames made
+/// src of the raw source, Err(what it made, its renames) when not. (ZUSTC_PREP_SPEC0_MISS: the renames taken as not
+/// predicted, for the tests of the preparation of the real ones)
+fn renames_of(stage0: Option<Stage0Thread>, given: Option<Vec<(u32, u8)>>, src: &str) -> Result<Option<Vec<(u32, u8)>>, (String, Vec<(u32, u8)>)> {
+    let Some(h) = stage0 else { return Ok(given) };
+    let (raw, r) = match h.join() {
+        Ok(x) => x,
+        Err(p) => std::panic::resume_unwind(p),
+    };
+    let (text, renames) = r.unwrap_or((raw, vec![]));
+    if text == src && std::env::var_os("ZUSTC_PREP_SPEC0_MISS").is_none() { Ok(Some(renames)) } else { Err((text, renames)) }
+}
+
+/// The verdict when std_renames made another source than the one predicted (src): the full preparation of that
+/// one, the analysis's to take when it is done again
+#[allow(clippy::too_many_arguments)]
+fn verdict_of_renamed(
+    key: u64, src: String, renames: Vec<(u32, u8)>, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, spans_in: Option<MacroSpans>,
+    scope_lines: Option<usize>, expanded: bool,
+) -> Verdict {
+    if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        eprintln!("prep: the renames were not the prediction's");
+    }
+    let mut spans = spans_in.clone();
+    let (mut fix, mut mid) = (vec![], None);
+    let (p, clear) = recorded(|| crate::prep::prep_full_staged(&src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, expanded, Some(&mut mid)));
+    let real = real_of(p, fix, spans);
+    verdict(false, clear, key, src, spans_in, real, mid, Some(renames))
 }
 
 pub(crate) struct Speculation {
@@ -287,6 +394,79 @@ pub(crate) fn predict_mid(rec: &PrepRecord, key: u64, src: &str, spans_in: Optio
         eprintln!("prep: prediction of the flattened text: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
     }
     r.ok()
+}
+
+/// The length of what raw starts with alike the raw source the record's input was renamed from (its renames undone)
+fn prefix_unrenamed(input: &[u8], renames: &[(u32, u8)], raw: &[u8]) -> usize {
+    let mut i = 0;
+    for &(at, k) in renames {
+        let at = at as usize;
+        let name = crate::lexer::STD_RENAMES[usize::from(k)].1.as_bytes();
+        let same = common_prefix(&input[i..at], raw.get(i..).unwrap_or_default());
+        if i + same < at {
+            return i + same;
+        }
+        let same = common_prefix(name, raw.get(at..).unwrap_or_default());
+        if same < name.len() {
+            return at + same;
+        }
+        i = at + name.len();
+    }
+    i + common_prefix(&input[i..], raw.get(i..).unwrap_or_default())
+}
+
+/// The length of what raw ends with alike the raw source the record's input was renamed from
+fn suffix_unrenamed(input: &[u8], renames: &[(u32, u8)], raw: &[u8]) -> usize {
+    let (m, n) = (input.len(), raw.len());
+    let mut s = 0;
+    for &(at, k) in renames.iter().rev() {
+        let at = at as usize;
+        let name = crate::lexer::STD_RENAMES[usize::from(k)].1.as_bytes();
+        let end = at + name.len();
+        let part = m - s - end;
+        let same = common_suffix(&input[end..m - s], &raw[..n.saturating_sub(s)]);
+        if same < part {
+            return s + same;
+        }
+        s += part;
+        let same = common_suffix(name, &raw[..n.saturating_sub(s)]);
+        if same < name.len() {
+            return s + same;
+        }
+        s += name.len();
+    }
+    s + common_suffix(&input[..m - s], &raw[..n.saturating_sub(s)])
+}
+
+/// std_renames' result of raw predicted from the record (its input, the renames it was made by): the input's text
+/// before and after what the edit changed, the changed text as raw has it. With the renames of that text. None when
+/// the record's renames are not known, a rename is in the changed text, or a name std_renames renames is written there
+pub(crate) fn predict_renamed(rec: &PrepRecord, raw: &str) -> Option<(String, Vec<(u32, u8)>)> {
+    let renames = rec.renames.as_deref()?;
+    let (input, b) = (rec.input.as_bytes(), raw.as_bytes());
+    let p = prefix_unrenamed(input, renames, b);
+    let s = suffix_unrenamed(input, renames, b).min(input.len().min(b.len()) - p);
+    let (m, n) = (input.len(), b.len());
+    if renames.iter().any(|&(at, k)| {
+        let (at, len) = (at as usize, crate::lexer::STD_RENAMES[usize::from(k)].2.len());
+        at + len > p && at < m - s
+    }) {
+        return None;
+    }
+    let changed = &b[p..n - s];
+    if crate::lexer::STD_RENAMES.iter().any(|r| memchr::memmem::find(changed, r.1.as_bytes()).is_some()) {
+        return None;
+    }
+    let mut out = String::with_capacity(n);
+    out.push_str(rec.input.get(..p)?);
+    out.push_str(raw.get(p..n - s)?);
+    out.push_str(rec.input.get(m - s..)?);
+    let shift = n as i64 - m as i64;
+    let moved = renames.iter().map(|&(at, k)| if (at as usize) < p { (at, k) } else { ((at as i64 + shift) as u32, k) }).collect();
+    if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        eprintln!("prep: the renames predicted ({} bytes changed)", n - s - p);
+    }
+    Some((out, moved))
 }
 
 /// What a preparation made of a record's input: all of it (PrepRecord's own), or its first passes' (Mid)
@@ -478,24 +658,25 @@ fn same_as(real: &Real, predicted: &Predicted) -> bool {
 
 /// The record to keep of a full preparation of src (mid: its text after the modules' flattening), when it read
 /// nothing the session reads after it (clear)
-fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, mid: Option<Mid>, clear: bool) -> Option<PrepRecord> {
+fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, mid: Option<Mid>, clear: bool, renames: Option<Vec<(u32, u8)>>) -> Option<PrepRecord> {
     match real {
         Ok((text, fix, spans, None, scope)) if clear && spans_recordable(spans.as_ref()) => Some(PrepRecord {
             key, input: src, spans_in, text: text.clone(), fix: fix.clone(), spans_out: spans.clone(), scope: scope.clone(),
-            mid: mid.filter(|m| spans_recordable(m.spans.as_ref())),
+            mid: mid.filter(|m| spans_recordable(m.spans.as_ref())), renames,
         }),
         _ => None,
     }
 }
 
 /// The verdict on a prediction, given the full preparation's result (same: it is the prediction)
-fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<MacroSpans>, real: Real, mid: Option<Mid>) -> Verdict {
+#[allow(clippy::too_many_arguments)]
+fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<MacroSpans>, real: Real, mid: Option<Mid>, renames: Option<Vec<(u32, u8)>>) -> Verdict {
     // (ZUSTC_PREP_SPEC_MISS: every prediction taken as missed, for the tests of the analysis done again; `full` also
     // without the real result, which is then prepared again where the analysis runs)
     let forced = std::env::var("ZUSTC_PREP_SPEC_MISS").ok();
     let same = same && forced.is_none();
     let clear = clear && forced.as_deref() != Some("full");
-    let record = record_of(key, src, spans_in, &real, mid, clear);
+    let record = record_of(key, src, spans_in, &real, mid, clear, renames);
     Verdict { same, real: (!same && clear).then_some(real), record }
 }
 
@@ -503,10 +684,11 @@ fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<Macr
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     predicted: Arc<Predicted>, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>, spans_in: Option<MacroSpans>,
-    scope_lines: Option<usize>, expanded: bool,
+    scope_lines: Option<usize>, expanded: bool, renames: Renames,
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
     let flag = status.clone();
+    let (given, stage0) = start_stage0(renames);
     // (src's tokens, if this thread read them (prep::std_renames): the thread's first pass reads them, not again)
     let toks = crate::lexer::kept_tokens(src.as_bytes());
     let handle = std::thread::spawn(move || {
@@ -525,7 +707,10 @@ pub(crate) fn start(
         if let Some((t, prep)) = t1 {
             eprintln!("prep: the full preparation {:.1} ms, compared {:.1} ms", prep.as_secs_f64() * 1e3, (t.elapsed() - prep).as_secs_f64() * 1e3);
         }
-        let v = verdict(same, clear, key, src, spans_in, real, mid);
+        let v = match renames_of(stage0, given, &src) {
+            Ok(renames) => verdict(same, clear, key, src, spans_in, real, mid, renames),
+            Err((src, renames)) => verdict_of_renamed(key, src, renames, &crates, cfg.as_ref(), spans_in, scope_lines, expanded),
+        };
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
     });
@@ -540,9 +725,10 @@ pub(crate) fn start(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_split(
     predicted: Arc<Predicted>, mid: Predicted, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>,
-    spans_in: Option<MacroSpans>, scope_lines: Option<usize>, expanded: bool,
+    spans_in: Option<MacroSpans>, scope_lines: Option<usize>, expanded: bool, renames: Renames,
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
+    let (given, stage0) = start_stage0(renames);
     let mid = Arc::new(mid);
     let prof = std::env::var_os("ZUSTC_PREP_PROF").is_some();
     // (the second stage: its text marked, the column shifts it added, its spans after it, whether it read nothing the
@@ -584,7 +770,10 @@ pub(crate) fn start_split(
             Ok(a) => a,
             Err(e) => {
                 let _ = second.join();
-                let v = verdict(false, clear_a, key, src, spans_in, Err(e), None);
+                let v = match renames_of(stage0, given, &src) {
+                    Ok(renames) => verdict(false, clear_a, key, src, spans_in, Err(e), None, renames),
+                    Err((src, renames)) => verdict_of_renamed(key, src, renames, &crates, cfg.as_ref(), spans_in, scope_lines, expanded),
+                };
                 flag.store(2, Ordering::Release);
                 return v;
             }
@@ -612,6 +801,14 @@ pub(crate) fn start_split(
                 (real, clear, same)
             }
         };
+        let renames = match renames_of(stage0, given, &src) {
+            Ok(renames) => renames,
+            Err((src, renames)) => {
+                let v = verdict_of_renamed(key, src, renames, &crates, cfg.as_ref(), spans_in, scope_lines, expanded);
+                flag.store(2, Ordering::Release);
+                return v;
+            }
+        };
         // (ZUSTC_PREP_SPLIT_VERIFY: the stages' result checked against the full preparation's, on this thread)
         if std::env::var_os("ZUSTC_PREP_SPLIT_VERIFY").is_some() && clear {
             let mut spans = spans_in.clone();
@@ -628,7 +825,7 @@ pub(crate) fn start_split(
         if let Some(t0) = t0 {
             eprintln!("prep: the split preparation {:.1} ms, {}", t0.elapsed().as_secs_f64() * 1e3, if same { "the prediction" } else { "missed" });
         }
-        let v = verdict(same, clear, key, src, spans_in, real, made);
+        let v = verdict(same, clear, key, src, spans_in, real, made, renames);
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
     });

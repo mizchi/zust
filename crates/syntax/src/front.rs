@@ -24,6 +24,9 @@ pub struct FrontMemo {
     pub deps: DepMemo,
     /// The tokens (lexer::tokenize) of the source the last with_prelude call was given, when it read them
     pub src_tokens: Option<std::sync::Arc<Vec<(u8, usize, usize)>>>,
+    /// Those tokens when a thread reads them beside the analysis (std_renames verified there, prep::guess_renamed):
+    /// None from it when std_renames read no tokens
+    pub src_tokens_rx: Option<std::sync::mpsc::Receiver<Option<std::sync::Arc<Vec<(u8, usize, usize)>>>>>,
 }
 
 /// A workspace crate's source as zago gives it: the crate's own lines, then its dependencies' interfaces (each a `pub
@@ -410,12 +413,19 @@ pub fn with_prelude_with_spans(
 ) -> R<(String, Vec<SrcItem>, usize, usize)> {
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
     let src_tokens = std::cell::OnceCell::new();
-    let renamed = crate::prep::std_renames_with_tokens(src, &src_tokens);
+    // (std_renames' result predicted from the last build's record, verified beside the analysis, or found here)
+    let renamed = match crate::prep::guess_renamed(src, crates, cfg, &mut cache.prep, spans.as_deref()) {
+        Some(r) => Some(r),
+        None => crate::prep::std_renames_noting(src, &src_tokens, &mut cache.prep),
+    };
     cache.src_tokens = src_tokens.into_inner();
+    cache.src_tokens_rx = None;
+    cache.prep.raw_tokens = None;
     let src: &str = renamed.as_deref().unwrap_or(src);
     // (the source before prep flattens its modules: their names)
     let orig = src;
     let pre = crate::prep::prep_with_spans(src, crates, fix, cfg, &mut cache.prep, spans.as_deref_mut())?;
+    cache.src_tokens_rx = cache.prep.raw_tokens.take();
     let mut local_spans = (spans.is_none() && cache.prep.module_scope_source.is_some())
         .then(|| crate::macro_spans::MacroSpans::new(0));
     let mut spans = spans.or(local_spans.as_mut());
@@ -475,7 +485,7 @@ pub fn with_prelude_with_spans(
         return Ok((src.to_string(), items, user, 0));
     }
     let base = src.len() + 1;
-    let lines = src.bytes().filter(|&c| c == b'\n').count() + 1;
+    let lines = crate::newlines::count(src.as_bytes()) + 1;
     let n0 = items.len() as u32;
     let extra_items = match picked {
         Some(v) => {
@@ -483,6 +493,22 @@ pub fn with_prelude_with_spans(
                 return Err("internal: the prelude selection's items differ from splitting its text".into());
             }
             v
+        }
+        // (the selection renamed (the prelude's types the program defines, rename_shadowed): its items kept by its text,
+        // the same at each build of a workspace crate)
+        None if cache.deps.on => {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("front: the prelude selection's items");
+            h.add(&crate::key::text_key(extra.as_bytes()));
+            match cache.deps.get_or(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(&b, 0, 0, 0)) {
+                Some(v) => {
+                    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !same_items(&v, &lexer::split(&extra)?) {
+                        panic!("internal: the prelude selection's kept items differ from splitting its text");
+                    }
+                    v
+                }
+                None => lexer::split(&extra)?,
+            }
         }
         None => lexer::split(&extra)?,
     };

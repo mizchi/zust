@@ -580,8 +580,9 @@ pub const CONST_CHECK_FN: &str = "__zust_const_";
 /// it is defined, used or not, as rustc checks every constant, with the inference of a fn's body: (the fns'
 /// text, the line of each initializer, the fns' prefix, and where each initializer is: ConstPlace). None without one. Not
 /// one whose initializer defines items (a fn body would hoist them again). An enum's discriminants likewise, of its
-/// `#[repr(..)]` integer type or isize
-fn const_check_item(src: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Option<(String, Vec<usize>, String, Vec<Option<ConstPlace>>)> {
+/// `#[repr(..)]` integer type or isize. own_lines: a workspace crate's own lines (CrateCtx::own_lines; 0 for a
+/// program of one crate): the items past them are its dependencies', checked as their own crates, not here
+fn const_check_item(src: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize) -> Option<(String, Vec<usize>, String, Vec<Option<ConstPlace>>)> {
     // (each probe's type and initializer, named at the end)
     let mut probes: Vec<(String, String)> = vec![];
     let mut lines = vec![];
@@ -605,7 +606,7 @@ fn const_check_item(src: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> O
         infer_cast || returns || items_inside.iter().any(|k| b.contains(k))
     };
     for it in items {
-        if !matches!(it.kind, ItemKind::Normal) {
+        if !matches!(it.kind, ItemKind::Normal) || own_lines > 0 && !own_line(marks, own_lines, it.line) {
             continue;
         }
         let text = &src[it.start..it.end];
@@ -1577,7 +1578,7 @@ impl Session {
         if diags.is_empty() || self.front_key.is_none() {
             return placed;
         }
-        let user_lines = src0.bytes().filter(|&c| c == b'\n').count() + 1;
+        let user_lines = crate::newlines::count(src0.as_bytes()) + 1;
         // (an expansion is on the line of its call: none is on a line without a `!`, nor where an item moved out of a
         // fn body does not hold. No expansion again for those)
         let candidate = |d: &Diagnostic| {
@@ -1835,7 +1836,7 @@ impl Session {
         let mut macro_spans = expansion_contexts(&self.ctx.map).map(crate::macro_spans::MacroSpans::contexts_only);
         // (a workspace crate's source: its own lines, then its dependencies' (FrontMemo::deps))
         self.sel.deps.own_lines = self.ctx.own_lines as usize;
-        self.sel.deps.newlines = if self.sel.deps.on { src0.bytes().filter(|&c| c == b'\n').count() } else { 0 };
+        self.sel.deps.newlines = if self.sel.deps.on { crate::newlines::count(src0.as_bytes()) } else { 0 };
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
@@ -1863,7 +1864,7 @@ impl Session {
         // (the items hoisted out of fn bodies, by the lines they were written on: prep::HOIST_MARK)
         let mut marks = crate::prep::hoist_marks(&src);
         if self.checking {
-            if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user], &marks) {
+            if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user], &marks, self.ctx.own_lines as usize) {
                 if !src.ends_with('\n') {
                     src.push('\n');
                 }
@@ -1920,10 +1921,14 @@ impl Session {
         };
         // (src0's tokens, when the front read them (prep::std_renames))
         let mut front_toks = self.sel.src_tokens.take();
+        // (or the thread's that verifies the front's guess of std_renames' result, when it read them: taken at the
+        // first scan that needs them)
+        let toks_rx = std::cell::Cell::new(self.sel.src_tokens_rx.take());
+        let recv_toks = || toks_rx.take().and_then(|rx| rx.recv().ok().flatten());
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
-            .then(|| front_toks.take().unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
+            .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
         let src0_tok_cell = std::cell::OnceCell::new();
@@ -1931,7 +1936,7 @@ impl Session {
             let _ = src0_tok_cell.set(toks);
         }
         let src0_all_toks = || -> &[(u8, usize, usize)] {
-            src0_toks.unwrap_or_else(|| src0_tok_cell.get_or_init(|| crate::lexer::tokenize_shared(src0.as_bytes())))
+            src0_toks.unwrap_or_else(|| src0_tok_cell.get_or_init(|| recv_toks().unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes()))))
         };
         // (the dependencies' part of a workspace crate's source, for the scans that keep their results for it: found
         // at the first)
@@ -14190,7 +14195,7 @@ fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String
             // (two items of one name are the build's own duplicate check; here at least one is a `use`)
             if let Some(&(any_use, any_item, l0)) = seen.get(&n) {
                 if (any_use || is_use) && (any_use || any_item) {
-                    let last = *total.get_or_insert_with(|| src0.bytes().filter(|&c| c == b'\n').count() + 1);
+                    let last = *total.get_or_insert_with(|| crate::newlines::count(src0.as_bytes()) + 1);
                     if line <= last && l0 <= last {
                         return Some(format!("{line}:1: the name `{n}` is defined multiple times"));
                     }
@@ -17228,7 +17233,7 @@ impl Session {
     /// at the line it was written on. The text is preprocessed again for it, only when there is such an error
     fn unhoist_analysis_err(&self, src0: &str, e: String) -> String {
         let d = Diagnostic::parse(&e);
-        let user_lines = src0.bytes().filter(|&c| c == b'\n').count() + 1;
+        let user_lines = crate::newlines::count(src0.as_bytes()) + 1;
         if d.line <= user_lines || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !hoisted_err_holds(&d.msg) {
             return e;
         }
@@ -20920,7 +20925,7 @@ impl Session {
     }
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
-        let user_lines = src.bytes().filter(|&c| c == b'\n').count() + 1;
+        let user_lines = crate::newlines::count(src.as_bytes()) + 1;
         // (the last build's record of this crate's check, read before the analysis: its key is the options')
         let chk_path = self.chk_path.take();
         if let Some(p) = &chk_path {

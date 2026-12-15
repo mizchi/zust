@@ -865,6 +865,13 @@ pub struct PrepMemo {
     spec: Option<crate::prep_spec::Speculation>,
     /// The full preparation's result, for the analysis done again after a prediction it is not
     spec_real: Option<crate::prep_spec::Real>,
+    /// std_renames' renames of the source the next preparation is given (std_renames_noting), for its record
+    pub spec_renames: Option<Vec<(u32, u8)>>,
+    /// The prediction of std_renames' result and of the preparation of it (guess_renamed), which the next preparation
+    /// takes, its renames verified beside the analysis too
+    spec_guess: Option<crate::prep_spec::Guess>,
+    /// The raw source's tokens, when the renames verified beside the analysis read them (prep_spec::Stage0)
+    pub raw_tokens: Option<std::sync::mpsc::Receiver<Option<std::sync::Arc<Vec<(u8, usize, usize)>>>>>,
 }
 
 impl PrepMemo {
@@ -884,10 +891,12 @@ impl PrepMemo {
     fn forget(&mut self) {
         let rmeta = std::mem::take(&mut self.rmeta);
         let (spec_record, spec_new, spec, spec_real) = (self.spec_record.take(), self.spec_new.take(), self.spec.take(), self.spec_real.take());
-        let spec_record_load = self.spec_record_load.take();
+        let (spec_record_load, spec_renames, spec_guess) = (self.spec_record_load.take(), self.spec_renames.take(), self.spec_guess.take());
+        let raw_tokens = self.raw_tokens.take();
         *self = PrepMemo {
             calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
-            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, ..PrepMemo::default()
+            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, spec_renames, spec_guess,
+            raw_tokens, ..PrepMemo::default()
         };
     }
 
@@ -918,6 +927,39 @@ impl PrepMemo {
     }
 }
 
+/// std_renames' result predicted from the record of the last preparation (prep_spec::predict_renamed), when the
+/// preparation of src's renamed text will take its prediction (spec_prep): that prediction is made here too, and the
+/// renames are verified beside the analysis with it. None where std_renames is to run (std_renames_noting): no record,
+/// no prediction, or a source the preparation reads otherwise (prep_with_spans: a byte order mark, a shebang, the
+/// dependencies' prepared interfaces). `ZUSTC_NO_PREP_SPEC0=1` turns it off
+pub(crate) fn guess_renamed(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo, spans: Option<&MacroSpans>,
+) -> Option<String> {
+    memo.spec_guess = None;
+    let spans_in = spans?;
+    if !(memo.spec_keep && memo.expanded && memo.spec_real.is_none() && memo.rmeta.is_empty())
+        || std::env::var_os("ZUSTC_NO_PREP_SPEC").is_some() || std::env::var_os("ZUSTC_NO_PREP_SPEC0").is_some()
+        || src.starts_with('\u{feff}') || src.starts_with("#!")
+    {
+        return None;
+    }
+    if memo.spec_record.is_none() {
+        memo.spec_record = memo.spec_record_load.take().and_then(|h| h.join().ok().flatten());
+    }
+    let rec = memo.spec_record.as_ref()?;
+    let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), true);
+    let (renamed, _) = crate::prep_spec::predict_renamed(rec, src)?;
+    let predicted = crate::prep_spec::predict(rec, key, &renamed, Some(spans_in))?;
+    let mid = if predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none() {
+        crate::prep_spec::predict_mid(rec, key, &renamed, Some(spans_in))
+    } else {
+        None
+    };
+    memo.spec_guess = Some(crate::prep_spec::Guess { raw: src.to_string(), predicted, mid });
+    Some(renamed)
+}
+
 /// The preparation of a workspace crate whose session keeps its record (PrepMemo::spec_keep): the result a missed
 /// prediction found, a prediction (prep_spec) with the full preparation beside it, or the full preparation, recorded
 fn spec_prep(
@@ -936,6 +978,27 @@ fn spec_prep(
     }
     let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
+    // (std_renames' result predicted (guess_renamed), and the preparation of that prediction: src is it)
+    if let Some(guess) = memo.spec_guess.take() {
+        drop(memo.spec_record.take());
+        let predicted = std::sync::Arc::new(guess.predicted);
+        fix.extend(predicted.fix.iter().copied());
+        if let (Some(s), Some(out)) = (spans, &predicted.spans) {
+            *s = out.clone();
+        }
+        memo.module_scope_source = predicted.scope.clone();
+        let text = predicted.text.clone();
+        let (tokens, rx) = std::sync::mpsc::channel();
+        memo.raw_tokens = Some(rx);
+        let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
+        let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
+        memo.spec = Some(match guess.mid {
+            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
+            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
+        });
+        return Ok(text);
+    }
+    let renames = memo.spec_renames.take();
     let record = memo.spec_record.take().or_else(|| memo.spec_record_load.take().and_then(|h| h.join().ok().flatten()));
     if memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none()
         && let Some(rec) = &record
@@ -957,8 +1020,8 @@ fn spec_prep(
         let text = predicted.text.clone();
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(match mid {
-            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded),
-            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded),
+            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames)),
+            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames)),
         });
         return Ok(text);
     }
@@ -976,6 +1039,7 @@ fn spec_prep(
         memo.spec_new = Some(crate::prep_spec::PrepRecord {
             key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
             scope: memo.module_scope_source.clone(), mid: mid.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
+            renames,
         });
     } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: not recordable: lint source {} spans in {} out {}", memo.expanded_lint_source.is_some(),
@@ -1951,6 +2015,21 @@ pub fn std_renames(src: &str) -> Option<String> {
 
 /// std_renames, with src's tokens in toks when it read them (to be read again by a later scan of src)
 pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>) -> Option<String> {
+    std_renames_edits(src, toks).map(|(out, _)| out)
+}
+
+/// std_renames_with_tokens, keeping its renames in memo (PrepMemo::spec_renames) for the record of the preparation of
+/// its result
+pub fn std_renames_noting(src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>, memo: &mut PrepMemo) -> Option<String> {
+    let r = std_renames_edits(src, toks);
+    memo.spec_renames = Some(r.as_ref().map_or_else(Vec::new, |(_, e)| e.clone()));
+    r.map(|(out, _)| out)
+}
+
+/// std_renames_with_tokens with its renames: (the place, the index of the rename in STD_RENAMES), in order
+pub(crate) fn std_renames_edits(
+    src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>,
+) -> Option<(String, Vec<(u32, u8)>)> {
     // A qualified path or an import from one of these modules needs a path separator.
     let b = src.as_bytes();
     let has = |w: &str| memchr::memmem::find(b, w.as_bytes()).is_some();
@@ -1997,7 +2076,8 @@ pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<std::sync::
             &u[..memchr::memchr(b';', u.as_bytes()).unwrap_or(u.len())]
         }).collect()
     });
-    for &(m, name, to) in STD_RENAMES {
+    let mut renamed: Vec<(u32, u8)> = vec![];
+    for (ri, &(m, name, to)) in STD_RENAMES.iter().enumerate() {
         if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc })
             || !has(name)
         {
@@ -2074,14 +2154,16 @@ pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<std::sync::
         for at in renames {
             out.replace_range(at..at + name.len(), to);
             edits.push((at, at + name.len(), to.len()));
+            renamed.push((at as u32, ri as u8));
         }
     }
     if edits.is_empty() {
         return None;
     }
     edits.sort_unstable();
+    renamed.sort_unstable();
     crate::lexer::note_rewrite(b, out.as_bytes(), &edits);
-    Some(out)
+    Some((out, renamed))
 }
 
 /// The first token of an identifier path and whether it starts with `::`.
