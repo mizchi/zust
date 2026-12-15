@@ -2241,16 +2241,24 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
     let mut is_pending: FxSet<(usize, usize)> = FxSet::default();
     let mut hit: Vec<(usize, usize)> = vec![];
     let mut waiting: Vec<(usize, usize)> = vec![];
+    // (a use is reached by each of its keys apart: by one, it reads that key's path only (StubItem::key_paths), so
+    //  that `use crate::cast::{AsPrimitive, FromPrimitive};` reached by `FromPrimitive` does not read `AsPrimitive`)
+    let mut leaf_hit: Vec<(usize, usize)> = vec![];
+    let mut seen_leaf: FxSet<(usize, usize, &str)> = FxSet::default();
+    let by_leaf = |p: usize, k: usize| items(p)[k].is_use && !items(p)[k].key_paths.is_empty();
     while let Some((w, from, path)) = work.pop() {
         let bit: u128 = 1 << from;
         hit.clear();
+        leaf_hit.clear();
         for &(p, k, via) in by_name.get(w).filter(|_| path).map_or(&[][..], Vec::as_slice) {
-            if seen_item.contains(&(p, k)) {
+            let leaf = by_leaf(p, k);
+            if if leaf { seen_leaf.contains(&(p, k, w)) } else { seen_item.contains(&(p, k)) } {
                 continue;
             }
             match via {
                 Via::Scoped if can_name[p] & bit == 0 => {}
                 Via::Own if from != p => {}
+                Via::Scoped | Via::Own if leaf => leaf_hit.push((p, k)),
                 Via::Scoped | Via::Own => hit.push((p, k)),
                 Via::Gated(local) if local && can_name[p] & bit == 0 => {}
                 Via::Gated(_) => {
@@ -2286,6 +2294,39 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
             }
             if !waiting.is_empty() {
                 pending.entry(w).or_default().append(&mut waiting);
+            }
+        }
+        for &(p, k) in &leaf_hit {
+            if !seen_leaf.insert((p, k, w)) {
+                continue;
+            }
+            if seen_item.insert((p, k)) {
+                reached.push((deps[p], k));
+                if why.is_some() {
+                    item_via.insert((p, k), (w, from));
+                }
+            }
+            let it = &items(p)[k];
+            for (key, words) in it.keys.iter().flatten().zip(&it.key_paths) {
+                if key != w {
+                    continue;
+                }
+                for x in words {
+                    if KEYWORDS.contains(&x.as_str()) {
+                        continue;
+                    }
+                    let any = read_in.entry(x.as_str()).or_default();
+                    let new_any = *any & (1 << p) == 0;
+                    *any |= 1 << p;
+                    let bits = read_as_path.entry(x.as_str()).or_default();
+                    let new_path = std::mem::replace(bits, *bits | 1 << p) & (1 << p) == 0;
+                    if new_any || new_path {
+                        if why.is_some() {
+                            word_via.entry((x.as_str(), p)).or_insert((p, k));
+                        }
+                        work.push((x.as_str(), p, true));
+                    }
+                }
             }
         }
         for &(p, k) in &hit {

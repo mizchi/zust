@@ -389,6 +389,10 @@ pub struct StubItem {
     /// For each of idents, whether it is written as a path somewhere (member_position: else only as a member, a
     /// definition or a binding, which names no item but a trait's member)
     pub path_idents: Vec<bool>,
+    /// A use's: for each of keys, the words of its own path (the segments before it and the name it is written by: `a`,
+    /// `b` and `C` of `C` in `use a::{b::C, d::D as E}`). A use reached by one of its keys reads only that key's words,
+    /// not the other leaves' (empty for any other item)
+    pub key_paths: Vec<Vec<String>>,
 }
 
 /// Whether the identifier toks[q] is written where it names no item: a member (`.abs()`, `.x`), a definition (`fn
@@ -472,6 +476,20 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
             }
             out.push_str(g);
         }
+        // (the key paths: each a list of words, `,` between them, after a `=` (an empty path is one too))
+        out.push('\t');
+        if !it.key_paths.is_empty() {
+            out.push('=');
+            for (k, path) in it.key_paths.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                if path.iter().any(|w| w.contains(',')) {
+                    return None;
+                }
+                list(&mut out, path)?;
+            }
+        }
         out.push('\n');
     }
     Some(out)
@@ -503,17 +521,21 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let keys = listed()?;
         let trait_members = listed()?;
         let gate = Some(f.next()?).filter(|g| !g.is_empty()).map(str::to_string);
-        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents })
+        let key_paths = match f.next()? {
+            "" => vec![],
+            field => field.strip_prefix('=')?.split(',').map(words).collect(),
+        };
+        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths })
     }).collect()
 }
 
 /// decode_items' items with only their ranges, `use` flags and hashes (no names, identifiers or methods): what pruning
-/// an interface by a kept reach reads. None where decode_items gives None (a line of other than nine fields, or a
+/// an interface by a kept reach reads. None where decode_items gives None (a line of other than ten fields, or a
 /// head it does not read)
 pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
     text.lines().map(|line| {
         let (head, rest) = line.split_once('\t')?;
-        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 7 {
+        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 8 {
             return None;
         }
         let mut head = head.split(' ');
@@ -522,7 +544,7 @@ pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
         let is_use = head.next()? == "1";
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
-        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![] })
+        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], key_paths: vec![] })
     }).collect()
 }
 
@@ -645,6 +667,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let mut keys: Option<Vec<String>> = None;
         let mut gate: Option<String> = None;
         let mut trait_members: Option<Vec<String>> = None;
+        let mut key_paths: Vec<Vec<String>> = vec![];
         let mut is_impl = false;
         let word = |x: usize| String::from_utf8_lossy(t(x)).into_owned();
         // (`'a`: a lifetime's name; `a::`: a path's prefix)
@@ -699,6 +722,9 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 let mut leaves = vec![];
                 let mut groups: Vec<Option<String>> = vec![];
                 let mut last: Option<String> = None;
+                // (the path's segments so far, and their count at each open `{`: a `,` goes back to it)
+                let mut segs: Vec<String> = vec![];
+                let mut bases: Vec<usize> = vec![];
                 let mut r = q + 1;
                 // (a glob, `*` and the path's first segment: `*super`, `*num_traits`)
                 let mut first = q + 1;
@@ -709,24 +735,33 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 while r <= e {
                     if sym(r, b'*') {
                         leaves.push(glob.clone());
+                        key_paths.push(segs.clone());
                     } else if sym(r, b'{') {
                         groups.push(last.take());
+                        bases.push(segs.len());
                     } else if sym(r, b'}') {
                         groups.pop();
+                        segs.truncate(bases.pop().unwrap_or(0));
+                    } else if sym(r, b',') {
+                        segs.truncate(bases.last().copied().unwrap_or(0));
                     } else if toks[r].0 == 0 && !id(r, b"as") {
                         if prefix(r) {
                             last = Some(word(r));
+                            segs.push(word(r));
                         } else if id(r + 1, b"as") {
                             if toks.get(r + 2).is_some_and(|x| x.0 == 0) && t(r + 2) != b"_" {
                                 leaves.push(word(r + 2));
+                                key_paths.push(segs.iter().cloned().chain([word(r), word(r + 2)]).collect());
                             }
                             r += 2;
                         } else if id(r, b"self") {
                             if let Some(Some(m)) = groups.last() {
                                 leaves.push(m.clone());
+                                key_paths.push(segs.clone());
                             }
                         } else {
                             leaves.push(word(r));
+                            key_paths.push(segs.iter().cloned().chain([word(r)]).collect());
                         }
                     }
                     r += 1;
@@ -873,7 +908,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
         h.add(&src[start..toks[e].2]);
         let is_use = (j..e.min(j + 3)).any(|q| id(q, b"use"));
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths });
         k = e + 1;
     }
     out
