@@ -2047,8 +2047,8 @@ fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
 
-/// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (1: as a
-/// member, crate::stub::member_position; 2: as a path; both bits where both), and whether own imports a dependency's
+/// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
+/// member, crate::stub::member_position; 2 as a path; 4 after a dot, crate::stub::after_dot), and whether own imports a dependency's
 /// names with a glob. A kept reach (<name>.reach) is found from the words of the builds since its dependencies'
 /// interfaces last changed, put together, so that it only grows: an edit and its revert, whose words differ, get the
 /// same dependencies' part of the source, which the preparation predicted from the last build's (prep_spec) needs
@@ -2067,7 +2067,7 @@ impl ReachWords {
         for (q, t) in own_toks.iter().enumerate() {
             // (not a lifetime's name)
             if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
-                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 };
+                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 } | if crate::stub::after_dot(b, &own_toks, q) { 4 } else { 0 };
                 match words.get_mut(w) {
                     Some(x) => *x |= m,
                     None => {
@@ -2135,7 +2135,7 @@ impl ReachWords {
         let mut words: FxMap<String, u8> = FxMap::default();
         for x in f {
             let (w, m) = x.rsplit_once(':')?;
-            let m: u8 = m.parse().ok().filter(|&m| (1..=3).contains(&m))?;
+            let m: u8 = m.parse().ok().filter(|&m| (1..=7).contains(&m))?;
             words.insert(w.to_string(), m);
         }
         Some(ReachWords { words, glob })
@@ -2307,9 +2307,15 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         }));
     // (and as a path: a word read only as a member names no item but a trait's member, crate::stub::member_position)
     let mut read_as_path: FxMap<&str, u128> = FxMap::default();
+    // (and as a path or after a dot: what names an inherent impl's member, `T::new` / `x.len()`, not its definition
+    //  `fn len(` nor a field's `len: usize`)
+    let mut read_call: FxMap<&str, u128> = FxMap::default();
 
     let mut work: Vec<(&str, usize, bool)> = vec![];
     for (w, m) in words.sorted() {
+        if m & 6 != 0 {
+            *read_call.entry(w).or_default() |= own_bit;
+        }
         for path in [false, true] {
             if m & if path { 2 } else { 1 } != 0 {
                 let bits = if path { read_as_path.entry(w).or_default() } else { read_in.entry(w).or_default() };
@@ -2375,7 +2381,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         //  one by a word of any crate: a crate calls the methods of a value whose type's crate it cannot name,
         //  `spin::lock_api::new(7u8).get()` lock_api's)
         for &(p, k) in by_method.get(w).map_or(&[][..], Vec::as_slice) {
-            let visible = items(p)[k].is_pub || from == p;
+            let call = read_call.get(w).copied().unwrap_or(0);
+            let visible = call & if items(p)[k].is_pub { !0 } else { 1 << p } != 0;
             if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
                 hit.push((p, k));
             }
@@ -2419,6 +2426,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                     *any |= 1 << p;
                     let bits = read_as_path.entry(x.as_str()).or_default();
                     let new_path = std::mem::replace(bits, *bits | 1 << p) & (1 << p) == 0;
+                    *read_call.entry(x.as_str()).or_default() |= 1 << p;
                     if new_any || new_path {
                         if why.is_some() {
                             word_via.entry((x.as_str(), p)).or_insert((p, k));
@@ -2445,13 +2453,13 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 if x.parent != Some(k) {
                     break;
                 }
-                let read = x.names.first().and_then(|name| read_in.get(name.as_str())).copied().unwrap_or(0);
+                let read = x.names.first().and_then(|name| read_call.get(name.as_str())).copied().unwrap_or(0);
                 if read & if x.is_pub { !0 } else { 1 << p } != 0 {
                     hit.push((p, m));
                 }
             }
             let it = &items(p)[k];
-            for (x, &path) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))) {
+            for (q, (x, &path)) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))).enumerate() {
                 if KEYWORDS.contains(&x.as_str()) {
                     continue;
                 }
@@ -2462,7 +2470,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                     let bits = read_as_path.entry(x.as_str()).or_default();
                     std::mem::replace(bits, *bits | 1 << p) & (1 << p) == 0
                 };
-                if new_any || new_path {
+                let new_call = (path || it.dot_idents.get(q).copied().unwrap_or(false)) && {
+                    let bits = read_call.entry(x.as_str()).or_default();
+                    std::mem::replace(bits, *bits | 1 << p) & (1 << p) == 0
+                };
+                if new_any || new_path || new_call {
                     if why.is_some() {
                         word_via.entry((x.as_str(), p)).or_insert((p, k));
                     }

@@ -389,21 +389,32 @@ pub struct StubItem {
     /// For each of idents, whether it is written as a path somewhere (member_position: else only as a member, a
     /// definition or a binding, which names no item but a trait's member)
     pub path_idents: Vec<bool>,
+    /// For each of idents, whether it is written after a `.` somewhere (`x.len()`, a method's call or a field's): a
+    /// member of an inherent impl is reached by such a word or a path (StubItem::parent), not by its definition's
+    /// name, `fn len(`, nor a field's, `len: usize`
+    pub dot_idents: Vec<bool>,
     /// A use's: for each of keys, the words of its own path (the segments before it and the name it is written by: `a`,
     /// `b` and `C` of `C` in `use a::{b::C, d::D as E}`). A use reached by one of its keys reads only that key's words,
     /// not the other leaves' (empty for any other item)
     pub key_paths: Vec<Vec<String>>,
     /// A member (fn, const) of an inherent impl: the impl's index. The impl's own idents are those of its header; a
-    /// member is reached by its name, read anywhere (`x.m()` too), once the impl is reached, and a pruned impl blanks
-    /// the members not reached (it comes after the impl, its range inside the impl's)
+    /// member is reached by its name read as a path or after a dot (`T::m`, `x.m()`; not a definition's, `fn m(`),
+    /// once the impl is reached, and a pruned impl blanks the members not reached (it comes after the impl, its range
+    /// inside the impl's)
     pub parent: Option<usize>,
+}
+
+/// Whether the identifier at token q is written after a `.` (not `..`): a member's use, `x.len()` / `x.len`
+pub fn after_dot(s: &[u8], toks: &[(u8, usize, usize)], q: usize) -> bool {
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &s[a..e]);
+    q >= 1 && t(q - 1) == b"." && !(q >= 2 && t(q - 2) == b".")
 }
 
 /// Whether the identifier toks[q] is written where it names no item: a member (`.abs()`, `.x`), a definition (`fn
 /// abs`) or a binding, field or parameter (`x: u8`, `T: Copy`); a trait's member it may name
 pub fn member_position(s: &[u8], toks: &[(u8, usize, usize)], q: usize) -> bool {
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &s[a..e]);
-    let dot = q >= 1 && t(q - 1) == b"." && !(q >= 2 && t(q - 2) == b".");
+    let dot = after_dot(s, toks, q);
     let def = q >= 1 && toks[q - 1].0 == 0 && t(q - 1) == b"fn";
     // (not a trait's name before its supertraits, `trait Tr: Sized`)
     let colon = t(q + 1) == b":" && t(q + 2) != b":" && !(q >= 1 && (t(q - 1) == b":" || t(q - 1) == b"trait"));
@@ -469,7 +480,8 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
             out.push_str(t);
         }
         out.push('\t');
-        out.extend(it.path_idents.iter().map(|&p| if p { '1' } else { '0' }));
+        // (each ident's: 1 a path, 2 after a dot, 3 both)
+        out.extend(it.path_idents.iter().enumerate().map(|(k, &p)| (b'0' + u8::from(p) + 2 * u8::from(it.dot_idents.get(k).copied().unwrap_or(false))) as char));
         for v in [&it.keys, &it.trait_members] {
             out.push('\t');
             if let Some(v) = v {
@@ -519,7 +531,12 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let idents = words(f.next()?);
         let methods = words(f.next()?);
         let open_trait = Some(f.next()?).filter(|t| !t.is_empty()).map(str::to_string);
-        let path_idents: Vec<bool> = f.next()?.bytes().map(|c| c == b'1').collect();
+        let flags = f.next()?.as_bytes();
+        if flags.iter().any(|c| !(b'0'..=b'3').contains(c)) {
+            return None;
+        }
+        let path_idents: Vec<bool> = flags.iter().map(|c| (c - b'0') & 1 != 0).collect();
+        let dot_idents: Vec<bool> = flags.iter().map(|c| (c - b'0') & 2 != 0).collect();
         if path_idents.len() != idents.len() {
             return None;
         }
@@ -534,7 +551,7 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
             "" => vec![],
             field => field.strip_prefix('=')?.split(',').map(words).collect(),
         };
-        (f.next().is_none() && head.next().is_none()).then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths, parent })
+        (f.next().is_none() && head.next().is_none()).then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, key_paths, parent })
     }).collect()
 }
 
@@ -554,7 +571,7 @@ pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
         let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
-        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], key_paths: vec![], parent })
+        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], dot_idents: vec![], key_paths: vec![], parent })
     }).collect()
 }
 
@@ -659,24 +676,30 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let collect = |from: usize, to: usize| {
             let mut idents: Vec<String> = vec![];
             let mut path_idents: Vec<bool> = vec![];
+            let mut dot_idents: Vec<bool> = vec![];
             let mut at: HashMap<&[u8], usize> = HashMap::default();
             for q in from..=to {
                 // (not a lifetime's name: `'a` names no item)
                 if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
                     let path = !member_position(s, &toks, q);
+                    let dot = after_dot(s, &toks, q);
                     match at.get(t(q)) {
-                        Some(&x) => path_idents[x] |= path,
+                        Some(&x) => {
+                            path_idents[x] |= path;
+                            dot_idents[x] |= dot;
+                        }
                         None => {
                             at.insert(t(q), idents.len());
                             idents.push(String::from_utf8_lossy(t(q)).into_owned());
                             path_idents.push(path);
+                            dot_idents.push(dot);
                         }
                     }
                 }
             }
-            (idents, path_idents)
+            (idents, path_idents, dot_idents)
         };
-        let (mut idents, mut path_idents) = collect(k, e);
+        let (mut idents, mut path_idents, mut dot_idents) = collect(k, e);
         let mut names: Vec<String> = vec![];
         let mut methods: Vec<String> = vec![];
         let mut open_trait: Option<String> = None;
@@ -934,18 +957,18 @@ pub fn items(src: &str) -> Vec<StubItem> {
             _ => None,
         };
         if members.is_some() {
-            (idents, path_idents) = collect(k, open.unwrap());
+            (idents, path_idents, dot_idents) = collect(k, open.unwrap());
         }
         let parent = out.len();
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths, parent: None });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, key_paths, parent: None });
         for (m0, me, name, vis) in members.into_iter().flatten() {
-            let (idents, path_idents) = collect(m0, me);
+            let (idents, path_idents, dot_idents) = collect(m0, me);
             let mut h = crate::key::KeyHasher::new();
             let start = toks[m0].1;
             h.add(&src[start..toks[me].2]);
             out.push(StubItem {
                 names: vec![name], hash: h.finish(), idents, start, end: toks[me].2, is_use: false, methods: vec![], open_trait: None, keys: None, gate: None,
-                trait_members: None, is_impl: false, is_pub: vis, path_idents, key_paths: vec![], parent: Some(parent),
+                trait_members: None, is_impl: false, is_pub: vis, path_idents, dot_idents, key_paths: vec![], parent: Some(parent),
             });
         }
         k = e + 1;
@@ -1461,7 +1484,7 @@ pub fn next() {}
         // (and they are kept as they are)
         let back = decode_items(&encode_items(&its).unwrap()).unwrap();
         assert!(back.iter().zip(&its).all(|(a, b)| a.keys == b.keys && a.gate == b.gate && a.trait_members == b.trait_members
-            && a.is_impl == b.is_impl && a.is_pub == b.is_pub && a.path_idents == b.path_idents && a.names == b.names));
+            && a.is_impl == b.is_impl && a.is_pub == b.is_pub && a.path_idents == b.path_idents && a.dot_idents == b.dot_idents && a.names == b.names));
         assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).map(|v| v.len()), Some(its.len()));
     }
 
