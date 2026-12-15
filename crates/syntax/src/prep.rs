@@ -141,11 +141,85 @@ pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, c
 /// (PrepMemo::expanded), whose macros expand_for_prep finds nothing left of: it is not run (with
 /// ZUSTC_PREP_EXPAND_VERIFY it is, and must leave the text as it is)
 pub(crate) fn prep_full_with_spans(
-    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, spans: Option<&mut MacroSpans>,
     module_scope_lines: Option<usize>, input_expanded: bool,
 ) -> R<Prep> {
+    prep_full_staged(src, crates, fix, cfg, spans, module_scope_lines, input_expanded, None)
+}
+
+/// prep_full_with_spans: the passes to the modules' flattening (prep_to_flattened), then the others
+/// (prep_after_flattening). With `mid`, what the first made of the input, when the others read nothing of it but its
+/// text, spans and column shifts (Flattened::only_text): the record of a workspace crate's preparation keeps it, for
+/// the next build to verify its prediction in two stages beside each other (prep_spec)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_full_staged(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, mid: Option<&mut Option<crate::prep_spec::Mid>>,
+) -> R<Prep> {
     // (ZUSTC_PREP_PROF: each pass's time)
-    let mut lap = PassLaps::new();
+    let mut lap = PassLaps::new("prep_full");
+    let from = fix.len();
+    let a = prep_to_flattened(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, &mut lap)?;
+    if let Some(mid) = mid {
+        *mid = a.mid(src, &fix[from..], spans.as_deref());
+    }
+    Ok(a.finish(src, crates, fix, spans, &mut lap))
+}
+
+/// What prep_full's passes to the modules' flattening made (prep_to_flattened), with what the later passes read of it
+pub(crate) struct Flattened {
+    /// The text of the last of them that rewrote it after the macros' expansion (None: the expansion's, else that of
+    /// thread_local!'s, else the input as it was given)
+    rewritten: Option<String>,
+    thread_local: Option<String>,
+    expanded: Option<String>,
+    scope_source: Option<String>,
+    /// (spans of its own for the module scopes' offsets, when it was given none)
+    local_spans: Option<MacroSpans>,
+}
+
+impl Flattened {
+    fn text_in<'a>(rewritten: &'a Option<String>, expanded: &'a Option<String>, thread_local: &'a Option<String>, src: &'a str) -> &'a str {
+        rewritten.as_deref().or(expanded.as_deref()).or(thread_local.as_deref()).unwrap_or(src)
+    }
+
+    /// Its text (src: the input it was made of)
+    pub(crate) fn text<'a>(&'a self, src: &'a str) -> &'a str {
+        Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src)
+    }
+
+    /// Whether the later passes read nothing of it but its text (and the spans and the column shifts beside it): no
+    /// expansion (its crate attributes), no module scopes' source
+    pub(crate) fn only_text(&self) -> bool {
+        self.expanded.is_none() && self.scope_source.is_none() && self.local_spans.is_none()
+    }
+
+    /// Its text with the column shifts and the spans after it, when the later passes read nothing else (only_text)
+    pub(crate) fn mid(&self, src: &str, fix: &[(u32, u32, i32)], spans: Option<&MacroSpans>) -> Option<crate::prep_spec::Mid> {
+        self.only_text().then(|| crate::prep_spec::Mid { text: self.text(src).to_owned(), fix: fix.to_vec(), spans: spans.cloned() })
+    }
+
+    /// prep_full's passes after the modules' flattening on it: prep_full's result (src: the input it was made of,
+    /// spans those it was made with)
+    pub(crate) fn finish(mut self, src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Prep {
+        let s3 = Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src);
+        let mut spans = spans.or(self.local_spans.as_mut());
+        let (text, moved) = prep_after_flattening(s3, crates, fix, spans.as_deref_mut(), lap);
+        let expanded_lint_source = self.expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
+        let module_scope_source = self.scope_source.map(|source| {
+            let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
+            Box::new(ModuleScopeSource { source, offsets })
+        });
+        Prep { text, moved, expanded_lint_source, module_scope_source }
+    }
+}
+
+/// prep_full's passes to the modules' flattening
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_to_flattened(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, lap: &mut PassLaps,
+) -> R<Flattened> {
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
     lap.lap("thread_local");
     let s1: &str = match &tl {
@@ -200,10 +274,14 @@ pub(crate) fn prep_full_with_spans(
     lap.lap("glob variants");
     let flat = lexer::flatten_modules_fix_with_spans(s2, crates, fix, spans.as_deref_mut());
     lap.lap("flatten");
-    let s3: &str = match &flat {
-        Some(t) => t.as_str(),
-        None => s2,
-    };
+    let rewritten = flat.or(qualified).or(unraw).or(aliases);
+    Ok(Flattened { rewritten, thread_local: tl, expanded, scope_source, local_spans })
+}
+
+/// prep_full's passes after the modules' flattening, on its text s3: the text and the items moved
+pub(crate) fn prep_after_flattening(
+    s3: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>, lap: &mut PassLaps,
+) -> (String, Option<Vec<(usize, usize)>>) {
     let mut moved = None;
     let hoisted = lexer::hoist_nested_items_parts_in(s3, crates, spans.as_deref_mut()).map(|(mut body, mut parts)| {
         let mut info: Vec<(usize, usize)> = Vec::new();
@@ -300,20 +378,16 @@ pub(crate) fn prep_full_with_spans(
         text
     }.unwrap_or_else(|| s4.to_owned());
     lap.lap("slice index");
-    let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
-    let module_scope_source = scope_source.map(|source| {
-        let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
-        Box::new(ModuleScopeSource { source, offsets })
-    });
-    Ok(Prep { text, moved, expanded_lint_source, module_scope_source })
+    (text, moved)
 }
 
 /// (ZUSTC_PREP_PROF) The time of each of prep_full's passes, on stderr
-struct PassLaps(Option<(u64, String)>);
+pub(crate) struct PassLaps(Option<(u64, String)>, &'static str);
 
 impl PassLaps {
-    fn new() -> Self {
-        PassLaps(std::env::var_os("ZUSTC_PREP_PROF").map(|_| (now_ns(), String::new())))
+    /// (name: what the times are printed as)
+    pub(crate) fn new(name: &'static str) -> Self {
+        PassLaps(std::env::var_os("ZUSTC_PREP_PROF").map(|_| (now_ns(), String::new())), name)
     }
     fn lap(&mut self, name: &str) {
         if let Some((t, out)) = &mut self.0 {
@@ -327,7 +401,7 @@ impl PassLaps {
 impl Drop for PassLaps {
     fn drop(&mut self) {
         if let Some((_, out)) = &self.0 {
-            eprintln!("prep_full (ms):{out}");
+            eprintln!("{} (ms):{out}", self.1);
         }
     }
 }
@@ -864,6 +938,13 @@ fn spec_prep(
         && let Some(rec) = &record
         && let Some(predicted) = crate::prep_spec::predict(rec, key, src, spans_in.as_ref())
     {
+        // (the text after the modules' flattening predicted too: the full preparation's two stages are verified
+        // beside each other, the second on the predicted text)
+        let mid = if predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none() {
+            crate::prep_spec::predict_mid(rec, key, src, spans_in.as_ref())
+        } else {
+            None
+        };
         let predicted = std::sync::Arc::new(predicted);
         fix.extend(predicted.fix.iter().copied());
         if let (Some(s), Some(out)) = (spans, &predicted.spans) {
@@ -871,12 +952,17 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
-        memo.spec = Some(crate::prep_spec::start(predicted, key, src.to_string(), crates.to_vec(), cfg.cloned(), spans_in, scope_lines, memo.expanded));
+        let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
+        memo.spec = Some(match mid {
+            Some(mid) => crate::prep_spec::start_split(predicted, mid, key, src, crates, cfg, spans_in, scope_lines, memo.expanded),
+            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded),
+        });
         return Ok(text);
     }
     drop(record);
     let mut f = vec![];
-    let mut p = prep_full_with_spans(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded)?;
+    let mut mid = None;
+    let mut p = prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mid))?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     let text = marked_with_spans(p, spans.as_deref_mut());
@@ -886,7 +972,7 @@ fn spec_prep(
     {
         memo.spec_new = Some(crate::prep_spec::PrepRecord {
             key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
-            scope: memo.module_scope_source.clone(),
+            scope: memo.module_scope_source.clone(), mid: mid.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
         });
     } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: not recordable: lint source {} spans in {} out {}", memo.expanded_lint_source.is_some(),
