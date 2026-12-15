@@ -18254,7 +18254,12 @@ impl Program {
             if !crate::traits::mtch(self, a.self_ty, t, &mut sol, false, 0) || !ta.iter().zip(args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)) {
                 continue;
             }
-            let Some(full) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
+            let full = sol.iter().copied().collect::<Option<Vec<Ty>>>().or_else(|| {
+                // A trait argument may be selected through a callable in the impl's where clause.
+                self.solve_param_fn_bounds(a, &mut sol);
+                sol.iter().copied().collect()
+            });
+            let Some(full) = full else {
                 // Matching the trait reference can leave impl parameters to its where-clause equalities.
                 return if !unique {
                     self.infer_open_associated_type(t, name, tr, Some(args))
@@ -19037,15 +19042,22 @@ impl Program {
         Some(v)
     }
 
+    pub(crate) fn assoc_callable_bounds(&self, def: &AssocDef) -> &[(u8, Option<Vec<Ty>>, Ty)] {
+        if self.assoc_param_fn_bounds.is_empty() {
+            return &[];
+        }
+        let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assoc_param_fn_bounds.get(&(at as u32))
+            .filter(|_| self.assocs.get(at).is_some_and(|item| std::ptr::eq(item, def)))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// assoc_of0's step for assoc_param_fn_bounds: the parameters a matched impl's self type left open, from what
     /// its Fn-bounded parameters are called as. Out of the lookup's loop, which few impls leave for it
     #[cold]
     #[inline(never)]
     fn solve_param_fn_bounds(&self, a: &AssocDef, sol: &mut [Option<Ty>]) {
-        // (a is one of assocs: its index there is the table's key)
-        let at = (a as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
-        let Some(bounds) = self.assoc_param_fn_bounds.get(&(at as u32)).filter(|_| self.assocs.get(at).is_some_and(|x| std::ptr::eq(x, a))) else { return };
-        for (k, bps, bret) in bounds {
+        for (k, bps, bret) in self.assoc_callable_bounds(a) {
             if sol.iter().all(Option::is_some) {
                 break;
             }
