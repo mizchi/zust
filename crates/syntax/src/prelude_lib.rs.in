@@ -16838,6 +16838,23 @@ pub fn __core_yield_now() {
 // (`thread::panicking()`: a panic does not unwind, so no drop ever runs while panicking)
 pub fn __core_panicking() -> bool { false }
 
+/// `std::panic::panic_any(payload)` reports string payloads through the ordinary panic formatter.
+#[track_caller]
+pub fn __core_panic_any<P: Any + Send>(payload: P) -> ! {
+    let payload: &dyn Any = &payload;
+    let message = if let Some(text) = payload.downcast_ref::<&'static str>() {
+        *text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.as_str()
+    } else {
+        "Box<dyn Any>"
+    };
+    __exr_panic_head::<()>(0, 0);
+    __exr_err_str::<()>(message);
+    __exr_panic_tail::<()>();
+    loop {}
+}
+
 /// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
 /// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
 /// (std's runs no panic hook either).
