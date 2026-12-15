@@ -11,6 +11,20 @@ pub fn macro_args(g: &str) -> Option<Vec<Expr>> {
     macro_args_at(g, Pos::default())
 }
 
+/// As macro_args, for macro path; a standard formatting macro's named arguments (`format!("{w}", w = x)`) given as
+/// their values (x), not as assignments to the name
+pub fn macro_value_args(path: &Path, g: &str) -> Option<Vec<Expr>> {
+    let mut es = macro_args(g)?;
+    if let Some(start) = format_string_at(path) {
+        for x in es.iter_mut().skip(start + 1) {
+            if let Some((_, v)) = format_named_arg(x) {
+                *x = v.clone();
+            }
+        }
+    }
+    Some(es)
+}
+
 /// As macro_args; base is the source position of g (its opening bracket), so expressions get source positions
 pub fn macro_args_at(g: &str, base: Pos) -> Option<Vec<Expr>> {
     macro_args_with_spans(g, base, None)
@@ -672,13 +686,7 @@ impl Free<'_> {
                     }
                 }
                 if let Some(es) = args {
-                    let format_start = path.segs.last().and_then(|s| match s.name.as_str() {
-                        "print" | "println" | "eprint" | "eprintln" | "format" | "format_args"
-                        | "format_args_nl" | "panic" | "unimplemented" | "unreachable" | "todo" => Some(0),
-                        "write" | "writeln" | "assert" | "debug_assert" => Some(1),
-                        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(2),
-                        _ => None,
-                    });
+                    let format_start = format_string_at(path);
                     for (idx, x) in es.iter().enumerate() {
                         let explicit = format_start.is_some_and(|start| idx > start);
                         self.expr(if explicit { format_named_arg(x).map_or(x, |(_, value)| value) } else { x });
@@ -1814,6 +1822,18 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
     }
 }
 
+/// The index of the format string among the arguments of a standard formatting macro (`format!`'s 0, `write!`'s 1,
+/// `assert_eq!`'s 2), whose arguments from there on are taken by reference
+fn format_string_at(path: &Path) -> Option<usize> {
+    path.segs.last().and_then(|s| match s.name.as_str() {
+        "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "format_args_nl" | "panic"
+        | "unimplemented" | "unreachable" | "todo" => Some(0),
+        "write" | "writeln" | "assert" | "debug_assert" => Some(1),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(2),
+        _ => None,
+    })
+}
+
 /// Expand the temporary formatting arguments consumed by a standard print macro.
 fn print_value_arguments(path: &Path, args: &MacroArguments, pos: Pos) -> Option<Vec<Expr>> {
     let standard_name = |path: &Path, names: &[&str]| match path.segs.as_slice() {
@@ -1920,6 +1940,31 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
                 deref_walk(condition, n, derefs_receiver, ok, seen, d + 1);
             } else if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
+            }
+        }
+        // (a formatting macro's arguments, which it takes by reference: `format!("{}", h.0)` borrows `(*h).0`, through
+        // the deref of h, where `format!("{}", h)` or `"{h}"` borrows h itself)
+        // (parsed only where the macro's text names n: one that does not uses nothing of it)
+        Expr::Macro(path, g, pos)
+            if format_string_at(path).is_some() && g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) =>
+        {
+            let start = format_string_at(path).unwrap_or(0);
+            let Some(es) = macro_args_in(g, pos.at).filter(|es| es.len() > start) else {
+                *ok = false;
+                return;
+            };
+            let named = |k: &str| es[start + 1..].iter().any(|a| format_named_arg(a).is_some_and(|(name, _)| name == k));
+            for (i, x) in es.iter().enumerate() {
+                let x = if i > start { format_named_arg(x).map_or(x, |(_, value)| value) } else { x };
+                match x {
+                    Expr::Lit(t, _) if i == start => {
+                        if str_lit_body(t).is_some_and(|b| fmt_inline_names(b).iter().any(|k| k.strip_prefix("r#").unwrap_or(k) == n && !named(n))) {
+                            *ok = false;
+                        }
+                    }
+                    x if is_name(x, n) => *ok = false,
+                    x => deref_walk(x, n, derefs_receiver, ok, seen, d + 1),
+                }
             }
         }
         // (a macro's arguments: the name in them, as a use of its own (`println!("{}", n)` borrows n))

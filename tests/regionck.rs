@@ -17153,3 +17153,62 @@ fn part171_unconstrained_error_types_of_try_in_let_bound_closures_and_async_bloc
         ("fn make_unit() -> Result<(), std::io::Error> { Ok(()) }\npub fn f() {\n    let _c = |e: std::io::Error| {\n        make_unit()?;\n        if false { Err(e)? }\n        Ok::<_, std::io::Error>(())\n    };\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part172_closures_returned_as_impl_fn_results_get_the_bound_s_kind() {
+    // (A closure written as the body's tail where the result is `impl Fn()` / `impl FnMut()` is that kind, rustc
+    // deducing it from the bound: moving out what it captures by value is E0507 at the move, and in an `impl Fn()`
+    // assigning to or mutably borrowing a capture is E0594 / E0596 at the mutation. One a `let` binds and the tail
+    // names (`let c = move || ..; c`) has the kind its body gives: E0525 at the closure where that is less than the
+    // bound's. A closure that borrows what a reference parameter points to (`|| self.0.len()` of a `&self` method's
+    // `impl Fn() + '_`) is accepted without `move`; one that borrows a local is E0373. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("pub fn f() -> impl Fn() {\n    let v = vec![1];\n    move || { drop(v); }\n}\n", Some((3, "cannot move out of `v`, a captured variable in an `Fn` closure")), Some((3, "cannot move out of `v`, a captured variable in an `Fn` closure"))),
+        ("pub fn f() -> impl FnMut() {\n    let v = vec![1];\n    move || { drop(v); }\n}\n", Some((3, "cannot move out of `v`, a captured variable in an `FnMut` closure")), Some((3, "cannot move out of `v`, a captured variable in an `FnMut` closure"))),
+        ("pub fn f() -> impl Fn() {\n    let mut n = 0;\n    move || n += 1\n}\n", Some((3, "cannot assign to `n`, as it is a captured variable in a `Fn` closure")), Some((3, "cannot assign to `n`, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn f() -> impl Fn() {\n    let mut v = vec![];\n    move || v.push(1)\n}\n", Some((3, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure")), Some((3, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn f() -> impl Fn() -> Vec<u8> {\n    let v = vec![1u8];\n    move || v\n}\n", Some((3, "cannot move out of `v`, a captured variable in an `Fn` closure")), Some((3, "cannot move out of `v`, a captured variable in an `Fn` closure"))),
+        ("pub fn f() -> impl FnMut() -> String {\n    let s = String::new();\n    move || s\n}\n", Some((3, "cannot move out of `s`, a captured variable in an `FnMut` closure")), Some((3, "cannot move out of `s`, a captured variable in an `FnMut` closure"))),
+        ("pub struct S;\nimpl S {\n    pub fn f(&self) -> impl Fn() + '_ {\n        let v = vec![1];\n        move || { drop(v); }\n    }\n}\n", Some((5, "cannot move out of `v`, a captured variable in an `Fn` closure")), Some((5, "cannot move out of `v`, a captured variable in an `Fn` closure"))),
+        ("pub fn bar() -> impl Fn() -> usize {\n    let mut x = 0;\n    move || {\n        x += 1;\n        x\n    }\n}\n", Some((4, "cannot assign to `x`, as it is a captured variable in a `Fn` closure")), Some((4, "cannot assign to `x`, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn f() -> impl Fn() {\n    let v = String::new();\n    let c = move || { let _w = v; };\n    c\n}\n", Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`")), Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`"))),
+        ("pub fn f() -> impl Fn() {\n    let mut n = 0;\n    let c = move || n += 1;\n    c\n}\n", Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnMut`")), Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnMut`"))),
+        ("pub fn f() -> impl FnMut() {\n    let s = String::new();\n    let c = move || drop(s);\n    c\n}\n", Some((3, "expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce`")), Some((3, "expected a closure that implements the `FnMut` trait, but this closure only implements `FnOnce`"))),
+        ("pub fn f(b: bool) -> impl Fn() {\n    let v = vec![1];\n    let c = move || { drop(v); };\n    if b { return c; }\n    c\n}\n", Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`")), Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`"))),
+        ("pub trait T { fn f(&self) -> impl Fn(); }\npub struct S;\nimpl T for S {\n    fn f(&self) -> impl Fn() {\n        let v = String::new();\n        let c = move || drop(v);\n        c\n    }\n}\n", Some((6, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`")), Some((6, "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce`"))),
+        ("pub fn f() -> impl FnOnce() {\n    let v = vec![1];\n    move || { drop(v); }\n}\n", None, None),
+        ("pub fn g() -> impl FnMut() {\n    let mut n = 0;\n    move || n += 1\n}\n", None, None),
+        ("pub fn h() -> impl Fn() -> usize {\n    let v = vec![1];\n    move || v.len()\n}\n", None, None),
+        ("pub fn k(foo: impl Into<bool> + Clone) -> impl Fn() -> bool {\n    move || foo.clone().into()\n}\n", None, None),
+        ("pub fn m() -> impl Fn(i32) -> i32 { |x| x + 1 }\n", None, None),
+        ("pub fn a() -> impl Fn() {\n    let v = vec![1];\n    let c = move || println!(\"{}\", v.len());\n    c\n}\n", None, None),
+        ("pub fn b() -> impl FnMut() {\n    let mut n = 0;\n    let c = move || n += 1;\n    c\n}\n", None, None),
+        ("pub fn e() -> impl FnOnce() {\n    let s = String::new();\n    let c = move || drop(s);\n    c\n}\n", None, None),
+        ("pub fn g() -> impl Fn() + Clone {\n    let s = String::from(\"x\");\n    move || println!(\"{s}\")\n}\n", None, None),
+        ("pub fn h(x: &mut Vec<u8>) -> impl FnMut() + '_ {\n    move || x.push(1)\n}\n", None, None),
+        ("pub fn c<T: Clone>(t: T) -> impl Fn() -> T { move || t.clone() }\n", None, None),
+        ("pub fn a() -> impl Fn() { || {} }\npub fn d() -> impl Fn() { a() }\n", None, None),
+        ("pub fn f() -> impl Fn() -> String {\n    let s = String::from(\"x\");\n    move || s.clone()\n}\n", None, None),
+        ("pub fn f() -> impl FnMut() -> Option<u8> {\n    let mut it = vec![1u8].into_iter();\n    move || it.next()\n}\n", None, None),
+        ("pub fn f() -> impl Fn() {\n    let v = vec![1];\n    let c = move || { let _w = &v; };\n    c\n}\n", None, None),
+        ("pub fn f() -> impl Fn() -> u8 {\n    let n = 3u8;\n    move || { let m = n; m }\n}\n", None, None),
+        ("pub struct W(pub Vec<u8>);\nimpl W {\n    pub fn m(&self) -> impl Fn() -> usize + '_ { || self.0.len() }\n}\n", None, None),
+        ("pub struct W(pub Vec<u8>);\npub fn n(w: &W) -> impl Fn() -> usize + '_ { || w.0.len() }\n", None, None),
+        ("pub fn f() -> impl Fn() -> usize {\n    let v = vec![1];\n    || v.len()\n}\n", Some((3, "closure may outlive the current function, but it borrows `v`, which is owned by the current function")), Some((3, "closure may outlive the current function, but it borrows `v`, which is owned by the current function"))),
+    ]);
+}
+
+#[test]
+fn part172_formatting_macros_in_returned_closures_take_their_arguments_by_reference() {
+    // (`format!("{}", w.0)` borrows `(*w).0`, through the reference w: a closure returned as `impl Fn() + '_` may do so
+    // without `move`, where `format!("{}", w)` or `"{w}"` borrows w itself (E0373). A named argument (`w = w.len()`)
+    // gives a value; it assigns nothing, so a closure passed where a bound wants `Fn` may have one)
+    part118_cases(&[
+        ("pub fn mk(w: &String) -> impl Fn() -> String + '_ { || format!(\"{w}\") }\n", Some((1, "closure may outlive the current function, but it borrows `w`, which is owned by the current function")), Some((1, "closure may outlive the current function, but it borrows `w`, which is owned by the current function"))),
+        ("pub fn mk(w: &String) -> impl Fn() -> String + '_ { || format!(\"{}\", w) }\n", Some((1, "closure may outlive the current function, but it borrows `w`, which is owned by the current function")), Some((1, "closure may outlive the current function, but it borrows `w`, which is owned by the current function"))),
+        ("pub fn mk<'a>(w: &'a (String, u8)) -> impl Fn() -> String + 'a { || format!(\"{}{x}\", w.0, x = w.1) }\n", None, None),
+        ("pub fn mk(w: &String) -> impl Fn() -> String + '_ { || format!(\"{w}\", w = w.len()) }\n", None, None),
+        ("pub fn call<F: Fn() -> String>(f: F) -> String { f() }\npub fn g(w: String) -> String { call(|| format!(\"{w}\", w = w.len())) }\n", None, None),
+        ("pub struct W(pub String);\nimpl W {\n    pub fn s(&self) -> impl Fn() -> String + '_ { || format!(\"{}\", self.0) }\n}\n", None, None),
+    ]);
+}

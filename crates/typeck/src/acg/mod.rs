@@ -3942,6 +3942,20 @@ impl Cx<'_> {
         // which it captures)
         self.bk.lint_mut = self.prog.deny_unused_mut && self.user_code && self.bk_on() && self.bk.level >= 2;
         self.bk.ret_impl = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(_)));
+        // (`-> impl Fn()` / `impl FnMut()`: the kind the closure the body returns must be (Cx::ret_closure_kind). Not
+        // `impl AsyncFn()`: an `async move` closure's future takes what the closure holds by value, so the closure acg
+        // checks may move it out of itself where rustc's lends it to the future)
+        self.bk.ret_fn_kind = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) if self.user_code => bs.iter().find_map(|b| match b {
+                crate::parse::Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_some()).and_then(|s| match s.name.as_str() {
+                    "Fn" => Some("Fn"),
+                    "FnMut" => Some("FnMut"),
+                    _ => None,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        };
         // (not a closure's body, whose result type, unwritten, is inferred: it may be a closure of its own)
         self.bk.ret_data = !self.prog.closures.contains_key(&self.rg.base) && f.sig.ret.as_ref().is_none_or(|t| ret_holds_data(t, &sig.generics, false));
         if self.user_code && self.prog.sigs[self.root as usize].is_generic()
@@ -4433,6 +4447,9 @@ impl Cx<'_> {
         }
         self.bk.cap_vals = cap_vals;
         let (v, t) = self.block(&f.block, Some(self.ret))?;
+        if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk_on()) {
+            self.ret_closure_kind(&f.block, want, t)?;
+        }
         self.bk_cap_escape();
         // (the temporaries of the body's tail go away after its locals (edition 2021))
         self.bk_temps_end(0);

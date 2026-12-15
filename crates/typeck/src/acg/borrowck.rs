@@ -360,6 +360,9 @@ pub struct Bk {
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
+    /// The `Fn` / `FnMut` bound of the result's `impl Trait`: the closure the body returns must be that kind
+    /// (Cx::ret_closure_kind)
+    pub ret_fn_kind: Option<&'static str>,
     /// The result's type holds by value no closure, trait object, `impl Trait` or type parameter (`Option<&str>`,
     /// `Vec<&Arg>`): a closure's borrow of a local that is a shared reference (`|s| s.starts_with(arg)` with
     /// `arg: &str`) cannot be in it, only what that reference points to, which is not the function's own
@@ -6056,8 +6059,8 @@ impl Cx<'_> {
                     }
                 }
             }
-            Expr::Macro(_, g, _) => {
-                for a in crate::ast_closure::macro_args(g).unwrap_or_default() {
+            Expr::Macro(path, g, _) => {
+                for a in crate::ast_closure::macro_value_args(path, g).unwrap_or_default() {
                     self.bk_cap_muts(&a, n, out, calls);
                 }
                 return;

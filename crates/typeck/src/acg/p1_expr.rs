@@ -4893,7 +4893,8 @@ impl Cx<'_> {
             }
         }
         let to_prelude = std::mem::take(&mut self.closure_prelude);
-        let fn_only = self.closure_fn_only;
+        // (or the body's tail where the result is `impl Fn()`: rustc gives the closure the bound's kind)
+        let fn_only = self.closure_fn_only || self.bk.ret_fn_kind == Some("Fn") && self.bk.tail == c as *const Expr as usize;
         self.closure_fn_only = false;
         let Some(&k) = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c))) else {
             return err(SP, "internal: unknown closure");
@@ -5021,6 +5022,11 @@ impl Cx<'_> {
                 None => (*csp, "a closure that mutates what it captures is passed where `Fn` is expected (E0596)".to_string()),
             };
             return Err(self.at(sp, msg));
+        }
+        // (the body's tail where the result is `impl Fn()` / `impl FnMut()`: moving out what it captures by value is
+        // E0507, at the move, as for an argument a bound wants that kind of)
+        if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk.tail == c as *const Expr as usize && self.bk_on()) {
+            self.fn_kind_move_check(c, &format!("{want}()"))?;
         }
         // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|
         // {}` for `F: Fn(&())`), regions aside; not where either names a type parameter or writes a hole)

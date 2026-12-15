@@ -16868,6 +16868,26 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// The body's tail where the result is written `impl Fn()` / `impl FnMut()` (want), of type t: a closure the tail
+    /// names (`let c = move || ..; c`), whose body gives its kind, is E0525 at the closure where that kind is less
+    /// (`FnOnce`, or `FnMut` for `Fn`). One written there is that kind, rustc deducing it from the bound: what its body
+    /// does is checked as that kind's (Cx::closure)
+    pub(crate) fn ret_closure_kind(&mut self, block: &crate::parse::Block, want: &str, t: Ty) -> R<()> {
+        let Some(Stmt::Expr(e, false)) = block.stmts.last() else { return Ok(()) };
+        if matches!(strip_paren(e), Expr::Closure(..)) || !matches!(t, Ty::Struct(_)) {
+            return Ok(());
+        }
+        let has = if self.bk.fnonce.contains(&t) {
+            "FnOnce"
+        } else if want == "Fn" && self.bk.fnmut.contains(&t) {
+            "FnMut"
+        } else {
+            return Ok(());
+        };
+        let Some(at) = self.bk.clo_at.iter().find(|c| c.0 == t).map(|c| c.1) else { return Ok(()) };
+        Err(self.at(at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{has}` (E0525)")))
+    }
+
     /// A `&self` method whose self type is invariant in a lifetime another parameter's type names, or one that
     /// outlives such a lifetime (`'f: 'c`): what that argument borrows is held by the receiver (rustc: its region is
     /// the receiver's, which lives as long as the receiver is used)
