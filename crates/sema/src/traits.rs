@@ -134,6 +134,7 @@ pub struct TraitDb {
     default_assoc_types: FxSet<(String, String)>,
     /// Lazily narrow goals on nominal types in large impl groups.
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
+    projected_subject_traits: FxSet<String>,
     /// Qualified projections written as trait arguments in concrete impl headers.
     impl_projections: Vec<ImplProjection>,
     /// Projected trait arguments whose bounds can be proved after matching a concrete impl.
@@ -1156,8 +1157,12 @@ impl TraitDb {
     pub fn add_where(&mut self, item: usize, preds: Vec<Pred>, all: bool) {
         let lt = !preds.is_empty();
         self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
-        for cs in self.clauses.values_mut() {
-            for c in cs.iter_mut().filter(|c| c.item == item) {
+        let projected_subject = preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_)));
+        for (trait_name, clauses) in &mut self.clauses {
+            for c in clauses.iter_mut().filter(|c| c.item == item) {
+                if projected_subject {
+                    self.projected_subject_traits.insert(trait_name.clone());
+                }
                 c.body.extend(preds.iter().cloned());
                 c.where_ok = all;
             }
@@ -1299,6 +1304,24 @@ impl TraitDb {
                 })
                 .collect()
         })
+    }
+
+    /// The nominal impl table only checks bounds on its parameters. Consult the
+    /// complete clauses when a where predicate names a concrete projection.
+    pub(crate) fn excludes_projected_nominal_impl(&self, p: &Program, ty: Ty, tr: &str) -> bool {
+        if !self.projected_subject_traits.contains(tr) {
+            return false;
+        }
+        let Ty::Struct(id) = ty else { return false };
+        let base = p.base_of(id);
+        if base == id || !ground(p, ty, 0) || p.names_placeholder(ty, 0) {
+            return false;
+        }
+        let Some(clauses) = self.clauses.get(tr) else { return false };
+        let mut candidates = clauses.iter().filter(|clause| matches!(clause.self_ty, Some(Ty::Struct(owner)) if p.base_of(owner) == base));
+        candidates.any(|clause| clause.exact && clause.where_ok && clause.args.as_deref() == Some(&[])
+            && clause.body.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))))
+            && self.holds_exact(p, ty, tr) == Ans::No
     }
 
     /// Whether an associated type can be unsized given its declared bounds.
@@ -4640,6 +4663,12 @@ impl Cx<'_> {
             // A qualified concrete binding can finish a layout proof without expanding another obligation.
             let tr = tr?;
             return self.normalize_candidates(t, name, Some(tr), Some(args?), self.db.clauses.get(tr)?.iter());
+        }
+        if tr == Some("Deref") && name == "Target" && args.is_none_or(<[Ty]>::is_empty)
+            && !self.db.user.contains("Deref")
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
+        {
+            return Some(*target);
         }
         if tr == Some("Future") && name == "Output" && args.is_none_or(<[Ty]>::is_empty) && !self.db.user.contains("Future") {
             if let Some(ty) = self.p.builtin_future_output(t) {

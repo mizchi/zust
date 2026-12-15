@@ -52,6 +52,36 @@ fn main() {
 }
 
 #[test]
+fn method_probe_checks_the_projected_predicate_before_following_deref() {
+    let source = r#"
+use std::{ops::DerefMut, pin::Pin};
+trait Readable {}
+impl<P: DerefMut> Readable for Pin<P> where P::Target: Readable {}
+trait Extension: Readable + Sized {
+    fn take(self, amount: u32) -> u32 { amount }
+}
+impl<T: Readable> Extension for T {}
+fn main() {
+    let mut value = Some(42u32);
+    assert_eq!(Pin::new(&mut value).take(), Some(42));
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let eligible = source.replace("fn main()", "impl Readable for Option<u32> {}\nfn main()")
+        .replace("take(), Some(42)", "take(7), 7");
+    let diagnostics = check(&eligible);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let missing = source.replace("fn main()", "fn require_readable<T: Readable>(_: T) {}\nfn main()")
+        .replace("assert_eq!(Pin::new(&mut value).take(), Some(42));", "require_readable(Pin::new(&mut value));");
+    let diagnostics = check(&missing);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Readable") && d.msg.contains("not satisfied")), "{diagnostics:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}

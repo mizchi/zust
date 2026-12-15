@@ -1895,6 +1895,11 @@ fn bound_projection_owner(
             || tr == "Future" && member == "Output"
     };
     let (tr, args) = crate::ast_summary::bound_args(bound)?;
+    if member == "Target" && matches!(tr.as_str(), "Deref" | "DerefMut") && args.is_empty()
+        && !p.user_traits.contains("Deref") && !p.user_traits.contains(&tr)
+    {
+        return Some(("Deref".to_string(), args));
+    }
     if declares(&tr) {
         return Some((tr, args));
     }
@@ -8348,6 +8353,11 @@ impl Program {
     /// implements_concrete's own, so nothing runs between this and evaluate reading it but returns
     fn impl_applies_noted(&self, t: Ty, tr: &str) -> bool {
         let c = self.impl_certainty(t, tr);
+        let c = if c != Certainty::No && self.tdb.excludes_projected_nominal_impl(self, t, tr) {
+            Certainty::No
+        } else {
+            c
+        };
         NOTED.with(|n| n.set(Some(c)));
         c != Certainty::No
     }
@@ -11639,7 +11649,8 @@ impl Program {
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
                             || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
-                            || tr == "Future" && n == "Output" && !self.user_traits.contains(tr)
+                            || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
+                                && !self.user_traits.contains(tr)
                             || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
