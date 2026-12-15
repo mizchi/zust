@@ -648,7 +648,12 @@ impl Cx<'_> {
                     // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
                     // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
                     let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
-                    let (c, ct) = self.expr(c, Some(Ty::Bool))?;
+                    // A guard's condition borrows while it runs. The match result
+                    // can borrow only from the arm that produces it.
+                    self.bk_frame();
+                    let condition = self.expr(c, Some(Ty::Bool));
+                    self.bk_frame_end_quiet();
+                    let (c, ct) = condition?;
                     self.same(SP, ct, Ty::Bool)?;
                     if c.is_some() {
                         self.drop_temps(t0);
