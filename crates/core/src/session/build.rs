@@ -2047,14 +2047,109 @@ fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
 
+/// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (1: as a
+/// member, crate::stub::member_position; 2: as a path; both bits where both), and whether own imports a dependency's
+/// names with a glob. A kept reach (<name>.reach) is found from the words of the builds since its dependencies'
+/// interfaces last changed, put together, so that it only grows: an edit and its revert, whose words differ, get the
+/// same dependencies' part of the source, which the preparation predicted from the last build's (prep_spec) needs
+#[derive(Clone, Default, PartialEq, Debug)]
+struct ReachWords {
+    words: FxMap<String, u8>,
+    glob: bool,
+}
+
+impl ReachWords {
+    /// own's words (c's own text, its dependencies deps)
+    fn of(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec]) -> ReachWords {
+        let b = own.as_bytes();
+        let own_toks = lexer::tokenize(b);
+        let mut words: FxMap<String, u8> = FxMap::default();
+        for (q, t) in own_toks.iter().enumerate() {
+            // (not a lifetime's name)
+            if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
+                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 };
+                match words.get_mut(w) {
+                    Some(x) => *x |= m,
+                    None => {
+                        words.insert(w.to_string(), m);
+                    }
+                }
+            }
+        }
+        // (`use dep::..::*;`, of a dependency's name or one c gives it)
+        let dep_names: FxSet<&str> = deps.iter().map(|&j| crates[j].name.as_str()).chain(c.aliases.iter().map(|(a, _)| a.as_str())).collect();
+        let glob = own_toks.iter().enumerate().any(|(x, t)| {
+            t.0 == 0 && &b[t.1..t.2] == b"use" && {
+                let mut y = x + 1;
+                while own_toks.get(y).is_some_and(|t| t.0 != 0 && b[t.1] == b':') {
+                    y += 1;
+                }
+                let first = own_toks.get(y).map_or(&b""[..], |t| &b[t.1..t.2]);
+                dep_names.contains(std::str::from_utf8(first).unwrap_or(""))
+                    && own_toks[y..].iter().take_while(|t| b[t.1] != b';').any(|t| b[t.1] == b'*')
+            }
+        });
+        ReachWords { words, glob }
+    }
+
+    /// Whether a reach found from these words reaches all that one from other's would (reach_by_name reads more
+    /// from more words)
+    fn covers(&self, other: &ReachWords) -> bool {
+        (self.glob || !other.glob) && other.words.iter().all(|(w, &m)| self.words.get(w).is_some_and(|&x| x & m == m))
+    }
+
+    fn extend(&mut self, other: &ReachWords) {
+        self.glob |= other.glob;
+        for (w, &m) in &other.words {
+            *self.words.entry(w.clone()).or_default() |= m;
+        }
+    }
+
+    /// The number of these words other does not have
+    fn beyond(&self, other: &ReachWords) -> usize {
+        self.words.keys().filter(|w| !other.words.contains_key(w.as_str())).count()
+    }
+
+    /// The words in a fixed order
+    fn sorted(&self) -> Vec<(&str, u8)> {
+        let mut v: Vec<(&str, u8)> = self.words.iter().map(|(w, &m)| (w.as_str(), m)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// As one line (decode reads it back): `g1` or `g0`, then each word and its bits, `word:2`
+    fn encode(&self) -> String {
+        let mut out = String::from(if self.glob { "g1" } else { "g0" });
+        for (w, m) in self.sorted() {
+            out.push(' ');
+            out.push_str(w);
+            out.push(':');
+            out.push((b'0' + m) as char);
+        }
+        out
+    }
+
+    fn decode(line: &str) -> Option<ReachWords> {
+        let mut f = line.split(' ');
+        let glob = match f.next()? { "g1" => true, "g0" => false, _ => return None };
+        let mut words: FxMap<String, u8> = FxMap::default();
+        for x in f {
+            let (w, m) = x.rsplit_once(':')?;
+            let m: u8 = m.parse().ok().filter(|&m| (1..=3).contains(&m))?;
+            words.insert(w.to_string(), m);
+        }
+        Some(ReachWords { words, glob })
+    }
+}
+
 /// The items of the dependencies' interfaces (dep_items, of the crates deps) reachable by name from the identifiers of
-/// own, by (crate, item), in order (precise_fp's reach). Each identifier is read where it is written: a name in crate
+/// own (words, ReachWords), by (crate, item), in order (precise_fp's reach). Each identifier is read where it is written: a name in crate
 /// c names an item of c or of a crate c depends on (`Match` in memchr is not regex-automata's), and an impl of a trait
 /// for a type of a crate is reached by the type's names once the trait is too (StubItem::gate), not by every crate
 /// that writes `Serialize`, nor by an item that writes `T` or `fmt`. ZUSTC_REACH_OR: by every name, as before
-fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
     if std::env::var_os("ZUSTC_REACH_OR").is_some() || deps.len() >= 127 {
-        return reach_by_any_name(c, own, deps, dep_items);
+        return reach_by_any_name(c, words, deps, dep_items);
     }
     let n = deps.len();
     let own_bit: u128 = 1 << n;
@@ -2110,20 +2205,7 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
     }
     // (a member's name, `x.nn()`, names its trait only where the trait is in scope: in a crate that can name the
     //  trait's, and in own where own imports it (then own writes its name) or a dependency's names with a glob)
-    let b = own.as_bytes();
-    let own_toks = lexer::tokenize(b);
-    let dep_names: FxSet<&str> = deps.iter().map(|&j| crates[j].name.as_str()).chain(c.aliases.iter().map(|(a, _)| a.as_str())).collect();
-    let own_glob = own_toks.iter().enumerate().any(|(x, t)| {
-        t.0 == 0 && &b[t.1..t.2] == b"use" && {
-            let mut y = x + 1;
-            while own_toks.get(y).is_some_and(|t| t.0 != 0 && b[t.1] == b':') {
-                y += 1;
-            }
-            let first = own_toks.get(y).map_or(&b""[..], |t| &b[t.1..t.2]);
-            dep_names.contains(std::str::from_utf8(first).unwrap_or(""))
-                && own_toks[y..].iter().take_while(|t| b[t.1] != b';').any(|t| b[t.1] == b'*')
-        }
-    });
+    let own_glob = words.glob;
     // (in a dependency: where it defines the trait, imports it by name, or imports by a glob from a crate it can name)
     let imports: Vec<FxSet<&str>> = (0..n).map(|p| items(p).iter().filter(|it| it.is_use)
         .flat_map(|it| it.keys.iter().flatten().map(String::as_str)).collect()).collect();
@@ -2144,7 +2226,7 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
     // (the names each crate defines (no use's or impl's): an impl's target named by one of its crate's is its crate's
     //  type, which only the crates that can name it write)
     let defined: Vec<FxSet<&str>> = (0..n).map(|p| items(p).iter()
-        .filter(|it| !it.is_impl && !it.is_use && it.keys.is_none())
+        .filter(|it| !it.is_impl && !it.is_use && it.keys.is_none() && it.parent.is_none())
         .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
     let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
@@ -2156,8 +2238,16 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
     let mut traits: FxMap<&str, Vec<(usize, &[String], u128)>> = FxMap::default();
     let open: FxSet<&str> = (0..n).flat_map(|p| items(p).iter()).filter_map(|it| it.open_trait.as_deref()).collect();
     let mut by_member: FxMap<&str, Vec<(usize, usize, u128)>> = FxMap::default();
+    // (an inherent impl's members (StubItem::parent) by their names, read anywhere: `x.len()` names its fn)
+    let mut by_method: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
     for p in 0..n {
         for (k, it) in items(p).iter().enumerate() {
+            if it.parent.is_some() {
+                if let Some(name) = it.names.first() {
+                    by_method.entry(name.as_str()).or_default().push((p, k));
+                }
+                continue;
+            }
             let keys = it.keys.as_ref().unwrap_or(&it.names);
             // (an item no other crate can name: by its own crate's words)
             let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
@@ -2217,12 +2307,12 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
         }));
     // (and as a path: a word read only as a member names no item but a trait's member, crate::stub::member_position)
     let mut read_as_path: FxMap<&str, u128> = FxMap::default();
+
     let mut work: Vec<(&str, usize, bool)> = vec![];
-    for (q, t) in own_toks.iter().enumerate() {
-        if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
-            let path = !crate::stub::member_position(b, &own_toks, q);
-            let bits = if path { read_as_path.entry(w).or_default() } else { read_in.entry(w).or_default() };
-            if *bits & own_bit == 0 {
+    for (w, m) in words.sorted() {
+        for path in [false, true] {
+            if m & if path { 2 } else { 1 } != 0 {
+                let bits = if path { read_as_path.entry(w).or_default() } else { read_in.entry(w).or_default() };
                 *bits |= own_bit;
                 work.push((w, n, path));
             }
@@ -2281,6 +2371,15 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
                 hit.push((p, k));
             }
         }
+        // (a member of a reached impl, by its name: its impl's members are looked at when the impl is reached. A pub
+        //  one by a word of any crate: a crate calls the methods of a value whose type's crate it cannot name,
+        //  `spin::lock_api::new(7u8).get()` lock_api's)
+        for &(p, k) in by_method.get(w).map_or(&[][..], Vec::as_slice) {
+            let visible = items(p)[k].is_pub || from == p;
+            if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
+                hit.push((p, k));
+            }
+        }
         if let Some(v) = pending.remove(w) {
             for (p, k) in v {
                 if seen_item.contains(&(p, k)) {
@@ -2329,13 +2428,27 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
                 }
             }
         }
-        for &(p, k) in &hit {
+        let mut h = 0;
+        while h < hit.len() {
+            let (p, k) = hit[h];
+            h += 1;
             if !seen_item.insert((p, k)) {
                 continue;
             }
             reached.push((deps[p], k));
             if why.is_some() {
                 item_via.insert((p, k), (w, from));
+            }
+            // (an impl's members whose names were read before it was reached)
+            for m in k + 1..items(p).len() {
+                let x = &items(p)[m];
+                if x.parent != Some(k) {
+                    break;
+                }
+                let read = x.names.first().and_then(|name| read_in.get(name.as_str())).copied().unwrap_or(0);
+                if read & if x.is_pub { !0 } else { 1 << p } != 0 {
+                    hit.push((p, m));
+                }
             }
             let it = &items(p)[k];
             for (x, &path) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))) {
@@ -2390,13 +2503,21 @@ fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec],
         let mut cr: Vec<(usize, &str)> = by_crate.into_iter().map(|(a, b)| (b, a)).collect();
         cr.sort_unstable_by(|a, b| b.cmp(a));
         eprintln!("reach {}: {} items, top {:?}, by crate {:?}", c.name, reached.len(), &v[..v.len().min(12)], cr);
+        // (by kind: an impl's member, a trait's impl gated by it, an open impl, an inherent impl, a use, any other)
+        let mut kinds = [0usize; 6];
+        for &(j, k) in &reached {
+            let it = &dep_items[j].as_ref().unwrap()[k];
+            let kind = if it.parent.is_some() { 0 } else if it.gate.is_some() { 1 } else if it.open_trait.is_some() { 2 } else if it.is_impl { 3 } else if it.is_use { 4 } else { 5 };
+            kinds[kind] += 1;
+        }
+        eprintln!("reach {} by kind: members {}, gated impls {}, open impls {}, other impls {}, uses {}, others {}", c.name, kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]);
     }
     reached
 }
 
 /// The items of the dependencies' interfaces (dep_items, of the crates deps) reachable by name from the identifiers of
 /// own, by (crate, item), in order: reached by any of their names, wherever it is written (ZUSTC_REACH_OR)
-fn reach_by_any_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
     // (name → (crate, item))
     let mut by_name: FxMap<String, Vec<(usize, usize)>> = FxMap::default();
     for &j in deps {
@@ -2420,13 +2541,9 @@ fn reach_by_any_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Opti
     }
     let mut seen_name: FxSet<String> = FxSet::default();
     let mut work: Vec<String> = vec![];
-    let b = own.as_bytes();
-    for t in lexer::tokenize(b) {
-        if t.0 == 0 {
-            let w = String::from_utf8_lossy(&b[t.1..t.2]).into_owned();
-            if seen_name.insert(w.clone()) {
-                work.push(w);
-            }
+    for (w, _) in words.sorted() {
+        if seen_name.insert(w.to_string()) {
+            work.push(w.to_string());
         }
     }
     let mut reached: Vec<(usize, usize)> = vec![];
@@ -2459,20 +2576,12 @@ fn reach_by_any_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Opti
     reached
 }
 
-/// The key of a crate's reach (reach_by_name): the set of own's identifiers, and each dependency's name and
-/// interface (item_keys, dep_stub_items' key of its text)
-fn reach_key(cid: &impl std::hash::Hash, own: &str, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>]) -> String {
-    let b = own.as_bytes();
-    let mut words: Vec<&[u8]> = lexer::tokenize(b).into_iter().filter(|t| t.0 == 0).map(|t| &b[t.1..t.2]).collect();
-    words.sort_unstable();
-    words.dedup();
+/// The key of a crate's kept reach (reach_by_name): each dependency's name and interface (item_keys, dep_stub_items'
+/// key of its text). The reach keeps the words it was found from (ReachWords)
+fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>]) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name");
-    h.add(&words.len());
-    for w in &words {
-        h.add(*w);
-    }
+    h.add("reach by name 2");
     for &j in deps {
         h.add(&crates[j].name);
         h.add(&item_keys[j]);
@@ -2480,23 +2589,29 @@ fn reach_key(cid: &impl std::hash::Hash, own: &str, deps: &[usize], crates: &[Cr
     key_hex(h.finish())
 }
 
-/// A reach write_reach kept under key: (crate, item, the item's hash), each crate by its place in deps
-fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<Vec<(usize, usize, Key)>> {
+/// A reach write_reach kept under key: the words it was found from, and (crate, item, the item's hash), each crate by its
+/// place in deps
+fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(ReachWords, Vec<(usize, usize, Key)>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let rest = text.strip_prefix(key)?.strip_prefix('\n')?;
-    rest.lines().map(|line| {
+    let (words, rest) = rest.split_once('\n')?;
+    let words = ReachWords::decode(words)?;
+    let reached = rest.lines().map(|line| {
         let mut f = line.split(' ');
         let at: usize = f.next()?.parse().ok()?;
         let k = f.next()?.parse().ok()?;
         let hash = Key::from_str_radix(f.next()?, 16).ok()?;
         f.next().is_none().then_some((*deps.get(at)?, k, hash))
-    }).collect()
+    }).collect::<Option<Vec<_>>>()?;
+    Some((words, reached))
 }
 
-fn write_reach(path: &std::path::Path, key: &str, deps: &[usize], reached: &[(usize, usize, Key)]) {
+fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[usize], reached: &[(usize, usize, Key)]) {
     use std::fmt::Write;
     let mut out = String::with_capacity(key.len() + 1 + reached.len() * 40);
     out.push_str(key);
+    out.push('\n');
+    out.push_str(&words.encode());
     out.push('\n');
     for &(j, k, hash) in reached {
         let Some(at) = deps.iter().position(|&d| d == j) else { return };
@@ -3334,8 +3449,8 @@ impl Session {
 
     /// The precise fingerprint (build_workspace's .fp2): the hash of the compiler, the settings, own source (after expansion), the names and
     /// files of the dependency crates, and the items of the dependency crates' interfaces reachable by name from own identifiers
-    /// (reach: the reached items with their hashes, Reach's (kept from an earlier build); None: found from the items,
-    /// as reach_by_name finds them)
+    /// (reach: the reached items with their hashes, Reach's (kept from an earlier build); Err: found from the items
+    /// by the words, as reach_by_name finds them)
     #[allow(clippy::too_many_arguments)]
     fn precise_fp(
         &self,
@@ -3347,12 +3462,12 @@ impl Session {
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         prepared: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>],
-        reach: Option<Vec<(usize, usize, Key)>>,
+        reach: Result<Vec<(usize, usize, Key)>, &ReachWords>,
         paths: bool,
         out_dir: &str,
     ) -> (String, Vec<(usize, usize, Key)>) {
-        let reached = reach.unwrap_or_else(|| {
-            let reached = reach_by_name(c, own, deps, crates, dep_items);
+        let reached = reach.unwrap_or_else(|words| {
+            let reached = reach_by_name(c, words, deps, crates, dep_items);
             reached.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
         });
         let mut h = KeyHasher::new();
@@ -4206,8 +4321,19 @@ impl Session {
                 // (the reach of the last build with the same own identifiers and interfaces: <name>.reach. With it the
                 // interfaces' items are read for their ranges only (pruning reads those), their names not)
                 let reach_file = out_dir.join(format!("{}.reach", crates[i].name).as_str());
-                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, own, &deps, crates, &item_keys));
-                let mut kept = reach_key.as_deref().and_then(|key| read_reach(reach_file.as_path(), key, &deps));
+                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys));
+                // (a kept reach found from words that cover own's is the reach; else one is found from its words and
+                // own's (from own's alone where it has many own has not: what was written and taken away))
+                let cur = ReachWords::of(&crates[i], own, &deps, crates);
+                let stored = reach_key.as_deref().and_then(|key| read_reach(reach_file.as_path(), key, &deps));
+                let (words, mut kept) = match stored {
+                    Some((words, kept)) if words.covers(&cur) => (words, Some(kept)),
+                    Some((mut words, _)) if words.beyond(&cur) <= 256 => {
+                        words.extend(&cur);
+                        (words, None)
+                    }
+                    _ => (cur, None),
+                };
                 for full in [false, true] {
                     let full = full || kept.is_none() || verify_reach;
                     for &j in &deps {
@@ -4225,12 +4351,12 @@ impl Session {
                     break;
                 }
                 let made = kept.is_none() || verify_reach;
-                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, if made { None } else { kept.clone() }, paths[i], out_s);
+                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, if made { Err(&words) } else { Ok(kept.clone().unwrap()) }, paths[i], out_s);
                 if verify_reach && kept.as_ref().is_some_and(|k| *k != reached) {
                     panic!("internal: the kept reach of crate `{}` differs from its own", crates[i].name);
                 }
                 if kept.is_none() && let Some(key) = &reach_key {
-                    write_reach(reach_file.as_path(), key, &deps, &reached);
+                    write_reach(reach_file.as_path(), key, &words, &deps, &reached);
                 }
                 let reached: Vec<(usize, usize)> = reached.into_iter().map(|(j, k, _)| (j, k)).collect();
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());

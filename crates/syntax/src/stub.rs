@@ -393,6 +393,10 @@ pub struct StubItem {
     /// `b` and `C` of `C` in `use a::{b::C, d::D as E}`). A use reached by one of its keys reads only that key's words,
     /// not the other leaves' (empty for any other item)
     pub key_paths: Vec<Vec<String>>,
+    /// A member (fn, const) of an inherent impl: the impl's index. The impl's own idents are those of its header; a
+    /// member is reached by its name, read anywhere (`x.m()` too), once the impl is reached, and a pruned impl blanks
+    /// the members not reached (it comes after the impl, its range inside the impl's)
+    pub parent: Option<usize>,
 }
 
 /// Whether the identifier toks[q] is written where it names no item: a member (`.abs()`, `.x`), a definition (`fn
@@ -447,7 +451,11 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
     };
     for it in items {
         use std::fmt::Write;
-        let _ = write!(out, "{} {} {} {:x} {}{}\t", it.start, it.end, u8::from(it.is_use), it.hash, u8::from(it.is_impl), u8::from(it.is_pub));
+        let _ = write!(out, "{} {} {} {:x} {}{}", it.start, it.end, u8::from(it.is_use), it.hash, u8::from(it.is_impl), u8::from(it.is_pub));
+        if let Some(parent) = it.parent {
+            let _ = write!(out, " p{parent}");
+        }
+        out.push('\t');
         list(&mut out, &it.names)?;
         out.push('\t');
         list(&mut out, &it.idents)?;
@@ -506,6 +514,7 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let is_use = head.next()? == "1";
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
+        let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
         let names = words(f.next()?);
         let idents = words(f.next()?);
         let methods = words(f.next()?);
@@ -525,7 +534,7 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
             "" => vec![],
             field => field.strip_prefix('=')?.split(',').map(words).collect(),
         };
-        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths })
+        (f.next().is_none() && head.next().is_none()).then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths, parent })
     }).collect()
 }
 
@@ -544,7 +553,8 @@ pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
         let is_use = head.next()? == "1";
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
-        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], key_paths: vec![] })
+        let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
+        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], key_paths: vec![], parent })
     }).collect()
 }
 
@@ -645,25 +655,28 @@ pub fn items(src: &str) -> Vec<StubItem> {
             e += 1;
         }
         let e = e.min(n - 1);
-        let mut idents: Vec<String> = vec![];
-        let mut path_idents: Vec<bool> = vec![];
-        let mut at: HashMap<&[u8], usize> = HashMap::default();
-        let mut q = k;
-        while q <= e {
-            // (not a lifetime's name: `'a` names no item)
-            if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
-                let path = !member_position(s, &toks, q);
-                match at.get(t(q)) {
-                    Some(&x) => path_idents[x] |= path,
-                    None => {
-                        at.insert(t(q), idents.len());
-                        idents.push(String::from_utf8_lossy(t(q)).into_owned());
-                        path_idents.push(path);
+        // (the identifiers of the tokens from..=to, each once, and whether it is written as a path somewhere)
+        let collect = |from: usize, to: usize| {
+            let mut idents: Vec<String> = vec![];
+            let mut path_idents: Vec<bool> = vec![];
+            let mut at: HashMap<&[u8], usize> = HashMap::default();
+            for q in from..=to {
+                // (not a lifetime's name: `'a` names no item)
+                if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
+                    let path = !member_position(s, &toks, q);
+                    match at.get(t(q)) {
+                        Some(&x) => path_idents[x] |= path,
+                        None => {
+                            at.insert(t(q), idents.len());
+                            idents.push(String::from_utf8_lossy(t(q)).into_owned());
+                            path_idents.push(path);
+                        }
                     }
                 }
             }
-            q += 1;
-        }
+            (idents, path_idents)
+        };
+        let (mut idents, mut path_idents) = collect(k, e);
         let mut names: Vec<String> = vec![];
         let mut methods: Vec<String> = vec![];
         let mut open_trait: Option<String> = None;
@@ -672,6 +685,8 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let mut trait_members: Option<Vec<String>> = None;
         let mut key_paths: Vec<Vec<String>> = vec![];
         let mut is_impl = false;
+        // (an impl of no trait)
+        let mut inherent = false;
         let word = |x: usize| String::from_utf8_lossy(t(x)).into_owned();
         // (`'a`: a lifetime's name; `a::`: a path's prefix)
         let lifetime = |x: usize| toks[x].1 > 0 && s[toks[x].1 - 1] == b'\'';
@@ -807,6 +822,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                     scan = if sym(scan, b'{') && close[scan] != usize::MAX { close[scan] + 1 } else { scan + 1 };
                 }
                 let has_for = scan < header_end;
+                inherent = !has_for;
                 let mut after_for = false;
                 let mut tr_names: Vec<String> = vec![];
                 let mut ty_names: Vec<String> = vec![];
@@ -911,10 +927,101 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
         h.add(&src[start..toks[e].2]);
         let is_use = (j..e.min(j + 3)).any(|q| id(q, b"use"));
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths });
+        // (an inherent impl's members, each an item of its own after it: None where one is not a fn or a const by
+        //  its name)
+        let members = match open {
+            Some(o) if inherent && !anonymous && close[o] != usize::MAX && close[o] <= e => impl_members(s, &toks, &close, o),
+            _ => None,
+        };
+        if members.is_some() {
+            (idents, path_idents) = collect(k, open.unwrap());
+        }
+        let parent = out.len();
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, key_paths, parent: None });
+        for (m0, me, name, vis) in members.into_iter().flatten() {
+            let (idents, path_idents) = collect(m0, me);
+            let mut h = crate::key::KeyHasher::new();
+            let start = toks[m0].1;
+            h.add(&src[start..toks[me].2]);
+            out.push(StubItem {
+                names: vec![name], hash: h.finish(), idents, start, end: toks[me].2, is_use: false, methods: vec![], open_trait: None, keys: None, gate: None,
+                trait_members: None, is_impl: false, is_pub: vis, path_idents, key_paths: vec![], parent: Some(parent),
+            });
+        }
         k = e + 1;
     }
     out
+}
+
+/// The members of the inherent impl whose body opens at token o: each one's first and last token, its name and whether
+/// it is `pub` (not `pub(crate)`). None where one is not a fn or a const (a macro call, a type), or has no name
+fn impl_members(s: &[u8], toks: &[Tok], close: &[usize], o: usize) -> Option<Vec<(usize, usize, String, bool)>> {
+    let n = toks.len();
+    let t = |k: usize| -> &[u8] { if k < n { &s[toks[k].1..toks[k].2] } else { b"" } };
+    let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
+    let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
+    let c = close[o];
+    let mut out = vec![];
+    let mut q = o + 1;
+    while q < c {
+        if sym(q, b';') {
+            q += 1;
+            continue;
+        }
+        let m0 = q;
+        let mut r = q;
+        while sym(r, b'#') && sym(r + 1, b'[') && close[r + 1] != usize::MAX && close[r + 1] < c {
+            r = close[r + 1] + 1;
+        }
+        let vis = id(r, b"pub") && !sym(r + 1, b'(');
+        if id(r, b"pub") {
+            r += 1;
+            if sym(r, b'(') && close[r] != usize::MAX {
+                r = close[r] + 1;
+            }
+        }
+        // (`const NAME: T = ..;` up to its `;`; a fn (`const fn`, `unsafe fn`, `extern "C" fn` too) up to its body's
+        //  `}`)
+        let mut f = r;
+        while f < c && (id(f, b"const") || id(f, b"async") || id(f, b"unsafe") || id(f, b"extern") || id(f, b"default") || toks[f].0 == 2) && !id(f, b"fn") {
+            if id(f, b"const") && !(id(f + 1, b"fn") || id(f + 1, b"unsafe") || id(f + 1, b"async") || id(f + 1, b"extern")) {
+                break;
+            }
+            f += 1;
+        }
+        let is_const = id(f, b"const");
+        if !(is_const || id(f, b"fn")) || f + 1 >= c || toks[f + 1].0 != 0 {
+            return None;
+        }
+        let name = String::from_utf8_lossy(t(f + 1)).into_owned();
+        let mut x = f + 2;
+        let mut angles = 0u32;
+        let mut end = None;
+        while x < c {
+            if sym(x, b'<') {
+                angles += 1;
+            } else if sym(x, b'>') && !sym(x - 1, b'-') {
+                angles = angles.saturating_sub(1);
+            }
+            if sym(x, b';') {
+                end = Some(x);
+                break;
+            }
+            if (sym(x, b'(') || sym(x, b'[') || sym(x, b'{')) && close[x] != usize::MAX && close[x] < c {
+                if sym(x, b'{') && !is_const && angles == 0 {
+                    end = Some(close[x]);
+                    break;
+                }
+                x = close[x] + 1;
+                continue;
+            }
+            x += 1;
+        }
+        let me = end?;
+        out.push((m0, me, name, vis));
+        q = me + 1;
+    }
+    Some(out)
 }
 
 /// Calling an integer literal fails whenever the compiler reaches a dropped body, independent of names in scope.
@@ -1212,7 +1319,8 @@ mod tests {
         let src = "struct Table;\nimpl Table {\n    const SHIFT: usize = 6;\n}\npub fn go() { loop {} }\ntrait T { type Out; }\npub fn after_trait() { loop {} }\ntrait U { const X: u8; }\npub struct S { x: u8 }\nconst K: [u8; 2] = { [1, 2] };\npub fn last() { loop {} }\n";
         let its = items(src);
         let names: Vec<&str> = its.iter().map(|it| it.names[0].as_str()).collect();
-        assert_eq!(names, ["Table", "Table", "go", "T", "after_trait", "U", "S", "K", "last"]);
+        // (the impl's const an item of its own after it, StubItem::parent)
+        assert_eq!(names, ["Table", "Table", "SHIFT", "go", "T", "after_trait", "U", "S", "K", "last"]);
         let keep: Vec<bool> = its.iter().map(|it| !it.names.contains(&"Table".to_string())).collect();
         let out = prune(src, &its, &keep);
         assert!(out.contains("pub fn go()") && !out.contains("SHIFT"), "{out}");
@@ -1226,7 +1334,7 @@ mod tests {
         let its = items(src);
         assert_eq!(its[0].methods, ["nn", "mm"]);
         let open: Vec<Option<&str>> = its.iter().map(|it| it.open_trait.as_deref()).collect();
-        assert_eq!(open, [None, Some("Nb"), Some("Tb"), Some("Nb"), None, None, None, None]);
+        assert_eq!(open, [None, Some("Nb"), Some("Tb"), Some("Nb"), None, None, None, None, None]);
         assert!(its[1..].iter().all(|it| it.methods.is_empty()));
     }
 
@@ -1276,11 +1384,13 @@ impl Bytes<{ size_of::<u32>() }> {
 pub fn next() {}
 "#;
         let items = items(src);
-        assert_eq!(items.len(), 5);
+        // (the inherent impl's const an item of its own after it)
+        assert_eq!(items.len(), 6);
         assert_eq!(items[2].names, ["Convert", "Bytes"]);
         assert_eq!(items[2].open_trait, None);
         assert_eq!(items[3].names, ["Bytes"]);
-        let selected = prune(src, &items, &[true, true, true, false, true]);
+        assert_eq!((items[4].names.as_slice(), items[4].parent), (&["SIZE".to_string()][..], Some(3)));
+        let selected = prune(src, &items, &[true, true, true, false, true, true]);
         assert!(selected.contains("fn convert()") && selected.contains("pub fn next()"));
         assert!(!selected.contains("const SIZE"));
         assert!(crate::parse::parse_file(&selected).is_ok());
@@ -1300,7 +1410,7 @@ pub fn next() {}
         assert_eq!(o.lines().count(), src.lines().count());
         let its = items(&o);
         let names: Vec<String> = its.iter().map(|i| i.names.join("+")).collect();
-        assert_eq!(names, ["a", "g", "h", "c", "o", "S", "S", "W+T", "Tr", "w", "z"]);
+        assert_eq!(names, ["a", "g", "h", "c", "o", "S", "S", "m", "W+T", "n", "Tr", "w", "z"]);
         assert_eq!(
             norm(&o),
             norm("pub mod m { pub fn a(x: u32) -> u32 { loop {} } pub fn g<T: Copy>(x: T) -> T { x } pub fn h(x: impl Fn()) { x() } pub const fn c() -> u8 { 3 } pub fn o() -> impl Iterator<Item = u8> { 0..3 } struct S; impl S { fn m(&self) -> u8 { loop {} } } impl<T> W<T> { fn n(&self) { body() } } trait Tr { fn d(&self) -> u8 { 2 } } fn w<T>(t: T) where T: Copy { t; } mod inner { fn z() { loop {} } } }")
@@ -1330,16 +1440,18 @@ pub fn next() {}
             "const _: () = { impl Tr for S {} };\n",
         );
         let its = items(src);
-        assert_eq!(its.len(), 9, "{:?}", its.iter().map(|i| &i.names).collect::<Vec<_>>());
+        assert_eq!(its.len(), 10, "{:?}", its.iter().map(|i| &i.names).collect::<Vec<_>>());
         assert_eq!(its[0].trait_members.as_deref(), Some(&["nn".to_string(), "C".to_string()][..]));
         assert_eq!((its[1].keys.as_deref(), its[1].gate.as_deref()), (Some(&["W".to_string()][..]), Some("Debug")));
         assert_eq!((its[2].keys.as_deref(), its[2].gate.as_deref()), (Some(&["Nb".to_string()][..]), None));
         assert_eq!((its[3].keys.as_deref(), its[3].gate.as_deref()), (Some(&["From".to_string(), "Foo".to_string()][..]), None));
         assert_eq!((its[4].keys.as_deref(), its[4].gate.as_deref()), (Some(&["W".to_string()][..]), None));
         assert!(its[1..5].iter().all(|i| i.is_impl) && !its[0].is_impl);
-        assert_eq!(its[5].keys.as_deref(), Some(&["D".to_string(), "e".to_string(), "F".to_string(), "*crate".to_string()][..]));
+        // (the inherent impl's fn, an item of its own)
+        assert_eq!((its[5].names.as_slice(), its[5].parent), (&["own".to_string()][..], Some(4)));
+        assert_eq!(its[6].keys.as_deref(), Some(&["D".to_string(), "e".to_string(), "F".to_string(), "*crate".to_string()][..]));
         let pubs: Vec<bool> = its.iter().map(|i| i.is_pub).collect();
-        assert_eq!(pubs, [true, true, true, true, true, true, false, false, true]);
+        assert_eq!(pubs, [true, true, true, true, true, true, true, false, false, true]);
         // (a trait's name before its supertraits is a path, its member `nn` a definition, `T` of `T: Copy` a binding)
         let path = |it: &StubItem, w: &str| it.idents.iter().position(|x| x == w).map(|k| it.path_idents[k]);
         assert_eq!(path(&its[0], "Nb"), Some(true));
@@ -1351,6 +1463,40 @@ pub fn next() {}
         assert!(back.iter().zip(&its).all(|(a, b)| a.keys == b.keys && a.gate == b.gate && a.trait_members == b.trait_members
             && a.is_impl == b.is_impl && a.is_pub == b.is_pub && a.path_idents == b.path_idents && a.names == b.names));
         assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).map(|v| v.len()), Some(its.len()));
+    }
+
+    /// An inherent impl's fns and consts are items of their own after it (StubItem::parent), the impl's identifiers
+    /// those of its header; a trait's impl, or an inherent one with a member of no name (a macro call), is one item. A
+    /// pruned impl blanks the members not kept. A lifetime, `'static`, is no `static` item (which would run on to the
+    /// next `;` and take the items up to it for one)
+    #[test]
+    fn inherent_impls_have_their_members_apart() {
+        let src = concat!(
+            "impl Names<'static> {\n    fn empty() -> Names<'static> { Names { it: [].iter() } }\n}\n",
+            "impl<'a> Iterator for Names<'a> {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\n",
+            "impl Re {\n    pub const MAX: usize = 3;\n    #[inline]\n    pub fn new(p: &str) -> Re { Re }\n    pub(crate) unsafe fn raw(&self) -> Pool { Pool }\n}\n",
+            "impl Mac { m!(); }\n",
+        );
+        let its = items(src);
+        let names: Vec<&str> = its.iter().map(|i| i.names[0].as_str()).collect();
+        assert_eq!(names, ["Names", "empty", "Iterator", "Re", "MAX", "new", "raw", "Mac"]);
+        let parents: Vec<Option<usize>> = its.iter().map(|i| i.parent).collect();
+        assert_eq!(parents, [None, Some(0), None, None, Some(3), Some(3), Some(3), None]);
+        assert_eq!(its.iter().map(|i| i.is_pub).collect::<Vec<_>>()[4..7], [true, true, false]);
+        let has = |k: usize, w: &str| its[k].idents.iter().any(|x| x == w);
+        assert!(!has(3, "Pool") && !has(3, "new") && has(6, "Pool") && has(5, "inline"));
+        assert!(has(2, "next") && its[7].idents.iter().any(|x| x == "m"));
+        // (pruned: the impl with `new`, without `MAX` and `raw`, its lines kept)
+        let keep: Vec<bool> = (0..its.len()).map(|k| ![4, 6].contains(&k)).collect();
+        let out = prune(src, &its, &keep);
+        assert_eq!(out.matches('\n').count(), src.matches('\n').count(), "{out}");
+        assert!(out.contains("pub fn new") && !out.contains("MAX") && !out.contains("raw") && out.contains("impl Re {"), "{out}");
+        // (an impl not kept takes its members with it)
+        let keep: Vec<bool> = (0..its.len()).map(|k| k != 3).collect();
+        assert!(!prune(src, &its, &keep).contains("fn new"));
+        let back = decode_items(&encode_items(&its).unwrap()).unwrap();
+        assert_eq!(back.iter().map(|i| i.parent).collect::<Vec<_>>(), parents);
+        assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).unwrap().iter().map(|i| i.parent).collect::<Vec<_>>(), parents);
     }
 
     #[test]
