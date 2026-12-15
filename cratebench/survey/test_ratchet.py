@@ -121,6 +121,30 @@ class IssueRuleTests(unittest.TestCase):
         self.addCleanup(survey.issue_rules.cache_clear)
         self.assertTrue(survey.issue_rules())
 
+    def test_the_repository_file_names_the_issues_of_reqwests_errors(self):
+        # (errors of the survey on 0ba34d1, each with its issue: open N, or (None, N) for a closed one)
+        survey.issue_rules.cache_clear()
+        self.addCleanup(survey.issue_rules.cache_clear)
+        cases = [
+            ("tokio-util-0.7.20/src/lib.rs:25:67304: no method named `poll_next` found for "
+             "`tokio_util__codec__framed_impl__FramedImpl<&[u8], tokio_util__codec__lines_codec__LinesCodec, "
+             "tokio_util__codec__framed_impl__ReadFrame>`", 2087),
+            ("src/main.rs:8:7: no method named `borrow_mut` found for `F`", 2087),
+            ("src/main.rs:5:24: no method `borrow_mut` on type `u8`", 2087),
+            ("src/main.rs:3:9: no method named `borrow_mut` found for `RefCell<u8>`", (None, 256)),
+            ("h2-0.4.21/src/proto/connection.rs:348:87: moving a captured value out of a closure is not supported", 2088),
+            ("h2-0.4.21/src/proto/streams/streams.rs:1795:18: mismatched types: expected "
+             "`&mut h2__proto__streams__buffer__Buffer<h2__frame__Frame<_>>`, found `&mut MutexGuard<"
+             "h2__proto__streams__buffer__Buffer<h2__frame__Frame<hyper__proto__h2__SendBuf<bytes__bytes__Bytes>>>>`", 2089),
+            ("h2-0.4.21/src/proto/connection.rs:166:1752: type annotations needed for `Option<..>`", 2090),
+            ("h2-0.4.21/src/codec/framed_write.rs:248:44: calls on a value of an opaque type (`impl Trait`) reached in "
+             "this form (a closure's result, a pattern's binding, a method's result) are not supported for "
+             "`impl<T> bytes__buf__buf_mut__BufMut for &T` (#144)", 144),
+        ]
+        for msg, want in cases:
+            _, num, closed = survey.fix_of(msg, None, {})
+            self.assertEqual((num, closed) if isinstance(want, tuple) else num, want, msg)
+
 
 if __name__ == "__main__":
     unittest.main()
