@@ -8929,7 +8929,7 @@ pub struct IoError {
 struct __IoCustom {
     kind: usize,
     drop_payload: fn(usize),
-    fmt_payload: fn(usize, &mut Formatter, bool) -> Result<(), __FmtError>,
+    format_payload: fn(usize, &mut Formatter, bool) -> Result<(), __FmtError>,
 }
 
 #[repr(C)]
@@ -8939,7 +8939,7 @@ struct __IoOwned {
 }
 
 fn __exr_io_owned(kind: usize, payload: Box<dyn Error + Send + Sync + 'static>) -> usize {
-    let header = __IoCustom { kind, drop_payload: __exr_io_drop_owned, fmt_payload: __exr_io_fmt_owned };
+    let header = __IoCustom { kind, drop_payload: __exr_io_drop_owned, format_payload: __exr_io_fmt_owned };
     Box::into_raw(Box::new(__IoOwned { header, payload })) as usize
 }
 
@@ -9299,7 +9299,7 @@ impl Drop for IoError {
 impl Display for IoError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         if self.__has_payload() {
-            return (self.__custom().fmt_payload)(self.cx, f, false);
+            return (self.__custom().format_payload)(self.cx, f, false);
         }
         __exr_fmt_str::<()>(f, self.__message());
         if self.os {
@@ -9329,7 +9329,7 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, "Custom { kind: ");
             __exr_fmt_str::<()>(f, __exr_io_kind_text(self.__custom().kind).0);
             __exr_fmt_str::<()>(f, ", error: ");
-            (self.__custom().fmt_payload)(self.cx, f, true)?;
+            (self.__custom().format_payload)(self.cx, f, true)?;
             __exr_fmt_str::<()>(f, " }");
         } else {
             // (OpenOptions' and copy's custom errors use `Custom { kind, error }`.)
