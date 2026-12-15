@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797362282880,
+  "lastUpdate": 1797362292580,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -317764,6 +317764,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 303.434,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb853d84006217353272cd301dc51f6f8e9c52e6",
+          "message": "Survey: name the issues of reqwest's errors in issues.tsv (#2091)\n\nreqwest 0.13.5 lists 15 errors since #2082. Seven of them now have an\nopen issue in the survey's reports, where the report showed none or a\nclosed one:\n\n- std's `BorrowMut` impls, which tokio-util's `FramedRead` needs: #2087\n  (the `poll_next` error, before the general \"no method\" row of #256)\n- `.into()` / `.try_into()` on a capture without `move`: #2088\n- `&mut guard` not deref-coerced to a `&mut` parameter with an\n  inference variable: #2089 (before the general \"mismatched types\" row\n  of #259)\n- `None` for a parameter bounded by `Into<Option<X>>`: #2090\n- the \"calls on a value of an opaque type\" message, which names #144:\n  added to #144's row\n\nA test checks the rows against the survey's messages, and that a\n`RefCell`'s missing `borrow_mut` stays with #256. The generated reports\nare left to CI.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T04:04:10+09:00",
+          "tree_id": "ae542ebd69e7cd1e2b4fc840ea9d3bd77adb31f8",
+          "url": "https://github.com/mizchi/zust/commit/bb853d84006217353272cd301dc51f6f8e9c52e6"
+        },
+        "date": 1797362291416,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.909,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.608,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.391,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 46.294,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.424,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.67,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 16.554,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 512.777,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 301.574,
             "unit": "MiB"
           }
         ]
