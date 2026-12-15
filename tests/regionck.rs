@@ -16282,3 +16282,173 @@ fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
         ("trait P { type X; }\nimpl<T> P for T { type X = (); }\ntrait F {\n    fn f<'a, 'b>(x: &'a u8, y: &'b u8)\n        -> <&'a &'b () as P>::X;\n}\nimpl F for () {\n    fn f<'x, 'y>(x: &'y u8, y: &'x u8)\n        -> <&'x &'y () as P>::X { () }\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part166_impl_trait_results_of_unit_closure_calls_slice_into_iter_and_diverging_self_uses() {
+    // (A `-> impl Trait` whose tail calls a closure with no value, `(|| {})()`, has `()` for its hidden type, and one
+    // whose tail is an iterator call (`v.into_iter()` as the block's last value) has the iterator library in its
+    // prelude. `into_iter` of a slice reference is the slice's `Iter` / `IterMut`, so `-> impl Iterator<Item = &u8>`
+    // of `v.into_iter()` on `&[u8]` is inferred. A body that only diverges after a typed `let` of its own call, `let _:
+    // () = foo(); loop {}`, has that type for its hidden type when it names no region or the call names the fn's own
+    // lifetimes in order (`bar::<'a>()`, impl-trait/defining-use-uncaptured-non-universal-region.rs); another (`let _:
+    // &'a u8 = foo(x);`, `foo::<'static>()`) is rustc's "concrete type differs from previous defining opaque type
+    // use" at that `let`. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u32> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl DoubleEndedIterator<Item = u32> { v.into_iter() }\n", None, None),
+        ("pub fn f<T>(v: Vec<T>) -> impl ExactSizeIterator<Item = T> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: &[u8]) -> impl Iterator<Item = &u8> + '_ { v.iter() }\n", None, None),
+        ("pub fn f(v: &mut Vec<u8>) -> impl Iterator<Item = &mut u8> + '_ { v.iter_mut() }\n", None, None),
+        ("pub fn f<'a>(v: &'a [(u8, &'a str)]) -> impl DoubleEndedIterator<Item = &'a (u8, &'a str)> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u32> {\n    v.into_iter()\n}\n", None, None),
+        ("pub fn f(v: Vec<u32>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u32`")), Some((1, "to be an iterator that yields `u8`, but it yields `u32`"))),
+        ("pub fn f() -> impl Sized { (|| {})() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| {})() }\n", None, None),
+        ("pub fn f() -> impl std::fmt::Debug { (|| ())() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| { let _x = 1; })() }\n", None, None),
+        ("pub fn f() -> impl Copy { (|| 1u8)() }\n", None, None),
+        ("pub fn f() -> impl Clone { (|| String::new())() }\n", None, None),
+        ("pub fn f() -> Result<impl std::fmt::Display, ()> { (|| { return Ok(42u32); })() }\n", None, None),
+        ("pub fn foo<'a>() -> impl Sized + 'a {\n    let _: () = foo::<'a>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: () = foo();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: u8 = foo();\n    loop {}\n}\n", None, None),
+        ("pub fn foo() -> impl Sized {\n    let _: u8 = foo();\n    panic!()\n}\n", None, None),
+        ("pub fn foo() -> impl Copy {\n    let _: String = foo();\n    loop {}\n}\n", Some((1, "the trait bound `String: Copy` is not satisfied")), Some((1, "the trait bound `String: Copy` is not satisfied"))),
+        ("pub fn foo<'a>(x: &'a u8) -> impl Sized + 'a {\n    let _: &'a u8 = foo(x);\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = &'a u8> { v.into_iter() }\n", None, None),
+        ("pub fn f(v: &mut [u8]) -> impl Iterator<Item = &mut u8> + '_ { v.into_iter() }\n", None, None),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = &'a u8> { let i = v.into_iter(); i }\n", None, None),
+        ("pub fn f<'a>(v: &'a [u8]) -> impl Iterator<Item = u8> + 'a { v.into_iter().map(|x| *x) }\n", None, None),
+        ("pub fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("pub fn f(v: &[u8]) -> u32 { let mut s = 0; for x in v.into_iter() { s += *x as u32; } s }\n", None, None),
+        ("pub fn f(v: &mut [u8]) { for x in v.into_iter() { *x += 1; } }\n", None, None),
+        ("pub fn f(v: &[u8]) { for x in v.into_iter() { *x += 1; } }\n", Some((1, "cannot assign to `*x`, which is behind a `&` reference")), Some((1, "cannot assign to `*x`, which is behind a `&` reference"))),
+        ("pub fn bar<'a: 'a>() -> impl Sized + 'a {\n    let _: *mut &'a () = bar::<'a>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo<'a: 'a>() -> impl Sized + 'a {\n    let _: &'a u8 = foo::<'static>();\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn foo<'a, 'b>() -> impl Sized + 'a + 'b {\n    let _: (&'a u8, &'b u8) = foo::<'a, 'b>();\n    loop {}\n}\n", None, None),
+        ("pub fn foo<'a, 'b>() -> impl Sized + 'a + 'b {\n    let _: (&'a u8, &'b u8) = foo::<'b, 'a>();\n    loop {}\n}\n", Some((2, "concrete type differs from previous defining opaque type use")), Some((2, "concrete type differs from previous defining opaque type use"))),
+        ("pub fn foo<'a>(x: &'a u8) -> impl Sized + 'a {\n    let _: &'a u8 = foo::<'a>(x);\n    loop {}\n}\n", Some((2, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present")), Some((2, "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present"))),
+    ]);
+}
+
+#[test]
+fn part166_methods_of_closure_bounded_parameters_and_literal_tails_of_generic_results() {
+    // (A type parameter bounded only by a closure trait, `F: Fn()` or `impl FnMut(u8)`, has the call methods alone: a
+    // method of the program's trait that no impl gives every such type, `impl Tr for fn() {}`, is E0599 "no method
+    // named `m` found for type parameter" (suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs), as is one of
+    // no trait; a blanket impl over the closure bound or a bound naming the trait gives it. A generic fn whose result
+    // is its type parameter and whose tail is a literal (`()`, `true`, `0`, a string) is E0308 "expected `T`, found
+    // `()`" even when no call instantiates it with another type (return/return-impl-trait.rs). Each as rustc 1.97, by
+    // line)
+    part118_cases(&[
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: impl Fn()) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("pub fn t<F: Fn()>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("pub fn t<F: FnOnce() -> u8>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for u8 {}\npub fn t<F: FnMut(u8)>(f: F) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `F` in the current scope")), Some((3, "no method named `m` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: impl Fn() -> dyn std::fmt::Debug) { f.m(); }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t<F: Fn() + Copy>(f: F) { f(); f.m(); }\n", Some((3, "no method named `m` found for type parameter `F` in the current scope")), Some((3, "no method named `m` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn(u8) -> u8 {}\npub fn t(f: impl Fn(u8) -> u8) -> u8 { f.m(); f(1) }\n", Some((3, "no method named `m` found for type parameter `__impl0` in the current scope")), Some((3, "no method named `m` found for type parameter `__impl0` in the current scope"))),
+        ("pub fn t<F: std::ops::Fn()>(f: F) { f.nothing(); }\n", Some((1, "no method named `nothing` found for type parameter `F` in the current scope")), Some((1, "no method named `nothing` found for type parameter `F` in the current scope"))),
+        ("trait Tr { fn m(&self) {} }\nimpl<F: Fn()> Tr for F {}\npub fn t(f: impl Fn()) { f.m(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t<F: Fn() + Tr>(f: F) { f.m(); f(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl<T> Tr for T {}\npub fn t<F: FnMut(u8) -> u32>(f: F) { f.m(); }\n", None, None),
+        ("pub fn t<F: Fn() + Clone>(f: F) { let g = f.clone(); g(); let _ = f.to_owned(); }\n", None, None),
+        ("trait Tr { fn m(&self) {} }\nimpl Tr for fn() {}\npub fn t(f: fn()) { f.m(); }\n", None, None),
+        ("trait Tr { fn m(&self) -> u8 { 0 } }\nimpl<F: Fn() -> u8> Tr for F {}\npub fn t<F: Fn() -> u8>(f: F) -> u8 { f.m() + f() }\n", None, None),
+        ("use std::any::Any;\npub fn t<F: Fn() + 'static>(f: F) { let _ = f.type_id(); let _: Box<dyn Fn()> = Box::new(f); }\n", None, None),
+        ("pub fn t<F: Fn() -> u8>(f: F) -> u8 { let g = &f; g() + (f)() }\n", None, None),
+        ("pub fn t<F: Fn(&str) -> String>(f: F) -> String { f(\"a\").to_uppercase() }\n", None, None),
+        ("pub fn bar<T: std::marker::Sync>() -> T { () }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T>() -> T where T: Send { () }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Default>() -> T { 0 }\n", Some((1, "mismatched types: expected `T`, found `i32`")), Some((1, "mismatched types: expected `T`, found `i32`"))),
+        ("pub fn bar<T>() -> T {\n    ()  // a comment\n}\n", Some((2, "mismatched types: expected `T`, found `()`")), Some((2, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Clone>() -> T { \"s\" }\n", Some((1, "mismatched types: expected `T`, found `&str`")), Some((1, "mismatched types: expected `T`, found `&str`"))),
+        ("pub fn bar<T>() -> T { true }\n", Some((1, "mismatched types: expected `T`, found `bool`")), Some((1, "mismatched types: expected `T`, found `bool`"))),
+        ("pub fn bar<T: Copy>() -> T { () }\npub fn g() { let _: () = bar(); }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Copy>() -> T { () }\npub fn g() { bar::<()>(); }\n", Some((1, "mismatched types: expected `T`, found `()`")), Some((1, "mismatched types: expected `T`, found `()`"))),
+        ("trait Tr {}\nimpl Tr for () {}\npub fn bar<T: Tr>() -> T where Vec<usize>: Clone { () }\npub fn g() { bar::<()>(); }\n", Some((3, "mismatched types: expected `T`, found `()`")), Some((3, "mismatched types: expected `T`, found `()`"))),
+        ("pub fn bar<T: Default>() -> T { T::default() }\npub fn g() { let _: u8 = bar(); }\n", None, None),
+        ("pub fn bar<T: From<u8>>() -> T { 0.into() }\npub fn g() { let _: u32 = bar(); }\n", None, None),
+        ("pub fn bar<T: From<u8>>() -> T { T::from(0) }\npub fn g() { let _: u32 = bar(); }\n", None, None),
+        ("pub fn bar() -> impl Sized { () }\npub fn g() { bar(); }\n", None, None),
+        ("pub fn bar<T>(t: T) -> T { t }\npub fn g() { bar(()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part166_impl_iterator_item_bindings_against_the_hidden_type() {
+    // (`-> impl Iterator<Item = X>` whose hidden type yields another type is E0271 "expected `I` to be an iterator
+    // that yields `X`, but it yields `Y`" at the signature (iterators/rpit-method-chain-no-ice.rs,
+    // iterators/invalid-iterator-chain-in-return-position.rs). Only for item types written of primitives, references,
+    // slices, arrays, tuples and named types over them, and, for the hidden type's, no `i32` / `f64`: a literal's
+    // integer type is inferred from the bound (`-> impl Iterator<Item = u8> { 0..3 }`), and a closure, trait object or
+    // fn pointer item may stand behind a coercion. Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn f() -> impl Iterator<Item = u8> { 0u32..3 }\n", Some((1, "mismatched types: expected `Range<u8>`, found `Range<u32>`")), Some((1, "mismatched types: expected `Range<u8>`, found `Range<u32>`"))),
+        ("fn f(v: Vec<u16>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u16`")), Some((1, "to be an iterator that yields `u8`, but it yields `u16`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = u8> + '_ { s.chars() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `char`")), Some((1, "to be an iterator that yields `u8`, but it yields `char`"))),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = &'static str> { v.into_iter() }\n", Some((1, "to be an iterator that yields `&str`, but it yields `String`")), Some((1, "to be an iterator that yields `&str`, but it yields `String`"))),
+        ("fn f(v: &[String]) -> impl Iterator<Item = &str> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `&str`, but it yields `&String`")), Some((1, "to be an iterator that yields `&str`, but it yields `&String`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = &u16> + '_ { v.iter() }\n", Some((1, "to be an iterator that yields `&u16`, but it yields `&u8`")), Some((1, "to be an iterator that yields `&u16`, but it yields `&u8`"))),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } fn f() -> impl Iterator<Item = u16> { S }\n", Some((1, "to be an iterator that yields `u16`, but it yields `u8`")), Some((1, "to be an iterator that yields `u16`, but it yields `u8`"))),
+        ("struct S; trait O { type Item; } impl O for S { type Item = u16; } fn f() -> impl Iterator<Item = u8> { S }\n", Some((1, "`S` is not an iterator")), Some((1, "`S` is not an iterator"))),
+        ("struct S; trait O { type Item; } impl O for S { type Item = u16; } impl Iterator for S { type Item = u32; fn next(&mut self) -> Option<u32> { None } } fn f() -> impl Iterator<Item = u8> { S }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u32`")), Some((1, "to be an iterator that yields `u8`, but it yields `u32`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| x) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `&u8`")), Some((1, "to be an iterator that yields `u8`, but it yields `&u8`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = String> + '_ { v.iter().map(|x| x.to_string()).enumerate() }\n", Some((1, "to be an iterator that yields `String`, but it yields `(usize, String)`")), Some((1, "to be an iterator that yields `String`, but it yields `(usize, String)`"))),
+        ("fn f(v: Vec<(u8, u8)>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `(u8, u8)`")), Some((1, "to be an iterator that yields `u8`, but it yields `(u8, u8)`"))),
+        ("fn f(v: Vec<Option<u8>>) -> impl Iterator<Item = u8> { v.into_iter() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `Option<u8>`")), Some((1, "to be an iterator that yields `u8`, but it yields `Option<u8>`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = char> + '_ { s.bytes() }\n", Some((1, "to be an iterator that yields `char`, but it yields `u8`")), Some((1, "to be an iterator that yields `char`, but it yields `u8`"))),
+        ("fn f(s: &str) -> impl Iterator<Item = String> + '_ { s.split(',') }\n", Some((1, "to be an iterator that yields `String`, but it yields `&str`")), Some((1, "to be an iterator that yields `String`, but it yields `&str`"))),
+        ("fn f(v: &mut [u8]) -> impl Iterator<Item = &u8> + '_ { v.iter_mut() }\n", Some((1, "to be an iterator that yields `&u8`, but it yields `&mut u8`")), Some((1, "to be an iterator that yields `&u8`, but it yields `&mut u8`"))),
+        ("fn f() -> impl Iterator<Item = bool> { std::iter::once(1u8) }\n", Some((1, "to be an iterator that yields `bool`, but it yields `u8`")), Some((1, "to be an iterator that yields `bool`, but it yields `u8`"))),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { v.into_iter().enumerate() }\n", Some((1, "to be an iterator that yields `u8`, but it yields `(usize, u8)`")), Some((1, "to be an iterator that yields `u8`, but it yields `(usize, u8)`"))),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { v.into_iter().map(|x| x as u16) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `u16`")), Some((1, "to be an iterator that yields `u8`, but it yields `u16`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = ()> + '_ { v.iter().map(|x| x) }\n", Some((1, "to be an iterator that yields `()`, but it yields `&u8`")), Some((1, "to be an iterator that yields `()`, but it yields `&u8`"))),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|_| ()) }\n", Some((1, "to be an iterator that yields `u8`, but it yields `()`")), Some((1, "to be an iterator that yields `u8`, but it yields `()`"))),
+        ("fn f() -> impl Iterator<Item = u8> { 0..3 }\n", None, None),
+        ("fn f() -> impl Iterator<Item = usize> { (0..10).map(|x| x * 2) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { [1, 2, 3].into_iter() }\n", None, None),
+        ("fn f() -> impl Iterator<Item = &'static str> { [\"a\", \"b\"].into_iter() }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u32> { std::iter::empty() }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u16> + '_ { v.iter().map(|&x| x.into()) }\n", None, None),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } fn f() -> impl Iterator<Item = u8> { S }\n", None, None),
+        ("struct W<T>(T); impl<T: Copy> Iterator for W<T> { type Item = T; fn next(&mut self) -> Option<T> { Some(self.0) } } fn f() -> impl Iterator<Item = u8> { W(1u8) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = &u8> { v.into_iter() }\n", None, None),
+        ("fn f(v: &mut Vec<u8>) -> impl Iterator<Item = &mut u8> { v.into_iter() }\n", None, None),
+        ("fn f(v: &[String]) -> impl Iterator<Item = &str> { v.iter().map(|s| -> &str { s }) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { Box::new(0u8..3) as Box<dyn Iterator<Item = u8>> }\n", None, None),
+        ("fn f(x: bool) -> impl Iterator<Item = u8> { if x { Some(1u8) } else { None }.into_iter() }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = ()> + '_ { v.iter().map(|_| {}) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| match x { 0 => 1, _ => *x }) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|x| if *x > 0 { 1 } else { 0 }) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { vec![1, 2].into_iter() }\n", None, None),
+        ("fn f(n: u8) -> impl Iterator<Item = u8> { (0..).take(n as usize) }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|&x| x).chain(std::iter::once(0)) }\n", None, None),
+        ("trait T { fn it(&self) -> impl Iterator<Item = u8>; } struct S; impl T for S { fn it(&self) -> impl Iterator<Item = u8> { 0..3u8 } }\n", None, None),
+        ("type B = u8; fn f() -> impl Iterator<Item = B> { 0u8..3 }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { std::iter::from_fn(|| None) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = u8> { None.into_iter() }\n", None, None),
+        ("struct Tw<I>(I); impl<I: Iterator> Iterator for Tw<I> where I::Item: Copy { type Item = (I::Item, I::Item); fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|x| (x, x)) } } fn f() -> impl Iterator<Item = (u8, u8)> { Tw(0u8..3) }\n", None, None),
+        ("struct Wr<'a>(&'a [u8]); impl<'a> Iterator for Wr<'a> { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } } fn f(v: &[u8]) -> impl Iterator<Item = &u8> { Wr(v) }\n", None, None),
+        ("struct S; impl Iterator for S { type Item = u8; fn next(&mut self) -> Option<u8> { None } } trait O { type Item; } impl O for S { type Item = u16; } fn f() -> impl Iterator<Item = u8> { S }\n", None, None),
+        ("trait O { type Item; } impl O for std::ops::Range<u8> { type Item = String; } fn f() -> impl Iterator<Item = u8> { 0u8..3 }\n", None, None),
+        ("fn f(v: &[u8]) -> impl Iterator<Item = u8> { v.iter().copied().collect::<Vec<_>>().into_iter() }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { return v.into_iter(); }\n", None, None),
+        ("fn f(v: Vec<u8>, b: bool) -> impl Iterator<Item = u8> { if b { return v.into_iter(); } Vec::new().into_iter() }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = u8> { let it: std::vec::IntoIter<u8> = v.into_iter(); it }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Option<String>> { v.into_iter().map(Some) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Box<String>> { v.into_iter().map(Box::new) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = Result<String, ()>> { v.into_iter().map(Ok) }\n", None, None),
+        ("fn f(v: Vec<String>) -> impl Iterator<Item = (String,)> { v.into_iter().map(|s| (s,)) }\n", None, None),
+        ("fn f(v: Vec<u8>) -> impl Iterator<Item = [u8; 1]> { v.into_iter().map(|s| [s]) }\n", None, None),
+        ("struct N(u8); fn f(v: Vec<u8>) -> impl Iterator<Item = N> { v.into_iter().map(N) }\n", None, None),
+        ("enum E { A(u8), B } fn f(v: Vec<u8>) -> impl Iterator<Item = E> { v.into_iter().map(E::A).chain(std::iter::once(E::B)) }\n", None, None),
+        ("struct G<T>(T); fn f(v: Vec<u8>) -> impl Iterator<Item = G<u8>> { v.into_iter().map(G) }\n", None, None),
+        ("fn f(v: &[(u8, u8)]) -> impl Iterator<Item = u8> + '_ { v.iter().map(|(a, b)| a + b) }\n", None, None),
+        ("fn f(s: &str) -> impl Iterator<Item = u8> + '_ { s.split(',').map(|x| x.parse().unwrap()) }\n", None, None),
+        ("fn f(v: &[i64]) -> impl Iterator<Item = i64> + '_ { v.iter().map(|x| -x) }\n", None, None),
+        ("fn f(s: &str) -> impl Iterator<Item = Result<u8, std::num::ParseIntError>> + '_ { s.split(',').map(|x| x.parse::<u8>()) }\n", None, None),
+        ("fn f() -> impl Iterator<Item = (char, u8)> { \"ab\".chars().zip(0u8..) }\n", None, None),
+    ]);
+}

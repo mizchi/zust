@@ -2261,6 +2261,10 @@ pub struct Insts {
     /// (`G: Get<&'a i32>`, session's placeholder_wave): checked for the regions a callee's bound that one proves has
     /// (regionck's rg_env_bound_args), which an instance's impl is no proof of; region errors only
     pub recheck_env: FxSet<u32>,
+    /// Of those, the instances of fns that instances were made of whose result is a type parameter their body ends
+    /// in a literal for (`-> T { () }`, session's placeholder_wave): checked for the mismatch of that, which an
+    /// instance with `()` for T hides; type mismatches only
+    pub recheck_ret: FxSet<u32>,
     /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
     /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
     /// so are the closures they request
@@ -2470,6 +2474,7 @@ impl Insts {
             recheck: FxSet::default(),
             recheck_static: FxMap::default(),
             recheck_env: FxSet::default(),
+            recheck_ret: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),

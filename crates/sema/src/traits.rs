@@ -3941,12 +3941,12 @@ impl Cx<'_> {
                         };
                     }
                     rigid |= !(self.rigid_env && bs.iter().all(|b| {
-                        self.known(b) || self.known_associated_bindings(t, b)
+                        self.known(b) || self.known_associated_bindings(t, b) || self.closure_bound_for_user_trait(b, tr)
                     }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
                 } else {
-                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b)));
+                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b) || self.closure_bound_for_user_trait(b, tr)));
                 }
             }
         }
@@ -4667,6 +4667,17 @@ impl Cx<'_> {
         let b = b.trim();
         !b.contains('<') && !b.contains('(') && !b.contains('=') && (self.db.user.contains(b) || STD_EXACT.contains(&b)
             || matches!(b, "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" | "?Sized"))
+    }
+
+    /// A closure trait's bound (`Fn ()`, `FnMut (u8) -> u32`), for a goal of one of the program's traits: its
+    /// supertraits are std's closure traits, so only the goal trait's impls can give the goal
+    /// (suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs, `f.method()` of `f: impl Fn()` with `impl Trait
+    /// for fn()`)
+    fn closure_bound_for_user_trait(&self, b: &str, tr: &str) -> bool {
+        let b = b.trim();
+        self.db.user.contains(tr)
+            && !["Fn", "FnMut", "FnOnce"].iter().any(|n| self.db.user.contains(*n))
+            && b.find('(').is_some_and(|k| matches!(b[..k].trim_end(), "Fn" | "FnMut" | "FnOnce"))
     }
 
     fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
