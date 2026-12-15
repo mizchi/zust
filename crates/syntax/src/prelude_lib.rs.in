@@ -14497,6 +14497,15 @@ impl<T: ?Sized> Rc<T> {
     pub fn as_ptr(this: &Rc<T>) -> *const T {
         this.p as *const T
     }
+    pub fn into_raw(this: Rc<T>) -> *const T {
+        let ptr = this.p as *const T;
+        __core_forget(this);
+        ptr
+    }
+    // The pointer must own a strong reference previously transferred by Rc::into_raw.
+    pub unsafe fn from_raw(ptr: *const T) -> Rc<T> {
+        Rc { p: ptr as *mut T }
+    }
 }
 
 impl<T: Clone> Rc<T> {
