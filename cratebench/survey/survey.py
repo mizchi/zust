@@ -240,15 +240,19 @@ def dir_of(r):
     return re.sub(r"[^A-Za-z0-9_-]+", "-", r["id"]).strip("-")
 
 
-def probe_manifest(r, member=False):
+def probe_dependency(r):
     fs = [f for f in r["features"].split(",") if f]
     dep = f'"={r["version"]}"'
     if fs:
         on = [f for f in fs if f != "-default"]
         dep = (f'{{ version = "={r["version"]}"' + (", default-features = false" if "-default" in fs else "") +
                (f', features = [{", ".join(chr(34) + f + chr(34) for f in on)}]' if on else "") + " }")
+    return f'{r["name"]} = {dep}\n'
+
+
+def probe_manifest(r, member=False):
     return (f'[package]\nname = "probe-{dir_of(r)}"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
-            f'[lib]\npath = "lib.rs"\n\n[dependencies]\n{r["name"]} = {dep}\n' + ("" if member else "\n[workspace]\n"))
+            f'[lib]\npath = "lib.rs"\n\n[dependencies]\n{probe_dependency(r)}' + ("" if member else "\n[workspace]\n"))
 
 
 def cmd_lock(a):
@@ -559,6 +563,32 @@ def survey_work(path):
     return work
 
 
+def verify_proc_macro_consumers(rows, work):
+    """Run a consumer of the catalog's proc macros absent from the protected library build graphs."""
+    features = {"async-trait": "", "strum": "derive", "strum_macros": "", "time": "macros", "time-macros": ""}
+    defaults = {r["name"]: r for r in rows if not r["features"]}
+    missing = features.keys() - defaults.keys()
+    if missing:
+        sys.exit("Proc macro consumer dependencies missing from crates.tsv: " + ", ".join(sorted(missing)))
+    dependencies = "".join(probe_dependency(defaults[name] | {"features": selected}) for name, selected in features.items())
+
+    with tempfile.TemporaryDirectory(prefix="proc-macro-consumers-", dir=work) as scratch:
+        package = Path(scratch)
+        (package / "src").mkdir()
+        shutil.copy(Path(HERE) / "proc_macro_consumers.rs", package / "src/main.rs")
+        shutil.copy(LOCK, package / "Cargo.lock")
+        (package / "Cargo.toml").write_text(
+            '[package]\nname = "survey-proc-macro-consumers"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
+            f'[dependencies]\n{dependencies}\n[workspace]\n')
+        code, _, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=package)
+        if code != 0:
+            sys.exit(f"Proc macro consumer dependency resolution failed:\n{err}")
+        code, out, err, _ = sh([ZAGO, "run", "--locked"], cwd=package, env={"CARGO_TARGET_DIR": str(package / "target")})
+        if code != 0:
+            sys.exit(f"Proc macro consumers failed (exit {code}):\n{out}{err}")
+    print("Proc macro consumers: async-trait, strum_macros, time-macros passed.")
+
+
 def cmd_verify(a):
     required = ratchet.read(PASSING)
     if a.base is not None:
@@ -567,7 +597,8 @@ def cmd_verify(a):
             sys.exit("Previously protected profiles removed from passing.txt: " + ", ".join(sorted(dropped)))
     if not required:
         sys.exit("No crate profiles are protected by passing.txt")
-    rows = [r for r in read_list() if ratchet.profile(r) in required]
+    catalog = read_list()
+    rows = [r for r in catalog if ratchet.profile(r) in required]
     missing = required - {ratchet.profile(r) for r in rows}
     if missing:
         sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
@@ -575,9 +606,11 @@ def cmd_verify(a):
         duplicates = sorted(value for value, count in collections.Counter(map(key, rows)).items() if count > 1)
         if duplicates:
             sys.exit(f"Duplicate protected {label} in crates.tsv: " + ", ".join(duplicates))
-    crates, _, _ = run_probes(rows, survey_work(a.work), a.parallel, False)
+    work = survey_work(a.work)
+    crates, _, _ = run_probes(rows, work, a.parallel, False)
     if not ratchet.report(required, crates):
         raise SystemExit(1)
+    verify_proc_macro_consumers(catalog, work)
 
 
 def cmd_run(a):
