@@ -9835,6 +9835,10 @@ impl Cx<'_> {
         if !sig.is_generic() {
             return Ok((id, sig));
         }
+        // (a hint that names a type parameter is the type inference's own type for a call it did not solve, the
+        // callee's parameter: `let r = P::run(|| || vec![1u8])` of `fn run<U, B: FnOnce() -> U, F: FnOnce() -> B>`
+        // gave `r` the type U. Here every type is a concrete one, so it is no hint; a written `_` (`Vec<_>`) is one)
+        let ret_hint = ret_hint.filter(|&t| !self.prog.has_param(t) || has_hole(self.prog, t));
         for (&pt, &at) in sig.params.iter().zip(arg_tys) {
             if !self.prog.match_ty(pt, at, &mut sol) {
                 // (a value coerced to a trait object whose trait's arguments are the callee's parameters, `a(&S(1u8))`
@@ -9921,6 +9925,16 @@ impl Cx<'_> {
             }
             _ => None,
         });
+        // (a hint that is the type inference's for a `let` with no type written, where a closure the arguments gave
+        // decides the rest by its Fn bound: that first. `let z = run(|| || 5u8)` of `fn run<U, B: FnOnce() -> U, F:
+        // FnOnce() -> B>`, whose U the inference took for i32, the integers' default, as it does not read B's bound)
+        if ret_hint.is_some()
+            && sol.contains(&None)
+            && !sig.has_self
+            && expressions.is_some_and(|(args, _, _)| args.first().is_some_and(|&a| a as *const Expr as usize == self.hint_args))
+        {
+            self.solve_from_fn_bounds(&sig, &mut sol);
+        }
         if let Some(rt) = ret_hint.filter(|_| sol.iter().any(|s| s.is_none())) {
             let mut s2 = sol.clone();
             if self.prog.match_ty(sig.ret, rt, &mut s2) {
@@ -9990,6 +10004,12 @@ impl Cx<'_> {
         if let Some(e) = self.ref_item_mismatch(&sig, &sol) {
             return err(span, e);
         }
+        // (a parameter that only the Fn bound of another names, where that one is a closure or a fn the arguments
+        // gave: `mk(|x| move |_| Some(x))` of `fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(f: F)`, whose
+        // B is the inner closure and U what it returns)
+        if sol.contains(&None) && !sig.has_self {
+            self.solve_from_fn_bounds(&sig, &mut sol);
+        }
         let args = match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
             Some(args) => args,
             // (the check again of a fn whose first stopped here (compile): `!` for what nothing decides, to find an
@@ -10000,6 +10020,21 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        // (a type parameter whose value is a closure that is no argument's, only what another's Fn bound gives (B of
+        // `fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>`, the closure F returns): that closure against B's
+        // own bound, of which rustc deduces its signature. Before, the mismatch was found in the callee's body)
+        if !sig.has_self
+            && sig.generics.len() > 1
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+        {
+            let mut kinds = vec![];
+            if let Some(e) = self.nested_closure_bound_error(&sig, &args, &mut kinds) {
+                return err(span, e);
+            }
+            if !kinds.is_empty() {
+                self.insts.lock().unwrap().kind_want.extend(kinds);
+            }
+        }
         // Check the lookup's Borrow goal with the selected Q and the caller's where clauses.
         if self.user_code && self.env_rigid && sig.has_self
             && let [receiver, _] = arg_tys
@@ -17165,11 +17200,88 @@ impl Cx<'_> {
         }
     }
 
+    /// Of a call solved with args, a type parameter whose value is a closure that no parameter's type names (one
+    /// another's Fn bound returns), checked against its own one Fn bound: E0631 for a parameter annotated with another
+    /// type, E0308 for another result. Only types with no reference, trait object, `!`, fn pointer, box or closure in
+    /// them, which a coercion or the closure's own inference cannot make the bound's. The bound's kind, `Fn` or
+    /// `FnMut`, goes in kinds by the closure's fn id (Insts::kind_want)
+    #[cold]
+    #[inline(never)]
+    fn nested_closure_bound_error(&self, sig: &FnSig, args: &[Ty], kinds: &mut Vec<(u32, &'static str)>) -> Option<String> {
+        fn plain(prog: &crate::program::Program, t: Ty, d: u32) -> bool {
+            match t {
+                Ty::Ref(..) | Ty::Ptr(..) | Ty::Dyn(_) | Ty::Fn(_) | Ty::Never | Ty::Param(_) | Ty::Assoc(_) | Ty::Box(_) | Ty::Slice(_) | Ty::Str | Ty::ConstArg(_) => false,
+                Ty::Array(i, _) => plain(prog, *i, d + 1),
+                Ty::Struct(s) => {
+                    d < 4
+                        && !prog.closure_of_struct.contains_key(&prog.base_of(s))
+                        && !prog.is_async_fut(s)
+                        && !prog.holds_placeholder(t, 0)
+                        && prog.structs[s as usize].args.iter().all(|&a| plain(prog, a, d + 1))
+                }
+                _ => true,
+            }
+        }
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        for (k, (_, bs)) in sig.generics.iter().enumerate() {
+            let Some(&Ty::Struct(cs)) = args.get(k) else { continue };
+            let Some(&cid) = self.prog.closure_of_struct.get(&self.prog.base_of(cs)) else { continue };
+            if sig.params.iter().any(|&p| matches!(p, Ty::Param(j) | Ty::Ref(_, &Ty::Param(j)) if j as usize == k)) {
+                continue;
+            }
+            let mut fbs = bs.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b));
+            let (Some((kind, bps, bret)), None) = (fbs.next(), fbs.next()) else { continue };
+            match kind.as_str() {
+                "Fn" => kinds.push((cid, "Fn")),
+                "FnMut" => kinds.push((cid, "FnMut")),
+                _ => {}
+            }
+            let (np, nc) = self.prog.closures.get(&cid).map_or((0, 0), |cd| (cd.n_parent, cd.captures.len()));
+            let s0 = &self.prog.sigs[cid as usize];
+            let cargs = &self.prog.structs[cs as usize].args;
+            if s0.params.len() != bps.len() + 1 {
+                continue;
+            }
+            for (j, b) in bps.iter().enumerate() {
+                let gp = s0.params[j + 1];
+                if matches!(gp, Ty::Param(i) if i as usize >= np + nc) {
+                    continue;
+                }
+                let at = self.prog.subst(gp, cargs);
+                let Ok(bb) = self.prog.resolve_bound_g(b, &names, sig.self_ty) else { continue };
+                let bb = self.prog.subst(bb, args);
+                if at != bb && plain(self.prog, at, 0) && plain(self.prog, bb, 0) {
+                    return Some(format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", self.prog.tn(at), self.prog.tn(bb)));
+                }
+            }
+            let got = self.prog.subst(s0.ret, cargs);
+            let Ok(want) = self.prog.resolve_bound_g(&bret, &names, sig.self_ty) else { continue };
+            let want = self.prog.subst(want, args);
+            if got != want && plain(self.prog, got, 0) && plain(self.prog, want, 0) {
+                return Some(format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got)));
+            }
+        }
+        None
+    }
+
     /// The parameters of a fn that only another parameter's Fn bound names (`F: FnOnce(A) -> Result<T>`), from what
-    /// that one, solved, is called as: a closure's, a fn's or a fn pointer's parameters and result
+    /// that one, solved, is called as: a closure's, a fn's or a fn pointer's parameters and result. Until nothing
+    /// more is solved, for a chain of them (`F: Fn() -> G, G: Fn() -> H, H: Fn() -> U`, closures that return closures)
     #[cold]
     #[inline(never)]
     fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let mut open = sol.iter().filter(|s| s.is_none()).count();
+        for _ in 0..sig.generics.len() {
+            self.solve_from_fn_bounds_once(sig, sol);
+            let now = sol.iter().filter(|s| s.is_none()).count();
+            if now == 0 || now == open {
+                break;
+            }
+            open = now;
+        }
+    }
+
+    fn solve_from_fn_bounds_once(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         for (k, (_, bs)) in sig.generics.iter().enumerate() {
             let Some((ps, r)) = sol.get(k).copied().flatten().and_then(|ct| self.prog.callable_sig(ct)) else { continue };
