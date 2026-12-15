@@ -3017,7 +3017,7 @@ impl Session {
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name))
         let r = self.build(&src, output).map_err(|e| if map.files.len() > 1 { self.ctx.map.relocate_err(&e) } else { e });
-        self.ctx = CrateCtx::default();
+        crate::session::drop_aside(std::mem::take(&mut self.ctx));
         self.last_map = Some(map);
         r
     }
@@ -3368,7 +3368,7 @@ impl Session {
             let rec = std::mem::take(&mut self.rec);
             self.ws_types.insert(name.clone(), rec);
         }
-        self.ctx = CrateCtx::default();
+        crate::session::drop_aside(std::mem::take(&mut self.ctx));
         out
     }
 
@@ -3436,6 +3436,7 @@ impl Session {
             }
         };
         r.items_parsed = a.n_parsed;
+        crate::session::drop_aside(a);
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
@@ -3455,7 +3456,7 @@ impl Session {
             std::fs::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
             changed = true;
         }
-        self.ctx = CrateCtx::default();
+        crate::session::drop_aside(std::mem::take(&mut self.ctx));
         Ok((r, changed, now_ns() - t1))
     }
 
@@ -4735,7 +4736,7 @@ impl Session {
         if stamped {
             self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
-        self.ctx = CrateCtx::default();
+        crate::session::drop_aside(std::mem::take(&mut self.ctx));
         if self.opts.time {
             eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
         }

@@ -19896,6 +19896,7 @@ impl Session {
         }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
+        drop_aside(a);
         d
     }
 }
@@ -28688,4 +28689,10 @@ fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
         }
         t => t.clone(),
     }
+}
+
+/// Drops v on a thread of its own: freeing the analysis of a crate with large dependencies takes milliseconds that
+/// the caller need not wait for (a process that exits first does not free it at all)
+pub(crate) fn drop_aside<T: Send + 'static>(v: T) {
+    let _ = std::thread::Builder::new().name("drop".into()).spawn(move || drop(v));
 }
