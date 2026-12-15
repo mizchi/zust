@@ -754,8 +754,10 @@ impl Cx<'_> {
                 let ot = opt(self, st)?;
                 let Ty::Struct(oi) = ot else { unreachable!() };
                 let out = self.temp(ot);
-                let vpos = |this: &Self, n: &str| this.prog.structs[oi as usize].variants.iter().position(|v| v.name == n).unwrap();
-                let (some_vi, none_vi) = (vpos(self, "Some"), vpos(self, "None"));
+                // (an error, not a panic: a panic here ended `zago check` of all of gpui's graph)
+                let vpos = |this: &Self, n: &str| this.prog.structs[oi as usize].variants.iter().position(|v| v.name == n)
+                    .ok_or_else(|| format!("`{}` has no variant `{n}`", this.prog.structs[oi as usize].name));
+                let (some_vi, none_vi) = (vpos(self, "Some")?, vpos(self, "None")?);
                 let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
                 let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
                 let c = self.b.ins().band(c1, c2);
@@ -814,9 +816,9 @@ impl Cx<'_> {
                         .variants
                         .iter()
                         .position(|v| v.name == n)
-                        .unwrap()
+                        .ok_or_else(|| format!("`{}` has no variant `{n}`", this.prog.structs[oi as usize].name))
                 };
-                let (some_vi, none_vi) = (vpos(self, "Some"), vpos(self, "None"));
+                let (some_vi, none_vi) = (vpos(self, "Some")?, vpos(self, "None")?);
                 let inb = self.b.create_block();
                 let outb = self.b.create_block();
                 let done = self.b.create_block();
