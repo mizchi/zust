@@ -11568,6 +11568,7 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
+                            || matches!(n, "Ok" | "Error") && self.tdb.future_projection_pattern(tr, n).is_some()
                             || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }

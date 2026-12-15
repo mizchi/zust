@@ -5427,7 +5427,17 @@ impl Cx<'_> {
                     if keep {
                         self.keep_overload.set(Some(id));
                     }
+                    // Keep the region of an earlier Pin::as_mut access loan
+                    // through a by-value pin call such as a field projection.
+                    let track_regions = self.rg_on() && self.prog.is_prelude_pin(base) && !self.bk.pin_reborrows.is_empty();
+                    if track_regions && let Ty::Struct(pin) = p0t {
+                        self.rg_recv(recv, p0t, pin, Some(e), false);
+                        self.rg.call_sp = borrowck::pos(e);
+                    }
                     let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    if track_regions {
+                        self.rg_took_call(e);
+                    }
                     if keep {
                         self.keep_overload.set(None);
                     }
@@ -5901,6 +5911,12 @@ impl Cx<'_> {
         }
         self.bk.store_args = stores0;
         self.rg_took_call(e);
+        if method == "as_mut" && r.is_ok()
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+            && matches!(recv_ty, Ty::Ref(true, Ty::Struct(pin)) if self.prog.is_prelude_pin(*pin))
+        {
+            self.bk_pin_reborrow(e);
+        }
         if into_recv {
             let mut srcs = self.bk_frame_end();
             if matches!(recv_ty, Ty::Ref(true, _)) {
@@ -8433,7 +8449,16 @@ impl Cx<'_> {
             } else if self.static_result(&self.prog.sigs[id as usize]) && !self.bk_ret_from(id, 0) {
                 Some(true)
             } else if !via_deref && !matches!(recv_ty, Ty::Ref(..)) {
-                self.recv_apart(id, recv_ty)
+                self.recv_apart(id, recv_ty).or_else(|| {
+                    // Future's Output can carry borrows held by Self, including
+                    // named lifetimes in a concrete impl's return type.
+                    let sig = &self.prog.sigs[id as usize];
+                    (self.prog.names[id as usize].path_tail() == Some("poll")
+                        && (sig.impl_trait.as_deref() == Some("Future") || sig.trait_of.as_deref() == Some("Future"))
+                        && !self.prog.user_traits.contains("Future")
+                        && self.prog.pinned_reference(recv_ty).is_some_and(|(mutable, _)| mutable))
+                        .then_some(false)
+                })
             } else {
                 None
             }
