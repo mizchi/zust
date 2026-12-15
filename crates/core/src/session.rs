@@ -6355,6 +6355,9 @@ fn opaque_auto_trait_cycle(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
 /// opaque-type-error.rs)
 fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
+    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
+        return None;
+    }
     // (the results, by the fn's name: the written result, its bounds)
     let mut ops: FxMap<&str, (u32, String, Vec<String>)> = FxMap::default();
     // (and the futures of `async fn`s and of fns written `-> impl Future<Output = T>`, which zustc gives one type,
@@ -6389,6 +6392,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
     if ops.is_empty() {
         return None;
     }
+    let result_names: FxSet<_> = ops.keys().filter_map(|name| name.rsplit("::").next()).collect();
     #[derive(Clone, PartialEq)]
     enum K {
         // (the result of the fn with this id)
@@ -6785,7 +6789,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
     for id in 0..prog.sigs.len() {
         let Some(it) = prog.item_of.get(id).copied().flatten().filter(|&ii| ii < prog.prelude_from).and_then(|ii| items.get(ii as usize)) else { continue };
         // (only a body that names one of the results)
-        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|w| ops.keys().any(|n| n.rsplit("::").next() == Some(w)))) {
+        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) {
             continue;
         }
         let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
