@@ -11663,6 +11663,7 @@ impl Program {
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
                             || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
+                            || n == "Iter" && matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs")
                             || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
                                 && !self.user_traits.contains(tr)
                             || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {

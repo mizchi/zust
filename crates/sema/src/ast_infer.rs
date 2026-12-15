@@ -5147,6 +5147,31 @@ impl Inf<'_> {
             RANGE_VALUES.store(true, std::sync::atomic::Ordering::Relaxed);
             return self.var();
         }
+        // The standard HashMap index yields its mapped value for an exact
+        // key type, including a key accessed through Borrow's reference impl.
+        let is_hash_map = |prog: &Program, sid| {
+            let base = prog.base_of(sid);
+            prog.structs[base as usize].name == "HashMap"
+                && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
+        };
+        let matches_key = |key, index| matches!(index, Some(index @ Ty::Ref(_, pointee))
+            if key == index || key == *pointee);
+        match self.shape[r as usize] {
+            Some(Shape::Adt(sid, start, count)) if count >= 2 && is_hash_map(self.prog, sid) => {
+                let key = self.adt_args[start as usize];
+                if let Some(key) = self.resolve(key) && matches_key(key, self.resolve(i)) {
+                    return self.adt_args[start as usize + 1];
+                }
+            }
+            Some(Shape::Known(Ty::Struct(sid))) if is_hash_map(self.prog, sid) => {
+                if let [key, value, ..] = self.prog.structs[sid as usize].args.as_slice()
+                    && matches_key(*key, self.resolve(i))
+                {
+                    return self.known(*value);
+                }
+            }
+            _ => {}
+        }
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
