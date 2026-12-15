@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797310029105,
+  "lastUpdate": 1797310038350,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -312748,6 +312748,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 273.652,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6d3ad6fb01b50a94aea68257de3054cd542bd417",
+          "message": "Infer callback types through associated and forwarded trait bounds (#2064)\n\n* Link blanket adapter projections to their callable result\n\n* Infer extension trait arguments from caller and callback bounds\n\n* Infer callback inputs through trait impls with built-in bindings",
+          "timestamp": "2026-12-15T13:37:32+09:00",
+          "tree_id": "92c6095dddf89a076b556809ad6a957ac477a14f",
+          "url": "https://github.com/mizchi/zust/commit/6d3ad6fb01b50a94aea68257de3054cd542bd417"
+        },
+        "date": 1797310037260,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.717,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.431,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.413,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 32.255,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.216,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.57,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.311,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 404.907,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 272.668,
             "unit": "MiB"
           }
         ]
