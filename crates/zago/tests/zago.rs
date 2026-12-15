@@ -86,6 +86,64 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn primitive_try_from_resolves_a_dependency_impl() {
+    let project = Scratch::new("primitive-try-from-dependency");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "convert-app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+convert-value = { path = "value" }
+[workspace]
+"#),
+        ("value/Cargo.toml", r#"[package]
+name = "convert-value"
+version = "0.1.0"
+edition = "2021"
+"#),
+        ("value/src/lib.rs", r#"
+pub struct Value(pub i64);
+
+impl TryFrom<Value> for i64 {
+    type Error = Value;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        if value.0 > 0 { Ok(value.0) } else { Err(value) }
+    }
+}
+"#),
+        ("src/main.rs", r#"
+use convert_value::Value;
+
+struct BigInt(Value);
+
+impl From<BigInt> for Value {
+    fn from(value: BigInt) -> Self { value.0 }
+}
+
+impl TryFrom<BigInt> for i64 {
+    type Error = BigInt;
+
+    fn try_from(value: BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(Value::from(value)).map_err(BigInt)
+    }
+}
+
+fn main() {
+    assert_eq!(i64::try_from(BigInt(Value(3))).ok(), Some(3));
+    assert_eq!(i64::try_from(BigInt(Value(-2))).err().unwrap().0.0, -2);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let (ok, _, err) = zago(&["run", "--offline", "--locked"], &manifest, &project.0);
+    assert!(ok, "zago run: {err}");
+}
+
+#[test]
 fn path_workspace() {
     let m = fixture("path-ws/Cargo.toml");
     let t = tdir("path-ws");
