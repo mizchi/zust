@@ -600,8 +600,11 @@ pub fn items(src: &str) -> Vec<StubItem> {
         // (nor a member of a body that opens within those tokens, `impl Table { const SHIFT: usize = 6; }` / `trait
         // T { type Out; }`: the item is the block, which ends at its `}`; read as a const it would run on to the next
         // `;`, and the item after it, taken for a part of it, would be removed with it where the type is not reached)
+        // (nor a lifetime, `impl Names<'static> { .. }` (regex-automata's captures.rs), which would take the impls
+        // after it up to the next `;` for one)
         let semi_kind = (j..n.min(j + 4))
             .take_while(|&q| !sym(q, b'{'))
+            .filter(|&q| !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\''))
             .any(|q| id(q, b"const") && !const_fn(q) && !generic_const(q) || id(q, b"static") || id(q, b"use") || id(q, b"type"));
         // (`#![..]` (an inner attribute) is one by itself)
         if sym(k, b'#') && sym(k + 1, b'!') && sym(k + 2, b'[') && close[k + 2] != usize::MAX {
