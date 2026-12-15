@@ -997,11 +997,20 @@ impl TraitDb {
             let maybe_unsized = gn.iter().take(64).enumerate()
                 .filter(|(_, g)| s.adt_unsized.iter().any(|u| u == *g))
                 .fold(0u64, |bits, (i, _)| bits | 1 << i);
-            let clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
+            let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
             if future_binding {
+                // These clauses are used only to normalize the shape of Future::Output.
+                // The normalization path proves the standard output equality it reads.
+                if clause.loose && clause.body.iter().filter(|pred| {
+                    pred.raw.contains('=') && !db.user.contains(&pred.tr)
+                }).all(|pred| pred.tr == "Future" && pred.eqs_read && pred.hr.is_none()
+                    && pred.args.as_deref() == Some(&[]) && matches!(pred.eqs.as_slice(), [(name, _)] if name == "Output"))
+                {
+                    clause.exact = true;
+                }
                 if let Some(Ty::Struct(id)) = clause.self_ty
                     && clause.exact && clause.assocs.iter().any(|(member, ty)| {
-                        member == "Output" && (matches!(ty, Ty::Param(_)) || p.mentions_assoc(*ty))
+                        member == "Output" && (p.has_param(*ty) || p.mentions_assoc(*ty))
                     })
                 {
                     db.future_output_clauses.entry(p.base_of(id)).or_default().push(clause);
@@ -3557,7 +3566,7 @@ impl Cx<'_> {
                 return Ans::No;
             }
             // Types with borrowed inputs may need a higher-ranked signature comparison.
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(
@@ -4264,6 +4273,13 @@ impl Cx<'_> {
     fn solve_pred(&mut self, fuel: u32, w: &Pred) -> Ans {
         let defaults = w.args.as_deref().and_then(|args| self.supertrait_default_args(&w.tr, w.ty, args));
         let args = defaults.as_deref().or(w.args.as_deref());
+        if self.search.region_free && self.norm_depth > 0 && w.tr == "Future" && !self.db.user.contains("Future")
+            && w.eqs_read && args == Some(&[])
+            && let [(name, expected)] = w.eqs.as_slice() && name == "Output"
+            && let Some(actual) = self.normalize(w.ty, name, Some("Future"), args)
+        {
+            return if actual == *expected { Ans::Yes } else { Ans::No };
+        }
         let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, args);
         if r == Ans::No || w.eqs.is_empty() {
             return r;
@@ -4936,6 +4952,14 @@ impl Cx<'_> {
             })
     }
 
+    /// A boxed standard error with the default object bound has a known layout.
+    /// Region checking still decides whether a value may enter that object.
+    fn layout_boxed_error(&self, ty: Ty) -> bool {
+        self.search.region_free && self.norm_depth > 0 && !self.db.user.contains("Error")
+            && matches!(ty, Ty::Box(Ty::Dyn(object)) if matches!(crate::types::dyn_autos(object).0,
+                "Error" | "std::error::Error" | "core::error::Error"))
+    }
+
     /// Standard `Into` reverses the same `From` obligation. Use only conversions
     /// we can prove from resolved types, since this can select a blanket impl.
     #[cold]
@@ -4946,7 +4970,7 @@ impl Cx<'_> {
         if source == target {
             // Equal erased references need not be the same Rust type. A rigid
             // parameter, in contrast, denotes the same type at both positions.
-            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0);
+            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0) || self.layout_boxed_error(source);
         }
         let Ty::Box(Ty::Dyn(object)) = target else { return false };
         let (error, send, sync) = crate::types::dyn_autos(object);

@@ -9271,7 +9271,8 @@ impl Program {
 
     /// An object binding has one declaring trait, including inherited members.
     pub(crate) fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
-        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()));
+        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()))
+            || tr == "Future" && member == "Output" && !self.user_traits.contains(tr);
         let traits = self.supertrait_repetitions(principal);
         let mut owners = traits.iter().filter(|(tr, _)| declares(tr));
         let (&owner, &repeated) = owners.next()?;
@@ -11331,6 +11332,14 @@ impl Program {
         let mut qualified = ty.clone();
         qualify_bound_projections(self, &mut qualified, generics, &projections, self_ty, true, 0);
         Some(qualified)
+    }
+
+    /// Read a callable bound with the trait that owns any parameter projections.
+    pub(crate) fn resolve_callable_bound_type(
+        &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<Ty>,
+    ) -> R<Ty> {
+        let qualified = self.qualify_parameter_bound_type(ty, generics, None);
+        self.resolve_bound_g(qualified.as_ref().unwrap_or(ty), names, self_ty)
     }
 
     /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
@@ -14628,7 +14637,17 @@ impl Program {
                 let [Ty::Box(object) | Ty::Ref(true, object)] = self.structs[id as usize].args.as_slice() else { return None };
                 **object
             }
-            _ => return self.builtin_async_output(ty),
+            Ty::Struct(id) => {
+                let base = self.base_of(id);
+                if let [_, output] = self.structs[id as usize].args.as_slice()
+                    && self.structs[base as usize].name == "__PollFn"
+                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                {
+                    return Some(*output);
+                }
+                return self.builtin_async_output(ty);
+            }
+            _ => return None,
         };
         let Ty::Dyn(bounds) = object else { return None };
         self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")

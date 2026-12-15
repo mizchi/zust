@@ -6,6 +6,8 @@ use crate::types::{Ty, intern};
 
 pub type R<T> = Result<T, String>;
 
+const FUTURE_OUTPUT: &str = "#tr:Future:Output";
+
 thread_local! {
     /// how deep the typing of generic `impl Trait` fns' bodies is nested (Solver::apply_self)
     static OPAQUE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1260,6 +1262,11 @@ impl<'p> Solver<'p> {
             return None;
         }
         let r = self.find(v);
+        if let (member, Some(tr)) = crate::ast_types::split_trait_assoc(name)
+            && let Some(component) = self.future_projection_component(v, tr, member, depth)
+        {
+            return Some(component);
+        }
         match self.shape[r as usize] {
             Some(Shape::Known(t)) => {
                 let a = self.prog.assoc_of(t, name)?;
@@ -1267,7 +1274,7 @@ impl<'p> Solver<'p> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
-                let standard_future = name.strip_prefix(crate::ast_types::TRAIT_ASSOC) == Some("Future:Output")
+                let standard_future = name == FUTURE_OUTPUT
                     && !prog.user_traits.contains("Future");
                 if standard_future && l == 1 {
                     if prog.is_std_ready(b) || prog.is_async_fut(b) {
@@ -1388,17 +1395,19 @@ impl<'p> Solver<'p> {
                 {
                     pv[output as usize] = Some(result);
                 }
-                if standard_future {
+                if standard_future || tr.is_none() && name == "Output" && def.trait_name == "Future"
+                    && !prog.user_traits.contains("Future")
+                {
                     let (source, inputs) = prog.future_output_bounds(def);
                     if !inputs.is_empty() && defs.next().is_none() && vars.len() == sargs.len()
                         && sargs.iter().enumerate().all(|(i, ty)| matches!(ty, Ty::Param(_)) && !sargs[..i].contains(ty))
                     {
                         let output = source.and_then(|index| pv[index as usize])
-                            .and_then(|source| self.assoc_var_at(source, qualified, depth + 1))
+                            .and_then(|source| self.assoc_var_at(source, FUTURE_OUTPUT, depth + 1))
                             .unwrap_or_else(|| self.known_g(value, &mut pv));
                         let mut outputs = Vec::with_capacity(inputs.len());
                         for &input in inputs {
-                            let Some(other) = pv[input as usize].and_then(|v| self.assoc_var_at(v, qualified, depth + 1)) else { continue };
+                            let Some(other) = pv[input as usize].and_then(|v| self.assoc_var_at(v, FUTURE_OUTPUT, depth + 1)) else { continue };
                             if !self.fit_compat(FitBind::Var(output), FitBind::Var(other), 0)
                                 || outputs.iter().any(|&out| !self.fit_compat(FitBind::Var(out), FitBind::Var(other), 0))
                             {
@@ -1776,12 +1785,12 @@ impl<'p> Solver<'p> {
             let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
             let Some((cps, cr)) = self.callable(v, ps.len()) else { continue };
             for (t, c) in ps.iter().zip(cps) {
-                if let Ok(t) = self.prog.resolve_bound_g(t, &names, self_ty) {
+                if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
                     let k = self.known_g(t, pv);
                     self.unify(c, k);
                 }
             }
-            if let Ok(t) = self.prog.resolve_bound_g(&r, &names, self_ty) {
+            if let Ok(t) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) {
                 let k = self.known_g(t, pv);
                 self.unify(cr, k);
             }
@@ -2653,7 +2662,7 @@ impl<'p> Solver<'p> {
     }
 
     /// `<v as Future>::Output`: of Future's impl only, not another trait's `Output` the type has too
-    fn future_output_var(&mut self, v: u32) -> Option<u32> {
+    pub(crate) fn future_output_var(&mut self, v: u32) -> Option<u32> {
         let mut future = self.find(v);
         for _ in 0..8 {
             let Some(Shape::Adt(base, start, 1)) = self.shape[future as usize] else { break };

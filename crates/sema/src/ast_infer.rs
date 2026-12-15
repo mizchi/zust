@@ -1584,7 +1584,15 @@ impl Inf<'_> {
                         continue;
                     }
                     for (name, ty) in names {
-                        if let Some(assoc) = self.projection_var(var, &seg.name, &trait_args, name) {
+                        let assoc = if name == "Output" && trait_args.is_empty()
+                            && !self.prog.user_traits.contains("Future")
+                            && (seg.name == "Future" || self.prog.object_binding_owner(&seg.name, name) == Some("Future"))
+                        {
+                            self.s.future_output_var(var)
+                        } else {
+                            self.projection_var(var, &seg.name, &trait_args, name)
+                        };
+                        if let Some(assoc) = assoc {
                             let expected = self.ty_var(ty);
                             self.unify(assoc, expected);
                         }
