@@ -1169,6 +1169,30 @@ impl TraitDb {
         cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
     }
 
+    pub(crate) fn has_future_projection(&self, tr: &str) -> bool {
+        let Some([clause]) = self.clauses.get(tr).map(Vec::as_slice) else { return false };
+        clause.assocs.iter().any(|(member, _)| self.future_projection_pattern(tr, member).is_some())
+    }
+
+    pub(crate) fn future_projection_pattern(&self, tr: &str, member: &str) -> Option<(usize, u8, Ty, u8)> {
+        let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
+        if !(clause.exact || clause.loose) || !clause.where_ok || clause.args.as_deref() != Some(&[]) || self.user.contains("Future") {
+            return None;
+        }
+        let Some(Ty::Param(receiver)) = clause.self_ty else { return None };
+        let Ty::Param(component) = clause.assocs.iter().find(|(name, _)| name == member)?.1 else { return None };
+        // This path applies only when a single Future output equality is the
+        // impl's whole predicate. Leave general loose clauses to trait solving.
+        let [pred] = clause.body.as_slice() else { return None };
+        if pred.ty != Ty::Param(receiver) || pred.tr != "Future" || pred.hr.is_some()
+            || !pred.eqs_read || pred.args.as_deref() != Some(&[]) || pred.raw.contains('\'')
+        {
+            return None;
+        }
+        let [(name, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
+        (name == "Output").then_some((clause.n, receiver, *pattern, component))
+    }
+
     fn nominal_impl_indexes(&self, p: &Program) -> &FxMap<String, NominalImpls> {
         self.nominal_impls.get_or_init(|| {
             self.clauses.iter().filter(|(_, clauses)| clauses.len() > INDEX_IMPLS_AFTER)

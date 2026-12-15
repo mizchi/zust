@@ -1159,6 +1159,7 @@ pub struct Program {
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
     /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
     assoc_iter_item_bounds: FxMap<u32, Vec<(u8, Ty)>>,
+    assoc_future_outputs: FxMap<u32, (Option<u8>, Vec<u8>)>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -3859,6 +3860,7 @@ impl Program {
             unwind_safe: None,
             assoc_param_fn_bounds: FxMap::default(),
             assoc_iter_item_bounds: FxMap::default(),
+            assoc_future_outputs: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
@@ -4936,6 +4938,7 @@ impl Program {
                         p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                     }
                     p.note_iterator_item_bounds(items, sums, ii, &gn);
+                    p.note_future_output_bounds(items, sums, ii, &gn);
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -5010,6 +5013,7 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
                 early.push((ii, k));
@@ -5264,6 +5268,7 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
             }
@@ -19437,6 +19442,78 @@ impl Program {
         if !inputs.is_empty() {
             self.assoc_iter_item_bounds.insert(self.assocs.len() as u32 - 1, inputs);
         }
+    }
+
+    /// Future adapters can state that two component futures have the same output.
+    fn note_future_output_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
+        let Some(def) = self.assocs.last() else { return };
+        let Ty::Assoc(output) = def.value else { return };
+        if def.name != "Output" || def.trait_name != "Future" || self.user_traits.contains("Future") {
+            return;
+        }
+        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
+        let summary = &sums[header as usize];
+        if summary.hdr_regions.is_some() {
+            return;
+        }
+        // Reuse the type parameter's Future::Output variable when the impl
+        // header establishes which trait owns the written projection.
+        let source = match (output.base, crate::ast_types::split_trait_assoc(&output.name)) {
+            (Ty::Param(index), ("Output", Some("Future"))) => Some(index),
+            (Ty::Param(index), ("Output", None)) if names.get(index as usize).is_some_and(|name| {
+                summary.impl_generics.iter().find(|(parameter, _)| parameter == name).is_some_and(|(_, bounds)| {
+                    bounds.iter().any(|bound| crate::traits::trait_name(bound) == "Future")
+                })
+            }) => Some(index),
+            _ => None,
+        };
+        let mut inputs = Vec::new();
+        for (name, bounds) in &summary.impl_generics {
+            let Some(index) = names.iter().position(|candidate| candidate == name) else { continue };
+            if !self.names_param(def.self_ty, index as u8) {
+                continue;
+            }
+            if bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Future")
+                .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
+                .any(|(member, mut ty)| {
+                    if member != "Output" {
+                        return false;
+                    }
+                    let mut projections = FxSet::default();
+                    param_projection_names(&ty, &mut projections);
+                    qualify_bound_projections(self, &mut ty, &summary.impl_generics, &projections, summary.impl_self_ty.as_ref(), true, 0);
+                    let written = self.resolve_g(&ty, names).ok();
+                    // The bound and the associated type's value may have been
+                    // lowered with different qualification of the same Output.
+                    written == Some(def.value) || matches!(written, Some(Ty::Assoc(other))
+                        if source.map(Ty::Param) == Some(other.base)
+                            && matches!(crate::ast_types::split_trait_assoc(&other.name), ("Output", None | Some("Future"))))
+                })
+            {
+                inputs.push(index as u8);
+            }
+        }
+        if !inputs.is_empty() {
+            self.assoc_future_outputs.insert(self.assocs.len() as u32 - 1, (source, inputs));
+        }
+    }
+
+    pub(crate) fn future_output_bounds(&self, def: &AssocDef) -> (Option<u8>, &[u8]) {
+        if self.assoc_future_outputs.is_empty() {
+            return (None, &[]);
+        }
+        let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assoc_future_outputs.get(&(at as u32)).map_or((None, &[]), |(source, inputs)| (*source, inputs.as_slice()))
+    }
+
+    pub(crate) fn has_future_output_equality(&self, base: u32) -> bool {
+        self.assoc_future_outputs.keys().any(|&index| {
+            matches!(self.assocs[index as usize].self_ty, Ty::Struct(id) if self.base_of(id) == base)
+        })
+    }
+
+    pub(crate) fn has_future_output_equalities(&self) -> bool {
+        !self.assoc_future_outputs.is_empty()
     }
 
     pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[(u8, Ty)] {

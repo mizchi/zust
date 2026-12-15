@@ -2,6 +2,20 @@
 use zustc::{Options, Session};
 
 #[test]
+fn future_output_equality_rejects_conflicting_branches() {
+    let source = include_str!("acg/future_result_branch_outputs.rs");
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let invalid = source.replace("future::ready(Err(\"stopped\"))", "future::ready(Err::<u64, _>(\"stopped\"))");
+    assert_ne!(invalid, source);
+    let adapter = invalid.lines().position(|line| line.contains("adapt(|i|")).unwrap() + 1;
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.line == adapter), "{diagnostics:?}");
+}
+
+#[test]
 fn iterator_callback_parameter_requires_the_method_bound() {
     let source = r#"
 trait BitBlock { fn count_ones(self) -> u32; }
