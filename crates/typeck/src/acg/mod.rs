@@ -6644,6 +6644,15 @@ impl Cx<'_> {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
             }
+            // A qualified Box function still requires the named trait when receiver lookup finds no impl.
+            if let [tr, _] = p.segs.as_slice()
+                && matches!(t, Ty::Box(_))
+                && tr.args.is_empty()
+                && self.prog.tdb.user.contains(&tr.name)
+                && self.prog.tdb.holds(self.prog, t, &tr.name) == crate::traits::Ans::No
+            {
+                return None;
+            }
             let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
             return Some((i, &self.prog.sigs[i as usize]));
         }

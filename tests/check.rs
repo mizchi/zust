@@ -11750,3 +11750,23 @@ fn dyn_future_rejects_incompatible_delegated_output() {
     let diagnostics = session.check(&src);
     assert!(diagnostics.iter().any(|d| d.msg.contains("as Future>::Output == u8") && d.msg.contains("it is `u64` (E0271)")), "{diagnostics:?}");
 }
+
+#[test]
+fn boxed_associated_function_requires_the_named_trait() {
+    let src = r#"
+struct Pattern;
+struct Other;
+trait Parse { fn parse() -> Self; }
+impl Parse for Pattern { fn parse() -> Self { Self } }
+impl<T: Parse> Parse for Box<T> { fn parse() -> Self { Box::new(T::parse()) } }
+trait ParseQuote { fn parse() -> Self; }
+impl ParseQuote for Box<Other> { fn parse() -> Self { Box::new(Other) } }
+fn main() {
+    let parse = <Box<Pattern> as ParseQuote>::parse;
+    let _ = parse();
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(src);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("ParseQuote")), "{diagnostics:?}");
+}
