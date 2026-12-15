@@ -5819,11 +5819,11 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         (Some(at), m) => format!("{}:{}: {m}", it.line + at.line as usize - 1, at.col + 1),
                     });
                 }
-                let holed = f.sig.ret.as_ref().and_then(|t| match t {
-                    crate::parse::Ty::Impl(bounds) => {
-                        (prog.has_std_future_output_bound(bounds) || crate::ast_summary::opaque_fn_type(t).is_some()).then(|| t.clone())
-                    }
-                    _ => Some(opaque_holes(t)),
+                // (an `impl` result kept as written, its bindings what each instance's body is inferred with: `fn
+                // k<T>() -> impl Iterator<Item = u8> { std::iter::empty() }` is `Empty<u8>`)
+                let holed = f.sig.ret.as_ref().map(|t| match t {
+                    crate::parse::Ty::Impl(_) => t.clone(),
+                    _ => opaque_holes(t),
                 });
                 prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
@@ -8531,14 +8531,220 @@ fn plain_item(prog: &Program, t: Ty, written: bool, depth: u32) -> bool {
         }
 }
 
+/// The types rustc's untyped literals may take: `{integer}`'s and `{float}`'s candidates
+const INT_TYS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"];
+const FLOAT_TYS: &[&str] = &["f32", "f64"];
+
+/// What a body's value at its tail says of its type, for a number: an untyped literal's (`1`, `-1.5`, `(2)`, `{ 3 }`;
+/// a float's or an integer's), a type of its own (`1u8`, `x as u64`, `true`), or nothing
+#[derive(Clone, Copy, PartialEq)]
+enum TailNumber {
+    Untyped(bool),
+    Typed,
+    Other,
+}
+
+fn tail_number(b: &crate::parse::Block) -> TailNumber {
+    use crate::parse::{Expr, Stmt};
+    let Some(Stmt::Expr(e, false)) = b.stmts.last() else { return TailNumber::Other };
+    let mut e = e;
+    for _ in 0..16 {
+        match e {
+            Expr::Paren(x) => e = x,
+            Expr::Unary(op, x, _) if op == "-" => e = x,
+            Expr::Block(None, false, inner) if inner.stmts.len() == 1 => match inner.stmts.last() {
+                Some(Stmt::Expr(x, false)) => e = x,
+                _ => return TailNumber::Other,
+            },
+            Expr::Cast(..) => return TailNumber::Typed,
+            Expr::Lit(s, _) => {
+                let s = s.replace('_', "");
+                if !s.starts_with(|c: char| c.is_ascii_digit()) {
+                    return TailNumber::Typed;
+                }
+                let radix = s.len() > 1 && matches!(&s[..2], "0x" | "0o" | "0b");
+                if INT_TYS.iter().any(|x| s.ends_with(x)) || !radix && FLOAT_TYS.iter().any(|x| s.ends_with(x)) {
+                    return TailNumber::Typed;
+                }
+                return TailNumber::Untyped(!radix && s.contains(['.', 'e', 'E']));
+            }
+            _ => return TailNumber::Other,
+        }
+    }
+    TailNumber::Other
+}
+
+/// std's `impl From<src> for dst` between the scalar primitives (`From<bool>` for the floats too, which
+/// program::prim_from leaves out)
+fn scalar_from(dst: Ty, src: Ty) -> bool {
+    crate::program::prim_from(src, dst) || src == Ty::Bool && dst.is_float()
+}
+
+/// std's impls of its conversion, comparison, operator and borrowing traits for the scalar primitives, which std has
+/// exactly: whether `t` (an integer, float, `bool` or `char`) has the bound `b` (`Into<u64>`, `Add<u64, Output = u64>`,
+/// `PartialEq<String>`), with rustc's words where it does not, `shown` for `t` (`{integer}` for an untyped literal's).
+/// `None` where this does not judge: another trait, or a bound naming a type of another kind (`Add<&u64>`,
+/// `From<NonZeroU8>`); an argument `String`, `str` or `[u8]` (behind references too) is one no such impl takes
+fn scalar_bound(t: Ty, shown: &str, b: &str) -> Option<Result<(), String>> {
+    let scalar = |x: Ty| x.is_int() || x.is_float() || matches!(x, Ty::Bool | Ty::Char);
+    if !scalar(t) {
+        return None;
+    }
+    // (`& 'static str` of the tokens is rustc's `&'static str`)
+    let b = trim_std_paths(&crate::traits::bound_text(b).replace(" ::", "::").replace(":: ", "::")).replace("& '", "&'").replace("& ", "&");
+    let (head, inner) = match b.find('<') {
+        Some(k) => (&b[..k], b[k + 1..].trim_end().strip_suffix('>')?),
+        None => (b.as_str(), ""),
+    };
+    let name = head.rsplit("::").next().unwrap_or(head).trim();
+    // (its type arguments, split at depth 0, bindings apart: `Add<u64, Output = u64>` asks `Add<u64>`)
+    let mut args: Vec<String> = vec![];
+    let (mut depth, mut cur) = (0i32, String::new());
+    for c in inner.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    args.push(cur);
+    let args: Vec<String> = args.into_iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty() && !a.contains('=')).collect();
+    if args.len() > 1 {
+        return None;
+    }
+    let arg = args.first();
+    let rhs_ty = arg.map_or(Some(t), |a| Ty::prim(a));
+    let textual = arg.is_some_and(|a| {
+        let mut y = a.trim_start_matches('&').trim_start();
+        if y.starts_with('\'') {
+            y = y.split_once(' ').map_or("", |p| p.1);
+        }
+        matches!(y.trim_start_matches("mut ").trim(), "String" | "str" | "[u8]")
+    });
+    let rhs = arg.cloned().unwrap_or_else(|| shown.to_string());
+    let same = rhs_ty == Some(t);
+    let num = t.is_int() || t.is_float();
+    let op = |sym: &str| format!("no implementation for `{shown} {sym} {rhs}`");
+    let (ok, msg) = match name {
+        "From" => {
+            let x = Ty::prim(arg?).filter(|&x| scalar(x));
+            if x.is_none() && !textual {
+                return None;
+            }
+            (x.is_some_and(|x| scalar_from(t, x)), format!("the trait bound `{shown}: From<{rhs}>` is not satisfied"))
+        }
+        "Into" => {
+            let a = arg?;
+            let ok = match Ty::prim(a).filter(|&x| scalar(x)) {
+                Some(x) => scalar_from(x, t),
+                None if a == "String" => t == Ty::Char,
+                None => return None,
+            };
+            (ok, format!("the trait bound `{rhs}: From<{shown}>` is not satisfied"))
+        }
+        // (no scalar is `AsRef` / `AsMut` of anything)
+        "AsRef" | "AsMut" if arg.is_some() => (false, format!("the trait bound `{shown}: {name}<{rhs}>` is not satisfied")),
+        _ if rhs_ty.is_none() && !textual => return None,
+        "PartialEq" | "PartialOrd" => (same, format!("can't compare `{shown}` with `{rhs}`")),
+        "Add" => (num && same, format!("cannot add `{rhs}` to `{shown}`")),
+        "Sub" => (num && same, format!("cannot subtract `{rhs}` from `{shown}`")),
+        "Mul" => (num && same, format!("cannot multiply `{shown}` by `{rhs}`")),
+        "Div" => (num && same, format!("cannot divide `{shown}` by `{rhs}`")),
+        "Rem" => (num && same, format!("cannot calculate the remainder of `{shown}` divided by `{rhs}`")),
+        "AddAssign" => (num && same, format!("cannot add-assign `{rhs}` to `{shown}`")),
+        "SubAssign" => (num && same, format!("cannot subtract-assign `{rhs}` from `{shown}`")),
+        "MulAssign" => (num && same, format!("cannot multiply-assign `{shown}` by `{rhs}`")),
+        "DivAssign" => (num && same, format!("cannot divide-assign `{shown}` by `{rhs}`")),
+        "RemAssign" => (num && same, format!("cannot calculate and assign the remainder of `{shown}` divided by `{rhs}`")),
+        "BitAnd" | "BitOr" | "BitXor" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" => {
+            let sym = match name {
+                "BitAnd" => "&",
+                "BitOr" => "|",
+                "BitXor" => "^",
+                "BitAndAssign" => "&=",
+                "BitOrAssign" => "|=",
+                _ => "^=",
+            };
+            ((t.is_int() || t == Ty::Bool) && same, op(sym))
+        }
+        "Shl" | "Shr" | "ShlAssign" | "ShrAssign" => {
+            let sym = match name {
+                "Shl" => "<<",
+                "Shr" => ">>",
+                "ShlAssign" => "<<=",
+                _ => ">>=",
+            };
+            (t.is_int() && rhs_ty.is_some_and(|x| x.is_int()), op(sym))
+        }
+        "Neg" if arg.is_none() => (t.signed() || t.is_float(), format!("the trait bound `{shown}: Neg` is not satisfied")),
+        "Not" if arg.is_none() => (t.is_int() || t == Ty::Bool, format!("the trait bound `{shown}: Not` is not satisfied")),
+        "Borrow" | "BorrowMut" if arg.is_some() => (same, format!("the trait bound `{shown}: {name}<{rhs}>` is not satisfied")),
+        _ => return None,
+    };
+    Some(if ok { Ok(()) } else { Err(msg) })
+}
+
+/// scalar_bound of a hidden type, an untyped literal's (`lit`, tail_number) by rustc's rule for it: the one
+/// type of the literal's kind that has the bound is the literal's (`impl Into<u8>` of `1` is u8); none is the error
+/// for `{integer}` (`impl Into<String>` of `1`); several leave the literal its fallback, `i32` / `f64` (`impl
+/// Into<u16>` of `1` is "the trait bound `u16: From<i32>` is not satisfied")
+/// (a hidden `i32` or `f64` of another body may be a literal's fallback too, `{ let x = 1; x }`, which zustc's type
+/// check gives before the bounds: where one type of its kind has the bound, rustc's literal is that type, and this
+/// does not judge)
+fn hidden_scalar_bound(t: Ty, shown: &str, b: &str, lit: TailNumber) -> Option<Result<(), String>> {
+    let float = match lit {
+        TailNumber::Untyped(f) if (if f { t.is_float() } else { t.is_int() }) => f,
+        TailNumber::Untyped(_) | TailNumber::Typed => return scalar_bound(t, shown, b),
+        TailNumber::Other => {
+            let r = scalar_bound(t, shown, b)?;
+            if r.is_err() && matches!(t, Ty::I32 | Ty::F64) {
+                let kinds = if t == Ty::F64 { FLOAT_TYS } else { INT_TYS };
+                let held = kinds.iter().filter(|&&k| Ty::prim(k).and_then(|k| scalar_bound(k, "", b)).is_some_and(|r| r.is_ok())).count();
+                if held == 1 {
+                    return None;
+                }
+            }
+            return Some(r);
+        }
+    };
+    let (kinds, fallback, kind) = if float { (FLOAT_TYS, "f64", "{float}") } else { (INT_TYS, "i32", "{integer}") };
+    let mut held = 0;
+    for &k in kinds {
+        if scalar_bound(Ty::prim(k)?, k, b)?.is_ok() {
+            held += 1;
+        }
+    }
+    match held {
+        0 => scalar_bound(Ty::prim(fallback)?, kind, b),
+        1 => Some(Ok(())),
+        _ => scalar_bound(Ty::prim(fallback)?, fallback, b),
+    }
+}
+
 fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<String>> {
     // (a bound as a goal the solver may answer: the program's traits, the auto traits, and std's for the types
     // `implements` judges exactly (the solver believes its no only there); a std bound whose arguments are all
     // bindings (`Iterator<Item = &u32>`) is asked without them, which is weaker: its no stands)
+    // (what the top-level result's value says of a number's type: tail_number)
+    let lit: std::cell::Cell<TailNumber> = std::cell::Cell::new(TailNumber::Other);
     let check = |t: Ty, b: &str, at: &str| -> Option<String> {
         let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
         let n = n.rsplit("::").next().unwrap_or(n);
         let user = prog.tdb.user.contains(n);
+        // (std's conversion, comparison and operator traits of a scalar, with their arguments: `-> impl Into<u64>` of
+        // `1i32` is "the trait bound `u64: From<i32>` is not satisfied" at the signature, `-> impl PartialEq<String>`
+        // of `1` "can't compare `{integer}` with `String`")
+        if !user
+            && !prog.tdb.user.contains("From")
+            && let Some(r) = hidden_scalar_bound(t, &crate::traits::display_ty(prog, t), b, lit.get())
+        {
+            return r.err().map(|m| format!("{at}{m} (E0277)"));
+        }
         let goal = if !user && b.contains('<') {
             let inner = b[b.find('<')? + 1..].trim_end().strip_suffix('>')?;
             if inner.split(',').all(|a| a.contains('=')) { n.to_string() } else { return None }
@@ -8574,7 +8780,23 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
                 return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
             }
         }
-        (prog.tdb.holds(prog, t, &goal) == crate::traits::Ans::No).then(|| format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
+        if prog.tdb.holds(prog, t, &goal) != crate::traits::Ans::No {
+            return None;
+        }
+        // (an untyped literal's: `{integer}` where no type of its kind has the bound (`-> impl Iterator` of `1`), none
+        // where one has it, which rustc makes its type)
+        let mut tn = tn;
+        if let TailNumber::Untyped(float) = lit.get()
+            && (if float { t.is_float() } else { t.is_int() })
+        {
+            let (kinds, kind) = if float { (FLOAT_TYS, "{float}") } else { (INT_TYS, "{integer}") };
+            match kinds.iter().filter_map(|k| Ty::prim(k)).filter(|&k| prog.tdb.holds(prog, k, &goal) != crate::traits::Ans::No).count() {
+                0 => tn = kind.to_string(),
+                1 => return None,
+                _ => {}
+            }
+        }
+        Some(format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
     };
     let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0);
     for &id in &prog.opaque {
@@ -8616,11 +8838,14 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
                 continue;
             }
         }
+        // (a body whose value is an untyped literal and that has no `return` of another)
+        lit.set(if whole_word(src.get(items[ii].start..items[ii].end).unwrap_or(""), "return").is_none() { tail_number(&f.block) } else { TailNumber::Other });
         for b in &names {
             if let Some(e) = check(t, b, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
+        lit.set(TailNumber::Other);
     }
     // (a trait's method declared `-> impl Tr` (its declaration's type is a placeholder): each impl's method returns
     // a type that is Tr, `impl Foo for () { fn bar() -> () {} }` with `fn bar() -> impl Display`)
