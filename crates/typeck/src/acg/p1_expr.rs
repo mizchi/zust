@@ -1950,6 +1950,18 @@ impl Cx<'_> {
             && p.segs[p.segs.len() - 2].name == "Box" && p.segs[p.segs.len() - 1].name == "from_raw"))
     }
 
+    /// Preserve the branch's inferred future type until the enclosing expression coerces it.
+    fn future_branch_expected(&self, branch: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        if matches!(expected, Some(Ty::Struct(sid)) if self.prog.is_async_fut(sid))
+            && let Some(common @ Ty::Struct(sid)) = self.lets.get(&(branch as *const Expr as usize)).copied()
+            && !self.prog.is_async_fut(sid)
+        {
+            Some(common)
+        } else {
+            expected
+        }
+    }
+
     pub(crate) fn expr_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // Without an expected type, use the type that type inference chose from later uses
         // (the syn version re-looked up pos_key under in_fmt_args; our own syntax tree has no pos_key, so it is skipped)
@@ -2059,7 +2071,7 @@ impl Cx<'_> {
                 self.rg_written_ctor(e, p);
                 r
             }
-            Expr::Match(..) => self.match_(e, expected),
+            Expr::Match(..) => self.match_(e, self.future_branch_expected(e, expected)),
             // A const embeds the expression itself
             Expr::Path(..) if self.const_of(e).is_some() => {
                 let ci = self.const_of(e).unwrap();
@@ -2486,7 +2498,7 @@ impl Cx<'_> {
                 }
                 Ok((None, Ty::Unit))
             }
-            Expr::If(..) => self.if_(e, expected),
+            Expr::If(..) => self.if_(e, self.future_branch_expected(e, expected)),
             Expr::While(_, cond, _) if matches!(&**cond, Expr::Let(..)) => self.while_let(e),
             Expr::While(label, cond, wbody) => {
                 self.pending_label = label.as_deref().map(label_name);
