@@ -1438,6 +1438,7 @@ pub struct Program {
     pub disambiguate_numeric_from: bool,
     pub trait_import_scopes: Vec<crate::lexer::TraitScope>,
     deferred_trait_imports: Option<Arc<DeferredTraitImports>>,
+    deferred_blanket_imports: Option<Arc<DeferredBlanketImports>>,
     pub trait_import_hoists: Vec<(usize, usize)>,
     /// The first columns of the items, for trait_import_origin.
     pub trait_import_item_cols: Vec<u32>,
@@ -2333,6 +2334,50 @@ struct DeferredTraitImports {
     scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
 }
 
+struct DeferredBlanketImports {
+    source: String,
+    root: Option<String>,
+    crates: Vec<String>,
+    traits: Vec<String>,
+    methods: FxSet<String>,
+    ranges: Vec<BlanketImportRange>,
+    root_scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
+}
+
+struct BlanketImportRange {
+    bytes: std::ops::Range<usize>,
+    lines: std::ops::Range<u32>,
+    visible: Vec<usize>,
+    source_key: OnceLock<Key>,
+    scope_key: OnceLock<Key>,
+    scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
+}
+
+impl DeferredBlanketImports {
+    fn root_scopes(&self) -> &[crate::lexer::TraitScope] {
+        self.root_scopes.get_or_init(|| {
+            let traits: Vec<_> = self.traits.iter().map(String::as_str).collect();
+            crate::lexer::selected_trait_scopes(&self.source, None, self.root.as_deref(), &self.crates, &traits)
+        })
+    }
+
+    fn scopes(&self, owner: usize) -> Option<&[crate::lexer::TraitScope]> {
+        let range = self.ranges.get(owner)?;
+        Some(range.scopes.get_or_init(|| {
+            let mut source = String::new();
+            let mut next_line = 1;
+            for &dependency in &range.visible {
+                let range = &self.ranges[dependency];
+                source.extend(std::iter::repeat_n('\n', range.lines.start.saturating_sub(next_line) as usize));
+                source.push_str(&self.source[range.bytes.clone()]);
+                next_line = range.lines.end;
+            }
+            let traits: Vec<_> = self.traits.iter().map(String::as_str).collect();
+            crate::lexer::selected_trait_scopes(&source, None, None, &self.crates, &traits)
+        }))
+    }
+}
+
 fn scalar_extension_receiver(ty: Ty) -> bool {
     ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char)
 }
@@ -3193,6 +3238,11 @@ impl Program {
         {
             return Some(id);
         }
+        if self.has_scoped_blanket_method(name)
+            && let Some(id) = self.unique_imported_blanket(ii as usize, all.iter().copied())
+        {
+            return Some(id);
+        }
         // (with dependency crates: the trait of the calling item's crate, as a `pub(crate)` extension trait is seen
         // only in its own)
         let crate_of = |ii: u32| self.item_crate.get(ii as usize).copied().filter(|&c| c != u32::MAX);
@@ -3927,6 +3977,7 @@ impl Program {
             disambiguate_numeric_from: true,
             trait_import_scopes: vec![],
             deferred_trait_imports: None,
+            deferred_blanket_imports: None,
             trait_import_hoists: vec![],
             trait_import_item_cols: vec![],
             prim_trait_scopes: Default::default(),
@@ -10944,16 +10995,27 @@ impl Program {
         self.self_default_method_matching(sid, name, |_| true)
     }
 
+    /// During inference, an inapplicable blanket method leaves the deref target available.
+    pub(crate) fn infer_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.self_default_method_inner(sid, name, |_| true, true)
+    }
+
     /// Select a default or blanket method whose obligations can hold at the receiver.
-    pub fn self_default_method_matching(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+    pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.self_default_method_inner(sid, name, allowed, false)
+    }
+
+    fn self_default_method_inner(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
         self.default_method_inner(sid, name, true, &mut allowed).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
             let receiver = Ty::Struct(sid);
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
+            let deref_after_failure = || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
             let Some(group) = self.blanket_all.get(name) else {
-                return (allowed(preferred) && (!placeholder || self.blanket_applies(preferred, receiver))).then_some(preferred);
+                return (allowed(preferred) && (!(placeholder || deref_after_failure()) || self.blanket_applies(preferred, receiver)))
+                    .then_some(preferred);
             };
             let applies = |id: u32| self.blanket_applies(id, receiver);
             let preferred_allowed = allowed(preferred);
@@ -10961,11 +11023,150 @@ impl Program {
                 return Some(preferred);
             }
             let mut applicable = group.iter().copied().filter(|&id| id != preferred && allowed(id) && applies(id));
+            let fallback = || (preferred_allowed && !deref_after_failure()).then_some(preferred);
             match (applicable.next(), applicable.next()) {
                 (Some(id), None) => Some(id),
-                _ => preferred_allowed.then_some(preferred),
+                (Some(first), Some(second)) if self.has_scoped_blanket_method(name) => {
+                    SCOPE_ITEM.with(|item| item.get()).and_then(|item| {
+                        self.unique_imported_blanket(item as usize, [first, second].into_iter().chain(applicable))
+                    }).or_else(fallback)
+                }
+                _ => fallback(),
             }
         })
+    }
+
+    /// Pick the single imported candidate when the method's module rules out
+    /// the other blanket implementations.
+    #[cold]
+    fn unique_imported_blanket(&self, item: usize, candidates: impl Iterator<Item = u32>) -> Option<u32> {
+        let visible = self.blanket_imports_at_item(item)?;
+        if visible.is_empty() {
+            return None;
+        }
+        let mut imported = candidates.filter_map(|id| {
+            let tr = self.blanket_trait_head(id)?;
+            visible.iter().any(|name| name == tr).then_some((id, tr))
+        });
+        let (first, trait_name) = imported.next()?;
+        imported.all(|(_, tr)| tr == trait_name).then_some(first)
+    }
+
+    pub fn blanket_trait_head(&self, id: u32) -> Option<&str> {
+        let sig = &self.sigs[id as usize];
+        let tr = sig.trait_of.as_deref().or(sig.impl_trait.as_deref())?;
+        Some(tr.split('<').next().unwrap_or(tr).trim_end())
+    }
+
+    /// Preserve the trait chosen by the module's imports when ranking its overloads.
+    #[inline]
+    pub fn scoped_blanket_trait(&self, selected: u32) -> Option<&str> {
+        self.deferred_blanket_imports.as_ref()?;
+        let sig = &self.sigs[selected as usize];
+        sig.trait_of.as_ref().or(sig.impl_trait.as_ref())?;
+        let name = &self.names[selected as usize];
+        let (_, method) = name.split('#').next()?.rsplit_once("::")?;
+        if !self.has_scoped_blanket_method(method) {
+            return None;
+        }
+        let group = self.blanket_all.get(method)?;
+        if !group.contains(&selected) {
+            return None;
+        }
+        let item = SCOPE_ITEM.with(|item| item.get())?;
+        let imported = self.unique_imported_blanket(item as usize, group.iter().copied())?;
+        let trait_name = self.blanket_trait_head(imported)?;
+        (self.blanket_trait_head(selected) == Some(trait_name)).then_some(trait_name)
+    }
+
+    pub fn has_scoped_blanket_methods(&self) -> bool {
+        self.deferred_blanket_imports.is_some()
+    }
+
+    pub fn has_scoped_blanket_method(&self, method: &str) -> bool {
+        self.deferred_blanket_imports.as_ref().is_some_and(|input| input.methods.contains(method))
+    }
+
+    pub fn defer_blanket_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], dependencies: &[(u32, u32, Vec<usize>, u32)]) {
+        let mut traits = FxSet::default();
+        let mut methods = FxSet::default();
+        for (method, ids) in &self.blanket_all {
+            let mut candidates = ids.iter().copied().filter(|&id| self.sigs[id as usize].has_self)
+                .filter_map(|id| self.blanket_trait_head(id));
+            let Some(first) = candidates.next() else { continue };
+            if !candidates.clone().any(|name| name != first) {
+                continue;
+            }
+            let mut imported = std::iter::once(first).chain(candidates).filter(|name| self.user_traits.contains(*name)).peekable();
+            if imported.peek().is_none() {
+                continue;
+            }
+            traits.extend(imported);
+            methods.insert(method.clone());
+        }
+        if methods.is_empty() {
+            return;
+        }
+        let mut traits: Vec<_> = traits.into_iter().map(str::to_owned).collect();
+        traits.sort_unstable();
+        let line_starts: Vec<_> = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        let start_of = |line: u32| line_starts.get((line - 1) as usize).copied().unwrap_or(source.len());
+        let ranges = dependencies.iter().map(|(start, end, visible, _)| BlanketImportRange {
+            bytes: start_of(*start)..start_of(*end),
+            lines: *start..*end,
+            visible: visible.clone(),
+            source_key: OnceLock::new(),
+            scope_key: OnceLock::new(),
+            scopes: OnceLock::new(),
+        }).collect();
+        self.deferred_blanket_imports = Some(Arc::new(DeferredBlanketImports {
+            source: source.to_owned(), root: root.map(str::to_owned), crates: crates.to_vec(),
+            traits, methods, ranges, root_scopes: OnceLock::new(),
+        }));
+    }
+
+    pub fn blanket_import_source(&self) -> Option<&str> {
+        self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
+    }
+
+    pub fn blanket_import_key_at_item(&self, item: usize) -> Option<Key> {
+        let owner = *self.item_crate.get(item)?;
+        let input = self.deferred_blanket_imports.as_ref()?;
+        if owner == u32::MAX - 1 {
+            // The root crate's body may change independently of its imports.
+            let visible = self.blanket_imports_at_item(item)?;
+            let mut hash = KeyHasher::new();
+            hash.add(visible);
+            return Some(hash.finish());
+        }
+        let range = input.ranges.get(owner as usize)?;
+        Some(*range.scope_key.get_or_init(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&input.crates);
+            hash.add(&input.traits);
+            for &dependency in &range.visible {
+                let dependency = &input.ranges[dependency];
+                hash.add(dependency.source_key.get_or_init(|| {
+                    let mut hash = KeyHasher::new();
+                    hash.add(&input.source[dependency.bytes.clone()]);
+                    hash.finish()
+                }));
+            }
+            hash.finish()
+        }))
+    }
+
+    fn blanket_imports_at_item(&self, item: usize) -> Option<&[String]> {
+        let input = self.deferred_blanket_imports.as_ref()?;
+        let owner = *self.item_crate.get(item)?;
+        let line = *self.item_lines.get(item)?;
+        let column = self.trait_import_item_cols.get(item).copied().unwrap_or_default();
+        let position = self.trait_import_position(line, column);
+        let scopes = if owner == u32::MAX - 1 { input.root_scopes() } else { input.scopes(owner as usize)? };
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .map(|(_, _, visible)| visible.as_slice())
     }
 
     /// Whether the blanket impl's method id applies to the receiver type: its trait implemented, with the trait's

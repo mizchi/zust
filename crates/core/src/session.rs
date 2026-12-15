@@ -3366,6 +3366,14 @@ impl Session {
                 }
             }
         }
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+            prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
+        }
+        let scoped_blankets = prog.has_scoped_blanket_methods();
+        if scoped_blankets {
+            prog.trait_import_hoists.clone_from(&marks);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+        }
         prog.disambiguate_numeric_from = disambiguate_numeric_from;
         let own_source = |source: &str| {
             if own_lines == 0 { source.len() } else {
@@ -3488,7 +3496,7 @@ impl Session {
         }
         let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
-            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets
         {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
@@ -4795,8 +4803,9 @@ impl Session {
                 }
             }
         }
+        let blanket_check_source = self.checking.then(|| prog.blanket_import_source()).flatten();
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
-            || deferred_trait_import_key.is_some() || scoped_io_methods).then(|| {
+            || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_source.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
@@ -4805,6 +4814,9 @@ impl Session {
             }
             if scoped_io_methods {
                 hash.add(&prog.own_src);
+            }
+            if let Some(source) = blanket_check_source {
+                hash.add(source);
             }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
@@ -15075,7 +15087,15 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
+        let blanket_scopes = a.prog.has_scoped_blanket_methods();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
+            if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
+                a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
+            }) {
+                // Keep a dependency's cached body reusable when unrelated source
+                // edits shift its position within the combined program.
+                h.add(&a.prog.blanket_import_key_at_item(item));
+            }
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];
                 if a.cache_numeric_from_scopes && source.contains("from")
@@ -15303,7 +15323,7 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
-                    if scalar_scopes || io_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -15321,14 +15341,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {

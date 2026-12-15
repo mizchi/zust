@@ -10374,6 +10374,18 @@ impl Cx<'_> {
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
         };
+        let scoped;
+        let cands = if recv.is_some()
+            && self.explicit_trait.is_none()
+            && let Some(trait_name) = self.prog.scoped_blanket_trait(id)
+        {
+            scoped = cands.iter().copied()
+                .filter(|&candidate| self.prog.blanket_trait_head(candidate) == Some(trait_name))
+                .collect::<Vec<_>>();
+            &scoped
+        } else {
+            cands
+        };
         // (`i64::from(nz)`, std's From impl the path took (std_from_of_number_path): not a `from` of another trait of the
         // program's for the number, num-traits' generic `NumCast::from<N>`, which any argument fits, and which rustc does
         // not take there)
