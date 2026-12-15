@@ -9034,20 +9034,45 @@ impl Program {
         };
         let name = if by_mut_ref { bare } else { name };
         let Ty::Dyn(s) = t else { return None };
-        if !s.contains('=') {
+        let head = crate::types::dyn_autos(s).0.split('<').next()?.trim();
+        let tr = tr.map(|tr| {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            tr.path_tail().unwrap_or(tr)
+        });
+        let inherited = self.trait_super_binds.get(head).or_else(|| self.trait_super_binds.get(head.path_tail()?));
+        if !s.contains('=') && inherited.is_none() {
             return None;
         }
         let (dtr, parts) = self.dyn_parts(s)?;
-        if by_mut_ref && !self.trait_or_super(&dtr, "Iterator") {
+        if by_mut_ref && !self.trait_or_super(&dtr, "Iterator") || tr.is_some_and(|tr| !self.trait_or_super(&dtr, tr)) {
             return None;
         }
-        if let Some(tr) = tr {
-            let tr = tr.split('<').next().unwrap_or(tr).trim();
-            if !self.trait_or_super(&dtr, tr.path_tail().unwrap_or(tr)) {
-                return None;
+        if let Some((_, value)) = parts.iter().find(|(n, _)| n.as_deref() == Some(name)) {
+            return Some(*value);
+        }
+        // An object also inherits equalities written on its principal trait.
+        let (params, bounds) = inherited?;
+        let mut args: Vec<_> = parts.iter().filter_map(|(binding, ty)| binding.is_none().then_some(*ty)).collect();
+        self.fill_trait_type_defaults(&dtr, t, &mut args).ok()?;
+        let resolve_param = |arg: &str| params.iter().position(|param| param == arg).and_then(|i| args.get(i).copied());
+        let mut resolved = None;
+        for bound in bounds {
+            let owner = bound.split('<').next()?.trim();
+            if tr.is_some_and(|tr| tr != owner.path_tail().unwrap_or(owner)) {
+                continue;
+            }
+            for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                if member != name {
+                    continue;
+                }
+                let value = self.resolve_with(&ty, &resolve_param).ok()?;
+                if resolved.is_some_and(|previous| previous != value) {
+                    return None;
+                }
+                resolved = Some(value);
             }
         }
-        parts.into_iter().find(|(n, _)| n.as_deref() == Some(name)).map(|(_, v)| v)
+        resolved
     }
 
     /// Normalize the binding only for the trait reference supplied by the object.
