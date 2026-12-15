@@ -17256,6 +17256,42 @@ impl Program {
         crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
     }
 
+    /// The declared type parameter of an owned receiver's field.
+    pub fn generic_receiver_field_param(&self, parent: u32, field: &str) -> Option<usize> {
+        let signature = &self.sigs[parent as usize];
+        let Ty::Struct(owner) = *signature.params.first().filter(|_| signature.has_self)? else { return None };
+        let owner = &self.structs[owner as usize];
+        let (_, declared, _) = self.structs[owner.base? as usize].fields.iter().find(|entry| entry.0 == field)?;
+        let Ty::Param(index) = declared else { return None };
+        let Ty::Param(parameter) = *owner.args.get(*index as usize)? else { return None };
+        Some(parameter as usize)
+    }
+
+    /// Calling a bound's by-value method on a generic receiver field consumes
+    /// the field even when its concrete substitution happens to be Copy.
+    pub fn consumes_generic_receiver_field(&self, parent: u32, field: &str, method: &str) -> bool {
+        let Some(parameter) = self.generic_receiver_field_param(parent, field) else { return false };
+        let Some((_, bounds)) = self.sigs[parent as usize].generics.get(parameter) else { return false };
+        if bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0)) {
+            return false;
+        }
+        let mut found = false;
+        for bound in bounds {
+            let trait_name = bound.split(['<', '(']).next().unwrap_or(bound).trim();
+            for id in self.dyn_methods(trait_name) {
+                if self.names[id as usize].path_tail() != Some(method) {
+                    continue;
+                }
+                let declaration = &self.sigs[id as usize];
+                if !declaration.has_self || declaration.params.first() != Some(&Ty::Param(0)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Select an owned field without following any implicit dereference.
     pub fn owning_capture_field(&self, owner: Ty, field: &str, explicit_move: bool) -> Option<Ty> {
         let Ty::Struct(sid) = owner else { return None };

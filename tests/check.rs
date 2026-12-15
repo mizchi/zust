@@ -20,6 +20,38 @@ fn main() { accept(None); }
 }
 
 #[test]
+fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
+    let source = r#"
+trait CallOnce<T> {
+    type Output;
+    fn call_once(self, value: T) -> Self::Output;
+}
+impl<F: FnOnce(T) -> U, T, U> CallOnce<T> for F {
+    type Output = U;
+    fn call_once(self, value: T) -> U { self(value) }
+}
+struct Map<F>(F);
+impl<F: CallOnce<T>, T, E> CallOnce<Result<T, E>> for Map<F> {
+    type Output = Result<F::Output, E>;
+    fn call_once(self, value: Result<T, E>) -> Self::Output {
+        value.map(|value| self.0.call_once(value))
+    }
+}
+fn main() {
+    let n = 42;
+    let reference = &n;
+    let map = Map(move |_: u16| -> Box<&u32> { Box::new(reference) });
+    let result = map.call_once(Ok::<u16, u16>(5)).unwrap();
+    assert_eq!(**result, 42);
+}
+"#;
+    for edition in [2018, 2021] {
+        let diagnostics = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.is_empty(), "edition {edition}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}

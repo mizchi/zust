@@ -764,6 +764,14 @@ impl Cx<'_> {
         if let Some(bounds) = self.parameter_bounds(r) {
             return bounds.iter().any(callable);
         }
+        if let Expr::Field(base, field, _) = strip_paren(r)
+            && matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some("self"))
+            && let Some(parameter) = self.prog.generic_receiver_field_param(self.root, field)
+            && let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(parameter)
+            && super::bound_method_candidates(self.prog, bounds, method).next().is_some()
+        {
+            return bounds.iter().any(callable);
+        }
         let receiver = self.peek(r).map(|t| self.strip_refs(t));
         if self.concrete_generic_inst && let Some(ty @ Ty::Struct(id)) = receiver
             && self.prog.is_closure(self.prog.base_of(id))

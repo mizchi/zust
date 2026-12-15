@@ -1211,7 +1211,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
         if root != body_id {
-            g.extend(capture_generic_args(prog, root, body_id));
+            g.extend(capture_generic_args(prog, root, body_id, &sig));
         }
         g
     };
@@ -6926,20 +6926,30 @@ pub(crate) fn generic_args_of(prog: &Program, params: &[(crate::parse::Pat, crat
 
 /// A closure's captures that are root's parameters declared as one of its type parameters (`q: &Q` captured by `|k|
 /// q.equivalent(k)`): (name, type parameter), as generic_args_of gives root's own (bound_method_call, borrow_rewrite)
-pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32) -> Vec<(String, String)> {
+pub(crate) fn capture_generic_args(prog: &Program, root: u32, body_id: u32, signature: &FnSig) -> Vec<(String, String)> {
     let Some(rs) = prog.sigs.get(root as usize).filter(|rs| !rs.generics.is_empty()) else { return vec![] };
     let Some(cd) = prog.closures.get(&body_id) else { return vec![] };
+    let projected = match signature.params.first() {
+        Some(Ty::Ptr(_, Ty::Struct(id))) => prog.structs[*id as usize].args.as_slice(),
+        _ => &[],
+    };
     cd.captures
         .iter()
         .zip(&cd.param_caps)
-        .filter_map(|(n, &pc)| {
-            let t = *pc.checked_sub(1).and_then(|i| rs.params.get(i as usize))?;
-            let t = match t {
-                Ty::Ref(_, i) => *i,
-                t => t,
+        .enumerate()
+        .filter_map(|(index, (name, &pc))| {
+            let parameter = if name == "self" && let Some(field) = cd.projected_field(projected, index) {
+                prog.generic_receiver_field_param(root, field)?
+            } else {
+                let ty = *pc.checked_sub(1).and_then(|i| rs.params.get(i as usize))?;
+                let ty = match ty {
+                    Ty::Ref(_, inner) => *inner,
+                    ty => ty,
+                };
+                let Ty::Param(parameter) = ty else { return None };
+                parameter as usize
             };
-            let Ty::Param(g) = t else { return None };
-            Some((n.clone(), rs.generics.get(g as usize)?.0.clone()))
+            Some((name.clone(), rs.generics.get(parameter)?.0.clone()))
         })
         .collect()
 }
