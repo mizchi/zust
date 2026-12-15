@@ -1022,6 +1022,16 @@ struct ConstCallableObligation {
     static_return: Option<Ty>,
 }
 
+/// A projection used for layout whose predicates must be proved by the completed trait database.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LayoutProjection {
+    subject: Ty,
+    trait_name: String,
+    trait_args: Vec<Ty>,
+    member: String,
+    expected: Ty,
+}
+
 /// A standard Path behind references, smart pointers, Option or Result, before Path becomes str.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PathNesting(u32);
@@ -1384,6 +1394,8 @@ pub struct Program {
     const_callable_fns: FxMap<String, ConstCallableFn>,
     pub(crate) callable_impl_bounds: FxMap<usize, CallableImplBounds>,
     const_callable_obligations: CloneMutex<FxSet<ConstCallableObligation>>,
+    collect_layout_projections: bool,
+    layout_projections: CloneMutex<FxSet<LayoutProjection>>,
     const_callable_traits_ready: bool,
     early_const_fn_items: FxMap<String, SigSyn>,
     early_record_methods: FxMap<String, EarlyRecordMethodSignature>,
@@ -1921,11 +1933,11 @@ fn conversion_error_projection(trait_name: &str, member: &str) -> bool {
 
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
-    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, depth: u32,
+    p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, keep_arguments: bool, depth: u32,
 ) {
     match ty {
         TySyn::Assoc(base, name) => {
-            qualify_bound_projections(p, base, generics, names, self_ty, depth);
+            qualify_bound_projections(p, base, generics, names, self_ty, keep_arguments, depth);
             if let TySyn::Named(param) = &**base
                 && param != "Self" && names.contains(name)
                 && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
@@ -1939,7 +1951,7 @@ fn qualify_bound_projections(
                     }
                 }
                 if owners.len() == 1 && let Some((tr, args)) = owners.pop() {
-                    if !args.is_empty() && (p.targ_traits.contains(&tr) || conversion_error_projection(&tr, name)) {
+                    if !args.is_empty() && (keep_arguments || p.targ_traits.contains(&tr) || conversion_error_projection(&tr, name)) {
                         let mut args = args;
                         // (an inherited argument's own projections keep their traits too: `C::Item` from
                         // `trait Child: ItemOwner + Consumer<Self::Item>`)
@@ -1948,7 +1960,7 @@ fn qualify_bound_projections(
                                 let mut nested = FxSet::default();
                                 param_projection_names(argument, &mut nested);
                                 if !nested.is_empty() {
-                                    qualify_bound_projections(p, argument, generics, &nested, self_ty, depth + 1);
+                                    qualify_bound_projections(p, argument, generics, &nested, self_ty, keep_arguments, depth + 1);
                                 }
                             }
                         }
@@ -1968,11 +1980,11 @@ fn qualify_bound_projections(
             }
         }
         TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
-            qualify_bound_projections(p, inner, generics, names, self_ty, depth);
+            qualify_bound_projections(p, inner, generics, names, self_ty, keep_arguments, depth);
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
             for ty in args {
-                qualify_bound_projections(p, ty, generics, names, self_ty, depth);
+                qualify_bound_projections(p, ty, generics, names, self_ty, keep_arguments, depth);
             }
         }
         _ => {}
@@ -3870,6 +3882,8 @@ impl Program {
             const_callable_fns: Default::default(),
             callable_impl_bounds: Default::default(),
             const_callable_obligations: Default::default(),
+            collect_layout_projections: false,
+            layout_projections: Default::default(),
             const_callable_traits_ready: false,
             early_const_fn_items: Default::default(),
             early_record_methods: Default::default(),
@@ -4758,7 +4772,7 @@ impl Program {
                 for (index, assoc) in summary.assocs.iter().enumerate() {
                     if has_bound_projection(&assoc.value, &associated_projection_names) {
                         let mut value = assoc.value.clone();
-                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), 0);
+                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), false, 0);
                         qualified.push((ii, index, value));
                     }
                 }
@@ -4819,6 +4833,7 @@ impl Program {
         // holds such an enum, generic or not, may need a later layout. So may a const method that reads record fields.
         // Retry those layouts after the others, while that helps. The type and each unfinished dependency start over.)
         let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
+        p.collect_layout_projections = true;
         let mut deferred: Vec<(usize, String)> = vec![];
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
@@ -4831,6 +4846,7 @@ impl Program {
                 }
             }
         }
+        p.collect_layout_projections = false;
         // (then the associated types whose definitions name a generic struct (`impl<R: D> A<R> for AT { type AS =
         // As<R>; }`), now that the generic definitions are resolved: before the other structs' fields, which may name
         // them (`struct S(<AT as A<DT>>::AS)`). One that does not resolve yet is left to the pass below)
@@ -4886,6 +4902,7 @@ impl Program {
             }
         }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
+        p.collect_layout_projections = true;
         for id in 0..sdefs.len() {
             if deferred.iter().any(|d| d.0 == id) {
                 continue;
@@ -4918,6 +4935,7 @@ impl Program {
         // Instances made midway through layout (`RefCell<Node>` in `Node`) were computed with types whose size was
         // not settled yet, so they are redone once everything is settled
         p.relayout_instances();
+        p.collect_layout_projections = false;
         // (a variant of the program's own enum wins over a prelude enum's of the same name: `use ControlFlow::*;` of its
         // own `enum ControlFlow { Break, .. }`, beside the prelude's that the name brings in. The prelude's it took the
         // name from are kept in variant_shadowed, for the imports to decide (session). When two of one side share the
@@ -5470,7 +5488,7 @@ impl Program {
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain([&mut c.ret]).chain(&mut c.self_ty) {
-                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref(), 0);
+                            qualify_bound_projections(&p, ty, &ss.generics, &bound_projection_names, ss.self_ty.as_ref(), false, 0);
                         }
                     }
                     ss_own = c;
@@ -11009,6 +11027,23 @@ impl Program {
         found
     }
 
+    /// Read a trait impl predicate or associated value with the full argument list of each owning trait.
+    pub(crate) fn resolve_impl_bound_ty(
+        &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
+    ) -> R<Ty> {
+        if !syn_has_assoc(ty) {
+            return self.resolve_g(ty, names);
+        }
+        let mut projections = FxSet::default();
+        param_projection_names(ty, &mut projections);
+        if projections.is_empty() {
+            return self.resolve_g(ty, names);
+        }
+        let mut qualified = ty.clone();
+        qualify_bound_projections(self, &mut qualified, generics, &projections, self_ty, true, 0);
+        self.resolve_g(&qualified, names)
+    }
+
     /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
     /// Result<&T>` of a `SliceRead<'a>` method takes a `&SliceRead` (serde_json's parse_str_bytes)
     pub fn resolve_bound_g(&self, t: &TySyn, generics: &[&str], self_ty: Option<Ty>) -> R<Ty> {
@@ -14024,6 +14059,26 @@ impl Program {
         self.const_callable_traits_ready = true;
         for obligation in std::mem::take(self.const_callable_obligations.0.get_mut().unwrap()) {
             self.check_const_callable_obligation(&obligation)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_layout_projections(&self) -> bool {
+        !self.layout_projections.lock().unwrap().is_empty()
+    }
+
+    /// Validate the associated types that were provisionally used for layout.
+    pub fn finish_layout_projections(&mut self) -> R<()> {
+        for obligation in std::mem::take(self.layout_projections.0.get_mut().unwrap()) {
+            let result = self.tdb.normalize_layout_projection(
+                self, obligation.subject, &obligation.member, &obligation.trait_name, Some(&obligation.trait_args),
+            );
+            if result != Some(obligation.expected) {
+                return Err(format!(
+                    "cannot find associated type `{}` for `{}`",
+                    obligation.member, self.tn(obligation.subject),
+                ));
+            }
         }
         Ok(())
     }
@@ -18263,6 +18318,7 @@ impl Program {
                 // Matching the trait reference can leave impl parameters to its where-clause equalities.
                 return if !unique {
                     self.infer_open_associated_type(t, name, tr, Some(args))
+                        .or_else(|| self.early_layout_projection(a, &sol, t, tr, args, name))
                         .filter(|&value| found.is_none_or(|earlier| earlier == value))
                 } else {
                     None
@@ -18285,6 +18341,43 @@ impl Program {
             }
             None
         })
+    }
+
+    /// Lay out a concrete projection when a unique matching head already determines its value.
+    /// The impl predicates still need to be proved once the trait database is ready.
+    #[cold]
+    fn early_layout_projection(
+        &self, def: &AssocDef, sol: &[Option<Ty>], subject: Ty, tr: &str, args: &[Ty], member: &str,
+    ) -> Option<Ty> {
+        if !self.collect_layout_projections || self.has_param(subject)
+            || args.iter().any(|&arg| self.has_param(arg) || self.mentions_assoc(arg))
+            || self.mentions_assoc(subject) || self.mentions_assoc(def.value)
+        {
+            return None;
+        }
+        let expected = self.partial_subst(def.value, sol);
+        if self.has_param(expected) {
+            return None;
+        }
+        for candidate in self.assocs.iter().filter(|a| {
+            !std::ptr::eq(*a, def) && a.name == member && a.trait_name == tr && a.ngat == 0
+        }) {
+            let mut possible = vec![None; candidate.ngen];
+            if !crate::traits::mtch(self, candidate.self_ty, subject, &mut possible, false, 0) {
+                continue;
+            }
+            if candidate.trait_args.as_ref().is_none_or(|formal| {
+                formal.len() == args.len() && formal.iter().zip(args).all(|(&p, &t)| {
+                    crate::traits::mtch(self, p, t, &mut possible, false, 0)
+                })
+            }) {
+                return None;
+            }
+        }
+        self.layout_projections.lock().unwrap().insert(LayoutProjection {
+            subject, trait_name: tr.to_string(), trait_args: args.to_vec(), member: member.to_string(), expected,
+        });
+        Some(expected)
     }
 
     /// The standard `TryFrom<T> for T` and its `TryInto` counterpart cannot fail.
@@ -18607,10 +18700,10 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
-        if !self.tdb.user.contains(tr) || self.tdb.lt_traits.contains(tr) {
+        if !self.tdb.user.contains(tr) {
             return None;
         }
-        self.tdb.normalize_with_args(self, t, name, Some(tr), args)
+        self.tdb.normalize_open_projection(self, t, name, tr, args)
     }
 
     /// How many traits' impls give an associated type of the name
