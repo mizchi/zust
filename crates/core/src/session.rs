@@ -4013,8 +4013,18 @@ impl Session {
             }
             let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
             let head = text.split('{').next().unwrap_or("");
-            let Some(preds) = where_preds(head) else { continue };
+            let preds = where_preds(head);
+            if preds.is_none() && sm.impl_trait.as_deref() != Some("Future") {
+                continue;
+            }
             let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+            let future_base = prog.future_impl_base(sm, &gn);
+            let Some(preds) = preds else {
+                if let Some(base) = future_base {
+                    prog.tdb.add_future_where(base, ii, &[], true);
+                }
+                continue;
+            };
             let mut all = true;
             let mut extra = vec![];
             // (the regions of the head, which a subject's codes are of)
@@ -4028,7 +4038,9 @@ impl Session {
                 // lifetimes in its codes, which the region check makes placeholders of)
                 let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
                 let ty = match &hr {
-                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok()),
+                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| {
+                        prog.resolve_impl_bound_ty(&t, &gn, &sm.impl_generics, sm.impl_self_ty.as_ref()).ok()
+                    }),
                     None => None,
                 };
                 let Some(ty) = ty else {
@@ -4056,7 +4068,7 @@ impl Session {
                 };
                 let owned: Vec<String> = bounds.iter().filter(|b| !b.starts_with('\'')).map(|b| unbind(b)).collect();
                 let bs: Vec<&str> = owned.iter().map(|b| b.as_str()).collect();
-                let mut ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
+                let mut ps = crate::traits::impl_where_preds(&prog, ty, &bs, &gn, sm);
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;
                 }
@@ -4069,6 +4081,9 @@ impl Session {
             }
             if !extra.is_empty() || !all {
                 where_other.insert(ii);
+            }
+            if let Some(base) = future_base {
+                prog.tdb.add_future_where(base, ii, &extra, all);
             }
             prog.tdb.add_where(ii, extra, all);
             where_all.insert(ii, all);

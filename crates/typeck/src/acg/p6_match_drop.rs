@@ -949,6 +949,7 @@ impl Cx<'_> {
             is_block: false,
             depth: self.scopes.len() - 1,
             temps: t0,
+            borrow_temps: bk_t0,
             no_value: Some(kind),
         });
         let (_, bt) = self.block(body, Some(Ty::Unit))?;

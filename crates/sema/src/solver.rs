@@ -2260,11 +2260,17 @@ impl<'p> Solver<'p> {
                 // SAFETY: cexpr points into the body the inference runs over.
                 let closure = unsafe { &*cexpr };
                 let explicit_move = matches!(closure, crate::parse::Expr::Closure(true, ..));
+                let receiver_call = (!explicit_move).then(|| crate::ast_closure::direct_self_field_call(closure)).flatten();
+                let consumes_receiver = receiver_call.is_some_and(|(field, method)|
+                    self.prog.consumes_generic_receiver_field(cd.parent, field, method));
                 for (i, cv) in caps.into_iter().enumerate() {
                     let t = self.resolve(cv)?;
                     if fields.peek().is_some_and(|(index, _)| *index == i) {
                         let (_, field) = fields.next().unwrap();
-                        if let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move) {
+                        let field_call = cd.captures[i] == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
+                        if (!field_call || consumes_receiver)
+                            && let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move || consumes_receiver && field_call)
+                        {
                             markers.push(Ty::Bool);
                             args.push(projected);
                             continue;
@@ -2274,6 +2280,7 @@ impl<'p> Solver<'p> {
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
                     let by_value = moved.get(i).copied().unwrap_or(false)
+                        || consumes_receiver && cd.captures[i] == "self"
                         || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }

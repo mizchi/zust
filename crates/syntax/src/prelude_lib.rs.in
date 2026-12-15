@@ -18872,6 +18872,12 @@ impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
     }
 }
 
+impl<T> Pin<Box<T>> {
+    pub fn set(&mut self, value: T) {
+        self.as_mut().set(value);
+    }
+}
+
 impl<T: ?Sized> Pin<Box<T>> {
     pub fn as_mut(&mut self) -> Pin<&mut T> {
         Pin { pointer: &mut *self.pointer }
