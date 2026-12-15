@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797360614068,
+  "lastUpdate": 1797360623921,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -317536,6 +317536,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 301.836,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eff99cccd161a396fc6dd45f5782eba38071027b",
+          "message": "Fix trait and borrow checking in Reqwest’s dependency stack (#2086)\n\n* Resolve concrete Future layout bounds with bounded proofs\n\n* Track projected pin regions and infer empty Option arguments\n\n* Honor consuming trait methods on fields captured by closures\n\n* Check projected bounds before selecting a nominal trait impl\n\n* Keep Cursor payload types visible during method probing\n\n* Preserve two-phase borrows when lowering calls through trait bounds\n\n* Infer Result residuals through Poll wrappers\n\n* Propagate caller trait arguments before lowering enum values\n\n* Qualify associated types in caller trait arguments\n\n* Infer generic arguments through mutable deref coercions\n\n* Support replacing values in boxed pins\n\n* Track consuming conversions in nested closure captures\n\n* End statement temporary loans on loop exits\n\n* Limit early trait inference to enum constructor arguments\n\n* Resolve reflexive BorrowMut bounds for method receivers\n\n* Infer patterned encoder results from their conversion bounds\n\n* Record expected outputs for Reqwest regressions",
+          "timestamp": "2026-12-16T03:30:53+09:00",
+          "tree_id": "eb2e1331bfd0cea3faee375eb169d5a2c8e7010f",
+          "url": "https://github.com/mizchi/zust/commit/eff99cccd161a396fc6dd45f5782eba38071027b"
+        },
+        "date": 1797360622668,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.287,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.74,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.543,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 57.346,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.345,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.854,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 19.56,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 632.663,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 303.434,
             "unit": "MiB"
           }
         ]
