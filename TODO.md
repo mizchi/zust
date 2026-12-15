@@ -18,16 +18,12 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 19:53 UTC on `4901265`: 272 of 273 crates build (99.6% of their downloads); 2 errors in 1 packages.
+Survey of 2026-12-15 20:34 UTC on `be2999f`: 273 of 273 crates build (100.0% of their downloads); 0 errors in 0 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 0 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.2% | 0 |
 
 By issue, with its tier: no fix the survey needs has an open issue.
-
-No issue yet, the next to file: cannot use `…` because it was mutably borrowed (at N:N) (0.2%); methods zustc does not find (std methods the prelude lacks; … (0.2%, closed #256).
 
 <!-- /crate-priorities -->
 
