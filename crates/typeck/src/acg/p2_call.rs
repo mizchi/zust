@@ -11765,7 +11765,20 @@ impl Cx<'_> {
             let fill_bound = |types: &mut [Option<Ty>]| {
                 if sig0.self_ty.is_none() {
                     self.trait_args_from_receiver(&sig0, types);
-                } else if sig0.impl_trait.is_some() && !self.env.params.is_empty() && types.iter().any(Option::is_none) {
+                } else if sig0.impl_trait.is_some() && !self.env.params.is_empty() && types.iter().any(Option::is_none)
+                    && args.iter().zip(&sig0.params[skip..]).any(|(arg, &parameter)| {
+                        if !matches!(parameter, Ty::Struct(id) if self.prog.structs[id as usize].is_enum)
+                            || !self.prog.has_param(self.prog.partial_subst(parameter, types))
+                        {
+                            return false;
+                        }
+                        match strip_paren(arg) {
+                            Expr::Path(None, path) | Expr::Struct(path, ..) => self.is_variant_path(path),
+                            Expr::Call(callee, _) => matches!(strip_paren(callee), Expr::Path(None, path) if self.is_variant_path(path)),
+                            _ => false,
+                        }
+                    })
+                {
                     self.impl_args_from_caller_bound(&sig0, types);
                 }
             };
