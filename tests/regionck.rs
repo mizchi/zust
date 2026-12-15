@@ -16571,3 +16571,169 @@ fn part167_methods_of_generic_fns_impl_trait_results_by_their_bounds_in_generic_
         ("use std::marker::PhantomData;\ntrait Project1 { type Assoc1; }\nimpl<T> Project1 for T { type Assoc1 = (); }\ntrait Project2 { type Assoc2; fn get(self) -> Self::Assoc2; }\nimpl<T: Project1<Assoc1 = ()>> Project2 for PhantomData<T> { type Assoc2 = (); fn get(self) -> Self::Assoc2 {} }\nfn opaque<T>() -> impl Project2 { PhantomData::<T> }\nfn check<T: Project1>() { let _: u8 = opaque::<T>().get(); }\n", Some((7, "mismatched types: expected `u8`")), Some((7, "mismatched types: expected `u8`"))),
     ]);
 }
+
+#[test]
+fn part168_auto_traits_of_other_fns_impl_trait_results_in_cycles() {
+    // (An auto trait (`Send`, `Sync`, ...) of another fn's `impl Trait` result that a body needs leaks the hidden type,
+    // so rustc type-checks that fn's body first: two fns whose bodies need it of each other's results, directly or
+    // through a hidden type that is another result, are E0391 "cycle detected when computing type of opaque" at the
+    // `impl` of the first result rustc reaches again, in item order; a body that needs it of its own fn's result is
+    // E0283 "type annotations needed" at the argument (impl-trait/auto-trait-leakage/auto-trait-leak.rs). 20 error
+    // cases and 3 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::rc::Rc;\nfn send<T: Send>(_: T) {}\nfn f() -> impl Clone {\n    send(f().clone());\n    Rc::new(1)\n}\n", Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let _ = cycle1();\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    cycle3()\n}\nfn cycle3() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\nfn m0() { send(cycle1()); }\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn m0() { send(cycle2()); }\nfn cycle1() -> impl Clone {\n    send(cycle2().clone());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1().clone());\n    6u8\n}\n", Some((3, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((3, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let _ = cycle2();\n    send(cycle3());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle3().clone());\n    6u8\n}\nfn cycle3() -> impl Clone {\n    send(cycle2().clone());\n    6u8\n}\n", Some((11, "cycle detected when computing type of opaque `cycle3::{opaque#0}`")), Some((11, "cycle detected when computing type of opaque `cycle3::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let f = || send(cycle1());\n    f();\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2::<u8>());\n    5u8\n}\nfn cycle2<T>() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone + Send {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let x = cycle2();\n    send(&x);\n    5u8\n}\nfn cycle2() -> impl Clone {\n    let y = cycle1();\n    send(y);\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send((cycle2(), 1));\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(Some(cycle1()));\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send(_: impl Send) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    send(cycle1);\n    6u8\n}\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone {\n    cycle1()\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(&cycle2());\n    5u8\n}\nfn cycle2() -> impl Clone + Send {\n    send(cycle1());\n    6u8\n}\n", Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `cycle1::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let _ = || send(cycle1());\n    5u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    let x = cycle1();\n    send(x);\n    5u8\n}\n", Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((4, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("use std::rc::Rc;\nfn send<T: Send>(_: T) {}\nfn cycle1() -> impl Clone {\n    send(cycle2());\n    Rc::new(5u8)\n}\nfn cycle2() -> impl Clone {\n    6u8\n}\nfn cycle3() -> impl Clone {\n    send(cycle1());\n    6u8\n}\n", Some((11, "the trait bound `Rc<u8>: Send` is not satisfied (for `T`)")), Some((11, "the trait bound `Rc<u8>: Send` is not satisfied (for `T`)"))),
+        ("fn send<T: Send>(_: T) {}\nfn f<T>() -> impl Clone {\n    send(f::<T>());\n    5u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn send<T: Send>(_: T) {}\nfn f() -> impl Clone + Send {\n    send(f());\n    5u8\n}\nfn g() -> impl Clone {\n    let x = Some(g());\n    send(&x);\n    5u8\n}\n", Some((8, "type annotations needed: cannot satisfy `impl Clone: Sync`")), Some((8, "type annotations needed: cannot satisfy `impl Clone: Sync`"))),
+        ("fn send<T: Send>(_: T) {}\nfn f() -> impl Clone {\n    send(g());\n    5u8\n}\nfn g() -> impl Clone {\n    f()\n}\nfn h() -> impl Clone {\n    send(g());\n    6u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+    ]);
+}
+
+#[test]
+fn part168_impl_trait_results_are_types_of_their_own() {
+    // (Outside its fn's body, an `impl Trait` result is a type of its own, whatever its hidden type: another fn's result
+    // or a literal at `if` / `else` branches, `match` arms, an array's elements or a local's assignment, and a written
+    // type at a `let`, a fn's result or a parameter, is E0308 (suggestions/opaque-type-error.rs, where both results are
+    // `impl Future`s of one `async fn`'s future). Results of one fn, `.clone()` of one, and uses in the fn's own body
+    // are accepted. 23 error cases and 24 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a(c: bool) { let _ = if c { one() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn b(c: bool) { let _ = match c { true => one(), false => two() }; }\n", Some((3, "`match` arms have incompatible types")), Some((3, "`match` arms have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn d() { let mut x = one(); x = two(); let _ = x; }\n", Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`")), Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn e() { let _ = [one(), two()]; }\n", Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`")), Some((3, "mismatched types: expected `impl Clone`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn g(c: bool) { let _ = if c { one() } else { 1u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn h() { let _: u8 = one(); }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn i() -> u8 { one() }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn i2(c: bool) -> u8 { if c { return one(); } 3 }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn take(_: u8) {}\nfn t() { take(one()); }\n", Some((4, "mismatched types: expected `u8`, found `impl Clone`")), Some((4, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a3(c: bool) { let x = one(); let y = two(); let _ = if c { x } else { y }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a4(c: bool, d: bool) { let _ = if c { one() } else if d { one() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a5(c: bool) { let _ = if c { one().clone() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a6(c: u8) { let _ = match c { 0 => one(), 1 => one(), _ => 5u8 }; }\n", Some((3, "`match` arms have incompatible types")), Some((3, "`match` arms have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn u() { one() }\n", Some((3, "mismatched types: expected `()`, found `impl Clone`")), Some((3, "mismatched types: expected `()`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn a7(c: bool) -> impl Clone { if c { one() } else { two() } }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn m(c: bool) { let _ = if c { 1u8 } else { one() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn k() { let mut x = 1u8; x = one(); let _ = x; }\n", Some((3, "mismatched types: expected `u8`, found `impl Clone`")), Some((3, "mismatched types: expected `u8`, found `impl Clone`"))),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f(c: bool) { let _ = if c { one() } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f2(c: bool) { let x = one(); let _ = if c { x } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f3(c: bool) { let _ = if c { one() } else { panic!() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f4() -> impl Clone { one() }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f5<T: Clone>(_: T) {}\nfn f6() { f5(one()); }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f7(c: bool) { let x = one(); { let x = 5u8; let _ = x; } let _ = if c { x } else { one() }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f8(c: bool) { let x = one(); let _ = match 1u8 { x => if c { x } else { 2u8 } }; let _ = x; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f9(c: bool) { if c { one(); } else { two(); } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f10() { let mut x = one(); x = one(); let _ = x; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f11() { let _ = [one(), one().clone()]; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f12() { let c = || one(); let _ = c(); }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f13() -> Box<dyn std::any::Any> { Box::new(one()) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f14() { let v: Vec<_> = vec![one()]; let _ = v; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f15(c: bool) { let _ = if c { Some(one()) } else { None }; }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn two() -> impl Clone { 2u8 }\nfn f16() { let _: Box<dyn Fn() -> u8> = Box::new(|| 1); }\n", None, None),
+        ("fn own(c: bool) -> impl Clone { if c { own(false) } else { 1u8 } }\n", None, None),
+        ("fn own2() -> impl Clone { let x: u8 = 3; if false { return own2(); } x }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\nfn w(c: bool) { for one in [1u8] { let _ = if c { one } else { 2u8 }; } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { b() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { c() } else { d() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { c() }; }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() -> u8 { a() }\n", Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`")), Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() { let _: u8 = c(); }\n", Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`")), Some((6, "mismatched types: expected `u8`, found `impl Future<Output = u8>`"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { c() } else { d() }.await }\n", Some((6, "`if` and `else` have incompatible types")), Some((6, "`if` and `else` have incompatible types"))),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x(k: bool) { let _ = if k { a() } else { a() }; }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { a().await } else { b().await } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x(k: bool) -> u8 { if k { c().await } else { 5 } }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() -> impl Future<Output = u8> { c() }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nasync fn x() -> u8 { let f = a(); f.await }\n", None, None),
+        ("use std::future::Future;\nasync fn a() -> u8 { 1 }\nasync fn b() -> u8 { 2 }\nfn c() -> impl Future<Output = u8> { a() }\nfn d() -> impl Future<Output = u8> { a() }\nfn x() { let v = vec![a()]; let _ = v; }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part168_values_of_impl_trait_results_have_only_their_bounds() {
+    // (A value of an `impl Trait` result whose bounds are std traits with known methods has only those: another
+    // method (E0599), an operator its bounds do not give (E0369, E0368, E0600, E0614), a field (E0609), an index (E0608),
+    // a call (E0618) and a pattern of another type (E0308) are errors. A bound of another trait, or a method of the
+    // program's (which a blanket impl may give), is not read. 15 error cases and 12 accepted, each as
+    // rustc 1.97, by line)
+    part118_cases(&[
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn c() { let _ = g().to_string(); }\n", Some((5, "no method named `to_string` found for opaque type `impl Clone` in the current scope")), Some((5, "no method named `to_string` found for opaque type `impl Clone` in the current scope"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn d() { let x = g(); let _ = x.0; }\n", Some((5, "no field `0` on type `impl Clone`")), Some((5, "no field `0` on type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn e() { let _ = g()[0]; }\n", Some((5, "cannot index into a value of type `impl Clone`")), Some((5, "cannot index into a value of type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn h() { let x = g(); x(); }\n", Some((5, "expected function, found `impl Clone`")), Some((5, "expected function, found `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn i() { let _ = -g(); }\n", Some((5, "cannot apply unary operator `-` to type `impl Clone`")), Some((5, "cannot apply unary operator `-` to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn j() { let _ = *g(); }\n", Some((5, "type `impl Clone` cannot be dereferenced")), Some((5, "type `impl Clone` cannot be dereferenced"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn k() { let mut x = g(); x += 1; }\n", Some((5, "binary assignment operation `+=` cannot be applied to type `impl Clone`")), Some((5, "binary assignment operation `+=` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn l() { let _ = g() < g(); }\n", Some((5, "binary operation `<` cannot be applied to type `impl Clone`")), Some((5, "binary operation `<` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn n() { match g() { 1 => {}, _ => {} } }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn o() { if let Some(_) = g() {} }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn p() { let _ = g().into_iter(); }\n", Some((5, "no method `into_iter` on type `u8`")), Some((5, "no method `into_iter` on type `u8`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn q() { let _ = g().max(g()); }\n", Some((5, "no method named `max` found for opaque type `impl Clone` in the current scope")), Some((5, "no method named `max` found for opaque type `impl Clone` in the current scope"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn r() { let () = g(); }\n", Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type")), Some((5, "mismatched types: expected `impl Clone`, found a pattern of another type"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn s() { let _ = g() + 1; }\n", Some((5, "binary operation `+` cannot be applied to type `impl Clone`")), Some((5, "binary operation `+` cannot be applied to type `impl Clone`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a1() { let _ = g().clone(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a2() { let _ = o2() < o2(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a3() { let _ = o2().max(o2()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a4() { let _ = format!(\"{:?}\", f()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a5() { let x = g(); let _y = x.clone().clone(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a6() { let _: Box<dyn Debug> = Box::new(f()); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a7() { let x = g(); let _ = &x; let _ = std::mem::size_of_val(&x); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a8() { match g() { x => { let _ = x; } } }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn a9() { let (a, b) = (g(), g()); let _ = (a, b); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b1() { let _ = o2() == o2(); }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b2() { let x: Option<_> = Some(g()); let _ = x; }\n", None, None),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\nfn b3() { let x = g(); let _ = x.into(); }\n", Some((5, "no method `into` on type `u8`")), Some((5, "no method `into` on type `u8`"))),
+        ("use std::fmt::Debug;\nfn f() -> impl Debug { 1u8 }\nfn g() -> impl Clone { 1u8 }\nfn o2() -> impl Ord + Copy { 1u8 }\ntrait Ext { fn ext(&self) {} }\nimpl<T> Ext for T {}\nfn b5() { g().ext(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part168_impl_trait_results_and_locals_of_the_same_name() {
+    // (A call `one()` where a parameter, a `let`, a closure's parameter, a `for`, an `if let` or a `match` arm of the
+    // fn binds `one` is the local's: it is not read as the program's fn `one` with an `impl Trait` result, neither for
+    // the result's type nor for the auto traits a cycle asks of it. An error in a fn written in another fn's body is at
+    // the line it was written on. 6 error cases and 19 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        ("fn one() -> impl Clone { 1u8 }\nmod m { pub fn one() -> u8 { 1 } pub fn g(b: bool) -> u8 { if b { one() } else { 3u8 } } }\npub fn h() -> u8 { m::g(true) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) -> u8 { let one = || 2u8; if b { one() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(one: fn() -> u8, b: bool) -> u8 { if b { one() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) -> u8 { fn one() -> u8 { 2 } if b { one() } else { 3u8 } }\n", None, None),
+        ("mod m { fn one() -> impl Clone { 1u8 } pub fn g(b: bool) { let _ = if b { one() } else { 3u8 }; } }\npub fn h() { m::g(true) }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("fn one() -> impl Clone { 1u8 }\nmod m { pub fn two() -> u8 { 1 } }\nuse m::two as one2;\npub fn f(b: bool) -> u8 { if b { one2() } else { 3u8 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f() -> u8 { let one = || 2u8; one() + 1 }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(one: fn() -> u8) -> u8 { one().pow(2) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f() -> u8 { let g = |one: fn() -> u8| if true { one() } else { 3u8 }; g(|| 1) }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(o: Option<fn() -> u8>) -> u8 { match o { Some(one) => if true { one() } else { 3u8 }, None => 0 } }\n", None, None),
+        ("fn one() -> impl Clone { std::rc::Rc::new(1u8) }\nfn send<T: Send>(_: T) {}\npub fn f() { let one = || 1u8; send(one()); }\n", None, None),
+        ("fn one() -> impl Clone { std::rc::Rc::new(1u8) }\nmod m { fn send<T: Send>(_: T) {} pub fn one() -> u8 { 1 } pub fn f() { send(one()); } }\npub fn g() { m::f() }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(v: Vec<fn() -> u8>) -> u8 { let mut s = 0; for one in v { s += if true { one() } else { 3u8 }; } s }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(o: Option<fn() -> u8>) -> u8 { if let Some(one) = o { if true { one() } else { 3u8 } } else { 0 } }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) { fn g(b: bool) { let _ = if b { one() } else { 3u8 }; } g(b) }\n", Some((2, "`if` and `else` have incompatible types")), Some((2, "`if` and `else` have incompatible types"))),
+        ("mod m { pub fn one() -> impl Clone { 1u8 } }\nfn one() -> u8 { 1 }\npub fn f(b: bool) -> u8 { let _ = m::one(); if b { one() } else { 3u8 } }\n", None, None),
+        ("mod m { pub fn one() -> impl Clone { 1u8 } }\nuse m::one;\npub fn f(b: bool) { let _ = if b { one() } else { 3u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let two = || 1u8; send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", None, None),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", Some((2, "cycle detected when computing type of opaque `one::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `one::{opaque#0}`"))),
+        ("fn send<T: Send>(_: T) {}\nfn one(two: fn() -> u8) -> impl Clone { send(two()); 1u8 }\nfn two() -> impl Clone { send(one(|| 1)); 2u8 }\n", None, None),
+        ("mod a { pub fn one() -> impl Clone { 1u8 } }\nmod b { pub fn one() -> u8 { 1 } pub fn g(x: bool) -> u8 { if x { one() } else { 2u8 } } }\npub fn h() -> u8 { let _ = a::one(); b::g(true) }\n", None, None),
+        ("mod a { pub fn one() -> impl Clone { 1u8 } }\nuse a::*;\npub fn h(x: bool) { let _ = if x { one() } else { 2u8 }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let one = || 1u8; send(one()); 1u8 }\n", None, None),
+        ("fn one() -> impl Clone { 1u8 }\npub fn f(b: bool) {\n    fn g(b: bool) {\n        let _ = if b { one() } else { 3u8 };\n    }\n    g(b)\n}\n", Some((4, "`if` and `else` have incompatible types")), Some((4, "`if` and `else` have incompatible types"))),
+        ("fn send<T: Send>(_: T) {}\nfn one() -> impl Clone { let send = |_x| (); send(two()); 1u8 }\nfn two() -> impl Clone { send(one()); 2u8 }\n", None, None),
+    ]);
+}
