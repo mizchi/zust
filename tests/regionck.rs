@@ -16278,6 +16278,7 @@ fn part165_gat_bounds_on_outer_lifetimes_and_early_bound_impl_methods() {
         ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized; }\nimpl Foo for str { fn foo<'a: 'static>(&self, x: &'a u8) -> impl Sized + 'static { *x } }\n", None, None),
         ("trait Foo { fn foo<'a: 'static>(&self, x: &'a u8) -> u8; }\nstruct S<'s>(&'s u8);\nimpl<'s> Foo for S<'s> { fn foo<'a: 'static>(&self, x: &'a u8) -> u8 { *x + *self.0 } }\n", None, None),
         ("trait Tr {\n    type X<'a> where &'a (): 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where &'a (): 'static, 'a: 'x;\n}\n", None, None),
+        ("trait Tr {\n    type X<'a> where std::marker::PhantomData<&'a ()>: 'static;\n}\nimpl<'x> Tr for &'x u8 {\n    type X<'a> = ()\n    where std::marker::PhantomData<&'a ()>: 'static, 'a: 'x;\n}\n", None, None),
         ("trait P { type X; }\nimpl<T> P for T { type X = (); }\ntrait F {\n    fn f<'a, 'b>(x: &'a u8, y: &'b u8)\n        -> <&'a &'b () as P>::X;\n}\nimpl F for () {\n    fn f<'x, 'y>(x: &'y u8, y: &'x u8)\n        -> <&'x &'y () as P>::X { () }\n}\n", None, None),
     ]);
 }

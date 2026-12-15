@@ -21649,18 +21649,23 @@ fn gat_outlives(t: &str) -> (Vec<String>, Vec<(i32, i32, usize)>, bool) {
     let mut preds = |s: &str, base: usize, raw: &mut Vec<(String, String, usize)>| {
         let mut start = 0;
         let mut d = 0i32;
+        let mut colon = None;
         let bytes = s.as_bytes();
         for i in 0..=s.len() {
             let c = bytes.get(i).copied();
             match c {
-                Some(b'<' | b'(' | b'[') => d += 1,
-                Some(b'>' | b')' | b']') => d -= 1,
+                Some(b'<' | b'(' | b'[' | b'{') => d += 1,
+                Some(b'>') if i > 0 && bytes[i - 1] == b'-' => {}
+                Some(b'>' | b')' | b']' | b'}') => d -= 1,
+                Some(b':') if d == 0 && (i == 0 || bytes[i - 1] != b':') && bytes.get(i + 1) != Some(&b':') => {
+                    colon.get_or_insert(i);
+                }
                 _ => {}
             }
             if c.is_none() || (c == Some(b',') && d == 0) {
                 let part = &s[start..i];
                 // (at the bound, as rustc points: `'a2` of `'b2: 'a2`)
-                if let Some(c) = part.find(':') {
+                if let Some(c) = colon.take().map(|c| c - start) {
                     let l = part[..c].trim();
                     typed |= !l.starts_with('\'') && l.contains('\'');
                     if l.starts_with('\'') {
