@@ -792,6 +792,7 @@ pub(crate) fn iterator_supertraits(tr: &str) -> Option<&'static [&'static str]> 
 
 /// The recursion limit (rustc's is 128; zustc's goals are smaller)
 const FUEL: u32 = 48;
+const NORMALIZATION_DEPTH: u32 = 8;
 /// The most goals one question may visit
 const BUDGET: u32 = 20_000;
 
@@ -4482,8 +4483,16 @@ impl Cx<'_> {
     /// matching found. One answer or none: two impls that give two (an incoherent program) or one zustc cannot decide
     /// leave it unknown
     fn normalize(&self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
-        if self.norm_depth > 8 || !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&arg| !ground(self.p, arg, 0))) {
+        let leaf_only = self.norm_depth > NORMALIZATION_DEPTH;
+        if leaf_only && (!self.search.region_free || self.norm_depth > NORMALIZATION_DEPTH + 1)
+            || !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&arg| !ground(self.p, arg, 0)))
+        {
             return None;
+        }
+        if leaf_only {
+            // A qualified concrete binding can finish a layout proof without expanding another obligation.
+            let tr = tr?;
+            return self.normalize_candidates(t, name, Some(tr), Some(args?), self.db.clauses.get(tr)?.iter());
         }
         if tr == Some("Future") && name == "Output" && args.is_none_or(<[Ty]>::is_empty) && !self.db.user.contains("Future") {
             if let Some(ty) = self.p.builtin_future_output(t) {
@@ -4571,6 +4580,11 @@ impl Cx<'_> {
                 return None;
             }
             if !c.exact || !c.where_ok {
+                return None;
+            }
+            if self.norm_depth > NORMALIZATION_DEPTH
+                && (c.n != 0 || !c.body.is_empty() || self.p.has_param(v) || self.p.mentions_assoc(v))
+            {
                 return None;
             }
             let rigid_parameters = self.search.rigid_parameters;
