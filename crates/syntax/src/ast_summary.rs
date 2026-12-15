@@ -7,7 +7,7 @@ use crate::ast_types::tysyn;
 use crate::lexer::{ItemKind as LexKind, SrcItem};
 use crate::parse::{Block, Bound, Expr, Fields, FnSig as PSig, GParam, Generics, Item, ItemKind, Pat, Path, Stmt, Ty as PTy, derive_names, parse_file};
 use crate::types::{
-    AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
+    AdtFieldBounds, AssocSyn, CONST_GENERIC, ClosureSyn, IMPL_RET, OPAQUE_NESTED, OPAQUE_RET, Owner, SigSyn, Summary, Ty, TySyn, VariantKind, VariantSyn,
 };
 
 pub type R<T> = Result<T, String>;
@@ -521,6 +521,28 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
         }
     }
     v
+}
+
+fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn>) -> Option<Box<AdtFieldBounds>> {
+    fn has_projection(ty: &TySyn) -> bool {
+        match ty {
+            TySyn::Assoc(base, member) => {
+                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':']) || has_projection(base)
+            }
+            TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+                has_projection(inner)
+            }
+            TySyn::App(_, types) | TySyn::Tuple(types) | TySyn::FnPtr(types, _) => types.iter().any(has_projection),
+            _ => false,
+        }
+    }
+    if g.params.is_empty() || !fields.any(has_projection) {
+        return None;
+    }
+    let mut params = Vec::new();
+    collect_generics(g, &mut params, None).ok()?;
+    params.retain(|(_, bounds)| !bounds.is_empty());
+    (!params.is_empty()).then(|| Box::new(AdtFieldBounds { params }))
 }
 
 /// The default of each parameter of adt_params (`F = fn() -> T`; a const parameter's as its argument would be,
@@ -6708,6 +6730,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         let is_default = item.enum_default == Some(vs.len());
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
+    sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
     let d = derive_names(&item.attrs);
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
@@ -6824,6 +6847,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     if !d.is_empty() {
         sm.derives.push((sn.clone(), d));
     }
+    sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
 }
