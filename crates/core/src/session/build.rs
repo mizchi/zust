@@ -1489,8 +1489,26 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
         }
         sections.extend(part.sections);
     }
-    retain_wasm_exports(&mut funcs, &mut datas);
     Ok(Parts { funcs, datas, sections, exports: None })
+}
+
+/// A standalone library has no executable part to provide the runtime's shared panic data.
+fn wasm_library_panic_data(datas: &mut Vec<DataDef>) {
+    for symbol in ["_xS__EXR_CALLER", "_xS__EXR_CALLER_TAB"] {
+        if !datas.iter().any(|data| data.0 == symbol) {
+            datas.push((symbol.into(), vec![0; 8], vec![], true));
+        }
+    }
+    if datas.iter().any(|data| data.0 == "_xT__exe") {
+        return;
+    }
+    let tables: Vec<_> = datas.iter().filter(|data| data.3 && data.0.starts_with("_xT_"))
+        .enumerate().map(|(index, data)| ((8 * (index + 1)) as u32, data.0.clone(), 0)).collect();
+    let mut list = vec![0; 8 * (1 + tables.len())];
+    list[..8].copy_from_slice(&(tables.len() as u64).to_le_bytes());
+    datas.push((".Lxlibext".into(), list, tables, false));
+    // A 16-byte header followed by the four empty lists of an executable's table.
+    datas.push(("_xT__exe".into(), vec![0; 20], vec![(8, ".Lxlibext".into(), 0)], true));
 }
 
 fn retain_wasm_exports(funcs: &mut Vec<WasmFn>, datas: &mut Vec<DataDef>) {
@@ -1550,8 +1568,7 @@ pub struct CrateSpec {
     pub aliases: Vec<(String, String)>,
     /// The enabled features (`features=a,b`)
     pub features: Vec<String>,
-    /// (a bin: the name of the executable, when it is not `name`. A Cargo package's lib and bin share the package's
-    /// name, so zago gives the bin another crate name and keeps the executable's here)
+    /// The linked output's name. On Wasm, a library with this set also emits a final module.
     pub exe: Option<String>,
     /// more cfgs (a build script's `rustc-cfg`): `name`, or `name = "value"` (`cfg=name`, `cfg=name=value`)
     pub cfgs: Vec<(String, Option<String>)>,
@@ -1571,6 +1588,12 @@ pub struct CrateSpec {
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
     /// (crate::test_harness). The crate's cfgs then include `test`
     pub test: bool,
+}
+
+impl CrateSpec {
+    fn produces_linked_output(&self, wasm: bool) -> bool {
+        !self.lib || wasm && self.exe.is_some()
+    }
 }
 
 /// A value for the workspace file: `%`, `#`, whitespace and other control characters as `%XX`
@@ -2021,7 +2044,7 @@ impl Session {
             add_crate_cfg(&mut h, c, &self.opts, true);
             h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
             h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
-            if !c.lib {
+            if c.produces_linked_output(wasm) {
                 let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
                 let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
                 h.add(&file_stat(exe.as_path())?);
@@ -3511,7 +3534,7 @@ impl Session {
         }
         for &i in &order {
             let c = &crates[i];
-            if c.lib {
+            if !c.produces_linked_output(wasm) {
                 continue;
             }
             let deps = all_deps(i);
@@ -3561,7 +3584,11 @@ impl Session {
                         let d = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
                         parts.push(read_parts(&d).ok_or_else(|| format!("{}: not the parts of a wasm32 module (built for another target?)", o.display()))?);
                     }
-                    let parts = merge_parts(parts)?;
+                    let mut parts = merge_parts(parts)?;
+                    if c.lib {
+                        wasm_library_panic_data(&mut parts.datas);
+                    }
+                    retain_wasm_exports(&mut parts.funcs, &mut parts.datas);
                     let mut m = w(&parts.funcs, &parts.datas)?;
                     append_wasm_sections(&mut m, parts.sections);
                     std::fs::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
