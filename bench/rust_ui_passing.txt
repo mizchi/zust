@@ -4099,6 +4099,7 @@ run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
 check-pass	impl-trait/bivariant-lifetime-liveness.rs
+compile-fail	impl-trait/bound-normalization-fail.rs
 run-pass	impl-trait/bounds_regression.rs
 compile-fail	impl-trait/captured-invalid-lifetime.rs
 check-pass	impl-trait/closure-calling-parent-fn.rs
@@ -4251,6 +4252,7 @@ check-pass	impl-trait/mapping-duplicated-lifetimes-issue-114597.rs
 check-pass	impl-trait/member-constraints/incomplete-constraint.rs
 check-pass	impl-trait/member-constraints/min-choice.rs
 check-pass	impl-trait/member-constraints/placeholders_lift_to_static.rs
+compile-fail	impl-trait/multiple-defining-usages-in-body.rs
 check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unrelated.rs
 compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs
@@ -4322,6 +4324,8 @@ check-pass	impl-trait/struct-field-fragment-in-name.rs
 compile-fail	impl-trait/suggest-calling-rpit-closure.rs
 check-pass	impl-trait/trait_resolution.rs
 compile-fail	impl-trait/trait_type.rs
+check-pass	impl-trait/trait_upcasting.rs
+compile-fail	impl-trait/trait_upcasting_reference_mismatch.rs
 check-pass	impl-trait/transmute/in-defining-scope.rs
 check-pass	impl-trait/transmute/outside-of-defining-scope.rs
 compile-fail	impl-trait/type-arg-mismatch-due-to-impl-trait.rs
@@ -4336,6 +4340,8 @@ run-pass	impl-trait/universal_in_trait_defn_parameters.rs
 run-pass	impl-trait/universal_multiple_bounds.rs
 compile-fail	impl-trait/universal_wrong_bounds.rs
 compile-fail	impl-trait/universal_wrong_hrtb.rs
+check-pass	impl-trait/unsize_adt.rs
+check-pass	impl-trait/unsize_slice.rs
 compile-fail	impl-trait/upvar_captures.rs
 check-pass	impl-trait/wf-eval-order.rs
 compile-fail	impl-trait/where-allowed-2.rs

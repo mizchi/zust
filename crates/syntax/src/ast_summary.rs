@@ -4505,6 +4505,8 @@ fn nested_impl(t: &PTy) -> bool {
         PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => nested_impl(i),
         PTy::Tuple(v) => v.iter().any(nested_impl),
         PTy::Fn(v, r, _) => v.iter().any(nested_impl) || nested_impl(r),
+        // (`&'static dyn Trait<impl Sized>` / `Box<dyn Iterator<Item = impl Sized>>`: a trait object's arguments)
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if nested_impl(&PTy::Path(None, p.clone())))),
         _ => false,
     }
 }
@@ -4559,6 +4561,13 @@ fn impl_as_infer(t: &PTy) -> PTy {
         PTy::Array(i, n) => PTy::Array(b(i), n.clone()),
         PTy::Tuple(v) => PTy::Tuple(v.iter().map(impl_as_infer).collect()),
         PTy::Fn(v, r, foreign_abi) => PTy::Fn(v.iter().map(impl_as_infer).collect(), b(r), *foreign_abi),
+        PTy::Dyn(bs) => PTy::Dyn(bs.iter().map(|bd| match bd {
+            Bound::Trait(m, p) => match impl_as_infer(&PTy::Path(None, p.clone())) {
+                PTy::Path(_, p) => Bound::Trait(*m, p),
+                _ => bd.clone(),
+            },
+            _ => bd.clone(),
+        }).collect()),
         t => t.clone(),
     }
 }

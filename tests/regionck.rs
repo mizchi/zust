@@ -15960,3 +15960,119 @@ fn part160_refining_impl_trait_where_the_crate_denies_it() {
         ("#![deny(refining_impl_trait)]\npub trait Foo<T> {\n    fn bar() -> impl Sized;\n}\nimpl Foo<u8> for () {\n    fn bar() -> u8 { 0 }\n}\n", Some((6, "impl trait in impl method signature does not match trait method signature")), Some((6, "impl trait in impl method signature does not match trait method signature"))),
     ]);
 }
+
+#[test]
+fn part161_bindings_of_generic_fns_impl_trait_results() {
+    // (E0271 for a generic fn's `-> impl Tr<Assoc = X>` whose hidden type names none of the fn's parameters, when X is a
+    // type parameter (`Output = T`), a projection of one (`T::Assoc`, `<T as Trait<'a>>::Assoc`, an impl's parameter)
+    // or another type (`Output = u8`) and the hidden type's member is not it. Accepted: a bound that binds the member
+    // (`T: Trait<Assoc = ()>`, a where clause, a supertrait's binding, an impl's bound or where clause, a trait's
+    // associated type bound), hidden types that name the parameters, a member that is the binding. Each as rustc 1.97,
+    // by line)
+    part118_cases(&[
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = T::Assoc> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = T> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = T> { Foo(()) }\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == T`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait> W<T> {\n    fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n}\n", Some((8, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((8, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>(_: T) -> impl FooLike<Output = <T as Trait>::Assoc> { Foo(()) }\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait<'a> { type Assoc; }\nfn f<'a, T: Trait<'a>>() -> impl FooLike<Output = T::Assoc> {\n    Foo(())\n}\n", Some((5, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait<'a>>::Assoc`: it is `()`")), Some((5, "type mismatch resolving `<Foo<()> as FooLike>::Output == <T as Trait<'a>>::Assoc`: it is `()`"))),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait<Assoc = ()>>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = T::Assoc> where T: Trait<Assoc = ()> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Sub: Trait<Assoc = ()> {}\nfn f<T: Sub>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Sub: Trait where Self: Trait<Assoc = ()> {}\nfn f<T: Sub>() -> impl FooLike<Output = T::Assoc> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>(t: T) -> impl FooLike<Output = T> { Foo(t) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T>() -> impl FooLike<Output = ()> { Foo(()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>(x: T::Assoc) -> impl FooLike<Output = T::Assoc> { Foo(x) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait Tr2 { type A; fn g() -> impl FooLike<Output = Self::A>; }\nimpl Tr2 for u8 { type A = (); fn g() -> impl FooLike<Output = ()> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Iterator>() -> impl Iterator<Item = T::Item> { std::iter::empty() }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Default>() -> impl FooLike<Output = T> { Foo(T::default()) }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait<Assoc = ()>> W<T> { fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T> W<T> where T: Trait<Assoc = ()> { fn f() -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\ntrait X { type A: Trait<Assoc = ()>; fn g() -> impl FooLike<Output = <Self::A as Trait>::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nstruct W<T>(T);\nimpl<T: Trait> W<T> where T: Trait<Assoc = ()> { fn f(&self) -> impl FooLike<Output = T::Assoc> { Foo(()) } }\n", None, None),
+        ("trait FooLike { type Output; }\nstruct Foo<T>(T);\nimpl<T> FooLike for Foo<T> { type Output = T; }\ntrait Trait { type Assoc; }\nimpl Trait for u8 { type Assoc = (); }\nfn f<T: Trait>() -> impl FooLike<Output = u8> {\n    Foo(())\n}\n", Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == u8`: it is `()`")), Some((6, "type mismatch resolving `<Foo<()> as FooLike>::Output == u8`: it is `()`"))),
+    ]);
+}
+
+#[test]
+fn part161_impl_trait_in_trait_objects_and_defining_uses_in_the_body() {
+    // (`impl` in a trait object's arguments of a fn's result (`&'static dyn Trait<impl Sized>`, `Box<dyn Iterator<Item =
+    // impl Sized>>`) is the body's type, E0282 when nothing gives it; a use of the fn's own result in its body that a
+    // written type takes gives it (`let _: &[i32] = &x` of `-> [impl Sized; 2]`, an upcast to `&dyn Trait<()>`, `x = y`,
+    // an unsized struct), but not a reference to it unsized into a trait object (`&x` for `x: &dyn Trait<impl Sized>`).
+    // Two defining uses of a generic fn's own result that differ (`let a: T = foo::<T, U>()` and `let _: T = foo::<U,
+    // T>()`). Each as rustc 1.97, by line)
+    part118_cases(&[
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    if false {\n        let x = hello();\n        let _: &'static dyn Trait<()> = &x;\n    }\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `hello` is not known from its body)")), Some((3, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    if false {\n        let x = hello();\n        let _: &'static dyn Trait<()> = x;\n    }\n    todo!()\n}\n", None, None),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn bye() -> &'static dyn Trait<impl Sized> {\n    if false {\n        let mut x = bye();\n        let y: &'static (dyn Trait<()> + Send) = &();\n        x = y;\n    }\n    todo!()\n}\n", None, None),
+        ("trait Trait<T> {}\nimpl<T, U> Trait<T> for U {}\nfn hello() -> &'static (dyn Trait<impl Sized> + Send) {\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `hello` is not known from its body)")), Some((3, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait<T> {}\nimpl Trait<u32> for u8 {}\nfn f() -> Box<dyn Trait<impl Sized>> {\n    todo!()\n}\n", Some((3, "type annotations needed (the return type of `f` is not known from its body)")), Some((3, "type annotations needed (the return type of `f` is not known from its body)"))),
+        ("fn f() -> Box<dyn Iterator<Item = impl Sized>> {\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `f` is not known from its body)")), Some((1, "type annotations needed (the return type of `f` is not known from its body)"))),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: &[i32] = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("struct Foo<T: ?Sized>(T);\nfn hello() -> Foo<[impl Sized; 2]> {\n    if false {\n        let x = hello();\n        let _: &Foo<[i32]> = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> [impl Sized; 2] {\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `hello` is not known from its body)")), Some((1, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: &[i32; 2] = &x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> [impl Sized; 2] {\n    if false {\n        let x = hello();\n        let _: [u8; 2] = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> Option<impl Sized> {\n    if false {\n        let x = hello();\n        let _: Option<u8> = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> (impl Sized, impl Sized) {\n    if false {\n        let x = hello();\n        let _: (u8, i32) = x;\n    }\n    todo!()\n}\n", None, None),
+        ("fn hello() -> (impl Sized, impl Sized) {\n    if false {\n        let x = hello();\n        let _: (u8, _) = x;\n    }\n    todo!()\n}\n", Some((1, "type annotations needed (the return type of `hello` is not known from its body)")), Some((1, "type annotations needed (the return type of `hello` is not known from its body)"))),
+        ("trait Trait {}\nimpl Trait for () {}\nfn foo<T: Trait, U: Trait>() -> impl Trait {\n    let a: T = foo::<T, U>();\n    loop {}\n    let _: T = foo::<U, T>();\n}\n", Some((6, "concrete type differs from previous defining opaque type use")), Some((6, "concrete type differs from previous defining opaque type use"))),
+        ("fn f() -> Box<dyn Iterator<Item = impl Sized>> { Box::new(vec![1u8].into_iter()) }\n", None, None),
+        ("fn f<'a>(x: &'a u8) -> Box<dyn Iterator<Item = impl Sized + 'a> + 'a> { Box::new(std::iter::once(x)) }\n", None, None),
+        ("struct S;\nimpl S { fn it(&self) -> Box<dyn Iterator<Item = impl Sized>> { Box::new(vec![String::new()].into_iter()) } }\n", None, None),
+        ("trait Trait<T> {}\nimpl Trait<u32> for u8 {}\nfn f() -> Box<dyn Trait<impl Sized>> { Box::new(1u8) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part161_defining_uses_follow_lexical_bindings() {
+    const UNKNOWN: &str = "type annotations needed (the return type of `hello` is not known from its body)";
+    let unrelated = Some((1, UNKNOWN));
+    part118_cases(&[
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+    }
+    if false {
+        let _value = [1i32, 2];
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        let (_value,) = ([1i32, 2],);
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        if let Some(_value) = Some([1i32, 2]) {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        {
+            let _value = [1u16, 2];
+            let _: &[u16] = &_value;
+        }
+        {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, None, None),
+    ]);
+}
