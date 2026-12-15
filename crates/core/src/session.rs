@@ -1351,6 +1351,9 @@ pub struct Session {
     /// The program the analysis built, to be written to prog_path once the analysis stands (the prediction of its
     /// preparation found right)
     prog_write: Option<(std::path::PathBuf, Key, Program)>,
+    /// (a workspace crate's analysis, Session::analyze) The program kept at prog_path with its key, decoded on a
+    /// thread of its own while the front runs: the lookup takes it when the key is the one the build reads
+    prog_prefetch: Option<std::thread::JoinHandle<Option<(Key, Program)>>>,
     /// (a workspace crate's analysis, Session::analyze) The summaries of the keys its last analysis read
     /// (`<crate>.sum-keys`), decoded from the caches on threads of their own while the front runs: (the keys read,
     /// each one's summary and the hash of its bytes, for a fn's). The summaries' loop takes them in place of decoding
@@ -1377,7 +1380,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1616,7 +1619,13 @@ impl Session {
         let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
         // (ZUSTC_NO_PROG_CACHE: the program is built every time)
         if !self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
-            self.prog_path = Some(path.with_extension("prog"));
+            let p = path.with_extension("prog");
+            // (ZUSTC_NO_PROG_PREFETCH: read where it is looked up)
+            if std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none() {
+                let p = p.clone();
+                self.prog_prefetch = std::thread::Builder::new().name("prog".into()).spawn(move || decode_any_program(&p)).ok();
+            }
+            self.prog_path = Some(p);
         }
         // (the summaries of the keys the last analysis read, decoded beside the front)
         let keys_path = path.with_extension("sum-keys");
@@ -1677,6 +1686,12 @@ impl Session {
             self.write_aside(path, move || rec.to_bytes());
         }
         self.prog_path = None;
+        // (one the analysis did not take)
+        if let Some(h) = self.prog_prefetch.take()
+            && let Ok(x) = h.join()
+        {
+            drop_aside(x);
+        }
         if let Some((path, key, prog)) = self.prog_write.take() {
             self.write_aside(path, move || encode_program(key, &prog));
         }
@@ -3536,7 +3551,28 @@ impl Session {
         };
         // (a workspace crate's: the program its last build built, when that build read the same)
         let disk_key = prog_fp.filter(|_| self.prog_path.is_some()).map(|f| prog_disk_key(f, self.cid, &self.opts));
+        // (the prefetched one (prog_prefetch), when it is the one of the key)
+        let pre = self.prog_prefetch.take().and_then(|h| h.join().ok()).flatten();
+        let (pre, other) = match (pre, disk_key) {
+            (Some((k, p)), Some(d)) if k == d => (Some(p), None),
+            (x, _) => (None, x),
+        };
+        if let Some(x) = other {
+            drop_aside(x);
+        }
         let kept = match (kept, &self.prog_path, disk_key) {
+            (Some(k), _, _) => {
+                if let Some(p) = pre {
+                    drop_aside(p);
+                }
+                Some(k)
+            }
+            (None, _, _) if pre.is_some() => {
+                if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+                    eprintln!("program: read");
+                }
+                pre
+            }
             (None, Some(p), Some(k)) => {
                 let read = decode_program(p, k);
                 if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
@@ -10739,6 +10775,14 @@ fn decode_program(path: &std::path::Path, key: Key) -> Option<Program> {
     let mut b = head.to_vec();
     f.read_to_end(&mut b).ok()?;
     read_program(&b, key)
+}
+
+/// The program kept at `path`, with its key, whatever the key
+fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
+    let b = std::fs::read(path).ok()?;
+    let k = b.strip_prefix(PROGRAM_MAGIC)?.get(..16)?;
+    let key = Key::from_le_bytes(k.try_into().ok()?);
+    read_program(&b, key).map(|p| (key, p))
 }
 
 fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {
