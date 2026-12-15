@@ -5615,6 +5615,7 @@ impl Cx<'_> {
                     };
                     let moves_receiver = match prog.self_method_of(sid, m) {
                         Some(id) => by_value(id),
+                        None if m == "into" => prog.method_takes_self(pt, m),
                         None => prog.pinned_method_takes_self(pt, m)
                             || prog.self_default_method(sid, m).is_some_and(by_value),
                     };

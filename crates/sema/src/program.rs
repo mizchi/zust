@@ -17353,7 +17353,11 @@ impl Program {
         }
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
-        self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+        self.self_default_method(sid, name).map_or_else(
+            // The standard From-to-Into conversion is lowered directly and has no method instance to find.
+            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t),
+            |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
+        )
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.
