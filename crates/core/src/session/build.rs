@@ -1099,7 +1099,18 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     match writer {
-        Some(w) => w(&funcs, &datas),
+        Some(w) => {
+            let mut output = w(&funcs, &datas)?;
+            if a.target.is_wasm() {
+                let sections = wasm_static_sections(a)?;
+                if output.starts_with(PARTS_MAGIC) {
+                    write_part_sections(&mut output, &sections);
+                } else {
+                    append_wasm_sections(&mut output, sections);
+                }
+            }
+            Ok(output)
+        }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
             let object = if split_library {
@@ -1253,24 +1264,87 @@ mod data_key_tests {
     }
 }
 
+type WasmSection = (String, Vec<u8>);
+
+fn wasm_static_sections(a: &Analysis) -> R<Vec<WasmSection>> {
+    let mut sections = vec![];
+    for (id, c) in a.prog.consts.iter().enumerate() {
+        if c.stat.is_none() || c.item >= a.prog.prelude_from || a.is_ext_static(id as u32) {
+            continue;
+        }
+        let item = &a.items[c.item as usize];
+        let text = &a.src[item.start..item.end];
+        if !text.contains("link_section") {
+            continue;
+        }
+        let attrs = leading_attrs(text).as_bytes();
+        let mut cursor = skip_space(attrs, 0);
+        while let Some((open, _)) = attribute_open(attrs, cursor) {
+            let Some(close) = attr_close(attrs, open) else { break };
+            let contents = &text[open + 1..close];
+            for attr in crate::cfg::attr_entries(contents) {
+                let attr = crate::cfg::blank_comments(attr);
+                let attr = attr.trim();
+                let attr = attr.strip_prefix("unsafe").and_then(|tail| tail.trim_start().strip_prefix('('))
+                    .and_then(|tail| tail.strip_suffix(')')).unwrap_or(attr);
+                let Some((name, section)) = attr.split_once('=') else { continue };
+                if name.trim() != "link_section" {
+                    continue;
+                }
+                let Some(section) = crate::macro_text::literal_string(section) else { continue };
+                let data = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)
+                    .map_err(|error| format!("in static `{}`: {error}", c.name))?;
+                if !data.relocs.is_empty() {
+                    return Err(format!("in static `{}`: statics with a custom link_section on Wasm must contain only bytes", c.name));
+                }
+                sections.push((section, data.bytes));
+            }
+            cursor = skip_space(attrs, close + 1);
+        }
+    }
+    Ok(sections)
+}
+
+fn wasm_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    crate::build_cache::put_uv(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn write_part_sections(out: &mut Vec<u8>, sections: &[WasmSection]) {
+    if !sections.is_empty() {
+        crate::build_cache::put_uv(out, sections.len() as u64);
+        for (name, data) in sections {
+            wasm_bytes(out, name.as_bytes());
+            wasm_bytes(out, data);
+        }
+    }
+}
+
+fn append_wasm_sections(out: &mut Vec<u8>, sections: Vec<WasmSection>) {
+    let mut by_name = FxMap::<String, usize>::default();
+    let mut combined: Vec<WasmSection> = vec![];
+    for (name, bytes) in sections {
+        if let Some(&index) = by_name.get(&name) {
+            combined[index].1.extend(bytes);
+        } else {
+            by_name.insert(name.clone(), combined.len());
+            combined.push((name, bytes));
+        }
+    }
+    for (name, bytes) in combined {
+        let mut payload = vec![];
+        wasm_bytes(&mut payload, name.as_bytes());
+        payload.extend(bytes);
+        out.push(0);
+        wasm_bytes(out, &payload);
+    }
+}
+
 /// A wasm32 crate's object: the functions and data of the module it is a part of, as `w(&funcs, &datas)` takes them
 /// (the module writer's arguments), for a bin's "link" to write the module whole
 fn write_parts(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Result<Vec<u8>, String> {
-    fn uv(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                out.push(b);
-                return;
-            }
-            out.push(b | 0x80);
-        }
-    }
-    fn bytes(out: &mut Vec<u8>, b: &[u8]) {
-        uv(out, b.len() as u64);
-        out.extend_from_slice(b);
-    }
+    use self::wasm_bytes as bytes;
+    use crate::build_cache::put_uv as uv;
     let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
     let mut out = PARTS_MAGIC.to_vec();
     uv(&mut out, funcs.len() as u64);
@@ -1303,7 +1377,7 @@ fn write_parts(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef])
 
 const PARTS_MAGIC: &[u8] = b"zust-wasm-parts 1\n";
 
-type Parts = (Vec<(String, Vec<u8>, Vec<Reloc>, bool)>, Vec<DataDef>);
+type Parts = (Vec<(String, Vec<u8>, Vec<Reloc>, bool)>, Vec<DataDef>, Vec<WasmSection>);
 
 fn read_parts(d: &[u8]) -> Option<Parts> {
     let d = d.strip_prefix(PARTS_MAGIC)?;
@@ -1341,7 +1415,15 @@ fn read_parts(d: &[u8]) -> Option<Parts> {
         }
         datas.push((n, bytes, rs, r.u8()? != 0));
     }
-    Some((funcs, datas))
+    let mut sections = vec![];
+    if r.pos != d.len() {
+        for _ in 0..r.uv()? {
+            let name = s(&mut r)?;
+            let len = r.uv()? as usize;
+            sections.push((name, r.take(len)?.to_vec()));
+        }
+    }
+    (r.pos == d.len()).then_some((funcs, datas, sections))
 }
 
 /// One module's functions and data from its crates' parts. A name a crate keeps to itself (a generic instance, a
@@ -1351,7 +1433,7 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     // (the global names, and which part defines each: two parts may not both define one, and a local name of the bin's
     //  part (the first) that a dependency defines globally is renamed too, so one name never has two bodies)
     let mut global_of: FxMap<String, usize> = FxMap::default();
-    for (ci, (fs, ds)) in parts.iter().enumerate() {
+    for (ci, (fs, ds, _)) in parts.iter().enumerate() {
         for n in fs.iter().filter(|f| f.3).map(|f| &f.0).chain(ds.iter().filter(|d| d.3).map(|d| &d.0)) {
             if let Some(&cj) = global_of.get(n) {
                 if cj != ci {
@@ -1363,7 +1445,8 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     }
     let mut funcs = vec![];
     let mut datas = vec![];
-    for (ci, (fs, ds)) in parts.into_iter().enumerate() {
+    let mut sections = vec![];
+    for (ci, (fs, ds, other_sections)) in parts.into_iter().enumerate() {
         let local: FxSet<String> = fs.iter().filter(|f| !f.3).map(|f| f.0.clone()).chain(ds.iter().filter(|d| !d.3).map(|d| d.0.clone())).collect();
         let rn = |n: String| if local.contains(&n) && (ci > 0 || global_of.contains_key(&n)) { format!("{n}@{ci}") } else { n };
         for (n, code, rs, g) in fs {
@@ -1374,8 +1457,9 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
             let rs = rs.into_iter().map(|(o, x, a)| (o, rn(x), a)).collect();
             datas.push((rn(n), d, rs, g));
         }
+        sections.extend(other_sections);
     }
-    Ok((funcs, datas))
+    Ok((funcs, datas, sections))
 }
 
 fn trap_table_ci(prog: &Program) -> u32 {
@@ -3423,8 +3507,9 @@ impl Session {
                         let d = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
                         parts.push(read_parts(&d).ok_or_else(|| format!("{}: not the parts of a wasm32 module (built for another target?)", o.display()))?);
                     }
-                    let (funcs, datas) = merge_parts(parts)?;
-                    let m = w(&funcs, &datas)?;
+                    let (funcs, datas, sections) = merge_parts(parts)?;
+                    let mut m = w(&funcs, &datas)?;
+                    append_wasm_sections(&mut m, sections);
                     std::fs::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
                 }
                 None => {

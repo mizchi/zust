@@ -3612,6 +3612,17 @@ impl Session {
         prog.edition = self.edition();
         // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
         prog.target = self.opts.target;
+        if prog.target.is_wasm() && src.contains("wasm_import_module") {
+            for (item, summary) in items.iter().zip(&sums).filter(|(_, summary)| summary.fns.first().is_some_and(|(_, sig)| sig.is_extern)) {
+                let Some(module) = wasm_link_module(&src[item.start..item.end]) else { continue };
+                for (name, _) in &summary.fns {
+                    if let Some(&id) = prog.index.get(name) && prog.sigs[id as usize].is_extern {
+                        let sig = &mut prog.sigs[id as usize];
+                        sig.symbol = crate::ir::wasm_import_symbol(&module, &sig.symbol);
+                    }
+                }
+            }
+        }
         if prog.target.is_aarch64() {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
@@ -17977,6 +17988,25 @@ fn leading_attrs(t: &str) -> &str {
     }
     &t[..i]
 
+}
+
+fn wasm_link_module(item: &str) -> Option<String> {
+    let attrs = leading_attrs(item);
+    let bytes = attrs.as_bytes();
+    let mut cursor = 0;
+    while let Some((open, false)) = attribute_open(bytes, cursor) {
+        let close = attr_close(bytes, open)?;
+        cursor = skip_space(bytes, close + 1);
+        let attr = crate::cfg::blank_comments(&attrs[open + 1..close]);
+        let Some(arguments) = attr.trim().strip_prefix("link").and_then(|tail| tail.trim_start().strip_prefix('('))
+            .and_then(|tail| tail.strip_suffix(')')) else { continue };
+        for argument in crate::cfg::attr_entries(arguments) {
+            if let Some((name, value)) = argument.split_once('=') && name.trim() == "wasm_import_module" {
+                return crate::macro_text::literal_string(value);
+            }
+        }
+    }
+    None
 }
 
 /// The lint attributes of an item's text that name the lint n of the `unused` group (`unused_variables`; or `unused`,

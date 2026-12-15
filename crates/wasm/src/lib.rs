@@ -2800,8 +2800,9 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     let mut s = vec![];
     uleb(&mut s, imports.len() as u64);
     for (im, &t) in imports.iter().zip(&import_types) {
-        name_bytes(&mut s, "env");
-        name_bytes(&mut s, &im.0);
+        let (module, name) = minclif::wasm_import_name(&im.0);
+        name_bytes(&mut s, module);
+        name_bytes(&mut s, name);
         s.push(0x00);
         uleb(&mut s, t as u64);
     }

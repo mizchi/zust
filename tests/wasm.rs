@@ -141,6 +141,30 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+#[test]
+fn wasm_preserves_custom_sections_and_import_modules() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_module_metadata");
+    let src = Path::new("tests/wasm/module_metadata.rs");
+    let module = dir.0.join("metadata.wasm");
+    build_wasm(src, &module).unwrap();
+
+    let (imports, _, _) = interface(&std::fs::read(&module).unwrap());
+    let named: Vec<_> = imports.into_iter().filter(|(_, name, _)| name == "same").collect();
+    assert_eq!(named, vec![("alpha".into(), "same".into(), 0), ("beta".into(), "same".into(), 0)]);
+
+    let output = Command::new("node").arg("-e").arg(
+        "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const sections = WebAssembly.Module.customSections(module, 'fixture_metadata');
+         if (sections.length !== 1) throw new Error('expected one combined custom section');
+         process.stdout.write(new Uint8Array(sections[0]));"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"sectionfallback");
+}
+
 fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
