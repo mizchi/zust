@@ -2030,8 +2030,21 @@ impl Cx<'_> {
         }
     }
 
+    /// Preserve the branch's inferred future type until the enclosing expression coerces it.
+    pub(crate) fn future_branch_expected(&self, branch: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        if matches!(expected, Some(Ty::Struct(sid)) if self.prog.is_async_fut(sid))
+            && let Some(common @ Ty::Struct(sid)) = self.lets.get(&(branch as *const Expr as usize)).copied()
+            && !self.prog.is_async_fut(sid)
+        {
+            Some(common)
+        } else {
+            expected
+        }
+    }
+
     pub(crate) fn if_(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(cond, then_branch, else_branch) = e else { unreachable!() };
+        let expected = self.future_branch_expected(e, expected);
         // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
         // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
         if let Expr::Binary(op, ..) = &**cond {

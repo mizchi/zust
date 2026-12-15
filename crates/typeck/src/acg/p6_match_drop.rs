@@ -223,6 +223,7 @@ impl Cx<'_> {
         let Expr::Match(scrut, arms) = m else {
             return err(SP, "internal: match_ on a non-match expression");
         };
+        let expected = self.future_branch_expected(m, expected);
         if self.user_code && !self.prog.has_mods {
             for arm in arms {
                 if let Some(kind) = self.shadowed_pattern_item(&arm.pat) {
