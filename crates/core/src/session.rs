@@ -4979,13 +4979,27 @@ impl Session {
         let mut refs = Vec::with_capacity(prog.item_of.len());
         let mut srefs = Vec::with_capacity(prog.item_of.len());
         let mut crefs = Vec::with_capacity(prog.item_of.len());
-        let names = prog.ref_names();
+        // (built at the first item no memo has)
+        let names: std::cell::OnceCell<FxSet<&str>> = std::cell::OnceCell::new();
         // (keep_for_edits: the refs of an item of the same hash, read in a program of the same name tables, are the
-        // same: an item's hash is of its tokens, identifiers and all)
-        let mut memo = self.refs_memo.take().map(|(fp, m)| {
-            let now = prog.ref_tables_fp();
-            (now, if fp == now { m } else { FxMap::default() })
+        // same: an item's hash is of its tokens, identifiers and all. zago's check and build keep them so in the
+        // crate's cache, by the tables' fingerprint: the next one after an edit of fn bodies reads them back)
+        let on_disk = self.refs_memo.is_none() && !self.opts.no_cache;
+        let now = (self.refs_memo.is_some() || on_disk).then(|| prog.ref_tables_fp());
+        let disk_key = now.filter(|_| on_disk).map(|fp| {
+            let mut h = KeyHasher::new();
+            h.add(&self.cid);
+            h.add("refs memo");
+            h.add(&fp);
+            h.finish()
         });
+        let mut memo = match (self.refs_memo.take(), now) {
+            (Some((fp, m)), Some(now)) => Some((now, if fp == now { m } else { FxMap::default() })),
+            (_, Some(now)) => disk_key.map(|k| (now, self.get(k).and_then(|b| decode_refs_memo(&b)).unwrap_or_default())),
+            _ => None,
+        };
+        let verify = disk_key.is_some() && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+        let mut missed = 0usize;
         let mut used: FxMap<Key, (Vec<u32>, Vec<u32>, Vec<u32>)> = FxMap::default();
         for ii in &prog.item_of {
             let (f, st, c) = match (ii, &mut memo) {
@@ -4994,22 +5008,41 @@ impl Session {
                     let r = match used.get(&it.hash) {
                         Some(r) => r.clone(),
                         None => match m.remove(&it.hash) {
-                            Some(r) => r,
-                            None => prog.refs_in(&src, it, Some(&names)),
+                            Some(r) => {
+                                if verify && r != prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names()))) {
+                                    panic!("internal: the kept refs of an item differ from its own: {}", &src[it.start..it.end.min(it.start + 200)]);
+                                }
+                                r
+                            }
+                            None => {
+                                missed += 1;
+                                prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names())))
+                            }
                         },
                     };
                     used.entry(it.hash).or_insert_with(|| r.clone());
                     r
                 }
-                (Some(ii), None) => prog.refs_in(&src, &items[*ii as usize], Some(&names)),
+                (Some(ii), None) => prog.refs_in(&src, &items[*ii as usize], Some(names.get_or_init(|| prog.ref_names()))),
                 (None, _) => Default::default(),
             };
             refs.push(f);
             srefs.push(st);
             crefs.push(c);
         }
-        if let Some((fp, _)) = memo {
-            self.refs_memo = Some((fp, used));
+        drop(names);
+        if std::env::var_os("ZUSTC_DEBUG_REFS").is_some() {
+            eprintln!("refs memo of {}: disk {}, kept {}, missed {missed}, items {}", self.ctx.lib.as_deref().unwrap_or("-"), disk_key.is_some(), memo.as_ref().map_or(0, |m| m.1.len()), prog.item_of.len());
+        }
+        match (memo, disk_key) {
+            // (written again when an item's refs were made or one kept is no item's now)
+            (Some((_, rest)), Some(k)) => {
+                if missed > 0 || !rest.is_empty() {
+                    self.put(k, encode_refs_memo(&used));
+                }
+            }
+            (Some((fp, _)), None) => self.refs_memo = Some((fp, used)),
+            _ => {}
         }
         self.speculation_missed()?;
         tm.lap("refs", String::new());
@@ -9351,6 +9384,71 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
 /// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
+/// The refs memo (analyze_once) as bytes: the items' hashes and their three lists, in the hashes' order
+fn encode_refs_memo(m: &FxMap<Key, (Vec<u32>, Vec<u32>, Vec<u32>)>) -> Vec<u8> {
+    fn var(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    let mut keys: Vec<&Key> = m.keys().collect();
+    keys.sort_unstable();
+    let mut out = Vec::with_capacity(m.len() * 40);
+    out.extend_from_slice(b"refs1");
+    var(&mut out, keys.len() as u64);
+    for k in keys {
+        out.extend_from_slice(&k.to_le_bytes());
+        let (a, b, c) = &m[k];
+        for l in [a, b, c] {
+            var(&mut out, l.len() as u64);
+            for &x in l {
+                var(&mut out, x as u64);
+            }
+        }
+    }
+    out
+}
+
+/// encode_refs_memo's bytes read back (None if they are not such bytes)
+fn decode_refs_memo(b: &[u8]) -> Option<FxMap<Key, (Vec<u32>, Vec<u32>, Vec<u32>)>> {
+    fn var(b: &[u8], at: &mut usize) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let c = *b.get(*at)?;
+            *at += 1;
+            v |= ((c & 0x7f) as u64) << shift;
+            if c < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut at = 5;
+    if b.get(..5)? != b"refs1" {
+        return None;
+    }
+    let n = var(b, &mut at)? as usize;
+    let mut m: FxMap<Key, (Vec<u32>, Vec<u32>, Vec<u32>)> = FxMap::default();
+    m.reserve(n.min(b.len()));
+    let list = |at: &mut usize| -> Option<Vec<u32>> {
+        let len = var(b, at)? as usize;
+        let mut v = Vec::with_capacity(len.min(b.len()));
+        for _ in 0..len {
+            v.push(u32::try_from(var(b, at)?).ok()?);
+        }
+        Some(v)
+    };
+    for _ in 0..n {
+        let k = Key::from_le_bytes(b.get(at..at + 16)?.try_into().ok()?);
+        at += 16;
+        let (x, y, z) = (list(&mut at)?, list(&mut at)?, list(&mut at)?);
+        m.insert(k, (x, y, z));
+    }
+    (at == b.len()).then_some(m)
+}
+
 fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
