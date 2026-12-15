@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797351481523,
+  "lastUpdate": 1797351491554,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -316624,6 +316624,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 232.477,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e014f80d521e32947d7b30b94f0e967870c74d13",
+          "message": "Normalize concrete Future outputs and boxed slice views (#2082)\n\n* Normalize outputs of concrete future and closure adapters\n\n* Recognize the exact AsRef target of boxed slices\n\n* Preserve the boxed slice reference in method inference\n\n* Finish bounded layout proofs with concrete associated types",
+          "timestamp": "2026-12-16T01:05:05+09:00",
+          "tree_id": "66268178e0d605143f212e3bce72d00afbf1ea23",
+          "url": "https://github.com/mizchi/zust/commit/e014f80d521e32947d7b30b94f0e967870c74d13"
+        },
+        "date": 1797351490450,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.581,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.471,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.624,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.42,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.415,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.689,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.63,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 498.417,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 244.301,
             "unit": "MiB"
           }
         ]
