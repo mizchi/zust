@@ -5116,32 +5116,37 @@ fn binds_name(b: &crate::parse::Block, n: &str) -> bool {
 /// A call that passes the parameters on (`f(n - 1, t)`) is the fn's own instance, whose result is the hidden type
 /// itself, which rustc accepts
 fn self_instance_error(f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option<String>) -> Option<(Option<crate::parse::Pos>, String)> {
-    use crate::parse::{Expr, Stmt};
-    let self_args = |e: &Expr| -> Option<(Vec<crate::parse::GArg>, Vec<Expr>)> {
-        match e {
-            Expr::Call(c, a) => match &**c {
-                Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me => Some((p.segs[0].args.clone(), a.clone())),
-                _ => None,
-            },
-            _ => None,
-        }
-    };
+    use crate::parse::{Expr, GArg, GParam, Stmt, Ty};
+    if !f.sig.generics.params.iter().any(|param| matches!(param, GParam::Ty(..)))
+        && !f.sig.params.iter().any(|(_, ty)| matches!(ty, Ty::Impl(_)))
+    {
+        return None;
+    }
+    fn self_args<'a>(e: &'a Expr, name: &str, visible: bool) -> Option<(&'a [GArg], &'a [Expr])> {
+        let Expr::Call(callee, args) = e else { return None };
+        let Expr::Path(None, path) = callee.as_ref() else { return None };
+        let [segment] = path.segs.as_slice() else { return None };
+        (visible && !path.global && segment.name == name).then_some((&segment.args, args))
+    }
     let diverges = |e: &Expr| matches!(e, Expr::Macro(p, ..) if p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "todo" | "unimplemented" | "unreachable")));
     let tail = match f.block.stmts.last() {
         Some(Stmt::Expr(e, false)) => Some(e),
         _ => None,
     };
-    let tail_other = tail.and_then(self_args).and_then(|(g, a)| other_self_instance(f, me, &g, &a, opaque_ret));
     let mut ret_other: Option<Option<String>> = None;
     let mut ret_value = false;
-    each_return(&f.block, &mut |x| match self_args(x) {
+    let visible = !f.sig.params.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, me));
+    let tail_visible = each_return(&f.block, me, visible, &mut |x, visible| match self_args(x, me, visible) {
         Some((g, a)) => {
             if ret_other.is_none() {
-                ret_other = other_self_instance(f, me, &g, &a, opaque_ret);
+                ret_other = other_self_instance(f, me, g, a, opaque_ret);
             }
         }
         None => ret_value |= !diverges(x),
     });
+    let tail_call = tail.and_then(|expr| self_args(expr, me, tail_visible));
+    let tail_is_self_call = tail_call.is_some();
+    let tail_other = tail_call.and_then(|(g, a)| other_self_instance(f, me, g, a, opaque_ret));
     let unresolved = || format!("cannot resolve opaque type (`{me}` returns its own result for other arguments)");
     let found = |shown: Option<String>| match shown {
         Some(t) => format!("expected generic type parameter, found `{t}` (E0792)"),
@@ -5157,7 +5162,7 @@ fn self_instance_error(f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option
         }
         // (a value of its own (not a block, `if` or `match`, whose last value is in it): the hidden type, by the last
         // value)
-        Some(t) if self_args(t).is_none() && !matches!(t, Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..) | Expr::Macro(..)) => {
+        Some(t) if !tail_is_self_call && !matches!(t, Expr::Block(..) | Expr::If(..) | Expr::Match(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..) | Expr::Macro(..)) => {
             Some((Some(crate::parse::expr_pos(t)), found(shown)))
         }
         _ => None,
@@ -5194,51 +5199,101 @@ fn has_break(b: &crate::parse::Block) -> bool {
     block(b, 0)
 }
 
-/// Each `return`'s value in the block `b` (outside its closures)
-fn each_return(b: &crate::parse::Block, f: &mut dyn FnMut(&crate::parse::Expr)) {
-    use crate::parse::{Expr, Stmt};
-    fn walk(e: &Expr, f: &mut dyn FnMut(&Expr), depth: u32) {
+/// Visit return values with the visibility of the enclosing function's name.
+/// Return whether the name is visible at the end of the block.
+fn each_return(b: &crate::parse::Block, name: &str, visible: bool, f: &mut dyn FnMut(&crate::parse::Expr, bool)) -> bool {
+    use crate::ast_closure::pat_binds_name_pub as binds;
+    use crate::parse::{Expr, ItemKind, Stmt};
+    fn condition(e: &Expr, name: &str, visible: bool, f: &mut dyn FnMut(&Expr, bool), depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match e {
+            Expr::Let(pat, value) => {
+                walk(value, name, visible, f, depth + 1);
+                visible && !binds(pat, name)
+            }
+            Expr::Binary(op, left, right, _) if op == "&&" => {
+                let visible = condition(left, name, visible, f, depth + 1);
+                condition(right, name, visible, f, depth + 1)
+            }
+            Expr::Paren(inner) => condition(inner, name, visible, f, depth + 1),
+            _ => {
+                walk(e, name, visible, f, depth + 1);
+                visible
+            }
+        }
+    }
+    fn walk(e: &Expr, name: &str, visible: bool, f: &mut dyn FnMut(&Expr, bool), depth: u32) {
         if depth > 64 {
             return;
         }
         match e {
-            Expr::Closure(..) => {}
+            Expr::Closure(..) | Expr::Const(..) | Expr::Block(_, true, _) => {}
             Expr::Return(Some(x), _) => {
-                f(x);
-                walk(x, f, depth + 1);
+                f(x, visible);
+                walk(x, name, visible, f, depth + 1);
             }
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, f, depth + 1),
-            Expr::While(_, c, b) | Expr::For(_, _, c, b) => {
-                walk(c, f, depth + 1);
-                block(b, f, depth + 1);
+            Expr::Block(_, false, b) | Expr::Loop(_, b) => {
+                block(b, name, visible, f, depth + 1);
+            }
+            Expr::For(_, pat, values, b) => {
+                walk(values, name, visible, f, depth + 1);
+                block(b, name, visible && !binds(pat, name), f, depth + 1);
+            }
+            Expr::While(_, c, b) => {
+                let body_visible = condition(c, name, visible, f, depth + 1);
+                block(b, name, body_visible, f, depth + 1);
             }
             Expr::If(c, t, x) => {
-                walk(c, f, depth + 1);
-                block(t, f, depth + 1);
+                let body_visible = condition(c, name, visible, f, depth + 1);
+                block(t, name, body_visible, f, depth + 1);
                 if let Some(x) = x {
-                    walk(x, f, depth + 1);
+                    walk(x, name, visible, f, depth + 1);
                 }
             }
-            _ => crate::ast_closure::each_child_pub(e, &mut |x| walk(x, f, depth + 1)),
+            Expr::Match(value, arms) => {
+                walk(value, name, visible, f, depth + 1);
+                for arm in arms {
+                    let arm_visible = visible && !binds(&arm.pat, name);
+                    let body_visible = arm.guard.as_ref().map_or(arm_visible, |guard| {
+                        condition(guard, name, arm_visible, f, depth + 1)
+                    });
+                    walk(&arm.body, name, body_visible, f, depth + 1);
+                }
+            }
+            _ => crate::ast_closure::each_child_pub(e, &mut |x| walk(x, name, visible, f, depth + 1)),
         }
     }
-    fn block(b: &crate::parse::Block, f: &mut dyn FnMut(&Expr), depth: u32) {
+    fn block(b: &crate::parse::Block, name: &str, visible: bool, f: &mut dyn FnMut(&Expr, bool), depth: u32) -> bool {
+        // Local items are in scope throughout the block. An import can also introduce the name.
+        let mut visible = visible && !b.stmts.iter().any(|stmt| {
+            let Stmt::Item(item) = stmt else { return false };
+            match &item.kind {
+                ItemKind::Fn(sig, _) => sig.name == name,
+                ItemKind::Const(n, ..) | ItemKind::Static(_, n, ..) | ItemKind::Struct(n, ..) => n == name,
+                ItemKind::Use(_) | ItemKind::Extern(..) => true,
+                _ => false,
+            }
+        });
         for st in &b.stmts {
             match st {
-                Stmt::Let(_, _, init, els, _) => {
+                Stmt::Let(pat, _, init, els, _) => {
                     if let Some(e) = init {
-                        walk(e, f, depth);
+                        walk(e, name, visible, f, depth);
                     }
                     if let Some(b) = els {
-                        block(b, f, depth);
+                        block(b, name, visible, f, depth + 1);
                     }
+                    visible &= !binds(pat, name);
                 }
-                Stmt::Expr(e, _) => walk(e, f, depth),
+                Stmt::Expr(e, _) => walk(e, name, visible, f, depth),
                 Stmt::Item(_) => {}
             }
         }
+        visible
     }
-    block(b, f, 0)
+    block(b, name, visible, f, 0)
 }
 
 /// A call of the fn `me` in its own body, a `let` whose written type does not name the fn's type parameters takes the

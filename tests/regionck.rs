@@ -16135,6 +16135,8 @@ fn part162_calls_of_a_fn_in_its_own_body_for_other_arguments() {
         ("fn f<T>(t: T) -> impl Sized {\n    let g = |x: u8| {\n        return Some(x);\n    };\n    let _ = g(1);\n    f(t)\n}\n", None, None),
         ("fn f<T, U>(t: T, u: U) -> impl Sized {\n    f::<T, U>(t, u)\n}\n", None, None),
         ("fn f<T>(n: u32, t: T) -> impl Sized {\n    match n {\n        0 => return 1,\n        _ => {}\n    }\n    f(n - 1, t)\n}\n", None, None),
+        ("fn f<T>(n: u32, _: T) -> impl Copy {\n    let f = |n: u32, value: u8| n as u8 + value;\n    if n == 0 {\n        return f(1, 2u8);\n    }\n    3u8\n}\n", None, None),
+        ("fn f<T>(_: T) -> impl Copy {\n    let f = |value: u8| value;\n    f(2u8)\n}\n", None, None),
         ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    if true {\n        return x;\n    }\n    repeat(wrap(x))\n}\n", Some((8, "expected generic type parameter, found `impl Sized`")), Some((8, "expected generic type parameter, found `impl Sized`"))),
         ("pub fn wrap<T>(x: T) -> impl Sized {\n    x\n}\nfn repeat<T>(x: T) -> impl Sized {\n    repeat(wrap(x))\n}\n", Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)")), Some((4, "cannot resolve opaque type (`repeat` returns its own result for other arguments)"))),
         ("pub fn wrap<T>(x: T) -> T {\n    x\n}\nfn repeat<T>(c: bool, x: T) -> impl Sized {\n    if c {\n        return x;\n    }\n    repeat(c, wrap(x))\n}\n", None, None),
