@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797295406303,
+  "lastUpdate": 1797295413674,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -311152,6 +311152,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 290.691,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a9598c5b5b7cfe6fec187456fe0cbfba8942fb6",
+          "message": "Advance Reqwest 0.13.5 type checking (#2055)\n\n* Resolve aliases inside closed trait object bindings\n\n* Use source columns for pinned method trait imports\n\n* Normalize generic projections in trait object bounds\n\n* Carry generic receiver bounds through enum matches\n\n* Infer callable arguments through nested trait bounds\n\n* Preserve GAT arguments in trait object bounds\n\n* Avoid rebuilding unchanged type token text",
+          "timestamp": "2026-12-15T09:31:09+09:00",
+          "tree_id": "5710f366db55871faa43e53e39e730dc4b5a932a",
+          "url": "https://github.com/mizchi/zust/commit/2a9598c5b5b7cfe6fec187456fe0cbfba8942fb6"
+        },
+        "date": 1797295412855,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.815,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.399,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.12,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 34.21,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.601,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.773,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.607,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 484.034,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 292.047,
             "unit": "MiB"
           }
         ]
