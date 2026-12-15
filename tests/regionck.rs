@@ -15539,6 +15539,8 @@ fn part157_impl_parameters_are_sized_at_method_calls() {
     // `where Self: Sized` make Self sized, a sized parameter's, a `Box<dyn Tr>`, and an impl for the parameter itself
     // (`impl<T> Modify for T`, which rustc's probe takes for the receiver's reference) are not errors. Each as rustc 1.97)
     part118_cases(&[
+        ("struct V<'a, T: ?Sized>(&'a T);\nimpl<'a, T> V<'a, T> { fn new(x: &'a T) -> Self { V(x) } }\ntrait P where Self: Into<u8> { fn t(&self) { let _ = V::new(self); } }\n", None, None),
+        ("struct V<'a, T: ?Sized>(&'a T);\nimpl<'a, T> V<'a, T> { fn new(x: &'a T) -> Self { V(x) } }\ntrait Into<U> {}\ntrait P where Self: Into<u8> { fn t(&self) { let _ = V::new(self); } }\n", Some((4, "the size for values of type `Self` cannot be known at compilation time")), Some((4, "the size for values of type `Self` cannot be known at compilation time"))),
         ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T: ?Sized> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", None, None),
         ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> where T: ?Sized { fn get(self) -> u8 { 0 } }\nfn t(x: &str) -> u8 { V(x).get() }\n", None, None),
         ("struct V<'a, T: ?Sized>(&'a T);\ntrait VT { fn get(self) -> u8; }\nimpl<'a, T> VT for V<'a, T> { fn get(self) -> u8 { 0 } }\ntrait P: Sized { fn t(&self) -> u8 { V(self).get() } }\n", None, None),

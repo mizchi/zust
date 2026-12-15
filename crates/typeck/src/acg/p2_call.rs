@@ -12853,10 +12853,7 @@ impl Cx<'_> {
                 let Ty::Struct(s) = t else { return false };
                 let Some(bounds) = self.prog.structs[s as usize].placeholder.as_ref() else { return false };
                 self.prog.placeholder_owner(s).is_some_and(|(f, k)| k == 0 && self.prog.sigs[f as usize].trait_of.is_some())
-                    && !bounds.iter().any(|b| {
-                        matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(""), "Sized" | "Clone" | "Copy" | "Default")
-                            || self.prog.bound_implies(b, &["Sized", "Clone", "Copy", "Default"], false, 0)
-                    })
+                    && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
             };
             // (not an impl for the parameter itself or a reference to it, `impl<T> Modify for T`: rustc's probe takes
             // it for the receiver's reference then, `T = &mut Self` (borrowck/issue-93078.rs), which is sized)
