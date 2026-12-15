@@ -5810,6 +5810,9 @@ impl Program {
         // impls record whether their self type is unsized.
         let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
         let mut other_impls: Vec<(String, usize, bool)> = vec![];
+        // (the (type, trait) pairs of the impls that are no dependency's: those the checks below read; a dependency's
+        // were checked when it was)
+        let mut own_impls: FxSet<(u32, String)> = FxSet::default();
         let trait_const_types: FxMap<&str, Vec<(usize, &str)>> = sums.iter().filter_map(|summary| {
             let name = summary.trait_decl.as_deref()?;
             let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
@@ -5930,6 +5933,9 @@ impl Program {
                 }
                 if let Some(&sid) = p.struct_index.get(sn) {
                     p.impls.insert((sid, tr.clone()));
+                    if dependency_items.get(ii) != Some(&true) {
+                        own_impls.insert((sid, tr.clone()));
+                    }
                 }
                 continue;
             }
@@ -6039,7 +6045,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -6158,6 +6164,9 @@ impl Program {
             // (a trait with parameters, `impl Tr<u8> for S` and `impl Tr<u16> for S`, or self types that differ in their
             // arguments, `impl Tr for Vec<i32>` and `impl Tr for Vec<Box<i32>>`)
             let dup = !p.impls.insert((sid, tr.clone()));
+            if dependency_items.get(ii) != Some(&true) {
+                own_impls.insert((sid, tr.clone()));
+            }
             // (an impl for an instance, `impl A for W<u8>`: its self type, for the method lookup to tell W<u16> apart;
             // one it cannot read is for every instance)
             // (an alias of an instance too, `impl A for Alias`; and the bounds of the impl's parameters, `impl<T: Marker>
@@ -6185,7 +6194,7 @@ impl Program {
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
                         | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "Extend" | "FromIterator" | "AsRef"
                 )
-                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup)
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items)
             {
                 return Err(format!(
                     "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
@@ -6330,6 +6339,9 @@ impl Program {
         // (`impl Tr for ()`), whose impl the loop below does not list)
         {
             for &(mi, ii) in &user_impl_methods {
+                if dependency_items.get(ii) == Some(&true) {
+                    continue;
+                }
                 let ms = &p.sigs[mi];
                 let (Some(tr), true) = (ms.impl_trait.as_deref(), ms.has_body) else { continue };
                 if ms.impl_of.is_some_and(|sid| !p.is_tuple(sid) || p.impls.contains(&(sid, tr.to_string()))) {
@@ -6358,6 +6370,9 @@ impl Program {
         // (an impl's method whose `impl Trait` result captures more of its arguments' lifetimes than the trait's
         // declaration's, captures_more: of any impl, `impl Trait for ()` too, which the loops around do not all reach)
         for &(mi, ii) in &user_impl_methods {
+            if dependency_items.get(ii) == Some(&true) {
+                continue;
+            }
             let ms = &p.sigs[mi];
             if ms.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) != crate::types::OPAQUE_FROM || !ms.has_body {
                 continue;
@@ -6370,8 +6385,9 @@ impl Program {
                 return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii].line));
             }
         }
-        for (sid, tr) in &p.impls {
-            if derived.contains(&(*sid, tr.as_str())) {
+        for e in &p.impls {
+            let (sid, tr) = e;
+            if derived.contains(&(*sid, tr.as_str())) || (!dependency_items.is_empty() && !own_impls.contains(e)) {
                 continue;
             }
             let Some(decls) = p.traits.get(tr) else {
@@ -6459,6 +6475,9 @@ impl Program {
         let user_traits = &p.user_traits;
         if !user_traits.is_empty() {
             for &(fi, ii) in &user_impl_methods {
+                if dependency_items.get(ii) == Some(&true) {
+                    continue;
+                }
                 let s = &p.sigs[fi];
                 let Some(tr) = s.impl_trait.as_deref() else { continue };
                 // (`impl Tr<u8> for S`: the trait's own name)
@@ -21822,8 +21841,11 @@ pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, 
 
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool, dependency_items: &[bool]) -> bool {
     let list = seen.entry((sn, tr)).or_default();
+    // (two impls of dependencies were checked when those were: only a pair with one of the crate's is compared)
+    let dep = |i: usize| dependency_items.get(i) == Some(&true);
+    let compared = |k: usize| !(dep(ii) && dep(k));
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
@@ -21833,9 +21855,9 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
-    let r = dup && {
+    let r = dup && list.iter().any(|&k| compared(k)) && {
         let (t, gs) = key(&sums[ii]);
-        list.iter().any(|&k| {
+        list.iter().filter(|&&k| compared(k)).any(|&k| {
             let (u, g) = key(&sums[k]);
             if crate::types::fn_quals_differ(&sums[ii], &sums[k]) {
                 return false;

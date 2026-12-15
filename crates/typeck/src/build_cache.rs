@@ -23,9 +23,11 @@ unsafe extern "C" {
 }
 
 /// The cache file: MAGIC, number of entries (varint), (low 64 bits of the key, length (varint), contents) *
+/// (shared: a clone is another handle to the same bytes, read on another thread, Session::prefetch_summaries)
+#[derive(Clone)]
 pub struct BuildCache {
-    data: Vec<u8>,
-    index: FxMap<u64, (usize, usize)>,
+    data: std::sync::Arc<Vec<u8>>,
+    index: std::sync::Arc<FxMap<u64, (usize, usize)>>,
 }
 
 pub struct Rd<'a> {
@@ -96,7 +98,7 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 
 impl BuildCache {
     pub fn empty() -> BuildCache {
-        BuildCache { data: vec![], index: FxMap::default() }
+        BuildCache { data: Default::default(), index: Default::default() }
     }
 
     /// Reads the file (empty if it cannot be read or has a different format)
@@ -117,8 +119,8 @@ impl BuildCache {
             }
             idx.insert(k, (start, start + len as usize));
         }
-        c.index = idx;
-        c.data = data;
+        c.index = std::sync::Arc::new(idx);
+        c.data = std::sync::Arc::new(data);
         c
     }
 

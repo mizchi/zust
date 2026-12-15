@@ -3104,6 +3104,7 @@ impl Session {
         // (with one file, locations stay as `line:col:` (the caller adds the file name))
         let r = self.build(&src, output).map_err(|e| if map.files.len() > 1 { self.ctx.map.relocate_err(&e) } else { e });
         crate::session::drop_aside(std::mem::take(&mut self.ctx));
+        self.finish_writes();
         self.last_map = Some(map);
         r
     }
@@ -3478,6 +3479,7 @@ impl Session {
             self.ws_types.insert(name.clone(), rec);
         }
         crate::session::drop_aside(std::mem::take(&mut self.ctx));
+        self.finish_writes();
         out
     }
 
@@ -3568,6 +3570,7 @@ impl Session {
             changed = true;
         }
         crate::session::drop_aside(std::mem::take(&mut self.ctx));
+        self.finish_writes();
         Ok((r, changed, now_ns() - t1))
     }
 
@@ -4900,6 +4903,7 @@ impl Session {
             self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
         crate::session::drop_aside(std::mem::take(&mut self.ctx));
+        self.finish_writes();
         if self.opts.time {
             eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
         }

@@ -61,7 +61,8 @@ pub(super) fn first_error(
             if item.kind != ItemKind::Normal {
                 return None;
             }
-            if !may_be_never(text) && let Some(name) = fn_item_name(text) {
+            // (its head only: a dependency's body is no reason to look, `!` and all)
+            if !may_be_never(&text[..fn_head_end(text)]) && let Some(name) = fn_item_name(text) {
                 other_fns.push(name);
                 return None;
             }
@@ -122,13 +123,24 @@ pub(super) fn first_error(
 
 /// The name of the fn item `text` is, with a body (what parse_fn reads of it): its attributes, visibility and
 /// qualifiers, `fn`, its name, and a `}` at its end. None for any other item, or where its head is not read so
+/// Where a fn item's head ends: its first `{` after the word `fn` (the text's end without one)
+fn fn_head_end(text: &str) -> usize {
+    let b = text.as_bytes();
+    let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let Some(at) = memchr::memmem::find_iter(b, b"fn").find(|&i| (i == 0 || !ident(b[i - 1])) && b.get(i + 2).is_some_and(|c| c.is_ascii_whitespace())) else {
+        return text.len();
+    };
+    memchr::memchr(b'{', &b[at..]).map_or(text.len(), |k| at + k)
+}
+
 fn fn_item_name(text: &str) -> Option<&str> {
     let b = text.as_bytes();
     if !text.trim_end().ends_with('}') {
         return None;
     }
-    // (the head: up to the first `(`, the parameters' (an attribute's own are skipped with it))
-    let toks = crate::lexer::tokenize(&b[..text.len().min(4096)]);
+    // (the head: up to the first `(`, the parameters' (an attribute's own are skipped with it); the tokens up to the
+    // body's `{`, not its text)
+    let toks = crate::lexer::tokenize(&b[..fn_head_end(text).min(4096)]);
     let word = |k: usize| toks.get(k).filter(|t| t.0 == 0).map(|t| &text[t.1..t.2]);
     let sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && b[t.1] == c);
     let mut k = 0;
