@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797366861161,
+  "lastUpdate": 1797366871486,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -517305,6 +517305,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/49012656184f18f42dd163e1cf988e4aae850a21"
         },
         "date": 1797364801739,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be2999f113edd325b3059302a5e4fa0d33ecde74",
+          "message": "Build Reqwest’s default profile and protect it in CI (#2093)\n\n* Recognize default static bounds on owned future objects\n\n* Keep default object regions through closed aliases\n\n* Find slice reference trait defaults after array methods\n\n* Ignore inapplicable blanket methods during array unsizing\n\n* Protect the passing Reqwest profile in CI\n\n* Preserve unsized operand types in heterogeneous comparisons",
+          "timestamp": "2026-12-16T05:18:15+09:00",
+          "tree_id": "3b395c0e4919af728106369927718558c837e39b",
+          "url": "https://github.com/mizchi/zust/commit/be2999f113edd325b3059302a5e4fa0d33ecde74"
+        },
+        "date": 1797366870034,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
