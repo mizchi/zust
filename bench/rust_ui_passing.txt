@@ -2012,6 +2012,7 @@ compile-fail	const-generics/defaults/mismatch.rs
 compile-fail	const-generics/defaults/mismatched_ty_const_in_trait_impl.rs
 compile-fail	const-generics/defaults/param-order-err-pretty-prints-default.rs
 run-pass	const-generics/defaults/repr-c-issue-82792.rs
+run-pass	const-generics/defaults/rp_impl_trait.rs
 compile-fail	const-generics/defaults/self-referential.rs
 run-pass	const-generics/defaults/simple-defaults.rs
 run-pass	const-generics/defaults/trait_objects.rs
@@ -2114,6 +2115,7 @@ run-pass	const-generics/min_const_generics/inferred_const.rs
 compile-fail	const-generics/min_const_generics/invalid-patterns.rs
 compile-fail	const-generics/min_const_generics/macro-fail-const.rs
 compile-fail	const-generics/min_const_generics/macro-fail.rs
+run-pass	const-generics/min_const_generics/macro.rs
 compile-fail	const-generics/min_const_generics/self-ty-in-const-1.rs
 compile-fail	const-generics/min_const_generics/self-ty-in-const-2.rs
 run-pass	const-generics/min_const_generics/type_and_const_defaults.rs
