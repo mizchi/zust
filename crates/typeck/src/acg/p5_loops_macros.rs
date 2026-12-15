@@ -4085,10 +4085,46 @@ impl Cx<'_> {
                     && matches_call(signature)
             }).then_some((bound, can_qualify))
         });
-        let (selected, can_qualify) = candidates.next()?;
-        if !can_qualify || candidates.next().is_some() {
-            return None;
-        }
+        let selected = if let Some((selected, can_qualify)) = candidates.next() {
+            if !can_qualify || candidates.next().is_some() {
+                return None;
+            }
+            selected.as_str()
+        } else {
+            // A supertrait can supply the function without relying on any particular impl of the bound.
+            if bounds.is_empty() || parameter.name == "Self" {
+                return None;
+            }
+            fn name_of(bound: &str) -> &str {
+                bound.split('<').next().unwrap_or(bound).trim()
+            }
+            let supers = |name: &str| self.prog.trait_supers.get(name).into_iter().flatten().map(String::as_str);
+            let mut pending: Vec<&str> = bounds.iter().flat_map(|bound| supers(name_of(bound))).collect();
+            let mut seen = Vec::new();
+            let mut selected = None;
+            while let Some(bound) = pending.pop() {
+                let owner = name_of(bound);
+                if seen.contains(&owner) {
+                    continue;
+                }
+                seen.push(owner);
+                pending.extend(supers(owner));
+                if self.prog.trait_ngen.get(owner) == Some(&1)
+                    && self.prog.tdb.user.contains(owner)
+                    && self.prog.trait_lt_supers.get(owner).is_none_or(|(parameters, _)| parameters.is_empty())
+                    && self.prog.traits.get(owner).is_some_and(|methods| methods.iter().any(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                            && call_args.is_none_or(|args| signature.params.len() == args.len())
+                    }))
+                {
+                    if selected.replace(owner).is_some() {
+                        return None;
+                    }
+                }
+            }
+            selected?
+        };
         let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
             &format!("<{} as {selected}>::{}", parameter.name, method.name), p.pos,
         ).ok()? else { return None };
