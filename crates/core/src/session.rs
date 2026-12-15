@@ -3115,6 +3115,14 @@ impl Session {
                     {
                         return error;
                     }
+                    // (a projection of `dyn Tr` the build cannot resolve, `<Self as Foo>::Bar` of `impl Foo for
+                    // Box<dyn Foo>`: rustc's E0191 at the `dyn Foo` that leaves `Bar` without a value comes first
+                    // (impl-trait/associated-type-cycle.rs))
+                    if e.contains("cannot find associated type `") && e.contains("dyn ")
+                        && let Some(error) = first_dyn_unspecified_assoc(&src, src0, &items[..user])
+                    {
+                        return error;
+                    }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
@@ -4906,6 +4914,88 @@ fn merge_declared(prog: &Program, decl: Ty, inf: Ty) -> Ty {
     }
 }
 
+/// A fn body whose tail diverges, `loop {}` with no `break` in it or `panic!()` (`todo!()`, `unimplemented!()`,
+/// `unreachable!()`), with no `return` anywhere outside closures, nor a call of the fn itself (`me`): its result's uses
+/// may say what the type is (`match foo() { Subtype::Bar => () }` in `loop {}`,
+/// borrowck/opaque-types-patterns-subtyping-ice-104779.rs)
+fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
+    use crate::parse::{Expr, Stmt};
+    fn any(e: &Expr, hit: &dyn Fn(&Expr) -> bool, depth: u32) -> bool {
+        if depth > 64 || hit(e) {
+            return depth <= 64;
+        }
+        if matches!(e, Expr::Closure(..)) {
+            return false;
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || any(x, hit, depth + 1));
+        found
+    }
+    let stmt_any = |st: &Stmt, hit: &dyn Fn(&Expr) -> bool| match st {
+        Stmt::Let(_, _, init, els, ..) => {
+            init.as_ref().is_some_and(|e| any(e, hit, 0)) || els.as_ref().is_some_and(|b| b.stmts.iter().any(|s| matches!(s, Stmt::Expr(e, _) if any(e, hit, 0))))
+        }
+        Stmt::Expr(e, _) => any(e, hit, 0),
+        Stmt::Item(_) => false,
+    };
+    let calls_me = |e: &Expr| matches!(e, Expr::Call(callee, _) if matches!(&**callee, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == me)));
+    if b.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Return(..)) || calls_me(e))) {
+        return false;
+    }
+    match b.stmts.last() {
+        Some(Stmt::Expr(Expr::Loop(_, body), false)) => !body.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Break(..)))),
+        Some(Stmt::Expr(Expr::Macro(p, ..), false)) => {
+            p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "todo" | "unimplemented" | "unreachable"))
+        }
+        _ => false,
+    }
+}
+
+/// Where a fn body's first returned value is: the first `return`'s value, outside closures, in the order of the source,
+/// else the block's tail
+fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
+    use crate::parse::{Expr, Stmt};
+    fn find(e: &Expr, depth: u32) -> Option<crate::parse::Pos> {
+        if depth > 64 {
+            return None;
+        }
+        match e {
+            Expr::Return(Some(v), _) => Some(crate::parse::expr_pos(v)),
+            Expr::Closure(..) => None,
+            _ => {
+                let mut found = None;
+                crate::ast_closure::each_child_pub(e, &mut |x| {
+                    if found.is_none() {
+                        found = find(x, depth + 1);
+                    }
+                });
+                found
+            }
+        }
+    }
+    for st in &b.stmts {
+        let found = match st {
+            Stmt::Let(_, _, Some(init), ..) => find(init, 0),
+            Stmt::Expr(e, _) => find(e, 0),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    match b.stmts.last() {
+        // (a local the tail names, bound by a `let` with no type (`let v = Vec::new(); v`): rustc's "type annotations
+        // needed for `Vec<_>`" is at its binding)
+        Some(Stmt::Expr(Expr::Path(None, p), false)) if p.segs.len() == 1
+            && let Some(at) = b.stmts.iter().rev().find_map(|st| match st {
+                Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), None, Some(_), None, at) if *n == p.segs[0].name => Some(*at),
+                _ => None,
+            }) => Some(crate::parse::Pos { col: at.col + 4, ..at }),
+        Some(Stmt::Expr(e, false)) => Some(crate::parse::expr_pos(e)),
+        _ => None,
+    }
+}
+
 /// `line:col: ` of a fn item's name, past its doc comments and attributes (the item's first line without one)
 fn fn_name_at(src: &str, it: &SrcItem) -> String {
     let word = |&(a, b): &(u32, u32)| src.get(a as usize..b as usize).unwrap_or("");
@@ -5115,20 +5205,98 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         let me = prog.names[id as usize].rsplit("::").next().unwrap_or("").to_string();
         let Some(ii) = prog.item_of[id as usize] else { continue };
         let Some(f) = parse_fn(src, &items[ii as usize])? else { continue };
-        if f.block.stmts.len() == 1 && matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_))) {
-            if let Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, _), false)) = f.block.stmts.last() {
-                if matches!(&**callee, crate::parse::Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me) {
-                    prog.sigs[id as usize].ret = Ty::Unit;
-                    done[k] = true;
-                }
+        // (and one whose every branch only returns it, `if b { f(false) } else { f(true) }`)
+        fn only_self(e: &crate::parse::Expr, me: &str, depth: u32) -> bool {
+            use crate::parse::{Expr, Stmt};
+            let tail = |b: &crate::parse::Block| b.stmts.len() == 1 && matches!(b.stmts.last(), Some(Stmt::Expr(t, false)) if only_self(t, me, depth + 1));
+            depth < 16 && match e {
+                Expr::Call(callee, _) => matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me),
+                Expr::If(c, t, Some(o)) => !matches!(&**c, Expr::Let(..)) && tail(t) && only_self(o, me, depth + 1),
+                Expr::Block(None, false, b) => tail(b),
+                _ => false,
             }
+        }
+        if f.block.stmts.len() == 1 && matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_)))
+            && let Some(crate::parse::Stmt::Expr(e, false)) = f.block.stmts.last()
+            && only_self(e, &me, 0)
+        {
+            prog.sigs[id as usize].ret = Ty::Unit;
+            done[k] = true;
+        }
+        // (a body that only diverges, `loop {}` with no `break` or `panic!()` as its tail and no `return`: the
+        // diverging type's fallback, `()` before edition 2024 and `!` from it (`fn f() -> impl Display { loop {} }` is
+        // E0277 for `()` in 2021, accepted in 2024; impl-trait/in-trait/sibling-function-constraint.rs))
+        if !done[k] && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret && diverging_tail(&f.block, &me) {
+            // (`!` implements few traits: `-> impl Add<u32>` of `unimplemented!()` is "cannot add `u32` to `!`" at the
+            // signature in 2024 (impl-trait/return-never-type.rs); before 2024 the fallback is `()`, and a bound `()`
+            // lacks is E0277 for it while one only `()` has (`impl Default`) is the deny-by-default lint
+            // `dependency_on_unit_never_type_fallback`, at the signature too)
+            let never = prog.edition >= 2024;
+            let never_has = |n: &str| matches!(n, "Sized" | "Clone" | "Copy" | "Debug" | "Display" | "Eq" | "PartialEq" | "Ord" | "PartialOrd" | "Hash" | "Error" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe");
+            let base_of = |b: &str| -> String {
+                let base = b.split(['<', '(']).next().unwrap_or(b).trim();
+                base.rsplit("::").next().unwrap_or(base).to_string()
+            };
+            let held = |b: &str| {
+                let base = b.split(['<', '(']).next().unwrap_or(b).trim();
+                let simple = !b.contains(['<', '(']);
+                b.starts_with('\'') || b.starts_with('?') || base == "use"
+                    || simple && never_has(&base_of(b)) && (never || !matches!(base_of(b).as_str(), "Display" | "Error"))
+            };
+            let names = crate::ast_summary::bound_names(bs).unwrap_or_default();
+            if let Some(b) = names.iter().find(|b| !held(b)) {
+                let at = prog.item_of[id as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
+                let b = b.replace(" <", "<").replace("< ", "<").replace(" >", ">");
+                if !never && !b.contains(['<', '(']) && base_of(&b) == "Default" {
+                    return Err(format!("{at}this function depends on never type fallback being `()`"));
+                }
+                return Err(format!("{at}the trait bound `{}: {b}` is not satisfied (E0277)", if never { "!" } else { "()" }));
+            }
+            prog.sigs[id as usize].ret = if never { Ty::Never } else { Ty::Unit };
+            done[k] = true;
         }
     }
     if let Some(k) = done.iter().position(|d| !*d) {
         if let Some(e) = opaque_tail_not_general(prog, src, items, ids[k]) {
             return Err(e);
         }
-        let at = prog.item_of[ids[k] as usize].map(|ii| fn_name_at(src, &items[ii as usize])).unwrap_or_default();
+        // (rustc's E0282 is at the body's first return site, the first `return`'s value or else its tail
+        // (impl-trait/fallback_inference.rs, `PhantomData` for `-> PhantomData<impl Sized>`); the fn's name when
+        // there is none)
+        // (a fn whose body calls itself, or another fn whose result is not inferred either, is rustc's E0720 "cannot
+        // resolve opaque type" at its signature (impl-trait/issues/infinite-impl-trait-issue-38064.rs); the one that
+        // calls itself first (`bar` returns `wrap(foo())`, `foo` returns `wrap(foo())`: foo, issue-87450))
+        let undone: Vec<String> = ids.iter().zip(&done).filter(|(_, d)| !**d).map(|(&id, _)| prog.names[id as usize].rsplit("::").next().unwrap_or("").to_string()).collect();
+        let body_calls = |id: u32, n: &str| prog.item_of[id as usize].and_then(|ii| {
+            let it = &items[ii as usize];
+            let raw = src.get(it.start..it.end)?;
+            let body = &raw[fn_body_start(raw)?..];
+            Some(whole_word(body, n).is_some_and(|k| body[k + n.len()..].trim_start().starts_with('(')))
+        }).unwrap_or(false);
+        let undone_ids: Vec<usize> = (0..ids.len()).filter(|&j| !done[j]).collect();
+        let me = |j: usize| prog.names[ids[j] as usize].rsplit("::").next().unwrap_or("").to_string();
+        let k = undone_ids.iter().copied().find(|&j| body_calls(ids[j], &me(j))).unwrap_or(k);
+        let cyclic = undone.iter().any(|n| body_calls(ids[k], n));
+        // (a bound of the program's traits is rustc's E0277 for the hidden type, at the signature, when the hidden type
+        // is known but has no impl (`-> impl Trait` of `Uwu::<10, 12>` with `impl<const N: u32> Trait for Uwu<N>`,
+        // const-generics/defaults/rp_impl_trait_fail.rs; `-> impl Future<..>` of `Ok(())` with the program's
+        // `Future`, lifetimes/lifetime-elision-return-type-trait.rs): the fn's name then. Not for an `impl` inside the
+        // result: `-> Option<impl Tr>` of `None` is E0282 at `None`)
+        let user_bound = |r: &crate::parse::Ty| -> bool {
+            let crate::parse::Ty::Impl(bs) = r else { return false };
+            crate::ast_summary::bound_names(bs).unwrap_or_default().iter().any(|b| {
+                let base = b.split(['<', '(']).next().unwrap_or(b).trim();
+                prog.tdb.user.contains(base.rsplit("::").next().unwrap_or(base))
+            })
+        };
+        let at = prog.item_of[ids[k] as usize].map(|ii| {
+            let it = &items[ii as usize];
+            let site = (!cyclic).then(|| parse_fn(src, it).ok().flatten().filter(|f| !f.sig.ret.as_ref().is_some_and(user_bound)).and_then(|f| first_return_site(&f.block))).flatten().filter(|p| p.line != 0);
+            match site {
+                Some(p) => format!("{}:{}: ", it.line + p.line as usize - 1, p.col + 1),
+                None => fn_name_at(src, it),
+            }
+        }).unwrap_or_default();
         return Err(format!("{at}cannot infer the `impl Trait` return type of `{}`", prog.names[ids[k] as usize]));
     }
     Ok(())
@@ -5242,7 +5410,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
     // (a bound as a goal the solver may answer: the program's traits, the auto traits, and std's for the types
     // `implements` judges exactly (the solver believes its no only there); a std bound whose arguments are all
     // bindings (`Iterator<Item = &u32>`) is asked without them, which is weaker: its no stands)
-    let check = |t: Ty, b: &str, line: usize| -> Option<String> {
+    let check = |t: Ty, b: &str, at: &str| -> Option<String> {
         let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
         let n = n.rsplit("::").next().unwrap_or(n);
         let user = prog.tdb.user.contains(n);
@@ -5257,10 +5425,10 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
         let tn = crate::traits::display_ty(prog, t);
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
-                return Some(format!("{line}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
+                return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
             }
         }
-        (prog.tdb.holds(prog, t, &goal) == crate::traits::Ans::No).then(|| format!("{line}:1: {} (E0277)", crate::traits::not_held(&tn, &goal)))
+        (prog.tdb.holds(prog, t, &goal) == crate::traits::Ans::No).then(|| format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
     };
     let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0);
     for &id in &prog.opaque {
@@ -5271,6 +5439,14 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
         }
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len()) else { continue };
         let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        // (an `impl Trait` inside the result, `-> Option<impl Copy>` or `-> impl IntoIterator<Item = impl Iterator>`:
+        // its bounds asked of the part of the hidden type it stands for, at its own place (E0277,
+        // impl-trait/nested-rpit-not-iterator-ice-159559.rs))
+        if let Some(ret) = &f.sig.ret
+            && let Some(e) = nested_opaque_bound_error(prog, src, &items[ii], ret, t, &check)
+        {
+            return Ok(Some(e));
+        }
         let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { continue };
         let Ok(names) = crate::ast_summary::bound_names(bs) else { continue };
         // (a tail `if` / `match`: the type recorded is its first arm's; arms of other types are the arms' error
@@ -5295,7 +5471,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             }
         }
         for b in &names {
-            if let Some(e) = check(t, b, items[ii].line) {
+            if let Some(e) = check(t, b, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
@@ -5340,12 +5516,227 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             if decl.generics.iter().skip(1).any(|g| b.contains(g.0.as_str())) {
                 continue;
             }
-            if let Some(e) = check(sig.ret, b, items[ii].line) {
+            if let Some(e) = check(sig.ret, b, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
     }
     Ok(None)
+}
+
+/// Bounds' text with the traits they name blanked (the path at the start, after `+`, `impl`, `dyn` and a binder
+/// `for<..>`), their arguments kept: `Iterator<Item = Missing> + Send` is `        <Item = Missing> +     `, its
+/// arguments' names read as types and not the traits' (`impl AsyncFnMut() -> &'static str`)
+fn blank_bound_heads(t: &str) -> String {
+    let b = t.as_bytes();
+    let mut out = b.to_vec();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut head = true;
+    let mut k = 0;
+    while k < b.len() {
+        let c = b[k];
+        if head {
+            if c.is_ascii_whitespace() || c == b'?' {
+                k += 1;
+                continue;
+            }
+            if id(c) || c == b':' {
+                let start = k;
+                while k < b.len() && (id(b[k]) || b[k] == b':') {
+                    k += 1;
+                }
+                let word = &t[start..k];
+                if word == "for" {
+                    // (a binder: its lifetimes, then the trait)
+                    let mut depth = 0;
+                    while k < b.len() {
+                        match b[k] {
+                            b'<' => depth += 1,
+                            b'>' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+                if word != "impl" && word != "dyn" {
+                    out[start..k].fill(b' ');
+                    head = false;
+                }
+                continue;
+            }
+            head = false;
+        }
+        if c == b'+' {
+            head = true;
+        } else if id(c) && (k == 0 || !id(b[k - 1])) {
+            let start = k;
+            while k < b.len() && id(b[k]) {
+                k += 1;
+            }
+            if matches!(&t[start..k], "impl" | "dyn") {
+                head = true;
+            }
+            continue;
+        }
+        k += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| t.to_string())
+}
+
+/// The first bound of an `impl Trait` nested in a fn's result (not the result itself) that the part of the hidden type
+/// `hidden` it stands for does not meet, at that `impl`. The written type is walked beside the hidden one: a path's
+/// type arguments beside a struct's of that name, a reference's, an array's or a slice's, and an
+/// `Iterator` / `IntoIterator` bound's `Item` beside std's item of the hidden type. Elsewhere nothing is asked
+fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &crate::parse::Ty, hidden: Ty, check: &dyn Fn(Ty, &str, &str) -> Option<String>) -> Option<String> {
+    use crate::parse::{Bound, GArg, Ty as P};
+    /// Each `impl` of the written type in the order of the source, with the type it stands for where the walk knows it
+    fn walk<'a>(prog: &Program, pt: &'a P, t: Option<Ty>, out: &mut Vec<(&'a [Bound], Option<Ty>)>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        let mut go = |pt: &'a P, t: Option<Ty>, out: &mut Vec<_>| walk(prog, pt, t, out, depth + 1);
+        match pt {
+            P::Impl(bs) => {
+                out.push((bs.as_slice(), t));
+                for b in bs {
+                    let Bound::Trait(_, path) = b else { continue };
+                    for seg in &path.segs {
+                        for a in &seg.args {
+                            match a {
+                                GArg::Bind(n, at) => {
+                                    let item = t.filter(|_| n == "Item" && !prog.user_traits.contains(seg.name.as_str())).and_then(|t| match seg.name.as_str() {
+                                        "Iterator" => prog.assoc_of(t, "Item"),
+                                        "IntoIterator" => prog.std_into_iter_assoc(t, "Item").or_else(|| prog.assoc_of(t, "Item")),
+                                        _ => None,
+                                    });
+                                    go(at, item, out)
+                                }
+                                GArg::Ty(at) => go(at, None, out),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            P::Ref(_, m, inner) => go(inner, t.and_then(|t| match t { Ty::Ref(tm, i) if tm == *m => Some(*i), _ => None }), out),
+            P::Slice(inner) => go(inner, t.and_then(|t| match t { Ty::Slice(i) => Some(*i), _ => None }), out),
+            P::Array(inner, _) => go(inner, t.and_then(|t| match t { Ty::Array(i, _) => Some(*i), _ => None }), out),
+            P::Ptr(_, inner) => go(inner, None, out),
+            P::Tuple(ps) => {
+                for p in ps {
+                    go(p, None, out);
+                }
+            }
+            P::Fn(ps, r, _) => {
+                for p in ps {
+                    go(p, None, out);
+                }
+                go(r, None, out);
+            }
+            P::Dyn(bs) => {
+                for b in bs {
+                    let Bound::Trait(_, path) = b else { continue };
+                    for a in path.segs.iter().flat_map(|s| &s.args) {
+                        if let GArg::Ty(at) | GArg::Bind(_, at) = a {
+                            go(at, None, out);
+                        }
+                    }
+                }
+            }
+            P::Path(q, path) => {
+                if let Some(q) = q {
+                    go(q, None, out);
+                }
+                let last = path.segs.len().saturating_sub(1);
+                for (k, seg) in path.segs.iter().enumerate() {
+                    let tys: Vec<&P> = seg.args.iter().filter_map(|a| if let GArg::Ty(at) = a { Some(at) } else { None }).collect();
+                    // (the hidden type's arguments, of a struct of the path's name with as many as it writes; `Box<_>`'s)
+                    let args: Option<Vec<Ty>> = t.filter(|_| k == last && q.is_none()).and_then(|t| match t {
+                        Ty::Box(i) if seg.name == "Box" && tys.len() == 1 => Some(vec![*i]),
+                        Ty::Struct(sid) => {
+                            let base = &prog.structs[prog.base_of(sid) as usize].name;
+                            let base = base.split('<').next().unwrap_or(base);
+                            let args = &prog.structs[sid as usize].args;
+                            (base.rsplit("::").next() == Some(seg.name.as_str()) && args.len() == tys.len()).then(|| args.clone())
+                        }
+                        _ => None,
+                    });
+                    let mut n = 0;
+                    for a in &seg.args {
+                        match a {
+                            GArg::Ty(at) => {
+                                go(at, args.as_ref().map(|v| v[n]), out);
+                                n += 1;
+                            }
+                            GArg::Bind(_, at) => go(at, None, out),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut impls = vec![];
+    walk(prog, ret, Some(hidden), &mut impls, 0);
+    // (the first is the result itself when it is one: its bounds are asked by the caller)
+    let skip = usize::from(matches!(ret, P::Impl(_)));
+    let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0) && !has_hole_ty(t);
+    if !impls.iter().skip(skip).any(|(_, t)| t.is_some_and(ground)) {
+        return None;
+    }
+    // (the k-th `impl` of the result's text, past the signature's `->` outside brackets)
+    let text = blank_comments(src.get(item.start..item.end)?);
+    let b = text.as_bytes();
+    let mut depth = 0i32;
+    let mut arrow = None;
+    let mut j = 0;
+    while j + 1 < b.len() {
+        match b[j] {
+            b'-' if b[j + 1] == b'>' => {
+                if depth == 0 {
+                    arrow = Some(j + 2);
+                    break;
+                }
+                j += 2;
+                continue;
+            }
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth -= 1,
+            b'{' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        j += 1;
+    }
+    let arrow = arrow?;
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut at_of = text[arrow..].match_indices("impl").map(|(o, _)| arrow + o)
+        .filter(|&o| (o == 0 || !id(b[o - 1])) && b.get(o + 4).is_none_or(|&c| !id(c)));
+    for (k, (bs, t)) in impls.iter().enumerate() {
+        let Some(off) = at_of.next() else { return None };
+        if k < skip {
+            continue;
+        }
+        let Some(t) = t.filter(|&t| ground(t)) else { continue };
+        let Ok(names) = crate::ast_summary::bound_names(bs) else { continue };
+        let before = &src[..item.start + off];
+        let line = item.line + text[..off].matches('\n').count();
+        let col = before.len() - before.rfind('\n').map_or(0, |n| n + 1) + 1;
+        let at = format!("{line}:{col}: ");
+        for b in &names {
+            if let Some(e) = check(t, b, &at) {
+                return Some(e);
+            }
+        }
+    }
+    None
 }
 
 /// アイテムの中の `行:桁:` のエラーを、ファイルの中の行にする (driver.rs の relocate_err と同じ)。位置がなければアイテムの先頭の行
@@ -18035,6 +18426,24 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                 && first_error.as_ref().is_none_or(|first| error.0 < first.0)
             {
                 first_error = Some(error);
+            }
+        }
+        // (a type an `impl Trait` result's bounds name that nothing declares, `-> impl Into<Missing>` or `-> impl Fn()
+        // -> T` of a trait's method (impl-trait/in-trait/refine-err.rs): rustc's "cannot find type". Its text is read
+        // as a bound's arguments)
+        // (not through a const block's expression, `[(); { |x: &String| Some(false); 4 }]`, nor a comment's words)
+        if let Some((at, end)) = result_impl_at(raw)
+            && let t = blank_comments(&raw[at..end])
+            && !t.contains('{')
+        {
+            let wrapped = format!("_<{}>", blank_bound_heads(t.strip_prefix("impl").unwrap_or(&t)));
+            if let Some(n) = unknown_bound_argument(prog, &wrapped, sg, &items[..user], ii, sums, src0, &imported).map(str::to_string)
+                && let Some(k) = whole_word(&t, &n)
+                && first_error.as_ref().is_none_or(|first| item.start + at + k < first.0)
+            {
+                let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
+                let (line, col) = item_pos(src, src0, marks, item, at + k);
+                first_error = Some((item.start + at + k, format!("{line}:{col}: cannot find type `{n}` in this scope (E0412)")));
             }
         }
         // (and an `impl Trait` result's, `-> impl Iterator<Item = Vec>` (impl-trait/issues/issue-92305))
