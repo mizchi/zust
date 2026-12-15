@@ -6166,6 +6166,8 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             && name == "Item"
             && let Ok(want) = prog.resolve_g(want, &[])
             && plain_item(prog, want, true, 0)
+            // (a type that is no iterator is E0277 below, whatever `Item` another trait of it has)
+            && prog.tdb.holds(prog, t, "Iterator") != crate::traits::Ans::No
             && let Some(got) = prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
             && plain_item(prog, got, false, 0)
             && got != want
