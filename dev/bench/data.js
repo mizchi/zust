@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797377901985,
+  "lastUpdate": 1797377910954,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -319360,6 +319360,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 304.371,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "10bbbf2e76c61a98af1827878ecc9b9a1fbb4542",
+          "message": "Build wasm-bindgen 0.2.130 for wasm32 with zago (#2098)\n\n* Support panic_any payloads through the panic runtime\n\n* Infer the element of Box slice into_vec calls\n\n* Resolve associated functions supplied by supertraits\n\n* Keep lifetimes apart from macro-local value names\n\n* Infer closure types from declared trait bounds and root constants\n\n* Infer direct generic call results before selecting Into impls\n\n* Support transferring Rc ownership through raw pointers\n\n* Infer raw pointer cast targets from generic call results\n\n* Allow opaque Wasm addresses of C functions with aggregate signatures\n\n* Drop trailing commas when expanding cfg_attr\n\n* Protect the Wasm wasm-bindgen library build in CI\n\n* Verify the generated wasm-bindgen export and descriptor",
+          "timestamp": "2026-12-16T08:23:24+09:00",
+          "tree_id": "5d22b4c3b9768e042ac9f5ea07102c5acebc5a76",
+          "url": "https://github.com/mizchi/zust/commit/10bbbf2e76c61a98af1827878ecc9b9a1fbb4542"
+        },
+        "date": 1797377909811,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.183,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.924,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.403,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 57.585,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.591,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.673,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 29.306,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 527.411,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 307.133,
             "unit": "MiB"
           }
         ]
