@@ -2121,20 +2121,25 @@ impl Inf<'_> {
     /// Equate the element types when the inferred result is a boxed slice.
     fn finish_vec_box_conversions(&mut self) {
         for (element, result) in std::mem::take(&mut self.vec_box_conversions) {
-            let root = self.find(result);
-            let target = match self.shape[root as usize] {
-                Some(Shape::Known(Ty::Box(Ty::Slice(item)))) => self.known(**item),
-                Some(Shape::Bx(boxed)) => {
-                    let boxed = self.find(boxed);
-                    match self.shape[boxed as usize] {
-                        Some(Shape::Slc(item)) => item,
-                        Some(Shape::Known(Ty::Slice(item))) => self.known(*item),
-                        _ => continue,
-                    }
+            if let Some(target) = self.box_slice_item(result) {
+                self.unify(element, target);
+            }
+        }
+    }
+
+    fn box_slice_item(&mut self, value: u32) -> Option<u32> {
+        let root = self.find(value);
+        match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Box(Ty::Slice(item)))) => Some(self.known(**item)),
+            Some(Shape::Bx(boxed)) => {
+                let boxed = self.find(boxed);
+                match self.shape[boxed as usize] {
+                    Some(Shape::Slc(item)) => Some(item),
+                    Some(Shape::Known(Ty::Slice(item))) => Some(self.known(*item)),
+                    _ => None,
                 }
-                _ => continue,
-            };
-            self.unify(element, target);
+            }
+            _ => None,
         }
     }
 
@@ -7656,6 +7661,13 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // Box<[T]>::into_vec preserves T for the rest of an iterator chain.
+        if n == "into_vec" && args.is_empty() && tf.is_empty()
+            && let Some(item) = self.box_slice_item(r)
+            && let Some(&vec) = self.prog.struct_index.get("Vec")
+        {
+            return self.adt(vec, vec![item]);
+        }
         let mut rv = self.deref_expr(r);
         if tf.is_empty() && self.deferred_opaque.is_some()
             && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
