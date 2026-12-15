@@ -2048,8 +2048,314 @@ fn key_hex(k: Key) -> String {
 }
 
 /// The items of the dependencies' interfaces (dep_items, of the crates deps) reachable by name from the identifiers of
-/// own, by (crate, item), in order (precise_fp's reach)
-fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+/// own, by (crate, item), in order (precise_fp's reach). Each identifier is read where it is written: a name in crate
+/// c names an item of c or of a crate c depends on (`Match` in memchr is not regex-automata's), and an impl of a trait
+/// for a type of a crate is reached by the type's names once the trait is too (StubItem::gate), not by every crate
+/// that writes `Serialize`, nor by an item that writes `T` or `fmt`. ZUSTC_REACH_OR: by every name, as before
+fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+    if std::env::var_os("ZUSTC_REACH_OR").is_some() || deps.len() >= 127 {
+        return reach_by_any_name(c, own, deps, dep_items);
+    }
+    let n = deps.len();
+    let own_bit: u128 = 1 << n;
+    let items = |p: usize| dep_items[deps[p]].as_ref().unwrap();
+    // (can_name[p]: the crates whose words may name crate p's items, as bits of their places in deps (own's: own_bit):
+    //  p, the crates that depend on it, and those that depend on one that re-exports it (`pub use serde_core::de;`
+    //  in serde: own's `de::Unexpected` is serde_core's), by their places in deps)
+    let by_crate_name: FxMap<&str, usize> = crates.iter().enumerate().map(|(x, c)| (c.name.as_str(), x)).collect();
+    let mut place = vec![usize::MAX; crates.len()];
+    for (p, &j) in deps.iter().enumerate() {
+        place[j] = p;
+    }
+    let named = |spec: &CrateSpec, seg: &str| -> Option<usize> {
+        let name = spec.aliases.iter().find(|(a, _)| a == seg).map_or(seg, |(_, n)| n.as_str());
+        spec.deps.iter().any(|d| d == name).then(|| by_crate_name.get(name).map(|&x| place[x]).filter(|&p| p != usize::MAX)).flatten()
+    };
+    let direct = |spec: &CrateSpec| -> Vec<usize> {
+        spec.deps.iter().filter_map(|d| by_crate_name.get(d.as_str()).map(|&x| place[x]).filter(|&p| p != usize::MAX)).collect()
+    };
+    let reexported: Vec<Vec<usize>> = (0..n).map(|p| {
+        let spec = &crates[deps[p]];
+        // (a `pub use`, `#[doc(inline)] pub use serde_core::de;`: its path's first segment, the names it lists first)
+        let mut v: Vec<usize> = items(p).iter().filter(|it| it.is_pub && !it.is_impl && it.keys.is_some())
+            .filter_map(|it| named(spec, it.names.first()?)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }).collect();
+    let scope = |start: Vec<usize>| -> Vec<bool> {
+        let mut seen = vec![false; n];
+        let mut st = start;
+        while let Some(p) = st.pop() {
+            if !std::mem::replace(&mut seen[p], true) {
+                st.extend(reexported[p].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut can_name = vec![0u128; n];
+    for p in 0..n {
+        let mut start = direct(&crates[deps[p]]);
+        start.push(p);
+        for (t, ok) in scope(start).into_iter().enumerate() {
+            if ok {
+                can_name[t] |= 1 << p;
+            }
+        }
+    }
+    for (t, ok) in scope(direct(c)).into_iter().enumerate() {
+        if ok {
+            can_name[t] |= own_bit;
+        }
+    }
+    // (a member's name, `x.nn()`, names its trait only where the trait is in scope: in a crate that can name the
+    //  trait's, and in own where own imports it (then own writes its name) or a dependency's names with a glob)
+    let b = own.as_bytes();
+    let own_toks = lexer::tokenize(b);
+    let dep_names: FxSet<&str> = deps.iter().map(|&j| crates[j].name.as_str()).chain(c.aliases.iter().map(|(a, _)| a.as_str())).collect();
+    let own_glob = own_toks.iter().enumerate().any(|(x, t)| {
+        t.0 == 0 && &b[t.1..t.2] == b"use" && {
+            let mut y = x + 1;
+            while own_toks.get(y).is_some_and(|t| t.0 != 0 && b[t.1] == b':') {
+                y += 1;
+            }
+            let first = own_toks.get(y).map_or(&b""[..], |t| &b[t.1..t.2]);
+            dep_names.contains(std::str::from_utf8(first).unwrap_or(""))
+                && own_toks[y..].iter().take_while(|t| b[t.1] != b';').any(|t| b[t.1] == b'*')
+        }
+    });
+    // (in a dependency: where it defines the trait, imports it by name, or imports by a glob from a crate it can name)
+    let imports: Vec<FxSet<&str>> = (0..n).map(|p| items(p).iter().filter(|it| it.is_use)
+        .flat_map(|it| it.keys.iter().flatten().map(String::as_str)).collect()).collect();
+    // (the crates a crate's globs import from, with those they re-export: `use num_traits::*;`, not `use super::*;`)
+    let globbed: Vec<Vec<bool>> = (0..n).map(|c| {
+        let spec = &crates[deps[c]];
+        scope(imports[c].iter().filter_map(|w| named(spec, w.strip_prefix('*')?)).collect())
+    }).collect();
+    let member_scope = |name: &str, t: usize| -> u128 {
+        let mut m = if own_glob { own_bit & can_name[t] } else { 0 };
+        for c in 0..n {
+            if c == t || can_name[t] & (1 << c) != 0 && (imports[c].contains(name) || globbed[c][t]) {
+                m |= 1 << c;
+            }
+        }
+        m
+    };
+    // (the names each crate defines (no use's or impl's): an impl's target named by one of its crate's is its crate's
+    //  type, which only the crates that can name it write)
+    let defined: Vec<FxSet<&str>> = (0..n).map(|p| items(p).iter()
+        .filter(|it| !it.is_impl && !it.is_use && it.keys.is_none())
+        .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
+    let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
+    // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
+    //  any; gated ones are impls that wait for their trait)
+    #[derive(Clone, Copy)]
+    enum Via { Scoped, Own, Gated(bool) }
+    let mut by_name: FxMap<&str, Vec<(usize, usize, Via)>> = FxMap::default();
+    // (the dependencies' traits by name: their crate, members' names and where a member's name is in its scope)
+    let mut traits: FxMap<&str, Vec<(usize, &[String], u128)>> = FxMap::default();
+    let open: FxSet<&str> = (0..n).flat_map(|p| items(p).iter()).filter_map(|it| it.open_trait.as_deref()).collect();
+    let mut by_member: FxMap<&str, Vec<(usize, usize, u128)>> = FxMap::default();
+    for p in 0..n {
+        for (k, it) in items(p).iter().enumerate() {
+            let keys = it.keys.as_ref().unwrap_or(&it.names);
+            // (an item no other crate can name: by its own crate's words)
+            let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
+            match &it.gate {
+                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
+                    for w in keys {
+                        by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
+                    }
+                }
+                // (an impl for a type of no dependency, `impl Value for fmt::Arguments<'_>` (`format_args!` makes one
+                //  without naming it): by its trait's name, as one for no crate's type)
+                Some(gate) => by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped)),
+                None => {
+                    for w in keys {
+                        by_name.entry(w.as_str()).or_default().push((p, k, via));
+                    }
+                }
+            }
+            if let (Some(m), Some(name)) = (&it.trait_members, it.names.first()) {
+                let scope = member_scope(name, p);
+                traits.entry(name.as_str()).or_default().push((p, m.as_slice(), scope));
+                // (a trait with an impl for a type of no crate, `impl Nb for u8` / `impl<T> Ext for T`, is also found
+                //  by its members' names: a kept body's `5u8.nn()` names neither the trait nor a type that would
+                //  lead to the impl, nor hashbrown's `T::IS_ZERO_SIZED` `impl<T> SizedTypeProperties for T`)
+                if open.contains(name.as_str()) {
+                    for w in m {
+                        by_member.entry(w.as_str()).or_default().push((p, k, scope));
+                    }
+                }
+            }
+        }
+    }
+    // (a trait std has, implemented without being named: `{:?}`, `==`, `for x in`, `?`, `.await`. An impl of one is
+    //  reached by its type's names alone, as one of a trait of no dependency)
+    const STD_TRAITS: &[&str] = &[
+        "Debug", "Display", "Clone", "Copy", "Drop", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Hasher", "BuildHasher", "Default",
+        "Iterator", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "Extend", "FromIterator", "Sum", "Product",
+        "Deref", "DerefMut", "Index", "IndexMut", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "Shl", "Shr",
+        "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
+        "From", "Into", "TryFrom", "TryInto", "AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned", "ToString", "FromStr", "Error",
+        "Future", "IntoFuture", "Fn", "FnMut", "FnOnce", "Send", "Sync", "Unpin", "Sized", "Any", "Read", "Write", "BufRead", "Seek",
+        "RangeBounds", "Termination", "UnwindSafe", "RefUnwindSafe", "Pointer", "LowerHex", "UpperHex", "Octal", "Binary", "LowerExp", "UpperExp",
+        "Step", "SliceIndex", "Pattern", "Wake", "Allocator", "GlobalAlloc", "Tuple", "Freeze", "StructuralPartialEq", "Coroutine",
+    ];
+    // (a keyword names no item)
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+        "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+        "unsafe", "use", "where", "while", "derive", "doc", "inline", "cfg", "allow", "repr", "must_use",
+    ];
+    // (the crates each word was read in, as bits)
+    let mut read_in: FxMap<&str, u128> = FxMap::default();
+    let trait_ok = |gate: &str, read_in: &FxMap<&str, u128>, read_as_path: &FxMap<&str, u128>| STD_TRAITS.contains(&gate)
+        || traits.get(gate).is_none_or(|defs| defs.iter().any(|&(t, members, scope)| {
+            read_as_path.get(gate).is_some_and(|&m| m & can_name[t] != 0)
+                || members.iter().any(|w| read_in.get(w.as_str()).is_some_and(|&m| m & scope != 0))
+        }));
+    // (and as a path: a word read only as a member names no item but a trait's member, crate::stub::member_position)
+    let mut read_as_path: FxMap<&str, u128> = FxMap::default();
+    let mut work: Vec<(&str, usize, bool)> = vec![];
+    for (q, t) in own_toks.iter().enumerate() {
+        if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
+            let path = !crate::stub::member_position(b, &own_toks, q);
+            let bits = if path { read_as_path.entry(w).or_default() } else { read_in.entry(w).or_default() };
+            if *bits & own_bit == 0 {
+                *bits |= own_bit;
+                work.push((w, n, path));
+            }
+        }
+    }
+    for (&w, &bits) in &read_as_path {
+        *read_in.entry(w).or_default() |= bits;
+    }
+    let why = std::env::var("ZUSTC_DEBUG_REACH_WHY").ok();
+    let mut word_via: FxMap<(&str, usize), (usize, usize)> = FxMap::default();
+    let mut item_via: FxMap<(usize, usize), (&str, usize)> = FxMap::default();
+    let mut reached: Vec<(usize, usize)> = vec![];
+    let mut seen_item: FxSet<(usize, usize)> = FxSet::default();
+    // (gated impls whose trait is not reached yet, by the names that would reach it)
+    let mut pending: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
+    let mut is_pending: FxSet<(usize, usize)> = FxSet::default();
+    let mut hit: Vec<(usize, usize)> = vec![];
+    let mut waiting: Vec<(usize, usize)> = vec![];
+    while let Some((w, from, path)) = work.pop() {
+        let bit: u128 = 1 << from;
+        hit.clear();
+        for &(p, k, via) in by_name.get(w).filter(|_| path).map_or(&[][..], Vec::as_slice) {
+            if seen_item.contains(&(p, k)) {
+                continue;
+            }
+            match via {
+                Via::Scoped if can_name[p] & bit == 0 => {}
+                Via::Own if from != p => {}
+                Via::Scoped | Via::Own => hit.push((p, k)),
+                Via::Gated(local) if local && can_name[p] & bit == 0 => {}
+                Via::Gated(_) => {
+                    let gate = items(p)[k].gate.as_deref().unwrap();
+                    if trait_ok(gate, &read_in, &read_as_path) {
+                        hit.push((p, k));
+                    } else if is_pending.insert((p, k)) {
+                        for &(_, members, _) in traits.get(gate).map_or(&[][..], Vec::as_slice) {
+                            for m in members {
+                                pending.entry(m.as_str()).or_default().push((p, k));
+                            }
+                        }
+                        pending.entry(gate).or_default().push((p, k));
+                    }
+                }
+            }
+        }
+        for &(p, k, scope) in by_member.get(w).map_or(&[][..], Vec::as_slice) {
+            if scope & bit != 0 {
+                hit.push((p, k));
+            }
+        }
+        if let Some(v) = pending.remove(w) {
+            for (p, k) in v {
+                if seen_item.contains(&(p, k)) {
+                    continue;
+                }
+                if trait_ok(items(p)[k].gate.as_deref().unwrap(), &read_in, &read_as_path) {
+                    hit.push((p, k));
+                } else {
+                    waiting.push((p, k));
+                }
+            }
+            if !waiting.is_empty() {
+                pending.entry(w).or_default().append(&mut waiting);
+            }
+        }
+        for &(p, k) in &hit {
+            if !seen_item.insert((p, k)) {
+                continue;
+            }
+            reached.push((deps[p], k));
+            if why.is_some() {
+                item_via.insert((p, k), (w, from));
+            }
+            let it = &items(p)[k];
+            for (x, &path) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))) {
+                if KEYWORDS.contains(&x.as_str()) {
+                    continue;
+                }
+                let any = read_in.entry(x.as_str()).or_default();
+                let new_any = *any & (1 << p) == 0;
+                *any |= 1 << p;
+                let new_path = path && {
+                    let bits = read_as_path.entry(x.as_str()).or_default();
+                    std::mem::replace(bits, *bits | 1 << p) & (1 << p) == 0
+                };
+                if new_any || new_path {
+                    if why.is_some() {
+                        word_via.entry((x.as_str(), p)).or_insert((p, k));
+                    }
+                    work.push((x.as_str(), p, path));
+                }
+            }
+        }
+    }
+    if let Some(target) = &why {
+        let text = |p: usize, k: usize| {
+            let it = &items(p)[k];
+            format!("{}[{}] {:?}", crates[deps[p]].name, k, &it.names[..it.names.len().min(4)])
+        };
+        for (p, k) in seen_item.iter().copied().filter(|&(p, k)| items(p)[k].names.first().is_some_and(|x| x == target)).take(3) {
+            let mut at = (p, k);
+            let mut line = text(p, k);
+            for _ in 0..40 {
+                let Some(&(w, from)) = item_via.get(&at) else { break };
+                line.push_str(&format!(" <- `{w}`"));
+                let Some(&src) = word_via.get(&(w, from)) else { line.push_str(" <- own"); break };
+                at = src;
+                line.push_str(&format!(" in {}", text(src.0, src.1)));
+            }
+            eprintln!("why {line}");
+        }
+    }
+    reached.sort_unstable();
+    if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
+        let mut cnt: FxMap<String, usize> = FxMap::default();
+        let mut by_crate: FxMap<&str, usize> = FxMap::default();
+        for &(j, k) in &reached {
+            let it = &dep_items[j].as_ref().unwrap()[k];
+            *cnt.entry(it.names.first().cloned().unwrap_or_default()).or_default() += 1;
+            *by_crate.entry(crates[j].name.as_str()).or_default() += 1;
+        }
+        let mut v: Vec<(usize, String)> = cnt.into_iter().map(|(a, b)| (b, a)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        let mut cr: Vec<(usize, &str)> = by_crate.into_iter().map(|(a, b)| (b, a)).collect();
+        cr.sort_unstable_by(|a, b| b.cmp(a));
+        eprintln!("reach {}: {} items, top {:?}, by crate {:?}", c.name, reached.len(), &v[..v.len().min(12)], cr);
+    }
+    reached
+}
+
+/// The items of the dependencies' interfaces (dep_items, of the crates deps) reachable by name from the identifiers of
+/// own, by (crate, item), in order: reached by any of their names, wherever it is written (ZUSTC_REACH_OR)
+fn reach_by_any_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
     // (name → (crate, item))
     let mut by_name: FxMap<String, Vec<(usize, usize)>> = FxMap::default();
     for &j in deps {
@@ -2817,6 +3123,9 @@ impl Session {
         if self.ctx.bodies_dropped > 0 && diags.iter().any(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
             if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                 eprintln!("crate `{name}`: checked again with every dependency body");
+                for d in diags.iter().take(5) {
+                    eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
+                }
             }
             src = self.ws_source(crates, loaded, dep_loaded, prune, i, deps, None);
             diags = self.check(&src);
@@ -3002,7 +3311,7 @@ impl Session {
         out_dir: &str,
     ) -> (String, Vec<(usize, usize, Key)>) {
         let reached = reach.unwrap_or_else(|| {
-            let reached = reach_by_name(c, own, deps, dep_items);
+            let reached = reach_by_name(c, own, deps, crates, dep_items);
             reached.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
         });
         let mut h = KeyHasher::new();

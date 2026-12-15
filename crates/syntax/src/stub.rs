@@ -9,6 +9,7 @@
 
 type Tok = (u8, usize, usize);
 use crate::macro_spans::MacroSpans;
+type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
 /// Bracket matching (open → close). Unmatched ones are usize::MAX
 fn matching(s: &[u8], toks: &[Tok]) -> Vec<usize> {
@@ -371,6 +372,34 @@ pub struct StubItem {
     /// trait's name. A user reaches such an impl only through the trait, and the trait, where it is not named, through
     /// its methods' names
     pub open_trait: Option<String>,
+    /// The names that reach the item in the gated reach (reach_by_name), where they are not `names`: an impl's
+    /// target type's (an open impl's: its trait's and the trait's arguments'), not its type parameters', lifetimes'
+    /// or path prefixes'; a use's names it brings into scope
+    pub keys: Option<Vec<String>>,
+    /// An impl of a trait for a type of a crate: the trait's name. The impl is reached by its keys once the trait is
+    /// (std's, of no dependency, or named, or one of its members)
+    pub gate: Option<String>,
+    /// A trait: the names of its fns and consts
+    pub trait_members: Option<Vec<String>>,
+    /// An impl
+    pub is_impl: bool,
+    /// Another crate can name it: `pub` (not `pub(crate)`), or of a kind that has no visibility (`macro_rules!`, an
+    /// `extern` block, a macro call)
+    pub is_pub: bool,
+    /// For each of idents, whether it is written as a path somewhere (member_position: else only as a member, a
+    /// definition or a binding, which names no item but a trait's member)
+    pub path_idents: Vec<bool>,
+}
+
+/// Whether the identifier toks[q] is written where it names no item: a member (`.abs()`, `.x`), a definition (`fn
+/// abs`) or a binding, field or parameter (`x: u8`, `T: Copy`); a trait's member it may name
+pub fn member_position(s: &[u8], toks: &[(u8, usize, usize)], q: usize) -> bool {
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &s[a..e]);
+    let dot = q >= 1 && t(q - 1) == b"." && !(q >= 2 && t(q - 2) == b".");
+    let def = q >= 1 && toks[q - 1].0 == 0 && t(q - 1) == b"fn";
+    // (not a trait's name before its supertraits, `trait Tr: Sized`)
+    let colon = t(q + 1) == b":" && t(q + 2) != b":" && !(q >= 1 && (t(q - 1) == b":" || t(q - 1) == b"trait"));
+    dot || def || colon
 }
 
 /// The first outer doc comment between two code tokens, if present. A comment's
@@ -414,7 +443,7 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
     };
     for it in items {
         use std::fmt::Write;
-        let _ = write!(out, "{} {} {} {:x}\t", it.start, it.end, u8::from(it.is_use), it.hash);
+        let _ = write!(out, "{} {} {} {:x} {}{}\t", it.start, it.end, u8::from(it.is_use), it.hash, u8::from(it.is_impl), u8::from(it.is_pub));
         list(&mut out, &it.names)?;
         out.push('\t');
         list(&mut out, &it.idents)?;
@@ -426,6 +455,22 @@ pub fn encode_items(items: &[StubItem]) -> Option<String> {
                 return None;
             }
             out.push_str(t);
+        }
+        out.push('\t');
+        out.extend(it.path_idents.iter().map(|&p| if p { '1' } else { '0' }));
+        for v in [&it.keys, &it.trait_members] {
+            out.push('\t');
+            if let Some(v) = v {
+                out.push('=');
+                list(&mut out, v)?;
+            }
+        }
+        out.push('\t');
+        if let Some(g) = &it.gate {
+            if !word(g) {
+                return None;
+            }
+            out.push_str(g);
         }
         out.push('\n');
     }
@@ -442,21 +487,33 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let end = head.next()?.parse().ok()?;
         let is_use = head.next()? == "1";
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
+        let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
         let names = words(f.next()?);
         let idents = words(f.next()?);
         let methods = words(f.next()?);
         let open_trait = Some(f.next()?).filter(|t| !t.is_empty()).map(str::to_string);
-        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait })
+        let path_idents: Vec<bool> = f.next()?.bytes().map(|c| c == b'1').collect();
+        if path_idents.len() != idents.len() {
+            return None;
+        }
+        let mut listed = || -> Option<Option<Vec<String>>> {
+            let field = f.next()?;
+            Some(if field.is_empty() { None } else { Some(words(field.strip_prefix('=')?)) })
+        };
+        let keys = listed()?;
+        let trait_members = listed()?;
+        let gate = Some(f.next()?).filter(|g| !g.is_empty()).map(str::to_string);
+        f.next().is_none().then_some(StubItem { names, hash, idents, start, end, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents })
     }).collect()
 }
 
 /// decode_items' items with only their ranges, `use` flags and hashes (no names, identifiers or methods): what pruning
-/// an interface by a kept reach reads. None where decode_items gives None (a line of other than five fields, or a
+/// an interface by a kept reach reads. None where decode_items gives None (a line of other than nine fields, or a
 /// head it does not read)
 pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
     text.lines().map(|line| {
         let (head, rest) = line.split_once('\t')?;
-        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 3 {
+        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 7 {
             return None;
         }
         let mut head = head.split(' ');
@@ -464,7 +521,8 @@ pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
         let end = head.next()?.parse().ok()?;
         let is_use = head.next()? == "1";
         let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
-        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None })
+        let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
+        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![] })
     }).collect()
 }
 
@@ -495,12 +553,18 @@ pub fn items(src: &str) -> Vec<StubItem> {
         while sym(j, b'#') && sym(j + 1, b'[') && close[j + 1] != usize::MAX {
             j = close[j + 1] + 1;
         }
+        // (`pub`, not `pub(crate)` / `pub(super)`; a kind of item with no visibility counts as named by any crate)
+        let visible = id(j, b"pub") && !sym(j + 1, b'(');
         if id(j, b"pub") {
             j += 1;
             if sym(j, b'(') && close[j] != usize::MAX {
                 j = close[j] + 1;
             }
         }
+        // (`const _: () = { impl .. }`, pin-project-lite's and derives' impls: named by all its words, as an impl)
+        let anonymous = id(j, b"const") && t(j + 1) == b"_";
+        let is_pub = visible || anonymous
+            || !(["fn", "struct", "enum", "union", "trait", "type", "const", "static", "use", "async", "unsafe"].iter().any(|w| id(j, w.as_bytes())) && !id(j + 1, b"impl"));
         if id(j, b"mod") && toks.get(j + 1).is_some_and(|x| x.0 == 0) && sym(j + 2, b'{') {
             k = j + 3;
             continue;
@@ -557,12 +621,20 @@ pub fn items(src: &str) -> Vec<StubItem> {
         }
         let e = e.min(n - 1);
         let mut idents: Vec<String> = vec![];
+        let mut path_idents: Vec<bool> = vec![];
+        let mut at: HashMap<&[u8], usize> = HashMap::default();
         let mut q = k;
         while q <= e {
-            if toks[q].0 == 0 {
-                let w = String::from_utf8_lossy(t(q)).into_owned();
-                if !idents.contains(&w) {
-                    idents.push(w);
+            // (not a lifetime's name: `'a` names no item)
+            if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
+                let path = !member_position(s, &toks, q);
+                match at.get(t(q)) {
+                    Some(&x) => path_idents[x] |= path,
+                    None => {
+                        at.insert(t(q), idents.len());
+                        idents.push(String::from_utf8_lossy(t(q)).into_owned());
+                        path_idents.push(path);
+                    }
                 }
             }
             q += 1;
@@ -570,6 +642,14 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let mut names: Vec<String> = vec![];
         let mut methods: Vec<String> = vec![];
         let mut open_trait: Option<String> = None;
+        let mut keys: Option<Vec<String>> = None;
+        let mut gate: Option<String> = None;
+        let mut trait_members: Option<Vec<String>> = None;
+        let mut is_impl = false;
+        let word = |x: usize| String::from_utf8_lossy(t(x)).into_owned();
+        // (`'a`: a lifetime's name; `a::`: a path's prefix)
+        let lifetime = |x: usize| toks[x].1 > 0 && s[toks[x].1 - 1] == b'\'';
+        let prefix = |x: usize| t(x + 1) == b"::" || (t(x + 1) == b":" && t(x + 2) == b":");
         // (an `extern` block declares many: each fn's and static's name names the block, `libc::getpid()` reaches it)
         if let Some(o) = open.filter(|&o| (j..o).any(|q| id(q, b"extern")) && !(j..o).any(|q| id(q, b"fn") || id(q, b"impl") || id(q, b"mod"))) {
             let mut q = o;
@@ -581,15 +661,23 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 q += 1;
             }
         }
-        let mut q = if names.is_empty() { j } else { e };
+        // (an anonymous const is named by all its words, not by the items it holds: pin-project-lite's
+        //  `const _: () = { struct Projection ..; impl Fold { fn project .. } }`)
+        let mut q = if names.is_empty() && !anonymous { j } else { e };
         while q < e {
             let w = t(q);
             if toks[q].0 == 0 && w == b"trait" && toks.get(q + 1).is_some_and(|x| x.0 == 0) {
+                let mut members = vec![];
                 for r in q + 2..e {
                     if id(r, b"fn") && toks[r + 1].0 == 0 {
                         methods.push(String::from_utf8_lossy(t(r + 1)).into_owned());
                     }
+                    // (not its types: `X::Item` of a type X is no path, `<X as Tr>::Item` names the trait)
+                    if (id(r, b"fn") || id(r, b"const")) && toks[r + 1].0 == 0 && !id(r + 1, b"fn") {
+                        members.push(word(r + 1));
+                    }
                 }
+                trait_members = Some(members);
             }
             if toks[q].0 == 0 && matches!(w, b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"const" | b"static") && toks.get(q + 1).is_some_and(|x| x.0 == 0) {
                 let nm = if w == b"static" && id(q + 1, b"mut") { q + 2 } else { q + 1 };
@@ -607,9 +695,47 @@ pub fn items(src: &str) -> Vec<StubItem> {
                     }
                     r += 1;
                 }
+                // (its keys: the names it brings into scope, each leaf's, `as` its new name, `{self}` its prefix's)
+                let mut leaves = vec![];
+                let mut groups: Vec<Option<String>> = vec![];
+                let mut last: Option<String> = None;
+                let mut r = q + 1;
+                // (a glob, `*` and the path's first segment: `*super`, `*num_traits`)
+                let mut first = q + 1;
+                while first < e && toks[first].0 != 0 {
+                    first += 1;
+                }
+                let glob = format!("*{}", String::from_utf8_lossy(t(first)));
+                while r <= e {
+                    if sym(r, b'*') {
+                        leaves.push(glob.clone());
+                    } else if sym(r, b'{') {
+                        groups.push(last.take());
+                    } else if sym(r, b'}') {
+                        groups.pop();
+                    } else if toks[r].0 == 0 && !id(r, b"as") {
+                        if prefix(r) {
+                            last = Some(word(r));
+                        } else if id(r + 1, b"as") {
+                            if toks.get(r + 2).is_some_and(|x| x.0 == 0) && t(r + 2) != b"_" {
+                                leaves.push(word(r + 2));
+                            }
+                            r += 2;
+                        } else if id(r, b"self") {
+                            if let Some(Some(m)) = groups.last() {
+                                leaves.push(m.clone());
+                            }
+                        } else {
+                            leaves.push(word(r));
+                        }
+                    }
+                    r += 1;
+                }
+                keys = Some(leaves);
                 break;
             }
             if toks[q].0 == 0 && w == b"impl" {
+                is_impl = true;
                 // (an impl: the names of the trait and type in its header. Inside `impl<..>`, from `where` on, primitive types and keywords are
                 //  not counted: so that `impl FromHex for [u8; 4]` is not reached from every crate that writes `u8`)
                 let mut r = q + 1;
@@ -637,6 +763,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 }
                 // (for a trait impl whose target is a std type (`Vec<u8>` / `[u8; 4]` etc.), only the trait's name)
                 let header_end = open.unwrap_or(e);
+                let header_start = r;
                 let mut scan = r;
                 while scan < header_end && !id(scan, b"for") {
                     scan = if sym(scan, b'{') && close[scan] != usize::MAX { close[scan] + 1 } else { scan + 1 };
@@ -675,6 +802,61 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 if has_for && ty_names.iter().all(|n| params.contains(&n.as_bytes())) {
                     open_trait = tr_names.last().cloned();
                 }
+                // (its keys: those of the trait's name, its arguments and the target type, not of the impl's type
+                //  parameters, lifetimes, path prefixes or associated types' bindings, `Item = u8`. An impl of a trait
+                //  for a type of a crate is reached by the type's names, gated by the trait; one for no crate's type by
+                //  the trait's and its arguments'; an inherent impl by its type's)
+                let mut tr_key: Option<String> = None;
+                let mut tr_args: Vec<String> = vec![];
+                let mut self_keys: Vec<String> = vec![];
+                let mut depth = 0i32;
+                let mut after = false;
+                let mut x = header_start;
+                while x < header_end && !id(x, b"where") {
+                    if sym(x, b'{') && close[x] != usize::MAX {
+                        x = close[x] + 1;
+                        continue;
+                    }
+                    if id(x, b"for") && depth == 0 {
+                        after = true;
+                    } else if sym(x, b'<') || sym(x, b'(') || sym(x, b'[') {
+                        depth += 1;
+                    } else if (sym(x, b'>') && !sym(x - 1, b'-')) || sym(x, b')') || sym(x, b']') {
+                        depth -= 1;
+                    } else if toks[x].0 == 0 {
+                        let w = t(x);
+                        let std_ty = matches!(
+                            w,
+                            b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
+                        );
+                        let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
+                            || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
+                            || params.contains(&w) || lifetime(x) || prefix(x) || t(x + 1) == b"=" || (after && std_ty);
+                        if !skip {
+                            if has_for && !after {
+                                if depth == 0 { tr_key = Some(word(x)) } else { tr_args.push(word(x)) }
+                            } else {
+                                self_keys.push(word(x));
+                            }
+                        }
+                    }
+                    x += 1;
+                }
+                // (an impl it does not read so (`for` within the trait's arguments only): reached by all its names)
+                if has_for == after && depth == 0 {
+                    match tr_key {
+                        Some(tr) if !self_keys.is_empty() => {
+                            keys = Some(self_keys);
+                            gate = Some(tr);
+                        }
+                        Some(tr) => {
+                            tr_args.insert(0, tr);
+                            keys = Some(tr_args);
+                        }
+                        None if !has_for => keys = Some(self_keys),
+                        None => {}
+                    }
+                }
                 names.extend(tr_names);
                 names.extend(ty_names);
                 if names.is_empty() {
@@ -691,7 +873,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
         h.add(&src[start..toks[e].2]);
         let is_use = (j..e.min(j + 3)).any(|q| id(q, b"use"));
-        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait });
+        out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents });
         k = e + 1;
     }
     out
@@ -1091,5 +1273,58 @@ pub fn next() {}
     fn keeps_bodies_for_nested_opaque_returns() {
         let source = "struct Guard; impl Guard { fn next(&self) -> Option<(u8, impl FnOnce() -> u8)> { Some((31, || 32)) } }";
         assert_eq!(interface_text(source), source);
+    }
+
+    /// The gated reach's keys (reach_by_name): an impl of a trait for a type of a crate is keyed by the type and gated
+    /// by the trait, not by its type parameters, lifetimes or path prefixes; one for no crate's type by the trait and
+    /// its arguments; a use by the names it brings into scope; a trait lists its fns and consts
+    #[test]
+    fn impls_are_keyed_by_their_types_and_gated_by_their_traits() {
+        let src = concat!(
+            "pub trait Nb: Sized { fn nn(&self); const C: u8; type Out; }\n",
+            "impl<'a, T: Copy> fmt::Debug for W<'a, T> where T: Nb {}\n",
+            "impl<T> Nb for T {}\n",
+            "impl From<Foo> for u32 {}\n",
+            "impl<T> W<'_, T> { pub fn own(&self) {} }\n",
+            "pub use crate::a::{b::C as D, e::{self, F}, g::*};\n",
+            "struct Private(u8);\n",
+            "pub(crate) fn inner() {}\n",
+            "const _: () = { impl Tr for S {} };\n",
+        );
+        let its = items(src);
+        assert_eq!(its.len(), 9, "{:?}", its.iter().map(|i| &i.names).collect::<Vec<_>>());
+        assert_eq!(its[0].trait_members.as_deref(), Some(&["nn".to_string(), "C".to_string()][..]));
+        assert_eq!((its[1].keys.as_deref(), its[1].gate.as_deref()), (Some(&["W".to_string()][..]), Some("Debug")));
+        assert_eq!((its[2].keys.as_deref(), its[2].gate.as_deref()), (Some(&["Nb".to_string()][..]), None));
+        assert_eq!((its[3].keys.as_deref(), its[3].gate.as_deref()), (Some(&["From".to_string(), "Foo".to_string()][..]), None));
+        assert_eq!((its[4].keys.as_deref(), its[4].gate.as_deref()), (Some(&["W".to_string()][..]), None));
+        assert!(its[1..5].iter().all(|i| i.is_impl) && !its[0].is_impl);
+        assert_eq!(its[5].keys.as_deref(), Some(&["D".to_string(), "e".to_string(), "F".to_string(), "*crate".to_string()][..]));
+        let pubs: Vec<bool> = its.iter().map(|i| i.is_pub).collect();
+        assert_eq!(pubs, [true, true, true, true, true, true, false, false, true]);
+        // (a trait's name before its supertraits is a path, its member `nn` a definition, `T` of `T: Copy` a binding)
+        let path = |it: &StubItem, w: &str| it.idents.iter().position(|x| x == w).map(|k| it.path_idents[k]);
+        assert_eq!(path(&its[0], "Nb"), Some(true));
+        assert_eq!(path(&its[0], "nn"), Some(false));
+        assert_eq!(path(&its[1], "Copy"), Some(true));
+        assert_eq!(path(&its[1], "a"), None);
+        // (and they are kept as they are)
+        let back = decode_items(&encode_items(&its).unwrap()).unwrap();
+        assert!(back.iter().zip(&its).all(|(a, b)| a.keys == b.keys && a.gate == b.gate && a.trait_members == b.trait_members
+            && a.is_impl == b.is_impl && a.is_pub == b.is_pub && a.path_idents == b.path_idents && a.names == b.names));
+        assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).map(|v| v.len()), Some(its.len()));
+    }
+
+    #[test]
+    fn members_are_after_a_dot_a_fn_or_before_one_colon() {
+        let src = b"fn abs(x: u8) -> u8 { x.abs() + a::abs(y) + 0..abs }";
+        let toks = crate::lexer::tokenize(src);
+        let at = |w: &[u8], n: usize| toks.iter().enumerate().filter(|(_, t)| &src[t.1..t.2] == w).nth(n).unwrap().0;
+        assert!(member_position(src, &toks, at(b"abs", 0)));
+        assert!(member_position(src, &toks, at(b"x", 0)));
+        assert!(member_position(src, &toks, at(b"abs", 1)));
+        assert!(!member_position(src, &toks, at(b"abs", 2)));
+        assert!(!member_position(src, &toks, at(b"abs", 3)));
+        assert!(!member_position(src, &toks, at(b"a", 0)));
     }
 }
