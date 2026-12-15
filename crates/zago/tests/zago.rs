@@ -1584,6 +1584,18 @@ fn wasm32_runs_like_native() {
 }
 
 #[test]
+fn wasm_bindgen_library_checks_and_builds() {
+    let manifest = fixture("wasm-bindgen/Cargo.toml");
+    let target = Scratch::new("wasm-bindgen-library");
+    let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
+    assert!(ok, "cargo fetch wasm-bindgen: {err}");
+    for phase in ["check", "build"] {
+        let (ok, _, err) = zago(&[phase, "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+        assert!(ok, "zago {phase} wasm-bindgen: {err}");
+    }
+}
+
+#[test]
 fn registry_crates_run_like_cargo() {
     // (the crates on every core: each is built by cargo and by zago)
     let crates = ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"];
