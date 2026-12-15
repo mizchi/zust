@@ -782,6 +782,7 @@ impl<'p> Cx<'p> {
             sret: None,
             fresh: Default::default(),
             env_rigid: false,
+            const_depth: 0,
             concrete_generic_inst: false,
             self_where_traits: vec![],
             ret_call: None,
@@ -2119,6 +2120,10 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
+    /// How many named constants' values the fn's code is evaluating now (const_value_in): their code is their own
+    /// item's, not the root fn's (a trait's default `const SHIFT: usize = Self::Prev::SHIFT;` read from an inherent
+    /// impl's method)
+    pub const_depth: u32,
     /// A concrete instance of a generic fn (not its placeholder instance): what only the generic body decides (rustc
     /// checks that alone) is left to the placeholder instance, zustc check's last round
     pub concrete_generic_inst: bool,
@@ -3354,7 +3359,7 @@ impl Cx<'_> {
 
     /// `let _: Self::Baz` in an inherent impl's method: an associated type only a trait gives, E0223
     fn self_projection_err(&self, t: &crate::parse::Ty) -> R<()> {
-        if self.user_code && let Some(sig) = self.prog.sigs.get(self.root as usize)
+        if self.user_code && self.const_depth == 0 && let Some(sig) = self.prog.sigs.get(self.root as usize)
             && sig.self_ty.is_some() && sig.impl_trait.is_none() && sig.trait_of.is_none()
             && let Some(m) = crate::ast_summary::self_projection(t)
         {

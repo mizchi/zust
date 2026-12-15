@@ -15427,7 +15427,8 @@ fn part156_inherent_self_projections_and_associated_fns_of_bounds() {
     // type a Baz, and for `f32::consts::PI` without `use std::f32;` (a macro's argument too); E0599 for `c.nya()` of
     // `T: Cat` whose `nya` takes no self. A trait impl's `Self::Baz`, a trait's, an inherent impl's `Self::C` constant,
     // the std path, a `use std::f64;` in the fn's body, a module of the program named `consts`, a method of a blanket
-    // impl of the name and the program's impls that do give the method are not errors. Each as rustc 1.97)
+    // impl of the name and the program's impls that do give the method are not errors, nor is a trait's default constant
+    // `Self::Prev::SHIFT` read from an inherent impl's fn or constant. Each as rustc 1.97)
     part118_cases(&[
         ("struct Bar;\ntrait Foo { type Baz; }\nimpl Foo for Bar { type Baz = bool; }\nimpl Bar { fn f() { let _: Self::Baz = true; } }\n", Some((4, "ambiguous associated type `Baz`: use fully-qualified syntax, `<Self as Trait>::Baz`")), Some((4, "ambiguous associated type `Baz`: use fully-qualified syntax, `<Self as Trait>::Baz`"))),
         ("struct Bar;\ntrait Foo { type Baz; }\nimpl Foo for Bar { type Baz = bool; }\nimpl Bar { fn f() { let _: <Self>::Baz = true; } }\n", Some((4, "ambiguous associated type `Baz`: use fully-qualified syntax, `<Self as Trait>::Baz`")), Some((4, "ambiguous associated type `Baz`: use fully-qualified syntax, `<Self as Trait>::Baz`"))),
@@ -15464,5 +15465,7 @@ fn part156_inherent_self_projections_and_associated_fns_of_bounds() {
         ("struct S;\nimpl S { fn f() -> Option<Self> { None } fn g(self) -> Self { self } }", None, None),
         ("trait Tr { type X; }\nstruct S;\nimpl Tr for S { type X = u8; }\nimpl S { fn f() -> <Self as Tr>::X { 0 } }", None, None),
         ("trait Cat { fn nya(); }\nfn f<T>(c: T) where T: Cat { c.nya(); }", Some((2, "no method named `nya` found for type parameter `T` in the current scope")), Some((2, "no method named `nya` found for type parameter `T` in the current scope"))),
+        ("trait Pack { const LEN: usize; type Prev: Pack; const SHIFT: usize = Self::Prev::SHIFT + Self::Prev::LEN; }\nimpl Pack for () { const LEN: usize = 0; const SHIFT: usize = 0; type Prev = (); }\nstruct G;\nimpl Pack for G { const LEN: usize = 4; type Prev = (); }\nimpl G { fn m() -> usize { Self::SHIFT } }\n", None, None),
+        ("trait Pack { const LEN: usize; type Prev: Pack; const SHIFT: usize = Self::Prev::SHIFT + Self::Prev::LEN; }\nimpl Pack for () { const LEN: usize = 0; const SHIFT: usize = 0; type Prev = (); }\nstruct G;\nimpl Pack for G { const LEN: usize = 4; type Prev = (); }\nimpl G { const M: usize = Self::SHIFT + 1; fn m() -> usize { Self::M } }\n", None, None),
     ]);
 }
