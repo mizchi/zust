@@ -5662,7 +5662,8 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     {
         prog.opaque_ref_captures.insert(id);
     }
-    let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
     if st != 0 {
@@ -6514,6 +6515,24 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
             use crate::parse::Pat;
             matches!(p, Pat::Lit(_) | Pat::Range(..) | Pat::Tuple(_) | Pat::TupleStruct(..) | Pat::Struct(..) | Pat::Path(_) | Pat::Ref(..) | Pat::Slice(_))
         }
+        // (one of the fns itself, `hi`, where a fn pointer type t is written with another result: E0308)
+        fn fn_item_as_pointer(&self, e: &Expr, t: &P) -> Option<String> {
+            let P::Fn(_, r, _) = t else { return None };
+            if matches!(&**r, P::Infer | P::Impl(_)) {
+                return None;
+            }
+            let Expr::Path(None, p) = e else { return None };
+            let [s] = p.segs.as_slice() else { return None };
+            if p.global || !s.args.is_empty() || self.shadow.contains(&s.name.as_str()) || self.env.contains_key(&s.name) {
+                return None;
+            }
+            let (id, text, _) = self.ops.get(s.name.as_str())?;
+            if *id == self.me {
+                return None;
+            }
+            let ps: Vec<String> = self.prog.sigs[*id as usize].params.iter().map(|&t| self.prog.tn(t)).collect();
+            Some(format!("mismatched types: expected fn pointer `{}`, found fn item `fn({}) -> {text} {{{}}}` (E0308)", crate::parse::ty_text(t), ps.join(", "), s.name))
+        }
         fn report(&mut self, e: &Expr, message: String) {
             if self.found.is_none() {
                 self.found = Some((crate::parse::expr_pos(e), message));
@@ -6559,6 +6578,11 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                         }
                         if let Some(e) = init && Self::shaped(pat) && let Some(k @ K::Opaque(_)) = self.kind(e, 0) {
                             let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                            self.report(e, m);
+                        }
+                        // (a fn pointer annotation of one of the fns itself, `let p: fn() -> u8 = hi;`: the fn item's
+                        // result is its own type, not the pointer's)
+                        if let (Some(t), Some(e)) = (ty, init) && let Some(m) = self.fn_item_as_pointer(e, t) {
                             self.report(e, m);
                         }
                         if let Some(b) = els {
@@ -6777,7 +6801,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                 }
                 Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_))))
+                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())))
                         && !pattern_shadows(self.f, &name)
                         && let Some(&g) = self.prog.index.get(name.as_str())
                         && let Some(sig) = self.prog.sigs.get(g as usize)
@@ -6794,6 +6818,11 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option
                             let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
                             if text.contains("impl") || text.contains('_') && words.contains(&"_") || words.iter().any(|w| tps.contains(w) || *w == "Self") {
                                 continue;
+                            }
+                            // (`g(hi)` for `fn g(f: fn() -> u8)`)
+                            if let Some(m) = self.fn_item_as_pointer(a, pt) {
+                                self.report(a, m);
+                                break;
                             }
                             if let Some(k @ K::Opaque(_)) = self.kind(a, 0) {
                                 let m = format!("mismatched types: expected `{text}`, found `{}` (E0308)", self.shown(&k));

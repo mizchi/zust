@@ -1182,6 +1182,9 @@ pub struct Program {
     /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
     /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
     pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
+    /// A struct / enum of the program's: its type parameters' closure-trait bounds (`struct S<F: Fn() -> u8>`), by the
+    /// parameter's place, for the fn items its literals give them
+    pub adt_fn_bounds: FxMap<u32, Vec<(usize, String)>>,
     /// A struct's type parameters declared `?Sized` (base ids: the places), which its last field may make unsized
     pub unsized_params: FxMap<u32, Vec<usize>>,
     /// A fn's own type parameters, by their index in its generics: those that must be sized (a call's type for one is
@@ -1693,6 +1696,9 @@ pub struct Program {
     /// captures every type parameter (a `use<..>` must list them all), so a call's type arguments outlive 'a, as the
     /// result's type is well formed (rg_call)
     pub opaque_ref_captures: crate::fxhash::FxSet<u32>,
+    /// fns of the program whose result is a top-level `impl Trait`: the result as written (`impl Sized`), which is what
+    /// a caller sees of the fn item's result (rustc's words for E0271 at `Box::new(f)` as a `Box<dyn Fn() -> u8>`)
+    pub opaque_shown: HashMap<u32, String>,
     /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
     /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
@@ -4035,6 +4041,7 @@ impl Program {
             alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
+            adt_fn_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
@@ -4096,6 +4103,7 @@ impl Program {
             opaque_return_bounds: Default::default(),
             opaque_static: Default::default(),
             opaque_ref_captures: Default::default(),
+            opaque_shown: Default::default(),
             fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
@@ -4732,6 +4740,13 @@ impl Program {
                             for b in bs.iter().filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) {
                                 p.adt_trait_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
                             }
+                        }
+                    }
+                }
+                if ii < user {
+                    for (pn, b) in &sm.adt_fn_bounds {
+                        if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
+                            p.adt_fn_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
                         }
                     }
                 }
@@ -22385,7 +22400,9 @@ impl Program {
             Ty::ConstArg(n) => n.to_string(),
             Ty::Slice(i) => format!("[{}]", self.tn(*i)),
             Ty::Str => "str".into(),
-            Ty::Dyn(s) => format!("dyn {}", self.dyn_shown(s, true).replace(" (", "(").replace("( ", "(").replace(" )", ")")),
+            // (an object's tokens joined by spaces, `Future < Output = () >`, shown as written: `Future<Output = ()>`)
+            Ty::Dyn(s) if !s.contains(PMARK) && !s.contains(SMARK) => format!("dyn {}", tidy_interned(s)),
+            Ty::Dyn(s) => format!("dyn {}", tidy_type_text(&self.dyn_shown(s, true))),
             Ty::Box(i) => format!("Box<{}>", self.tn(*i)),
             Ty::Assoc(a) => format!("<{}>::{}", self.tn(a.base), crate::ast_types::split_trait_assoc(&a.name).0),
             Ty::Fn(f) => {
@@ -26234,4 +26251,45 @@ mod adt_table_tests {
         let copy = table.clone();
         assert_eq!(copy[id as usize].name, "Filled");
     }
+}
+
+/// A trait object's text as rustc shows it, from its tokens as join_tokens joins them (`Future < Output =() >`,
+/// `Fn(u8 , & u16) ->(u8 , u16)`): `Future<Output = ()>`, `Fn(u8, &u16) -> (u8, u16)`
+/// tidy_type_text of an interned object text, once per text (tn shows a `dyn` at each request key)
+fn tidy_interned(s: &'static String) -> &'static str {
+    thread_local! {
+        static TIDY: std::cell::RefCell<FxMap<usize, &'static str>> = std::cell::RefCell::new(FxMap::default());
+    }
+    let k = s as *const String as usize;
+    TIDY.with(|m| {
+        if let Some(&r) = m.borrow().get(&k) {
+            return r;
+        }
+        let r: &'static str = match tidy_type_text(s) {
+            x if x == **s => s.as_str(),
+            x => Box::leak(x.into_boxed_str()),
+        };
+        m.borrow_mut().insert(k, r);
+        r
+    })
+}
+
+fn tidy_type_text(s: &str) -> String {
+    if !s.contains([' ', '=', ',']) && !s.contains("->") {
+        return s.to_string();
+    }
+    let mut t = s.replace(" (", "(").replace("( ", "(").replace(" )", ")");
+    for (a, b) in [(" <", "<"), ("< ", "<"), (" >", ">"), ("& ", "&"), (" ,", ","), (" =", "="), ("= ", "="), (" ::", "::"), (":: ", "::")] {
+        while t.contains(a) {
+            t = t.replace(a, b);
+        }
+    }
+    let t = t.replace(',', ", ").replace("->", " -> ").replace('=', " = ");
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        if !(c == ' ' && (out.is_empty() || out.ends_with(' '))) {
+            out.push(c);
+        }
+    }
+    out.trim_end().to_string()
 }

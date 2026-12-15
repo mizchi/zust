@@ -12734,15 +12734,14 @@ impl Cx<'_> {
                 // (E0271: a fn named by its path whose result is another type than the bound's, `v.sort_by(myeq)` of
                 // a `fn myeq(&P, &P) -> bool` where the bound is `FnMut(&T, &T) -> Ordering`, or `v.sort_by(P::eq)`.
                 // Only plain types on both sides: a reference's, a parameter's or `!` may still coerce or be inferred)
+                // An `impl Trait` result or an `async fn`'s future is another type than any the bound writes
+                // (`F: Fn() -> u8` for `fn hi() -> impl Sized`), not one the bound's parameters take from it
                 if let (Some((_, bret)), Ty::Fn(ft), Expr::Path(_, fp)) = (&fb, t, strip_paren(a)) {
                     let want = self.prog.partial_subst(*bret, &sol);
-                    let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit)
-                        || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()
-                            && !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)));
-                    if want != ft.ret && plain(want) && plain(ft.ret) && !self.prog.has_param(want) && !self.prog.has_param(ft.ret)
-                        && let Some(name) = fp.segs.last()
+                    if let Some(name) = fp.segs.last()
+                        && let Some(got) = self.fn_item_result_differs(self.fn_item(strip_paren(a)), ft.ret, want, !self.prog.has_param(*bret), false)
                     {
-                        return Err(self.at(super::borrowck::pos(a), format!("expected `{}` to return `{}`, but it returns `{}` (E0271)", name.name, self.prog.tn(want), self.prog.tn(ft.ret))));
+                        return Err(self.at(super::borrowck::pos(a), format!("expected `{}` to return `{}`, but it returns `{got}` (E0271)", name.name, self.prog.tn(want))));
                     }
                 }
                 // (two closure-trait bounds on the parameter whose signatures take other kinds of references (`F:
@@ -15677,6 +15676,97 @@ impl Cx<'_> {
     /// segment names before a trait of that name
     pub(crate) fn names_type_param(&self, n: &str) -> bool {
         self.env.params.iter().any(|(p, _)| p == n)
+    }
+
+    /// What a fn item gives, as rustc shows it, where a closure trait's signature asks for the result `want` (`F: Fn()
+    /// -> u8`, `dyn Fn() -> u8`) when that is surely another type, for E0271 "expected `f` to return `u8`, but it returns
+    /// `..`". The fn's `impl Trait` result (Program::opaque_shown) and an `async fn`'s future are types of their own
+    /// outside the fn's body, so no type written for them is theirs (`written`: want names no inference variable or
+    /// type parameter of the bound's). Otherwise only plain types on both sides: a parameter's or a placeholder's may
+    /// still be inferred. `deep` takes references, boxes, raw pointers, arrays and slices of plain types as plain, and
+    /// `!` as a result, which a fn item's signature keeps as it is (a closure's body may still coerce)
+    pub(crate) fn fn_item_result_differs(&self, fid: Option<u32>, got: Ty, want: Ty, written: bool, deep: bool) -> Option<String> {
+        if self.prog.has_param(want) || self.prog.names_placeholder(want, 0) {
+            return None;
+        }
+        if let Some(f) = fid.filter(|&f| written && f != self.root) {
+            if let Some(shown) = self.prog.opaque_shown.get(&f) {
+                return Some(shown.clone());
+            }
+            if let Ty::Struct(sid) = self.prog.sigs[f as usize].ret
+                && self.prog.is_async_fut(sid)
+                && let Some(&out) = self.prog.structs[sid as usize].args.first()
+            {
+                return Some(format!("impl Future<Output = {}>", self.prog.tn(out)));
+            }
+        }
+        let plain = |t: Ty| self.plain_result(t, deep, 0);
+        (want != got && plain(want) && (plain(got) || deep && got == Ty::Never) && !self.prog.has_param(got)).then(|| self.prog.tn(got))
+    }
+
+    /// (fn_item_result_differs: a type no inference or coercion changes)
+    pub(crate) fn plain_result(&self, t: Ty, deep: bool, depth: u32) -> bool {
+        match t {
+            _ if t.is_int() || t.is_float() => true,
+            Ty::Bool | Ty::Char | Ty::Unit => true,
+            Ty::Struct(sid) => self.prog.structs[sid as usize].placeholder.is_none() && !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)),
+            Ty::Str => deep,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => deep && depth < 8 && self.plain_result(*i, deep, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// (E0593 / E0631 / E0271: a fn item made a closure trait's object, `Box::new(f)` as a `Box<dyn Fn() -> u8>`, `&f`
+    /// as a `&dyn Fn(u8)` or `Rc::new(f)` as an `Rc<dyn Fn()>`: the object's signature is the fn's, as a bound's is
+    /// (call_inner's checks of an argument). At the coerced value, as rustc)
+    pub(crate) fn fn_item_into_dyn(&self, e: &Expr, inner: Ty, tr: &str) -> R<()> {
+        let Ty::Fn(ft) = inner else { return Ok(()) };
+        if !self.user_code {
+            return Ok(());
+        }
+        let Some((_, _, ret)) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(tr).0) else { return Ok(()) };
+        // (the fn item: the value itself, or what `Box::new` / `Rc::new` / `Arc::new` / `&` make of it)
+        let mut x = strip_paren(e);
+        if let Expr::Call(c, args) = x
+            && let [a] = args.as_slice()
+            && let Expr::Path(None, p) = strip_paren(c)
+            && p.segs.len() == 2
+            && p.segs[1].name == "new"
+            && matches!(p.segs[0].name.as_str(), "Box" | "Rc" | "Arc")
+        {
+            x = strip_paren(a);
+        }
+        if let Expr::Ref(_, i) = x {
+            x = strip_paren(i);
+        }
+        let Expr::Path(None, fp) = x else { return Ok(()) };
+        let Some(fid) = self.fn_item(x) else { return Ok(()) };
+        let Ok((wps, wret)) = self.dyn_fn_sig(tr) else { return Ok(()) };
+        let name = fp.segs.last().map_or("", |s| s.name.as_str());
+        let at = expr_start(e);
+        if wps.len() != ft.params.len() {
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            return Err(self.at(at, format!("function is expected to take {} argument{}, but it takes {} argument{} (E0593)", wps.len(), s(wps.len()), ft.params.len(), s(ft.params.len()))));
+        }
+        for (&w, &g) in wps.iter().zip(&ft.params) {
+            if w != g && self.plain_result(w, true, 0) && self.plain_result(g, true, 0) && !self.prog.has_param(w) && !self.prog.has_param(g) {
+                return Err(self.at(at, format!("type mismatch in function arguments: expected `{}`, found `{}` (E0631)", self.prog.tn(w), self.prog.tn(g))));
+            }
+        }
+        fn inferred(t: &crate::types::TySyn) -> bool {
+            use crate::types::TySyn as S;
+            match t {
+                S::Infer => true,
+                S::Ref(_, i) | S::Ptr(_, i) | S::Slice(i) | S::Array(i, _) | S::Assoc(i, _) => inferred(i),
+                S::App(_, xs) | S::Tuple(xs) => xs.iter().any(inferred),
+                S::FnPtr(xs, _) => xs.iter().any(inferred),
+                _ => false,
+            }
+        }
+        if let Some(got) = self.fn_item_result_differs(Some(fid), ft.ret, wret, !inferred(&ret), true) {
+            return Err(self.at(at, format!("expected `{name}` to return `{}`, but it returns `{got}` (E0271)", self.prog.tn(wret))));
+        }
+        Ok(())
     }
 
     pub(crate) fn prim_method_call(&self, e: &Expr) -> Option<Expr> {

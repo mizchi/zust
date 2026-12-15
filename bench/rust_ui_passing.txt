@@ -631,6 +631,7 @@ check-pass	async-await/issue-78115.rs
 compile-fail	async-await/issue-84841.rs
 compile-fail	async-await/issue-86507.rs
 build-pass	async-await/issue-93648.rs
+compile-fail	async-await/issue-98634.rs
 compile-fail	async-await/issues/issue-102206.rs
 compile-fail	async-await/issues/issue-107280.rs
 check-pass	async-await/issues/issue-112225-1.rs
@@ -9866,6 +9867,8 @@ check-pass	type-alias-impl-trait/implied_bounds3.rs
 compile-fail	type-alias-impl-trait/implied_bounds_closure.rs
 compile-fail	type-alias-impl-trait/issue-60371.rs
 check-pass	type-alias-impl-trait/issue-87455-static-lifetime-ice.rs
+compile-fail	type-alias-impl-trait/issue-98604.rs
+compile-fail	type-alias-impl-trait/issue-98608.rs
 check-pass	type-alias-impl-trait/match-unification.rs
 check-pass	type-alias-impl-trait/multiple_definitions.rs
 check-pass	type-alias-impl-trait/nested-rpit-with-lifetimes.rs

@@ -185,6 +185,7 @@ crate::enc_struct!(Summary {
     adt_generics,
     adt_bounds,
     adt_field_bounds,
+    adt_fn_bounds,
     adt_unsized,
     adt_defaults,
     impl_generics,
