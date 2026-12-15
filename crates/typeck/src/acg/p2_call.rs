@@ -8935,14 +8935,20 @@ impl Cx<'_> {
                 }
                 let mut cands: Vec<Vec<Ty>> = vec![];
                 let mut forwarded = Vec::new();
-                for (ci, (_, bs)) in cg.iter().enumerate() {
-                    if cargs[ci] != st {
+                let mut referents = Vec::new();
+                let mut referent = st;
+                while let Ty::Ref(_, inner) = referent {
+                    referent = *inner;
+                    referents.push(referent);
+                }
+                for (&caller, (_, bs)) in cargs.iter().zip(cg) {
+                    if caller != st && !referents.contains(&caller) {
                         continue;
                     }
                     for cb in bs {
                         let Some((n, ys)) = crate::ast_summary::bound_args(cb) else { continue };
-                        let direct = n == tr && ys.len() == want.len();
-                        let forwards = n != tr && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
+                        let direct = caller == st && n == tr && ys.len() == want.len();
+                        let forwards = (caller != st || n != tr) && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
                             clauses.iter().any(|clause| clause.body.iter().any(|pred| pred.tr == n && pred.args.is_some()))
                         });
                         if (direct || forwards)
@@ -8951,7 +8957,7 @@ impl Cx<'_> {
                             if direct {
                                 cands.push(args);
                             } else {
-                                forwarded.push((n, args));
+                                forwarded.push((caller, n, args));
                             }
                         }
                     }
@@ -8960,8 +8966,8 @@ impl Cx<'_> {
                 if cands.is_empty() && !forwarded.is_empty() {
                     let types: Vec<_> = sol.iter().map(|&ty| ty.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
                     let partial: Vec<_> = want.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
-                    cands.extend(forwarded.iter().filter_map(|(name, args)| {
-                        self.prog.tdb.infer_bound_args_in(self.prog, st, &tr, &partial, Some((st, name, args)))
+                    cands.extend(forwarded.iter().filter_map(|(caller, name, args)| {
+                        self.prog.tdb.infer_bound_args_in(self.prog, st, &tr, &partial, Some((*caller, name, args)))
                     }));
                 }
                 cands.dedup();
