@@ -10657,6 +10657,29 @@ fn check_memo_sees_a_changed_impl_trait_result_bound() {
     }
 }
 
+/// A callee's `-> &'a (impl Trait + 'a)` result edited to `-> &'a impl Trait` (and back): the check record of its
+/// caller is not reused across the edit, as the call's result regions depend on whether the opaque type outlives 'a by
+/// its own bound (Program::opaque_ref_captures, part 164; SigSyn::opaque_static's 3)
+#[test]
+fn check_memo_sees_a_changed_ref_impl_trait_result_bound() {
+    let a = "pub trait Trait {}\npub struct Foo;\nimpl Trait for Foo {}\nfn mk<'a, F: Fn()>(_f: F, x: &'a Foo) -> &'a (impl Trait + 'a) { x }\nfn use_<'a>(x: &'a Foo) -> &'a impl Trait { let n = 1; mk(|| { let _ = &n; }, x) }\nfn main() { let f = Foo; let _ = use_(&f); }\n";
+    let b = a.replacen("-> &'a (impl Trait + 'a) { x }", "-> &'a impl Trait { x }", 1);
+    assert_ne!(a, b);
+    let f = |d: &[zustc::Diagnostic]| d.iter().map(|x| (x.line, x.col, x.msg.clone())).collect::<Vec<_>>();
+    for keep in [false, true] {
+        let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+        if keep {
+            s.keep_for_edits();
+        }
+        for src in [a, b.as_str(), a, b.as_str()] {
+            let d1 = s.check(src);
+            let d2 = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+            assert_eq!(f(&d1), f(&d2), "keep {keep}\n{src}");
+        }
+        assert!(f(&s.check(&b)).iter().any(|d| d.0 == 5 && d.2.contains("cannot return value referencing local variable `n`")), "keep {keep}");
+    }
+}
+
 #[test]
 fn patterns_and_attributes_are_validated_before_configuration() {
     let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
