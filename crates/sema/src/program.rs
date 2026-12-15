@@ -1895,6 +1895,11 @@ fn bound_projection_owner(
             || tr == "Future" && member == "Output"
     };
     let (tr, args) = crate::ast_summary::bound_args(bound)?;
+    if member == "Target" && matches!(tr.as_str(), "Deref" | "DerefMut") && args.is_empty()
+        && !p.user_traits.contains("Deref") && !p.user_traits.contains(&tr)
+    {
+        return Some(("Deref".to_string(), args));
+    }
     if declares(&tr) {
         return Some((tr, args));
     }
@@ -8348,6 +8353,11 @@ impl Program {
     /// implements_concrete's own, so nothing runs between this and evaluate reading it but returns
     fn impl_applies_noted(&self, t: Ty, tr: &str) -> bool {
         let c = self.impl_certainty(t, tr);
+        let c = if c != Certainty::No && self.tdb.excludes_projected_nominal_impl(self, t, tr) {
+            Certainty::No
+        } else {
+            c
+        };
         NOTED.with(|n| n.set(Some(c)));
         c != Certainty::No
     }
@@ -8795,6 +8805,15 @@ impl Program {
                     return true;
                 }
             }
+        }
+        if tr.strip_prefix("BorrowMut").is_some_and(|args| args.trim_start().starts_with('<'))
+            && !self.tdb.user.contains("BorrowMut")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [target] = args.as_slice()
+            && let Ok(target) = self.resolve(target)
+            && !self.has_param(target)
+        {
+            return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
         }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
         if let Some(i) = tr.find('<') {
@@ -11348,11 +11367,21 @@ impl Program {
     }
 
     /// Read a trait impl predicate or associated value with the full argument list of each owning trait.
-    pub(crate) fn resolve_impl_bound_ty(
+    pub fn resolve_impl_bound_ty(
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
         self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+    }
+
+    /// The nominal type whose Future layout clause receives these predicates.
+    pub fn future_impl_base(&self, header: &crate::types::Summary, names: &[&str]) -> Option<u32> {
+        if header.impl_trait.as_deref() != Some("Future") || self.tdb.user.contains("Future") {
+            return None;
+        }
+        let ty = header.impl_self_ty.as_ref()?;
+        let Ty::Struct(id) = self.resolve_g(ty, names).ok()? else { return None };
+        self.tdb.has_future_output_binding(self, Ty::Struct(id)).then(|| self.base_of(id))
     }
 
     /// Resolve a bound argument in the environment that declared its projections.
@@ -11629,7 +11658,8 @@ impl Program {
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
                             || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
-                            || tr == "Future" && n == "Output" && !self.user_traits.contains(tr)
+                            || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
+                                && !self.user_traits.contains(tr)
                             || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
@@ -14711,8 +14741,11 @@ impl Program {
             }
             _ => return None,
         };
-        let Ty::Dyn(bounds) = object else { return None };
-        self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        if let Ty::Dyn(bounds) = object {
+            self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        } else {
+            self.builtin_async_output(object)
+        }
     }
 
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
@@ -17243,6 +17276,42 @@ impl Program {
         crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
     }
 
+    /// The declared type parameter of an owned receiver's field.
+    pub fn generic_receiver_field_param(&self, parent: u32, field: &str) -> Option<usize> {
+        let signature = &self.sigs[parent as usize];
+        let Ty::Struct(owner) = *signature.params.first().filter(|_| signature.has_self)? else { return None };
+        let owner = &self.structs[owner as usize];
+        let (_, declared, _) = self.structs[owner.base? as usize].fields.iter().find(|entry| entry.0 == field)?;
+        let Ty::Param(index) = declared else { return None };
+        let Ty::Param(parameter) = *owner.args.get(*index as usize)? else { return None };
+        Some(parameter as usize)
+    }
+
+    /// Calling a bound's by-value method on a generic receiver field consumes
+    /// the field even when its concrete substitution happens to be Copy.
+    pub fn consumes_generic_receiver_field(&self, parent: u32, field: &str, method: &str) -> bool {
+        let Some(parameter) = self.generic_receiver_field_param(parent, field) else { return false };
+        let Some((_, bounds)) = self.sigs[parent as usize].generics.get(parameter) else { return false };
+        if bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0)) {
+            return false;
+        }
+        let mut found = false;
+        for bound in bounds {
+            let trait_name = bound.split(['<', '(']).next().unwrap_or(bound).trim();
+            for id in self.dyn_methods(trait_name) {
+                if self.names[id as usize].path_tail() != Some(method) {
+                    continue;
+                }
+                let declaration = &self.sigs[id as usize];
+                if !declaration.has_self || declaration.params.first() != Some(&Ty::Param(0)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Select an owned field without following any implicit dereference.
     pub fn owning_capture_field(&self, owner: Ty, field: &str, explicit_move: bool) -> Option<Ty> {
         let Ty::Struct(sid) = owner else { return None };
@@ -17293,7 +17362,11 @@ impl Program {
         }
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
-        self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+        self.self_default_method(sid, name).map_or_else(
+            // The standard From-to-Into conversion is lowered directly and has no method instance to find.
+            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t),
+            |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
+        )
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.

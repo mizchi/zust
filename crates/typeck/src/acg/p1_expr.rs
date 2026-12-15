@@ -2585,14 +2585,13 @@ impl Cx<'_> {
                 self.presplit_loop(Some(cond), wbody);
                 self.b.ins().jump(header, &[]);
                 self.b.switch_to_block(header);
-                let t0 = self.temps.len();
+                let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
                 // (`'a: while break 'a {}`: the label is a target of `break` already in the condition (an unlabeled
                 // `break` or a `continue` there is not))
                 let label = self.pending_label.take();
                 if label.is_some() {
-                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, no_value: Some("while") });
+                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while") });
                 }
-                let bk0 = self.bk.stmt_temps.len();
                 let (c, ct) = self.expr(cond, Some(Ty::Bool))?;
                 if label.is_some() {
                     self.loops.pop();
@@ -2621,6 +2620,7 @@ impl Cx<'_> {
                     is_block: false,
                     depth: self.scopes.len(),
                     temps: t0,
+                    borrow_temps: bk0,
                     no_value: Some("while"),
                 });
                 let bk_t0 = self.bk.stmt_temps.len();
@@ -2657,6 +2657,7 @@ impl Cx<'_> {
                     is_block: false,
                     depth: self.scopes.len(),
                     temps: self.temps.len(),
+                    borrow_temps: self.bk.stmt_temps.len(),
                     no_value: None,
                 });
                 if let Some(a) = hint {
@@ -2768,10 +2769,9 @@ impl Cx<'_> {
                 }
                 let lp = &mut self.loops[li];
                 lp.breaks += 1;
-                let (t, d, tt) = (lp.brk, lp.depth, lp.temps);
+                let (t, d, tt, bt) = (lp.brk, lp.depth, lp.temps, lp.borrow_temps);
                 self.drop_for_exit(d, tt);
-                // (the locals of the scopes left go out of scope here: `loop { let x = 1; r = &x; break; }`)
-                self.bk_dead_exit(d, *pos);
+                self.bk_dead_exit(d, bt, *pos);
                 let args: Vec<Value> = args;
                 self.b.ins().jump(t, &args);
                 Ok(self.dead())
@@ -2782,9 +2782,9 @@ impl Cx<'_> {
                     return Err(self.at(*pos, "`continue` outside of a loop (or unknown label)".to_string()));
                 };
                 let lp = &self.loops[li];
-                let (t, d, tt) = (lp.cont, lp.depth, lp.temps);
+                let (t, d, tt, bt) = (lp.cont, lp.depth, lp.temps, lp.borrow_temps);
                 self.drop_for_exit(d, tt);
-                self.bk_dead_exit(d, *pos);
+                self.bk_dead_exit(d, bt, *pos);
                 self.b.ins().jump(t, &[]);
                 Ok(self.dead())
             }
@@ -4952,13 +4952,22 @@ impl Cx<'_> {
         let first_marker = ng - 1 - cd.owning_fields.len();
         let mut projected = cd.owning_fields.iter().enumerate().peekable();
         let mut field_captures = Vec::new();
+        let receiver_call = (!*by_move).then(|| crate::ast_closure::direct_self_field_call(c)).flatten();
+        let consumes_receiver = receiver_call.is_some_and(|(field, method)|
+            prog.consumes_generic_receiver_field(cd.parent, field, method));
         for (i, n) in cd.captures.iter().enumerate() {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
+            let consumes_param = cd.consumed_params.contains(&(i as u64)) || consumes_receiver && n == "self";
             let field = if projected.peek().is_some_and(|(_, (index, _))| *index == i) {
                 let (marker, (_, field)) = projected.next().unwrap();
-                let capture = prog.owning_capture_field(t, field, *by_move).map(|ty| (field.as_str(), ty));
+                let field_call = n == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
+                let capture = if !field_call || consumes_receiver {
+                    prog.owning_capture_field(t, field, *by_move || consumes_receiver && field_call).map(|ty| (field.as_str(), ty))
+                } else {
+                    None
+                };
                 sol[first_marker + marker] = Some(if capture.is_some() { Ty::Bool } else { Ty::Unit });
                 if capture.is_some() {
                     field_captures.push((i, field.as_str()));
@@ -4970,14 +4979,14 @@ impl Cx<'_> {
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = field.is_some() || cd.moved.get(i).copied().unwrap_or(false) || self.typed_capture_move(c, n, t);
+            let by_move = field.is_some() || consumes_param || cd.moved.get(i).copied().unwrap_or(false)
+                || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
             let ct = field.map_or_else(|| if by_move { t } else { Ty::Ptr(true, intern(t)) }, |(_, ty)| ty);
             sol[cd.n_parent + i] = Some(ct);
             caps.push((loc, t));
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
-            let consumes_param = cd.consumed_params.contains(&(i as u64));
             let static_cap = self.bk_static_capture(c, n, loc, t, by_move, consumes_param);
             copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap, field));
             self.bk.guard_cap = gc;

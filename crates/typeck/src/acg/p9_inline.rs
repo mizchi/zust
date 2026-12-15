@@ -175,7 +175,7 @@ impl<'p> Cx<'p> {
         // (the callee's own: its parameters declared as its type parameters, and a closure's captures that are root's)
         let mut gargs = generic_args_of(self.prog, &f.sig.params, root, root == body_id);
         if root != body_id {
-            gargs.extend(super::capture_generic_args(self.prog, root, body_id));
+            gargs.extend(super::capture_generic_args(self.prog, root, body_id, sig));
         }
         let s_gargs = std::mem::replace(&mut self.generic_args, gargs);
         let s_gparams = std::mem::replace(&mut self.gen_params, gen_params);

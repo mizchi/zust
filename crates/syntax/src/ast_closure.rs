@@ -1133,6 +1133,23 @@ fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Opt
     }
 }
 
+/// The closure's only expression is a method call on a field of its captured receiver.
+pub fn direct_self_field_call(closure: &Expr) -> Option<(&str, &str)> {
+    let Expr::Closure(_, _, _, body, _) = closure else { return None };
+    let expr = match unparen(body) {
+        Expr::Block(_, _, block) => match block.stmts.as_slice() {
+            [Stmt::Expr(value, false)] => unparen(value),
+            _ => return None,
+        },
+        expr => expr,
+    };
+    let Expr::MethodCall(receiver, method, _, _, _) = expr else { return None };
+    let Expr::Field(base, field, _) = unparen(receiver) else { return None };
+    let Expr::Path(None, path) = unparen(base) else { return None };
+    let [segment] = path.segs.as_slice() else { return None };
+    (!path.global && segment.name == "self" && segment.args.is_empty()).then_some((field, method))
+}
+
 /// Direct fields that account for every use of their respective bindings and
 /// are used by value. The caller decides which types are actually moved.
 pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<(u64, String)> {
@@ -1181,10 +1198,13 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
         });
     }
     candidates.into_iter().enumerate().filter_map(|(i, field)| {
-        if excluded[i] || !moved[i].get() {
+        let field = field?;
+        if excluded[i] || !(moved[i].get()
+            || captures[i] == "self" && direct_self_field_call(closure).is_some_and(|(receiver, _)| receiver == field))
+        {
             return None;
         }
-        Some((i as u64, field?))
+        Some((i as u64, field))
     }).collect()
 }
 

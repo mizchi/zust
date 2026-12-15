@@ -1396,7 +1396,7 @@ impl Cx<'_> {
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
         // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
-        let t_rest = self.temps.len();
+        let (t_rest, bk_rest) = (self.temps.len(), self.bk.stmt_temps.len());
         self.scopes.push(vec![]);
         let to_place = |this: &mut Self, val: Option<Value>, vt: Ty| match val {
             Some(a) if vt.is_agg() => Place::Mem(a, 0, vt),
@@ -1457,6 +1457,7 @@ impl Cx<'_> {
             // break drops the scope of the pattern's bindings too
             depth: self.scopes.len() - 1,
             temps: t_rest,
+            borrow_temps: bk_rest,
             no_value: Some("for"),
         });
         let (_, bt) = self.block(fbody, Some(Ty::Unit))?;
