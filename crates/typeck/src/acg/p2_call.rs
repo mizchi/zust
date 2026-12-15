@@ -1768,6 +1768,41 @@ impl Cx<'_> {
         }
     }
 
+    /// The receiver and trait argument of a qualified standard conversion.
+    pub(super) fn qualified_try_from_types<'a>(&self, callee: &'a Expr) -> Option<(&'a PTy, &'a PTy)> {
+        let Expr::Path(Some(owner), path) = strip_paren(callee) else { return None };
+        let [prefix @ .., trait_seg, method] = path.segs.as_slice() else { return None };
+        if trait_seg.name != "TryFrom" || method.name != "try_from" || !method.args.is_empty()
+            || self.prog.user_traits.contains("TryFrom")
+            || !(prefix.is_empty() && !path.global && (self.edition() >= 2021 || self.prog.use_names.contains("TryFrom"))
+                || matches!(prefix, [root, module] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "convert" && root.args.is_empty() && module.args.is_empty()))
+        {
+            return None;
+        }
+        let [GArg::Ty(source)] = trait_seg.args.as_slice() else { return None };
+        Some((owner, source))
+    }
+
+    /// The written error type of a conversion whose trait argument is generic.
+    #[cold]
+    pub(super) fn generic_try_from_error(&self, value: &Expr) -> Option<Ty> {
+        self.prog.fn_preds.get(&self.root)?;
+        let Expr::Call(callee, args) = strip_paren(value) else { return None };
+        let [_] = args.as_slice() else { return None };
+        let (target, source) = self.qualified_try_from_types(callee)?;
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        use crate::types::TySyn;
+        let self_ty = TySyn::Named("Self".into());
+        let target = crate::ast_types::tysyn(target, Some(&self_ty)).ok()?;
+        let source = crate::ast_types::tysyn(source, Some(&self_ty)).ok()?;
+        let subject = TySyn::Assoc(Box::new(TySyn::Tuple(vec![target, source])), format!("{}TryFrom#Error", crate::ast_types::TARGS_PREFIX));
+        let Ty::Assoc(projection) = self.prog.resolve_g(&subject, &names).ok()? else { return None };
+        // The symbolic key has no room for regions in either trait argument.
+        (super::regionck::count(self.prog, projection.base, 0) == Some(0)).then_some(Ty::Assoc(projection))
+    }
+
     /// A trait method supplied by a where clause for a structured or reference receiver during generic checking.
     #[cold]
     pub(crate) fn method_from_where_bound(&self, e: &Expr, operator_trait: Option<&str>) -> Option<Expr> {
@@ -9271,6 +9306,24 @@ impl Cx<'_> {
     /// The concrete arguments supplied by a bound on a generic associated type.
     #[cold]
     pub(crate) fn projected_bound_args(&self, projection: &'static crate::types::AssocTy, trait_name: &str) -> Option<Vec<Ty>> {
+        let conversion_error = |name: &str| matches!(name.strip_prefix(crate::ast_types::TARGS_PREFIX),
+            Some("TryFrom#Error" | "TryFrom#__u_Error"));
+        if conversion_error(&projection.name) {
+            let predicates = self.prog.fn_preds.get(&self.root)?;
+            let generics = &self.prog.sigs[self.root as usize].generics;
+            let names: Vec<&str> = generics.iter().map(|(name, _)| name.as_str()).collect();
+            let mut candidates = predicates.iter().filter(|(subject, _, _)| {
+                matches!(subject, crate::types::TySyn::Assoc(_, name) if conversion_error(name))
+                    && matches!(self.prog.resolve_g(subject, &names), Ok(Ty::Assoc(other)) if other.base == projection.base)
+            }).flat_map(|(_, _, bounds)| bounds.iter())
+                .filter_map(|bound| crate::ast_summary::bound_args(bound))
+                .filter(|(name, _)| name == trait_name)
+                .map(|(_, args)| args.iter().map(|ty| self.prog.resolve_env_edition(ty, &self.env, self.edition()).ok())
+                    .collect::<Option<Vec<_>>>());
+            let first = candidates.next()??;
+            return (first.iter().all(|&ty| super::regionck::count(self.prog, ty, 0) == Some(0))
+                && candidates.all(|args| args.as_ref() == Some(&first))).then_some(first);
+        }
         let generics = &self.prog.sigs[self.root as usize].generics;
         let bounds = self.declared_type_bounds(Ty::Assoc(projection))?;
         let value = |index: usize| -> Option<Ty> {
@@ -13842,7 +13895,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
-        if depth > 8 || (self.gen_params.is_empty() && !self.prog.gen_tracked()) {
+        if depth > 8 || (self.gen_params.is_empty() && self.gen_lets.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {
