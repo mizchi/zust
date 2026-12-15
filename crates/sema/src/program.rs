@@ -11262,7 +11262,7 @@ impl Program {
 
     /// Whether the blanket impl's method id applies to the receiver type: its trait implemented, with the trait's
     /// supertraits and the impl's bounds
-    fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
+    pub fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
         let sig = &self.sigs[id as usize];
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();

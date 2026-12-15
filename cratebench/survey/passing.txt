@@ -179,6 +179,7 @@ ref-cast
 regex
 regex-automata
 regex-syntax
+reqwest
 ring
 rustc-hash
 rustc_version
