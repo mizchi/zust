@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797355751468,
+  "lastUpdate": 1797355764172,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -515450,6 +515450,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/112c0a4c385bb55b981136463206181ef5a83acf"
         },
         "date": 1797353899799,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6550,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ba34d11e8de2d1ee1c5eb5baa634523f2520e33",
+          "message": "Preserve standard pointer functions through module re-exports (#2084)",
+          "timestamp": "2026-12-16T02:17:23+09:00",
+          "tree_id": "d2bcd048fed755f0001c7ad19e16d276ea81e860",
+          "url": "https://github.com/mizchi/zust/commit/0ba34d11e8de2d1ee1c5eb5baa634523f2520e33"
+        },
+        "date": 1797355763127,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
