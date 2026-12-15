@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797347010097,
+  "lastUpdate": 1797347020663,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -316168,6 +316168,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 301.535,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb79a735535d07e1b822e7914611ac8e1d2be095",
+          "message": "Support nested Future adapters and HTTP/2 static headers (#2080)\n\n* Infer shared outputs in conditional futures\n\n* Normalize the output of delegated pinned futures\n\n* Normalize outputs through fallible future adapters\n\n* Infer Future output bindings through nested adapters\n\n* Preserve borrow provenance through pinned Future projections\n\n* Infer opaque return types in the defining module\n\n* Evaluate static headers and const-generic string views",
+          "timestamp": "2026-12-15T23:51:26+09:00",
+          "tree_id": "7d29ad8640fc061341f80dd7905d16138c1c17a5",
+          "url": "https://github.com/mizchi/zust/commit/eb79a735535d07e1b822e7914611ac8e1d2be095"
+        },
+        "date": 1797347018917,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.778,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.42,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.535,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 38.575,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.899,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.393,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.951,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 431.883,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 299.145,
             "unit": "MiB"
           }
         ]
