@@ -1643,7 +1643,7 @@ impl<'p> Solver<'p> {
                     let complete = self.known_in_full(v, 0);
                     let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
                         !self.prog.holds_placeholder(ty, 0) && !matches!(ty, Ty::Dyn(_))
-                            && self.prog.callable_sig(ty).is_none()
+                            && (matches!(ty, Ty::Fn(_)) || self.prog.callable_sig(ty).is_none())
                     });
                     if !complete || subject.is_some() {
                         let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
@@ -1662,6 +1662,7 @@ impl<'p> Solver<'p> {
                             let Ok(wanted) = wanted else { continue };
                             let actual = project_future.then(|| self.future_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
                                 match subject {
+                                    Some(ty @ Ty::Fn(_)) => self.prog.tdb.infer_closed_fn_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
                                     Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
                                     None => self.projection_var(v, tr, &args, &member),
                                 }

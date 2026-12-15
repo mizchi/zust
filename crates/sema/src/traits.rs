@@ -1262,6 +1262,12 @@ impl TraitDb {
         cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
     }
 
+    /// Resolve a binding of a concrete function pointer when no region information is needed.
+    pub(crate) fn infer_closed_fn_binding(&self, p: &Program, t: Ty, tr: &str, name: &str, args: &[Ty]) -> Option<Ty> {
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.closed_fn_binding(t, name, tr, args)
+    }
+
     pub(crate) fn has_future_projection(&self, tr: &str) -> bool {
         let Some([clause]) = self.clauses.get(tr).map(Vec::as_slice) else { return false };
         clause.assocs.iter().any(|(member, _)| self.future_projection_pattern(tr, member).is_some())

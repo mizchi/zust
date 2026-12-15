@@ -71,6 +71,47 @@ fn main() {
 }
 
 #[test]
+fn function_pointer_binding_types_a_chained_match_scrutinee() {
+    let source = r#"
+use std::marker::PhantomData;
+
+#[derive(Clone, Copy)]
+struct Js;
+impl JsCast for Js {}
+trait JsCast: Sized {
+    fn dyn_into<T: JsCast + Default>(self) -> Result<T, Self> { Ok(T::default()) }
+}
+trait JsGeneric: JsCast { fn placeholder() -> Self; }
+impl JsGeneric for Js { fn placeholder() -> Self { Self } }
+trait Signature { type Ret; }
+impl<R> Signature for fn() -> R { type Ret = R; }
+impl<A, R> Signature for fn(A) -> R { type Ret = R; }
+
+struct Function<F: Signature = fn(Js) -> Js>(PhantomData<F>);
+impl<F: Signature> Function<F> {
+    fn call0<Ret: JsGeneric>(&self, _context: &Js) -> Result<Ret, Js>
+    where F: Signature<Ret = Ret> {
+        Ok(Ret::placeholder())
+    }
+}
+struct Iterator<T = Js>(PhantomData<T>);
+impl<T> Default for Iterator<T> { fn default() -> Self { Self(PhantomData) } }
+impl<T> JsCast for Iterator<T> {}
+fn try_iter(value: &Js) -> Result<Option<Iterator<Js>>, Js> {
+    let iter_fn: Function = Function(PhantomData);
+    let it: Iterator = match iter_fn.call0(value)?.dyn_into() {
+        Ok(it) => it,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(it))
+}
+fn main() { assert!(matches!(try_iter(&Js), Ok(Some(_)))); }
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
