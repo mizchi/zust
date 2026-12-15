@@ -22,6 +22,8 @@ pub struct FrontMemo {
     pub prep: crate::prep::PrepMemo,
     /// The dependencies' part of a workspace crate's source, and what is kept of it between builds
     pub deps: DepMemo,
+    /// The tokens (lexer::tokenize) of the source the last with_prelude call was given, when it read them
+    pub src_tokens: Option<Vec<(u8, usize, usize)>>,
 }
 
 /// A workspace crate's source as zago gives it: the crate's own lines, then its dependencies' interfaces (each a `pub
@@ -381,7 +383,9 @@ pub fn with_prelude_with_spans(
     mut spans: Option<&mut crate::macro_spans::MacroSpans>,
 ) -> R<(String, Vec<SrcItem>, usize, usize)> {
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
-    let renamed = crate::prep::std_renames(src);
+    let src_tokens = std::cell::OnceCell::new();
+    let renamed = crate::prep::std_renames_with_tokens(src, &src_tokens);
+    cache.src_tokens = src_tokens.into_inner();
     let src: &str = renamed.as_deref().unwrap_or(src);
     // (the source before prep flattens its modules: their names)
     let orig = src;

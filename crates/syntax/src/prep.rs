@@ -1660,25 +1660,30 @@ pub fn std_rename_of(module: &str, name: &str) -> Option<&'static str> {
 /// Rename them where they come from that module: `module::Name`, or `Name` imported by a `use` of that module (and
 /// neither imported from elsewhere nor defined in the file). In the code only: a literal's or a comment's text stays
 pub fn std_renames(src: &str) -> Option<String> {
+    std_renames_with_tokens(src, &std::cell::OnceCell::new())
+}
+
+/// std_renames, with src's tokens in toks when it read them (to be read again by a later scan of src)
+pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<Vec<(u8, usize, usize)>>) -> Option<String> {
     // A qualified path or an import from one of these modules needs a path separator.
-    if !src.contains("::") {
+    let b = src.as_bytes();
+    let has = |w: &str| memchr::memmem::find(b, w.as_bytes()).is_some();
+    if !has("::") {
         return None;
     }
     // (each module name is looked for once: this runs on every build)
-    let has_atomic = src.contains("atomic");
-    let has_mpsc = src.contains("mpsc");
-    let has_fmt_write = src.contains("Write") && src.contains("fmt");
-    let has_bt_entry = src.contains("btree_map") && src.contains("Entry");
-    let has_env = src.contains("env") && (src.contains("vars_os") || src.contains("var_os"));
+    let has_atomic = has("atomic");
+    let has_mpsc = has("mpsc");
+    let has_fmt_write = has("Write") && has("fmt");
+    let has_bt_entry = has("btree_map") && has("Entry");
+    let has_env = has("env") && (has("vars_os") || has("var_os"));
     if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env {
         return None;
     }
-    let b = src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = src.to_string();
     let mut changed = false;
-    // (src's tokens, when a name is to be renamed or a `use` is read)
-    let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
+    // (src's tokens (toks), when a name is to be renamed or a `use` is read)
     let scopes_base: std::cell::OnceCell<UseScopesBase> = std::cell::OnceCell::new();
     // (what follows each `mod` and `as` keyword, the words around it no identifier's: where a local module of a
     // rename's module name is declared or imported. Found once for every rename that asks, not again for each)
@@ -1696,15 +1701,25 @@ pub fn std_renames(src: &str) -> Option<String> {
         }
         tails
     });
+    // (the text of each `use`, from the keyword to its `;`: read by imports_from for every rename, found once)
+    let use_texts: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
+    let use_texts = || use_texts.get_or_init(|| {
+        memchr::memmem::find_iter(b, b"use ").map(|i| {
+            let u = &src[i + 4..];
+            &u[..memchr::memchr(b';', u.as_bytes()).unwrap_or(u.len())]
+        }).collect()
+    });
     for &(m, name, to) in STD_RENAMES {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc }) || !src.contains(name) {
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc })
+            || !has(name)
+        {
             continue;
         }
         // (nothing is renamed without a `m::name` path or a `use` that may import the name from m (imports_from
         // holds for every one the scans below take): those read the whole source several times, for a program that
         // has the name only otherwise (`Write` a variant, and `fmt` a module). A macro's expansion writes the path
         // spaced, `core :: fmt :: Write`: a crate's (build_workspace) is expanded before this rename (#264))
-        let has_imports = imports_from(src, m, name);
+        let has_imports = imports_from(use_texts(), m, name);
         if !crate::lexer::may_have_module_function(src, m, name) && !has_imports {
             continue;
         }
@@ -2082,19 +2097,15 @@ fn classify_use<'a>(
     (from_m, other)
 }
 
-/// Some `use` (from the keyword to its `;`) names module m and the name, or m's glob: a cheap look before
-/// use_scopes tokenizes the source
-fn imports_from(src: &str, m: &str, name: &str) -> bool {
+/// Some `use` (from the keyword to its `;`: uses, each `use ` of the source and what follows it to the next `;`) names
+/// module m and the name, or m's glob: a cheap look before use_scopes tokenizes the source
+fn imports_from(uses: &[&str], m: &str, name: &str) -> bool {
     let word = |u: &str, w: &str| u.match_indices(w).any(|(i, _)| {
         let b = u.as_bytes();
         let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         (i == 0 || !id(b[i - 1])) && b.get(i + w.len()).is_none_or(|&c| !id(c))
     });
-    src.match_indices("use ").any(|(i, _)| {
-        let u = &src[i + 4..];
-        let u = &u[..u.find(';').unwrap_or(u.len())];
-        word(u, m) && (word(u, name) || u.contains('*'))
-    })
+    uses.iter().any(|u| word(u, m) && (word(u, name) || u.contains('*')))
 }
 
 /// What use_scopes reads of a source whatever the module and the name: its blocks, its imports and local modules, and

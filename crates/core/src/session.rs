@@ -1776,9 +1776,19 @@ impl Session {
                 crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
             })
         };
+        // (src0's tokens, when the front read them (prep::std_renames))
+        let mut front_toks = self.sel.src_tokens.take();
         let src0_toks = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
-            .then(|| crate::lexer::tokenize(src0.as_bytes()));
+            .then(|| front_toks.take().unwrap_or_else(|| crate::lexer::tokenize(src0.as_bytes())));
+        // (src0's tokens for a scan that reads them all: made at most once)
+        let src0_tok_cell = std::cell::OnceCell::new();
+        if let Some(toks) = front_toks {
+            let _ = src0_tok_cell.set(toks);
+        }
+        let src0_all_toks = || -> &[(u8, usize, usize)] {
+            src0_toks.as_deref().unwrap_or_else(|| src0_tok_cell.get_or_init(|| crate::lexer::tokenize(src0.as_bytes())))
+        };
         // (the dependencies' part of a workspace crate's source, for the scans that keep their results for it: found
         // at the first)
         let dep_part_cell = std::cell::OnceCell::new();
@@ -3583,7 +3593,7 @@ impl Session {
             imported_traits.sort_unstable();
             imported_traits.dedup();
             if disambiguate_numeric_from {
-                prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, src0_toks.as_deref(), &crates, &imported_traits);
+                prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
@@ -3706,12 +3716,7 @@ impl Session {
                     })
             })
         {
-            let tokens;
-            let tokens = if let Some(tokens) = &src0_toks { tokens } else {
-                tokens = crate::lexer::tokenize(src0.as_bytes());
-                &tokens
-            };
-            let _ = private_path(src0, tokens, &externs, self.edition() < 2018, false,
+            let _ = private_path(src0, src0_all_toks(), &externs, self.edition() < 2018, false,
                 &mut prog.tuple_field_priv, &mut None, None, None, PrivacyScan::TupleFields);
             if prog.tuple_field_priv.is_some() {
                 prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
@@ -3741,7 +3746,7 @@ impl Session {
         };
         let has_unit_impl = items[..user].iter().any(|it| for_unit(&it));
         if has_unit_impl {
-            prog.unit_traits = lexer::root_traits(src0);
+            prog.unit_traits = lexer::root_traits_in(src0, src0_all_toks());
             // (a crate's modules are flattened into one source, their traits renamed (`axum_core__..__IntoResponse`):
             // each trait the crate declares may be the one in scope (rustc checked the crate))
             if self.ctx.lib.is_some() {

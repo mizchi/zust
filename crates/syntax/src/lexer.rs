@@ -5905,8 +5905,12 @@ pub fn trait_scopes(src: &str) -> Vec<(u32, u32, Vec<String>)> {
 #[cold]
 #[inline(never)]
 pub fn root_traits(src: &str) -> Vec<String> {
+    root_traits_in(src, &tokenize(src.as_bytes()))
+}
+
+/// root_traits, with src's tokens (`tokenize(src)`)
+pub fn root_traits_in(src: &str, toks: &[(u8, usize, usize)]) -> Vec<String> {
     let s = src.as_bytes();
-    let toks = tokenize(s);
     let mut out = vec![];
     let mut depth = 0i32;
     for k in 0..toks.len() {

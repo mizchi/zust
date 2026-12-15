@@ -450,6 +450,24 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
     }).collect()
 }
 
+/// decode_items' items with only their ranges, `use` flags and hashes (no names, identifiers or methods): what pruning
+/// an interface by a kept reach reads. None where decode_items gives None (a line of other than five fields, or a
+/// head it does not read)
+pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
+    text.lines().map(|line| {
+        let (head, rest) = line.split_once('\t')?;
+        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 3 {
+            return None;
+        }
+        let mut head = head.split(' ');
+        let start = head.next()?.parse().ok()?;
+        let end = head.next()?.parse().ok()?;
+        let is_use = head.next()? == "1";
+        let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
+        Some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None })
+    }).collect()
+}
+
 pub fn items(src: &str) -> Vec<StubItem> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);

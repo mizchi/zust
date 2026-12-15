@@ -1935,35 +1935,41 @@ impl Session {
     /// stub::items of a dependency crate's interface, kept in out_dir/<name>.items by the text's hash: the interface
     /// of a crate that did not change is the same at each build of the crates that use it. With
     /// ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an error
-    fn dep_stub_items(&self, out_dir: &std::path::Path, name: &str, text: &str) -> Vec<crate::stub::StubItem> {
+    /// (with full false: a kept one with only its items' ranges, `use` flags and hashes (stub::decode_item_ranges),
+    /// what pruning by a kept reach reads (Reach); the bool says whether the items are whole)
+    fn dep_stub_items(&self, out_dir: &std::path::Path, name: &str, text: &str, key: &str, full: bool) -> (Vec<crate::stub::StubItem>, bool) {
         if self.opts.no_cache {
-            return crate::stub::items(text);
+            return (crate::stub::items(text), true);
         }
-        let mut h = KeyHasher::new();
-        h.add(&self.cid);
-        h.add("stub items");
-        h.add(text);
-        let key = key_hex(h.finish());
         let p = out_dir.join(format!("{name}.items").as_str());
         let kept = std::fs::read_to_string(p.as_path()).ok().and_then(|old| {
-            let rest = old.strip_prefix(key.as_str())?.strip_prefix('\n')?;
-            crate::stub::decode_items(rest)
+            let rest = old.strip_prefix(key)?.strip_prefix('\n')?;
+            if full { crate::stub::decode_items(rest) } else { crate::stub::decode_item_ranges(rest) }
         });
         match kept {
             Some(items) => {
-                if std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && crate::stub::items(text) != items {
+                if full && std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && crate::stub::items(text) != items {
                     panic!("internal: the kept items of `{name}`'s interface differ from its interface's");
                 }
-                items
+                (items, full)
             }
             None => {
                 let items = crate::stub::items(text);
                 if let Some(enc) = crate::stub::encode_items(&items) {
                     let _ = std::fs::write(p.as_path(), format!("{key}\n{enc}"));
                 }
-                items
+                (items, true)
             }
         }
+    }
+
+    /// The key a dependency's interface text keeps its stub items by (dep_stub_items), and its reach by (Reach)
+    fn stub_items_key(&self, text: &str) -> String {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("stub items");
+        h.add(text);
+        key_hex(h.finish())
     }
 }
 
@@ -2041,6 +2047,117 @@ fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
 
+/// The items of the dependencies' interfaces (dep_items, of the crates deps) reachable by name from the identifiers of
+/// own, by (crate, item), in order (precise_fp's reach)
+fn reach_by_name(c: &CrateSpec, own: &str, deps: &[usize], dep_items: &[Option<Vec<crate::stub::StubItem>>]) -> Vec<(usize, usize)> {
+    // (name → (crate, item))
+    let mut by_name: FxMap<String, Vec<(usize, usize)>> = FxMap::default();
+    for &j in deps {
+        for (k, it) in dep_items[j].as_ref().unwrap().iter().enumerate() {
+            for nm in &it.names {
+                by_name.entry(nm.clone()).or_default().push((j, k));
+            }
+        }
+    }
+    // (a trait with an impl for a type of no crate, `impl Nb for u8` / `impl<T> Ext for T`, is also found by its
+    // methods' names: a kept body's `5u8.nn()` names neither the trait nor a type that would lead to the impl)
+    let open: FxSet<&str> = deps.iter().flat_map(|&j| dep_items[j].as_ref().unwrap().iter()).filter_map(|it| it.open_trait.as_deref()).collect();
+    for &j in deps {
+        for (k, it) in dep_items[j].as_ref().unwrap().iter().enumerate() {
+            if !it.methods.is_empty() && it.names.first().is_some_and(|n| open.contains(n.as_str())) {
+                for m in &it.methods {
+                    by_name.entry(m.clone()).or_default().push((j, k));
+                }
+            }
+        }
+    }
+    let mut seen_name: FxSet<String> = FxSet::default();
+    let mut work: Vec<String> = vec![];
+    let b = own.as_bytes();
+    for t in lexer::tokenize(b) {
+        if t.0 == 0 {
+            let w = String::from_utf8_lossy(&b[t.1..t.2]).into_owned();
+            if seen_name.insert(w.clone()) {
+                work.push(w);
+            }
+        }
+    }
+    let mut reached: Vec<(usize, usize)> = vec![];
+    let mut seen_item: FxSet<(usize, usize)> = FxSet::default();
+    while let Some(w) = work.pop() {
+        let Some(v) = by_name.get(&w) else { continue };
+        for &(j, k) in v {
+            if !seen_item.insert((j, k)) {
+                continue;
+            }
+            reached.push((j, k));
+            for x in &dep_items[j].as_ref().unwrap()[k].idents {
+                if seen_name.insert(x.clone()) {
+                    work.push(x.clone());
+                }
+            }
+        }
+    }
+    reached.sort_unstable();
+    if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
+        let mut cnt: FxMap<String, usize> = FxMap::default();
+        for &(j, k) in &reached {
+            let it = &dep_items[j].as_ref().unwrap()[k];
+            *cnt.entry(it.names.first().cloned().unwrap_or_default()).or_default() += 1;
+        }
+        let mut v: Vec<(usize, String)> = cnt.into_iter().map(|(a, b)| (b, a)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        eprintln!("reach {}: {} items, top {:?}", c.name, reached.len(), &v[..v.len().min(12)]);
+    }
+    reached
+}
+
+/// The key of a crate's reach (reach_by_name): the set of own's identifiers, and each dependency's name and
+/// interface (item_keys, dep_stub_items' key of its text)
+fn reach_key(cid: &impl std::hash::Hash, own: &str, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>]) -> String {
+    let b = own.as_bytes();
+    let mut words: Vec<&[u8]> = lexer::tokenize(b).into_iter().filter(|t| t.0 == 0).map(|t| &b[t.1..t.2]).collect();
+    words.sort_unstable();
+    words.dedup();
+    let mut h = KeyHasher::new();
+    h.add(cid);
+    h.add("reach by name");
+    h.add(&words.len());
+    for w in &words {
+        h.add(*w);
+    }
+    for &j in deps {
+        h.add(&crates[j].name);
+        h.add(&item_keys[j]);
+    }
+    key_hex(h.finish())
+}
+
+/// A reach write_reach kept under key: (crate, item, the item's hash), each crate by its place in deps
+fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<Vec<(usize, usize, Key)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let rest = text.strip_prefix(key)?.strip_prefix('\n')?;
+    rest.lines().map(|line| {
+        let mut f = line.split(' ');
+        let at: usize = f.next()?.parse().ok()?;
+        let k = f.next()?.parse().ok()?;
+        let hash = Key::from_str_radix(f.next()?, 16).ok()?;
+        f.next().is_none().then_some((*deps.get(at)?, k, hash))
+    }).collect()
+}
+
+fn write_reach(path: &std::path::Path, key: &str, deps: &[usize], reached: &[(usize, usize, Key)]) {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(key.len() + 1 + reached.len() * 40);
+    out.push_str(key);
+    out.push('\n');
+    for &(j, k, hash) in reached {
+        let Some(at) = deps.iter().position(|&d| d == j) else { return };
+        let _ = writeln!(out, "{at} {k} {hash:x}");
+    }
+    let _ = std::fs::write(path, out);
+}
+
 /// Creates a directory (and its parents) (in place of std::fs::create_dir_all: zustc's std does not have it)
 fn mkdir_all(dir: &std::path::Path) -> R<()> {
     let s = format!("{}", dir.display());
@@ -2060,7 +2177,8 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// Whether a crate's text names one of PATH_ENV (`env!("OUT_DIR")`)
 fn names_path_env(text: &str) -> bool {
-    text.contains("OUT_DIR") || text.contains("CARGO_MANIFEST_")
+    let t = text.as_bytes();
+    memchr::memmem::find(t, b"OUT_DIR").is_some() || memchr::memmem::find(t, b"CARGO_MANIFEST_").is_some()
 }
 
 /// A display name for a fingerprint: without the build's directory, which names the project (zago's proc-macro stubs
@@ -2866,6 +2984,8 @@ impl Session {
 
     /// The precise fingerprint (build_workspace's .fp2): the hash of the compiler, the settings, own source (after expansion), the names and
     /// files of the dependency crates, and the items of the dependency crates' interfaces reachable by name from own identifiers
+    /// (reach: the reached items with their hashes, Reach's (kept from an earlier build); None: found from the items,
+    /// as reach_by_name finds them)
     #[allow(clippy::too_many_arguments)]
     fn precise_fp(
         &self,
@@ -2877,68 +2997,14 @@ impl Session {
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         prepared: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>],
+        reach: Option<Vec<(usize, usize, Key)>>,
         paths: bool,
         out_dir: &str,
-    ) -> (String, Vec<(usize, usize)>) {
-        // (name → (crate, item))
-        let mut by_name: FxMap<String, Vec<(usize, usize)>> = FxMap::default();
-        for &j in deps {
-            for (k, it) in dep_items[j].as_ref().unwrap().iter().enumerate() {
-                for nm in &it.names {
-                    by_name.entry(nm.clone()).or_default().push((j, k));
-                }
-            }
-        }
-        // (a trait with an impl for a type of no crate, `impl Nb for u8` / `impl<T> Ext for T`, is also found by its
-        // methods' names: a kept body's `5u8.nn()` names neither the trait nor a type that would lead to the impl)
-        let open: FxSet<&str> = deps.iter().flat_map(|&j| dep_items[j].as_ref().unwrap().iter()).filter_map(|it| it.open_trait.as_deref()).collect();
-        for &j in deps {
-            for (k, it) in dep_items[j].as_ref().unwrap().iter().enumerate() {
-                if !it.methods.is_empty() && it.names.first().is_some_and(|n| open.contains(n.as_str())) {
-                    for m in &it.methods {
-                        by_name.entry(m.clone()).or_default().push((j, k));
-                    }
-                }
-            }
-        }
-        let mut seen_name: FxSet<String> = FxSet::default();
-        let mut work: Vec<String> = vec![];
-        let b = own.as_bytes();
-        for t in lexer::tokenize(b) {
-            if t.0 == 0 {
-                let w = String::from_utf8_lossy(&b[t.1..t.2]).into_owned();
-                if seen_name.insert(w.clone()) {
-                    work.push(w);
-                }
-            }
-        }
-        let mut reached: Vec<(usize, usize)> = vec![];
-        let mut seen_item: FxSet<(usize, usize)> = FxSet::default();
-        while let Some(w) = work.pop() {
-            let Some(v) = by_name.get(&w) else { continue };
-            for &(j, k) in v {
-                if !seen_item.insert((j, k)) {
-                    continue;
-                }
-                reached.push((j, k));
-                for x in &dep_items[j].as_ref().unwrap()[k].idents {
-                    if seen_name.insert(x.clone()) {
-                        work.push(x.clone());
-                    }
-                }
-            }
-        }
-        reached.sort_unstable();
-        if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
-            let mut cnt: FxMap<String, usize> = FxMap::default();
-            for &(j, k) in &reached {
-                let it = &dep_items[j].as_ref().unwrap()[k];
-                *cnt.entry(it.names.first().cloned().unwrap_or_default()).or_default() += 1;
-            }
-            let mut v: Vec<(usize, String)> = cnt.into_iter().map(|(a, b)| (b, a)).collect();
-            v.sort_unstable_by(|a, b| b.cmp(a));
-            eprintln!("reach {}: {} items, top {:?}", c.name, reached.len(), &v[..v.len().min(12)]);
-        }
+    ) -> (String, Vec<(usize, usize, Key)>) {
+        let reached = reach.unwrap_or_else(|| {
+            let reached = reach_by_name(c, own, deps, dep_items);
+            reached.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
+        });
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
@@ -2974,9 +3040,9 @@ impl Session {
                 h.add(portable_display(f, out_dir));
             }
         }
-        for &(j, k) in &reached {
+        for &(j, k, hash) in &reached {
             h.add(&crates[j].name);
-            h.add(&dep_items[j].as_ref().unwrap()[k].hash);
+            h.add(&hash);
         }
         (key_hex(h.finish()), reached)
     }
@@ -3290,8 +3356,11 @@ impl Session {
             let mut pm_workers = crate::pm::Workers::default();
             let mut need = vec![false; crates.len()];
             let mut need_dep = vec![false; crates.len()];
+            // (the crates compiled or checked here: only they read their own text's macro spans (own_v))
+            let mut compiled = vec![false; crates.len()];
             for &(i, _) in &stale {
                 need[i] = true;
+                compiled[i] = true;
                 for j in all_deps(i) {
                     need[j] = true;
                     need_dep[j] = true;
@@ -3509,7 +3578,9 @@ impl Session {
                 }
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
                 let needs_lint_context = !macro_editions.is_empty()
-                    && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| text.contains(lint) || dd.contains(lint));
+                    && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| {
+                        memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some() || memchr::memmem::find(dd.as_bytes(), lint.as_bytes()).is_some()
+                    });
                 let track_macro_spans = mixed || needs_lint_context;
                 let track_proc_locations = pms.iter().any(crate::pm::Lib::has_native_worker);
                 let prepare_stub = !track_proc_locations || crates[i].lib || need_dep[i];
@@ -3551,6 +3622,9 @@ impl Session {
                                 true => match rest.split_once('\n').and_then(|(own, rest)| Some((own, rest.split_once('\n')?))) {
                                     Some((own, (stub, rest))) => {
                                         let read = |t: &str| if t.is_empty() { Some(None) } else { crate::macro_spans::MacroSpans::from_text(t).map(Some) };
+                                        // (a dependency's own spans, unless it is compiled here too: none is read of
+                                        // them (ws_source reads its interface's). A large crate's are megabytes)
+                                        let own = if compiled[i] { own } else { "" };
                                         match (read(own), read(stub)) {
                                             (Some(o), Some(s)) => (true, o, s, rest),
                                             _ => (false, None, None, rest),
@@ -3766,16 +3840,49 @@ impl Session {
             // dependencies' dependencies have no effect unless their names are reached from, e.g., the bodies of the generic fns calling them)
             let t3 = now_ns();
             let mut dep_items: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
+            // (whether dep_items[j] is whole, not its ranges only (dep_stub_items), and the key of its interface)
+            let mut whole_items = vec![false; crates.len()];
+            let mut item_keys: Vec<Option<String>> = vec![None; crates.len()];
+            let verify_reach = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             let mut keep: Vec<(usize, String)> = vec![];
             for (i, fp) in std::mem::take(&mut stale) {
                 let deps = all_deps(i);
+                let (own, own_map) = own_v[i].as_ref().unwrap();
                 for &j in &deps {
-                    if dep_items[j].is_none() {
-                        dep_items[j] = Some(self.dep_stub_items(out_dir, &crates[j].name, &dep_v[j].as_ref().unwrap().0));
+                    if item_keys[j].is_none() {
+                        item_keys[j] = Some(self.stub_items_key(&dep_v[j].as_ref().unwrap().0));
                     }
                 }
-                let (own, own_map) = own_v[i].as_ref().unwrap();
-                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, paths[i], out_s);
+                // (the reach of the last build with the same own identifiers and interfaces: <name>.reach. With it the
+                // interfaces' items are read for their ranges only (pruning reads those), their names not)
+                let reach_file = out_dir.join(format!("{}.reach", crates[i].name).as_str());
+                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, own, &deps, crates, &item_keys));
+                let mut kept = reach_key.as_deref().and_then(|key| read_reach(reach_file.as_path(), key, &deps));
+                for full in [false, true] {
+                    let full = full || kept.is_none() || verify_reach;
+                    for &j in &deps {
+                        if dep_items[j].is_none() || full && !whole_items[j] {
+                            let (items, whole) = self.dep_stub_items(out_dir, &crates[j].name, &dep_v[j].as_ref().unwrap().0, item_keys[j].as_deref().unwrap(), full);
+                            dep_items[j] = Some(items);
+                            whole_items[j] = whole;
+                        }
+                    }
+                    // (a kept reach names items its interfaces have: else it is made again, from the whole items)
+                    if kept.as_ref().is_some_and(|r| r.iter().any(|&(j, k, _)| dep_items[j].as_ref().is_none_or(|v| k >= v.len()))) {
+                        kept = None;
+                        continue;
+                    }
+                    break;
+                }
+                let made = kept.is_none() || verify_reach;
+                let (fp2, reached) = self.precise_fp(&crates[i], own, own_map, &deps, crates, &loaded, &dep_v, &dep_items, if made { None } else { kept.clone() }, paths[i], out_s);
+                if verify_reach && kept.as_ref().is_some_and(|k| *k != reached) {
+                    panic!("internal: the kept reach of crate `{}` differs from its own", crates[i].name);
+                }
+                if kept.is_none() && let Some(key) = &reach_key {
+                    write_reach(reach_file.as_path(), key, &deps, &reached);
+                }
+                let reached: Vec<(usize, usize)> = reached.into_iter().map(|(j, k, _)| (j, k)).collect();
                 let p2 = out_dir.join(format!("{}.fp2", crates[i].name).as_str());
                 let op = out_dir.join(format!("{}.o", crates[i].name).as_str());
                 // (a check: one an earlier check found nothing in, with this same used interface (<name>.chk2, as
