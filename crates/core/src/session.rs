@@ -1154,6 +1154,9 @@ pub struct CrateCtx {
     pub dep_fps: Option<Vec<Option<Key>>>,
     /// How many dependency bodies its source leaves out
     pub bodies_dropped: usize,
+    /// The fns of each dependency's text in it, in `dep_ranges`' order, where dep_fps has a fingerprint
+    /// (bodies::DepFns)
+    pub(crate) dep_fns: Vec<bodies::DepFns>,
     /// The record its codegen makes of the dependency bodies no compiled fn reached
     body_record: Option<bodies::BodyRecord>,
 }

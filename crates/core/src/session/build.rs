@@ -2093,12 +2093,12 @@ impl Session {
         }
     }
 
-    /// A dependency interface text's fn bodies (stub::fn_bodies), kept by the text's hash
-    fn kept_fn_bodies(&mut self, t: &str) -> crate::stub::FnBodies {
+    /// A dependency interface text's fns (stub::fn_bodies), kept by the text's fingerprint (bodies::text_fp)
+    fn kept_fn_bodies(&mut self, t: &str, fp: Key) -> crate::stub::FnBodies {
         let key = {
             let mut h = KeyHasher::new();
-            h.add("stub: fn bodies");
-            h.add(&crate::key::text_key(t.as_bytes()));
+            h.add("stub: fn bodies 2");
+            h.add(&fp);
             h.finish()
         };
         if let Some(fns) = self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
@@ -2114,8 +2114,8 @@ impl Session {
 
     /// For each dependency (by its place in deps) and each of its stub items: whether the item has fns with bodies and
     /// the record leaves out all of those bodies, as ws_source leaves them out (reach_by_name then reads only the item's
-    /// words outside them). A fn counts only as the first fn of its line (body_places' ordinal 0): its place is the same
-    /// in the pruned text ws_source drops bodies in. None where the record leaves out no body of any
+    /// words outside them). A fn's place is the one it has in the whole text, as in the pruned text ws_source drops
+    /// bodies in (stub::fns_after_prune). None where the record leaves out no body of any
     fn sig_only_items(&mut self, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>], record: &bodies::BodyRecord) -> Option<Vec<Vec<bool>>> {
         let mut any = false;
@@ -2124,16 +2124,20 @@ impl Session {
             let items = dep_items[j].as_ref().map_or(&[][..], Vec::as_slice);
             let mut v = vec![false; items.len()];
             let t = &texts[j].as_ref().unwrap().0;
-            if let Some(set) = record.places(&crates[j].name, bodies::text_fp(t)) {
-                let fns = self.kept_fn_bodies(t);
+            let fp = bodies::text_fp(t);
+            if let Some(set) = record.places(&crates[j].name, fp) {
+                let fns = self.kept_fn_bodies(t, fp);
                 for (k, it) in items.iter().enumerate() {
-                    let from = fns.partition_point(|f| f.1.0 < it.start);
-                    let inside = fns[from..].iter().take_while(|f| f.1.1 <= it.end);
+                    let from = fns.partition_point(|f| f.at < it.start);
+                    let inside = fns[from..].iter().take_while(|f| f.at < it.end).filter_map(|f| f.body.map(|b| (f.line, f.ord, b)));
                     let mut n = 0;
                     let mut all = true;
-                    for &((line, o), _, may) in inside {
+                    for (line, o, (_, z, may)) in inside {
+                        if z > it.end {
+                            break;
+                        }
                         n += 1;
-                        all &= o == 0 && may && set.contains(&bodies::place(line, 0));
+                        all &= may && set.contains(&bodies::place(line, o));
                     }
                     v[k] = n > 0 && all;
                 }
@@ -3254,12 +3258,14 @@ impl Session {
         let whole = |j: usize| with_rmeta.get(j).copied().unwrap_or(false) && rmeta_verify;
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
         let mut dep_fps: Vec<Option<Key>> = vec![];
+        let mut dep_fns: Vec<bodies::DepFns> = vec![];
         let mut bodies_dropped = 0;
         for &j in deps {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
             let pruned;
             let mut spans = m.macro_spans.clone();
+            let mut cuts = vec![];
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
                 (Some(reach), Some(its)) if !no_prune && !whole(j) => {
                     let mut keep = vec![false; its.len()];
@@ -3268,45 +3274,53 @@ impl Session {
                             keep[k] = true;
                         }
                     }
-                    pruned = crate::stub::prune_with_spans(t0, its, &keep, spans.as_mut());
+                    cuts = crate::stub::prune_cuts(its, &keep);
+                    pruned = crate::stub::prune_at(t0, &cuts, spans.as_mut());
                     pruned.as_str()
                 }
                 _ => t0.as_str(),
             };
-            // (the bodies the record leaves out (session/bodies.rs))
+            // (the bodies the record leaves out (session/bodies.rs), each fn placed as in the whole text: its place
+            // stands for the same fn whatever the reach prunes out)
             let dropped;
             let fp = (drop.is_some() && !whole(j)).then(|| bodies::text_fp(t0));
+            let mut its_fns = bodies::DepFns::default();
             let t: &str = match (fp, drop) {
-                (Some(fp), Some(rec)) => match rec.places(&crates[j].name, fp) {
-                    Some(set) => {
-                        // (the text's fn bodies, kept by its hash: a dependency's text is the last build's)
-                        let key = {
-                            let mut h = KeyHasher::new();
-                            h.add("stub: fn bodies");
-                            h.add(&crate::key::text_key(t.as_bytes()));
-                            h.finish()
-                        };
-                        let fns = match self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
-                            Some(fns) => fns,
-                            None => {
-                                let fns = crate::stub::fn_bodies(t);
-                                self.put(key, crate::stub::fn_bodies_bytes(&fns));
-                                fns
-                            }
-                        };
-                        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && fns != crate::stub::fn_bodies(t) {
-                            panic!("internal: the kept fn bodies of crate `{}` differ from its text's", crates[j].name);
+                (Some(fp), Some(rec)) => {
+                    // (the text's fns, kept by its fingerprint: a dependency's text is the last build's)
+                    let fns0 = self.kept_fn_bodies(t0, fp);
+                    let fns = crate::stub::fns_after_prune(&fns0, t0, &cuts);
+                    if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() {
+                        let read: Vec<(u32, Option<(usize, usize)>)> = crate::stub::fn_bodies(t).iter().map(|f| (f.line, f.body.map(|b| (b.0, b.1)))).collect();
+                        let moved: Vec<(u32, Option<(usize, usize)>)> = fns.iter().map(|f| (f.line, f.body.map(|b| (b.0, b.1)))).collect();
+                        if read != moved {
+                            panic!("internal: the fns of crate `{}` placed in its whole text differ from its pruned text's", crates[j].name);
                         }
-                        let (out, n) = crate::stub::drop_bodies_at(t, &fns, &|l, o| set.contains(&bodies::place(l, o)), spans.as_mut());
-                        bodies_dropped += n;
-                        dropped = out;
-                        dropped.as_str()
                     }
-                    None => t,
-                },
+                    its_fns.present = fns.iter().map(|f| bodies::place(f.line, f.ord)).collect();
+                    match rec.places(&crates[j].name, fp) {
+                        Some(set) => {
+                            let leave = |l: u32, o: u32| set.contains(&bodies::place(l, o));
+                            // (the bodies left out, by the line their stand-in is on)
+                            its_fns.dropped = fns.iter().filter_map(|f| match f.body {
+                                Some((a, _, true)) if leave(f.line, f.ord) => {
+                                    let nl = t.as_bytes()[f.at..a].iter().filter(|&&c| c == b'\n').count() as u32;
+                                    Some((f.line + nl, bodies::place(f.line, f.ord)))
+                                }
+                                _ => None,
+                            }).collect();
+                            let (out, n) = crate::stub::drop_bodies_at(t, &fns, &leave, spans.as_mut());
+                            bodies_dropped += n;
+                            dropped = out;
+                            dropped.as_str()
+                        }
+                        None => t,
+                    }
+                }
                 _ => t,
             };
             dep_fps.push(fp);
+            dep_fns.push(its_fns);
             let f0 = map.files.len() as u32;
             for &(s, f, first) in &m.segs {
                 map.segs.push((s + at - 1, f + f0, first));
@@ -3374,6 +3388,7 @@ impl Session {
             standalone_path: false,
             dep_fps: drop.is_some().then_some(dep_fps),
             bodies_dropped,
+            dep_fns,
             body_record: None,
         };
         self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
@@ -3514,7 +3529,7 @@ impl Session {
             let mut needed = bodies::BodyRecord::default();
             if let Some(rec) = &record {
                 for d in diags.iter().filter(|d| bodies::may_need_a_body(Some(d.line).filter(|&l| l > 0), own_lines)) {
-                    needed.add_keeps(&rec.needed(Some(d.line).filter(|&l| l > 0), &self.ctx.deps, &self.ctx.dep_ranges));
+                    needed.add_keeps(&rec.needed(Some(d.line).filter(|&l| l > 0), None, &self.ctx.deps, &self.ctx.dep_ranges, &self.ctx.dep_fns));
                 }
             }
             src = self.ws_source(crates, loaded, dep_loaded, full, i, deps, None);
@@ -3642,11 +3657,13 @@ impl Session {
                 self.spec_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
                 let a = self.analyze(&src).map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
-                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
+                    ((bodies::err_line(&e), None), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
+                // (an error of the codegen: at the place of the prepared source a body left out is at, if it is at one)
                 let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| {
                     let e = build_const_err(e, &src, &a);
-                    (bodies::err_line(&e), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
+                    let nth = bodies::err_at(&e).and_then(|(l, col)| bodies::dropped_at(&a.src, l, col));
+                    ((bodies::err_line(&e), nth), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
                 Ok((a, obj))
             })();
@@ -3655,12 +3672,12 @@ impl Session {
                     r.bodies_dropped = dropped;
                     break x;
                 }
-                Err((line, e)) if dropped > 0 && bodies::may_need_a_body(line, self.ctx.own_lines as usize) => {
+                Err(((line, nth), e)) if dropped > 0 && bodies::may_need_a_body(line, self.ctx.own_lines as usize) => {
                     if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                         eprintln!("crate `{}`: built again with every dependency body: {e}", c.name);
                     }
                     if let Some(rec) = &record {
-                        needed = rec.needed(line, &self.ctx.deps, &self.ctx.dep_ranges);
+                        needed = rec.needed(line, nth, &self.ctx.deps, &self.ctx.dep_ranges, &self.ctx.dep_fns);
                     }
                     r = BuildReport { bodies_retried: true, ..BuildReport::default() };
                     drop = Some(&all);

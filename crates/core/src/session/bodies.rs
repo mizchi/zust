@@ -8,8 +8,9 @@
 //! (Session::build_one), and the record is written again.
 //!
 //! A fn is placed by its dependency's name, the line of its `fn` in the dependency's interface text, and its number
-//! among the fns of that line (stub::drop_bodies_with_spans). The places of a dependency count only while its
-//! interface text is the one they were recorded from: the record keeps each one's fingerprint.
+//! among the fns of that line (stub::drop_bodies_with_spans), in the whole text: the reach prunes more or less of it
+//! from one build to the next, the place stays that fn's (stub::fns_after_prune, DepFns). The places of a dependency
+//! count only while its interface text is the one they were recorded from: the record keeps each one's fingerprint.
 //! `ZUSTC_DROP_BODIES=0` turns it off.
 
 use super::*;
@@ -38,13 +39,46 @@ pub(super) struct DepBodies {
 /// How many bodies of one dependency may be found needed before none of its bodies is left out
 const MAX_KEEP: usize = 16;
 
+/// A dependency's fns in a crate's source (ws_source): the places of those its pruned text has, in the text's order
+/// (the n-th of a line there is that line's n-th here), and of those whose bodies it leaves out, each with the line
+/// (of the dependency's text) its stand-in is on
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DepFns {
+    pub(crate) present: Vec<u64>,
+    pub(crate) dropped: Vec<(u32, u64)>,
+}
+
+impl DepFns {
+    /// The place of the fn that is the `o`-th of `line` in the pruned text
+    pub(crate) fn place_of(&self, line: u32, o: usize) -> Option<u64> {
+        let from = self.present.partition_point(|&p| (p >> 32) < line as u64);
+        self.present.get(from + o).copied().filter(|&p| p >> 32 == line as u64)
+    }
+}
+
+/// The number of the body left out that an error at `line`:`col` (of the prepared source src, 1-based) is at, among
+/// those whose stand-ins (stub::DROPPED_BODY) are on the line: None when the error is at none
+pub(super) fn dropped_at(src: &str, line: usize, col: usize) -> Option<usize> {
+    let text = src.split('\n').nth(line.checked_sub(1)?)?;
+    let at = text.char_indices().nth(col.checked_sub(1)?).map(|(b, _)| b)?;
+    text[at..].starts_with(crate::stub::DROPPED_BODY).then(|| text[..at].matches(crate::stub::DROPPED_BODY).count())
+}
+
+/// An error's line and column (`line:col: message`)
+pub(super) fn err_at(e: &str) -> Option<(usize, usize)> {
+    let line = err_line(e)?;
+    let rest = &e[e.find(':')? + 1..];
+    let d = rest.find(|c: char| !c.is_ascii_digit())?;
+    (d > 0 && rest[d..].starts_with(':')).then(|| rest[..d].parse().ok().map(|c| (line, c))).flatten()
+}
+
 /// A crate's record of the bodies its checks needed (BodyRecord::with_kept), beside the builds' `<crate>.bodies`
 pub(super) fn check_keeps_path(out_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     out_dir.join(format!("{name}.check-bodies").as_str())
 }
 
 /// The record's first line (another one, from another version, is read as empty)
-const HEADER: &str = "zust dropped bodies 1";
+const HEADER: &str = "zust dropped bodies 2";
 
 /// A fn's place as a key: the line of its `fn` (0-based, in its dependency's interface text) and its number on the line
 pub(super) fn place(line: u32, ordinal: u32) -> u64 {
@@ -151,19 +185,25 @@ impl BodyRecord {
 
     /// A build that left out this record's bodies failed and succeeded with all of them, at `line` (of the combined
     /// source, whose dependencies' texts start at `ranges`' lines, as `deps` names them): the bodies that left out
-    /// may have made the error, kept from then on. Those whose `fn` is on the last line with one before `line`, in its
-    /// dependency (the error of a body left out is in its first line); all the bodies of every dependency when the
-    /// error is not in a dependency's lines
-    pub(super) fn needed(&self, line: Option<usize>, deps: &[String], ranges: &[(u32, u32, Vec<usize>, u32)]) -> BodyRecord {
+    /// may have made the error, kept from then on. The one the error is at when it is at a stand-in (`nth`: its number
+    /// among those of the line, dropped_at; `fns`: what each dependency's text left out); else those whose `fn` is on
+    /// the last line with one before `line`, in its dependency (the error of a body left out is in its first line); all
+    /// the bodies of every dependency when the error is not in a dependency's lines
+    pub(super) fn needed(&self, line: Option<usize>, nth: Option<usize>, deps: &[String], ranges: &[(u32, u32, Vec<usize>, u32)], fns: &[DepFns]) -> BodyRecord {
         let mut out = BodyRecord::default();
         let at = line.and_then(|l| ranges.iter().position(|r| (r.0 as usize) <= l && l < r.1 as usize).map(|k| (k, l - ranges[k].0 as usize)));
         for (name, d) in &self.deps {
             let mut n = DepBodies { fp: d.fp, ..DepBodies::default() };
             match at {
                 Some((k, l)) if deps.get(k) == Some(name) => {
-                    let last = d.drop.iter().map(|&p| p >> 32).filter(|&pl| pl <= l as u64).max();
-                    n.keep = d.drop.iter().copied().filter(|&p| Some(p >> 32) == last).collect();
-                    n.keep_all = last.is_none();
+                    let exact = nth.and_then(|q| fns.get(k)?.dropped.iter().filter(|&&(bl, _)| bl as usize == l).nth(q).map(|&(_, p)| p));
+                    if let Some(p) = exact.filter(|p| d.drop.contains(p)) {
+                        n.keep.insert(p);
+                    } else {
+                        let last = d.drop.iter().map(|&p| p >> 32).filter(|&pl| pl <= l as u64).max();
+                        n.keep = d.drop.iter().copied().filter(|&p| Some(p >> 32) == last).collect();
+                        n.keep_all = last.is_none();
+                    }
                 }
                 Some(_) => {}
                 None => n.keep_all = !d.drop.is_empty(),
@@ -286,7 +326,9 @@ impl Session {
                 let (Some(name), Some(Some(fp))) = (self.ctx.deps.get(k), fps.get(k)) else { continue };
                 let at = self.ctx.dep_ranges[k].0 as usize;
                 let d = rec.deps.entry(name.clone()).or_insert(DepBodies { fp: *fp, ..DepBodies::default() });
-                let x = place((line - at) as u32, o as u32);
+                // (its place in the dependency's whole text: the o-th fn of the line here is the line's o-th in the pruned
+                // text, which lacks the fns the reach did not reach)
+                let Some(x) = self.ctx.dep_fns.get(k).and_then(|f| f.place_of((line - at) as u32, o)) else { continue };
                 d.present.insert(x);
                 if reached[ii] || !src.get(items[ii].start..items[ii].end).unwrap_or("").trim_end().ends_with('}') {
                     continue;
@@ -338,6 +380,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fn's place in its whole text from its number on its line in the pruned one; an error's stand-in by its
+    /// number on its line
+    #[test]
+    fn places_and_stand_ins() {
+        // (the line 3's fns 0 and 2 and line 7's 1 are in the pruned text)
+        let f = DepFns { present: vec![place(3, 0), place(3, 2), place(7, 1)], dropped: vec![] };
+        assert_eq!((f.place_of(3, 0), f.place_of(3, 1), f.place_of(3, 2), f.place_of(7, 0), f.place_of(5, 0)), (Some(place(3, 0)), Some(place(3, 2)), None, Some(place(7, 1)), None));
+        let src = "fn main() {}\nfn a() { 0u8() } fn é() { 0u8() }\n";
+        assert_eq!(dropped_at(src, 2, 10), Some(0));
+        assert_eq!(dropped_at(src, 2, 27), Some(1));
+        assert_eq!(dropped_at(src, 2, 4), None);
+        assert_eq!(dropped_at(src, 9, 1), None);
+    }
+
     /// A body left out and needed is kept by the records after it, while its dependency's text is the same
     #[test]
     fn needed_bodies_are_kept() {
@@ -348,8 +404,14 @@ mod tests {
         let ranges = vec![(100, 150, vec![], 0), (200, 260, vec![], 0)];
         let deps = vec!["serde".to_string(), "memchr".to_string()];
         // (the error two lines below serde's fns of line 3)
-        let need = used.needed(Some(105), &deps, &ranges);
+        let need = used.needed(Some(105), None, &deps, &ranges, &[]);
         assert_eq!(need.deps["serde"].keep.len(), 2);
+        // (an error at the stand-in of a body left out: that one only)
+        let fns = vec![DepFns { present: vec![], dropped: vec![(3, place(3, 0)), (3, place(3, 1)), (10, place(10, 0))] }, DepFns::default()];
+        let exact = used.needed(Some(103), Some(1), &deps, &ranges, &fns);
+        assert!(exact.deps["serde"].keep.len() == 1 && exact.deps["serde"].keep.contains(&place(3, 1)) && !exact.deps["serde"].keep_all);
+        // (one the line does not have: the line's)
+        assert_eq!(used.needed(Some(103), Some(5), &deps, &ranges, &fns).deps["serde"].keep.len(), 2);
         assert!(need.deps["memchr"].keep.is_empty() && !need.deps["memchr"].keep_all);
         // (the next build records the same bodies again; those needed stay in)
         let mut next = BodyRecord::default();
@@ -384,9 +446,11 @@ mod tests {
         new_text.settle(&next, &BodyRecord::default());
         assert_eq!(new_text.places("serde", text_fp("a2")).map(|s| s.len()), Some(2));
         // (an error in the crate's own lines: every dependency's bodies kept)
-        let need = used.needed(Some(20), &deps, &ranges);
+        let need = used.needed(Some(20), None, &deps, &ranges, &[]);
         assert!(need.deps.values().all(|d| d.keep_all));
         assert_eq!(err_line("105:8: cannot infer"), Some(105));
+        assert_eq!(err_at("105:8: cannot infer"), Some((105, 8)));
+        assert_eq!(err_at("105: cannot infer"), None);
         // (an error in the crate's own lines (here 1..=50) is its own; one in a dependency's, or at no line, may need
         // a body)
         assert!(!may_need_a_body(Some(20), 50));

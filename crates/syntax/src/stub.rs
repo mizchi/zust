@@ -1093,10 +1093,20 @@ fn impl_members(s: &[u8], toks: &[Tok], close: &[usize], o: usize) -> Option<Vec
 /// Calling an integer literal fails whenever the compiler reaches a dropped body, independent of names in scope.
 pub const DROPPED_BODY: &str = "0u8()";
 
-/// The fns of an interface text, each with its place: the (0-based) line of its `fn` and its number among the fns on
-/// that line (macro output puts many on one line). A fn in a fn's body is not one (prep moves it out of the body); nor
-/// is one in a `macro_rules!`. (place, the byte range of its body's inside, whether its body may be dropped)
-fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<((u32, u32), (usize, usize), bool)> {
+/// A fn of an interface text: its place, the (0-based) line of its `fn` and its number among the fns on that line
+/// (macro output puts many on one line), the byte offset of its `fn`, and its body if it has one: the byte range of
+/// the body's inside and whether it may be dropped
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FnAt {
+    pub line: u32,
+    pub ord: u32,
+    pub at: usize,
+    pub body: Option<(usize, usize, bool)>,
+}
+
+/// The fns of an interface text (FnAt), in the text's order. A fn in a fn's body is not one (prep moves it out of the
+/// body); nor is one in a `macro_rules!`
+fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<FnAt> {
     let n = toks.len();
     let word = |k: usize| if toks[k].0 == 0 { &s[toks[k].1..toks[k].2] } else { &b""[..] };
     let punct = |k: usize| if toks[k].0 == 1 { s[toks[k].1] } else { 0 };
@@ -1184,11 +1194,14 @@ fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<((u32, u32), (usi
                 // type is the body's)
                 let opaque = (k + 1..q).any(|x| word(x) == b"impl");
                 let fwd = impls.last().is_some_and(|&(_, f)| f);
-                out.push(((line, me), (toks[q].2, toks[close[q]].1), !is_const && !opaque && !fwd && close[q] > q + 1));
+                out.push(FnAt { line, ord: me, at: toks[k].1, body: Some((toks[q].2, toks[close[q]].1, !is_const && !opaque && !fwd && close[q] > q + 1)) });
                 // (the lines inside the body are counted at the next fn)
                 k = close[q] + 1;
             }
-            _ => k = j.max(k + 1),
+            _ => {
+                out.push(FnAt { line, ord: me, at: toks[k].1, body: None });
+                k = j.max(k + 1);
+            }
         }
     }
     out
@@ -1201,9 +1214,8 @@ pub fn drop_bodies_with_spans(src: &str, drop: &dyn Fn(u32, u32) -> bool, spans:
     drop_bodies_at(src, &fn_bodies(src), drop, spans)
 }
 
-/// The fns' bodies of an interface text, as drop_bodies_with_spans reads them: each one's place (line, ordinal), byte
-/// range and whether it may be left out
-pub type FnBodies = Vec<((u32, u32), (usize, usize), bool)>;
+/// The fns of an interface text, as drop_bodies_with_spans reads them (FnAt)
+pub type FnBodies = Vec<FnAt>;
 
 pub fn fn_bodies(src: &str) -> FnBodies {
     let s = src.as_bytes();
@@ -1214,13 +1226,14 @@ pub fn fn_bodies(src: &str) -> FnBodies {
 
 /// FnBodies as bytes (a dependency's text is the same from one build to the next: what it reads is kept)
 pub fn fn_bodies_bytes(b: &FnBodies) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + b.len() * 17);
+    let mut out = Vec::with_capacity(4 + b.len() * 21);
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    for &((l, o), (a, z), may) in b {
-        for x in [l, o, a as u32, z as u32] {
+    for f in b {
+        let (a, z, may) = f.body.unwrap_or((0, 0, false));
+        for x in [f.line, f.ord, f.at as u32, a as u32, z as u32] {
             out.extend_from_slice(&x.to_le_bytes());
         }
-        out.push(may as u8);
+        out.push(f.body.is_some() as u8 | (may as u8) << 1);
     }
     out
 }
@@ -1228,17 +1241,65 @@ pub fn fn_bodies_bytes(b: &FnBodies) -> Vec<u8> {
 pub fn fn_bodies_of(b: &[u8]) -> Option<FnBodies> {
     let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
     let rows = b.get(4..)?;
-    if rows.len() != n * 17 {
+    if rows.len() != n * 21 {
         return None;
     }
     let word = |r: &[u8], k: usize| u32::from_le_bytes(r[k * 4..k * 4 + 4].try_into().unwrap());
-    Some(rows.chunks_exact(17).map(|r| ((word(r, 0), word(r, 1)), (word(r, 2) as usize, word(r, 3) as usize), r[16] != 0)).collect())
+    Some(rows.chunks_exact(21).map(|r| FnAt {
+        line: word(r, 0),
+        ord: word(r, 1),
+        at: word(r, 2) as usize,
+        body: (r[20] & 1 != 0).then(|| (word(r, 3) as usize, word(r, 4) as usize, r[20] & 2 != 0)),
+    }).collect())
+}
+
+/// The fns of an interface text (fn_bodies) still in it once the items `cuts` takes are pruned out (prune_cuts), at
+/// their byte offsets in the pruned text (prune_at): each keeps its place in the whole text, so that a place stands
+/// for the same fn whatever pruning reads. A body a cut is in is not dropped
+pub fn fns_after_prune(fns: &[FnAt], src: &str, cuts: &[(usize, usize)]) -> FnBodies {
+    if cuts.is_empty() {
+        return fns.to_vec();
+    }
+    let b = src.as_bytes();
+    // (each cut's start and the bytes it and the cuts before it take out, its newlines being kept)
+    let mut gone = Vec::with_capacity(cuts.len());
+    let mut sum = 0usize;
+    for &(s, e) in cuts {
+        sum += (e - s) - b[s..e].iter().filter(|&&c| c == b'\n').count();
+        gone.push(sum);
+    }
+    // (the bytes taken out before offset x, and whether x is inside a cut)
+    let before = |x: usize| -> (usize, bool) {
+        let k = cuts.partition_point(|&(s, _)| s <= x);
+        if k == 0 {
+            return (0, false);
+        }
+        let (_, e) = cuts[k - 1];
+        if x < e { (0, true) } else { (gone[k - 1], false) }
+    };
+    let mut out = Vec::with_capacity(fns.len());
+    for f in fns {
+        let (d, cut) = before(f.at);
+        if cut {
+            continue;
+        }
+        let body = f.body.map(|(a, z, may)| {
+            let (da, _) = before(a);
+            let (dz, cz) = before(z);
+            (a - da, z - dz, may && !cz && da == dz)
+        });
+        out.push(FnAt { at: f.at - d, body, ..*f });
+    }
+    out
 }
 
 /// drop_bodies_with_spans, with the text's bodies read (fn_bodies)
-pub fn drop_bodies_at(src: &str, bodies: &[((u32, u32), (usize, usize), bool)], drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
+pub fn drop_bodies_at(src: &str, bodies: &[FnAt], drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
     let s = src.as_bytes();
-    let cut: Vec<(usize, usize)> = bodies.iter().filter(|&&((l, o), _, may)| may && drop(l, o)).map(|&(_, r, _)| r).collect();
+    let cut: Vec<(usize, usize)> = bodies.iter().filter_map(|f| match f.body {
+        Some((a, z, true)) if drop(f.line, f.ord) => Some((a, z)),
+        _ => None,
+    }).collect();
     if cut.is_empty() {
         return (src.to_string(), 0);
     }
@@ -1268,26 +1329,41 @@ pub fn prune(src: &str, its: &[StubItem], keep: &[bool]) -> String {
 }
 
 pub fn prune_with_spans(src: &str, its: &[StubItem], keep: &[bool], spans: Option<&mut MacroSpans>) -> String {
-    let b = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
+    prune_at(src, &prune_cuts(its, keep), spans)
+}
+
+/// The byte ranges prune_with_spans takes out: the items `keep` does not keep (not `use`s, nor items in one taken out)
+pub fn prune_cuts(its: &[StubItem], keep: &[bool]) -> Vec<(usize, usize)> {
+    let mut out = vec![];
     let mut last = 0;
-    let mut edits = Vec::new();
     for (k, it) in its.iter().enumerate() {
         if keep.get(k).copied().unwrap_or(true) || it.is_use || it.start < last {
             continue;
         }
-        let start = it.start;
+        out.push((it.start, it.end));
+        last = it.end;
+    }
+    out
+}
+
+/// src with the byte ranges `cuts` takes (prune_cuts) taken out, their newlines kept
+pub fn prune_at(src: &str, cuts: &[(usize, usize)], spans: Option<&mut MacroSpans>) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    let mut edits = Vec::new();
+    for &(start, end) in cuts {
         out.push_str(&src[last..start]);
         let at = out.len();
-        for &c in &b[start..it.end] {
+        for &c in &b[start..end] {
             if c == b'\n' {
                 out.push('\n');
             }
         }
         if spans.is_some() {
-            edits.push((start, it.end, out.len() - at));
+            edits.push((start, end, out.len() - at));
         }
-        last = it.end;
+        last = end;
     }
     out.push_str(&src[last..]);
     if let Some(spans) = spans {
@@ -1316,6 +1392,27 @@ mod tests {
         // (an empty body is left as it is)
         let (_, n) = drop_bodies_with_spans(src, &|l, _| l == 4, None);
         assert_eq!(n, 0);
+    }
+
+    /// A fn keeps its place in the whole text when items before it on its line are pruned out (fns_after_prune); a
+    /// fn without a body counts on its line
+    #[test]
+    fn places_outlive_pruning() {
+        let src = "fn a() { 1 } trait T { fn b(&self); } fn c() { 3 } fn d() { 4 }\nfn e() { 5 }\n";
+        let fns = fn_bodies(src);
+        assert_eq!(fns.iter().map(|f| (f.line, f.ord, f.body.is_some())).collect::<Vec<_>>(), [(0, 0, true), (0, 1, false), (0, 2, true), (0, 3, true), (1, 0, true)]);
+        let its = items(src);
+        let keep: Vec<bool> = its.iter().map(|it| !it.names.iter().any(|n| n == "a")).collect();
+        let cuts = prune_cuts(&its, &keep);
+        let pruned = prune_at(src, &cuts, None);
+        assert!(!pruned.contains("fn a") && pruned.matches('\n').count() == 2, "{pruned}");
+        let after = fns_after_prune(&fns, src, &cuts);
+        let (out, n) = drop_bodies_at(&pruned, &after, &|l, o| (l, o) == (0, 3) || (l, o) == (1, 0), None);
+        assert_eq!(n, 2, "{out}");
+        assert!(out.contains("fn c() { 3 }") && out.contains("fn d() { 0u8() }") && out.contains("fn e() { 0u8() }"), "{out}");
+        // (with nothing pruned out, the whole text's)
+        assert_eq!(fns_after_prune(&fns, src, &[]), fns);
+        assert_eq!(fn_bodies_of(&fn_bodies_bytes(&fns)), Some(fns));
     }
 
     /// An item's words outside its fns' bodies (sig_idents): a signature's and a field's, not a body's, nor a nested
