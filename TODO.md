@@ -18,7 +18,7 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-15 18:48 UTC on `eff99cc`: 272 of 273 crates build (99.6% of their downloads); 2 errors in 1 packages.
+Survey of 2026-12-15 19:18 UTC on `bb853d8`: 272 of 273 crates build (99.6% of their downloads); 2 errors in 1 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
