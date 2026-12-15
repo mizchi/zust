@@ -1329,6 +1329,25 @@ mod caller {
     }
 
     #[test]
+    fn a_read_through_a_standard_pointer_module_reexport_keeps_its_identity() {
+        let src = "
+            mod dep {
+                pub mod raw {
+                    pub use core::{mem, ptr};
+                    pub unsafe fn same_module(p: *const u8) -> u8 { unsafe { ptr::read(p) } }
+                }
+                pub mod custom { pub mod ptr { pub fn read() -> u8 { 2 } } }
+            }
+            fn read() -> u8 { 1 }
+            unsafe fn imported(p: *const u8) -> u8 { unsafe { :: dep :: raw :: ptr :: read(p) } }
+            fn local() -> u8 { read() + dep::custom::ptr::read() }
+        ";
+        let out = flatten_modules_in(src, &["dep".into()]).unwrap();
+        assert_eq!(out.matches("core::ptr::read(p)").count(), 2, "{out}");
+        assert!(out.contains("read() + dep__custom__ptr__read()"), "{out}");
+    }
+
+    #[test]
     fn a_glob_uses_the_deferred_module_alias_before_the_extern_crate() {
         for dep_body in [
             "pub use other as dep;",
@@ -8424,7 +8443,7 @@ fn rename_module_collisions_pass(
                     || matches!(root.as_slice(), b"std" | b"core") && name == b"ptr")
                 && (use_lead(k) || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none())
             {
-                direct_std_module_imports.push((sc, in_block, path[0].clone(), local));
+                direct_std_module_imports.push((sc, in_block, path[0].clone(), local, reexport));
                 continue;
             }
             // Keep imports of shared function names tied to the module they name.
@@ -9038,6 +9057,7 @@ fn rename_module_collisions_pass(
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
         if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")
+            || segs[0] == b"ptr" && segs[1] == b"read"
             || segs[0] == b"path" && segs[1] == b"Iter")
         {
             let first = segs[0].as_slice();
@@ -9047,12 +9067,12 @@ fn rename_module_collisions_pass(
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc
             }).map(|b| b.0).max();
-            let direct = matches!((first, segs[1].as_slice()), (b"ptr", b"replace") | (b"path", b"Iter")).then(|| {
-                direct_std_module_imports.iter().filter(|(module, range, _, name)| {
+            let direct = matches!((first, segs[1].as_slice()), (b"ptr", b"read" | b"write" | b"replace") | (b"path", b"Iter")).then(|| {
+                direct_std_module_imports.iter().filter(|(module, range, _, name, _)| {
                     *module == sc && name == first && range.is_none_or(|(start, end)| start < k && k < end)
-                }).max_by_key(|(_, range, _, _)| range.map(|(start, _)| start))
+                }).max_by_key(|(_, range, _, _, _)| range.map(|(start, _)| start))
             }).flatten();
-            let selected = if let Some((_, range, root, module)) = direct.filter(|(_, range, _, _)| {
+            let selected = if let Some((_, range, root, module, _)) = direct.filter(|(_, range, _, _, _)| {
                 let start = range.map(|(start, _)| start);
                 let other = binding.map(|b| b.0).max(source_block);
                 other.is_none() || other < start
@@ -9074,8 +9094,8 @@ fn rename_module_collisions_pass(
             };
             if let Some(path) = selected.filter(|path| {
                 match segs[1].as_slice() {
-                    b"write" => matches!(path.as_slice(), b"std::fmt" | b"core::fmt"),
-                    b"replace" => matches!(path.as_slice(), b"std::ptr" | b"core::ptr"),
+                    b"write" => matches!(path.as_slice(), b"std::fmt" | b"core::fmt" | b"std::ptr" | b"core::ptr"),
+                    b"read" | b"replace" => matches!(path.as_slice(), b"std::ptr" | b"core::ptr"),
                     b"Iter" => path == b"std::path",
                     _ => matches!(path.as_slice(), b"std::sync::atomic" | b"core::sync::atomic")
                         || path.starts_with(b"atomic__h") && local_atomic_type(sc, k, path).is_some(),
@@ -9124,6 +9144,17 @@ fn rename_module_collisions_pass(
                     if let Some(nn) = names.lookup_from(sc, m, &segs[cut], w) {
                         // segs[..=cut] を新しい名前にする (`::re::label`: the leading `::` too, as the name is the item's)
                         repl.push((if leading { k - 2 } else { k }, k + 3 * cut, nn));
+                        done = true;
+                    } else if matches!(&segs[cut..], [module, function] if module == b"ptr" && matches!(function.as_slice(), b"read" | b"write"))
+                        && let Some((_, _, root, _, _)) = direct_std_module_imports.iter().find(|(owner, range, _, name, public)| {
+                            *owner == m && range.is_none() && name == b"ptr" && (*public || m == sc)
+                        })
+                    {
+                        // The re-export has no source module ID, but its function still belongs to core or std.
+                        let mut path = root.clone();
+                        path.extend_from_slice(b"::ptr::");
+                        path.extend_from_slice(&segs[cut + 1]);
+                        repl.push((start, j, path));
                         done = true;
                     } else if libc_crate == Some(m) && cut + 2 == segs.len()
                         && segs[cut].starts_with(b"c_") && alias_item(&segs[cut + 1])
