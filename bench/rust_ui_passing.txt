@@ -4143,6 +4143,7 @@ compile-fail	impl-trait/in-trait/async-and-ret-ref.rs
 compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
+compile-fail	impl-trait/in-trait/check-wf-on-non-defaulted-rpitit.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
 compile-fail	impl-trait/in-trait/deep-match.rs
 compile-fail	impl-trait/in-trait/default-body-type-err-2.rs
@@ -4176,6 +4177,7 @@ check-pass	impl-trait/in-trait/outlives-in-nested-rpit.rs
 compile-fail	impl-trait/in-trait/refine-captures.rs
 compile-fail	impl-trait/in-trait/refine-err.rs
 compile-fail	impl-trait/in-trait/refine-resolution-errors.rs
+compile-fail	impl-trait/in-trait/refine.rs
 compile-fail	impl-trait/in-trait/return-dont-satisfy-bounds.rs
 check-pass	impl-trait/in-trait/reveal.rs
 check-pass	impl-trait/in-trait/rpitit-cycle-in-generics-of.rs
