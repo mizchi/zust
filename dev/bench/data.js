@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797347031123,
+  "lastUpdate": 1797347040934,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -513966,6 +513966,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/49556c5263b421c90e3dbf0e7d1ec60987b19fd3"
         },
         "date": 1797345014937,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2204,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6540,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb79a735535d07e1b822e7914611ac8e1d2be095",
+          "message": "Support nested Future adapters and HTTP/2 static headers (#2080)\n\n* Infer shared outputs in conditional futures\n\n* Normalize the output of delegated pinned futures\n\n* Normalize outputs through fallible future adapters\n\n* Infer Future output bindings through nested adapters\n\n* Preserve borrow provenance through pinned Future projections\n\n* Infer opaque return types in the defining module\n\n* Evaluate static headers and const-generic string views",
+          "timestamp": "2026-12-15T23:51:26+09:00",
+          "tree_id": "7d29ad8640fc061341f80dd7905d16138c1c17a5",
+          "url": "https://github.com/mizchi/zust/commit/eb79a735535d07e1b822e7914611ac8e1d2be095"
+        },
+        "date": 1797347039710,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
