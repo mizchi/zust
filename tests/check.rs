@@ -5,9 +5,11 @@ use zustc::{Options, Session};
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
+fn byte_count<T: AsRef<[u8]>>(value: &T) -> usize { value.as_ref().len() }
 
 fn main() {
     let data: Box<[u8]> = vec![1, 2, 3].into_boxed_slice();
+    assert_eq!(byte_count(&data), 3);
     accept(data);
 }
 "#;
