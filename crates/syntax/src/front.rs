@@ -62,10 +62,10 @@ impl DepMemo {
         if !self.active() {
             return None;
         }
-        // (by memchr: the text is a megabyte, and each part's scan asks for the range)
-        let mut nl = memchr::memchr_iter(b'\n', t.as_bytes());
-        let a = nl.nth(self.own_lines as usize - 1)? + 1;
-        let z = nl.nth((self.newlines - self.own_lines) as usize - 1)? + 1;
+        // (32 bytes at a time (newlines): the text is megabytes, and each part's scan asks for the range)
+        let b = t.as_bytes();
+        let a = crate::newlines::after_nth(b, self.own_lines)?;
+        let z = a + crate::newlines::after_nth(&b[a..], self.newlines.checked_sub(self.own_lines)?)?;
         Some((a, z))
     }
 

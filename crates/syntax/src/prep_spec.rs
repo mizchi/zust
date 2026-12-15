@@ -163,7 +163,7 @@ fn line_offset(text: &[u8], line: usize) -> Option<usize> {
     if line == 0 {
         return Some(0);
     }
-    memchr::memchr_iter(b'\n', text).nth(line - 1).map(|at| at + 1)
+    crate::newlines::after_nth(text, line)
 }
 
 /// The length of what a and b start with alike (compared a block at a time: the sources are a megabyte)

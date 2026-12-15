@@ -2141,7 +2141,9 @@ impl Session {
             }
         }
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
-        let item_cols = item_columns(&src, src0, &items[..user_src], &marks);
+        // (src0's lines, split once for the scans that read them)
+        let src0_lines: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
+        let item_cols = item_columns(&src, src0, &src0_lines, &items[..user_src], &marks);
         let written = expanded.as_deref().unwrap_or(src0);
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
@@ -2850,7 +2852,7 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
+        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -3656,7 +3658,8 @@ impl Session {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
             let positions = items[..user_src].iter().zip(&item_cols);
             prog.struct_trait_item_positions = if let Some((scope, source)) = scope_source.zip(expanded_scopes) {
-                let newlines: Vec<_> = memchr::memchr_iter(b'\n', source.as_bytes()).collect();
+                let mut newlines = vec![];
+                crate::newlines::each(source.as_bytes(), |at| newlines.push(at));
                 let mut previous = (0usize, 0usize, 0u32);
                 positions.map(|(item, &column)| {
                     if let Some(line) = crate::prep::hoisted_at(&marks, item.line) {
@@ -5913,7 +5916,9 @@ fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
 /// so each prefix on a line with multiple items is counted only once.
 /// The byte offsets the lines of t start at (the first 0): by memchr, as the texts are a megabyte
 pub(crate) fn line_starts(t: &str) -> Vec<usize> {
-    std::iter::once(0).chain(memchr::memchr_iter(b'\n', t.as_bytes()).map(|i| i + 1)).collect()
+    let mut out = vec![0];
+    crate::newlines::each(t.as_bytes(), |i| out.push(i + 1));
+    out
 }
 
 /// The offset line `line` (0-based) of t starts at, None past its last
@@ -5921,22 +5926,23 @@ pub(crate) fn line_start_at(t: &str, line: usize) -> Option<usize> {
     if line == 0 {
         return Some(0);
     }
-    memchr::memchr_iter(b'\n', t.as_bytes()).nth(line - 1).map(|i| i + 1)
+    crate::newlines::after_nth(t.as_bytes(), line)
 }
 
 /// t's lines, as `t.split('\n')` gives them
 pub(crate) fn split_lines(t: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(crate::newlines::count(t.as_bytes()) + 1);
     let mut at = 0;
-    for i in memchr::memchr_iter(b'\n', t.as_bytes()) {
+    crate::newlines::each(t.as_bytes(), |i| {
         out.push(&t[at..i]);
         at = i + 1;
-    }
+    });
     out.push(&t[at..]);
     out
 }
 
-fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
+/// (original_lines: original's lines (split_lines), when they are split: made here if they are read)
+fn item_columns<'a>(src: &str, original: &'a str, original_lines: &std::cell::OnceCell<Vec<&'a str>>, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
     let mut prev = 0;
@@ -5946,7 +5952,7 @@ fn item_columns(src: &str, original: &str, items: &[SrcItem], marks: &[(usize, u
         crate::prep::has_hoist_mark(gap)
     });
     let marks = if hoisted { marks } else { &[] };
-    let original_lines: Vec<_> = if marks.is_empty() { Vec::new() } else { crate::session::split_lines(original) };
+    let original_lines: &[&str] = if marks.is_empty() { &[] } else { original_lines.get_or_init(|| crate::session::split_lines(original)) };
     let mut previous = (0, 0, 0);
     items.iter().map(|it| {
         if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
@@ -5997,7 +6003,8 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// associated const, written in a fn (`let n = 1; static Y: usize = n + 1;`)
 /// ol: the crate's own lines (a workspace crate's, 0 for a program of one crate): the dependencies' items, whose own
 /// builds checked them, are not looked at
-fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize) -> Option<String> {
+/// (orig_lines_cell: orig's lines (split_lines), when they are split: made here if they are read)
+fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines_cell: &std::cell::OnceCell<Vec<&'a str>>, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
@@ -6101,7 +6108,6 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary],
     // hoisted out of it leave), found in the line it was written on)
     // (the lines as written, split once: orig_at is asked for many items on one line, a macro's expansion)
     // (when one is asked: most programs hoist nothing a fn's locals could be captured by)
-    let orig_lines_cell: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
     let orig_at = |it: &SrcItem| -> Option<usize> {
         let orig_lines = orig_lines_cell.get_or_init(|| crate::session::split_lines(orig));
         let text = text_of(it);

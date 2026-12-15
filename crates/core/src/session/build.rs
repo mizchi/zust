@@ -3040,7 +3040,7 @@ impl Session {
                 h.add(portable_display(f, out_dir));
             }
         }
-        for &(j, k, hash) in &reached {
+        for &(j, _, hash) in &reached {
             h.add(&crates[j].name);
             h.add(&hash);
         }

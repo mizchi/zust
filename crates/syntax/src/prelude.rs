@@ -209,7 +209,7 @@ fn iter_chain(src: &str) -> bool {
 }
 
 fn entry_key_use(src: &str) -> bool {
-    src.match_indices("key").any(|(at, name)| {
+    crate::lexer::match_indices_mm(src, "key").any(|(at, name)| {
         let before = src[..at].trim_end();
         let after = &src[at + name.len()..];
         if before.ends_with("::") {
@@ -289,7 +289,7 @@ fn skip_trivia(mut s: &str) -> &str {
 
 #[cfg(test)]
 fn may_split_by_str(src: &str) -> bool {
-    src.match_indices("split").any(|(i, _)| split_by_str_at(src, i))
+    crate::lexer::match_indices_mm(src, "split").any(|(i, _)| split_by_str_at(src, i))
 }
 
 /// Whether an argument to a text method could be a collection of characters.
@@ -301,7 +301,7 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
 /// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
 fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
     let (mut char_names, mut own_consts) = (None, None);
-    src.match_indices(method).any(|(i, name)| {
+    crate::lexer::match_indices_mm(src, method).any(|(i, name)| {
         (i == 0 || !matches!(src.as_bytes()[i - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
             && char_set_call(src, &src[i + name.len()..], by_ref, &mut char_names, &mut own_consts)
     })
@@ -310,7 +310,7 @@ fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
 /// The names the source declares `name: ty` (`stop: char`), ty a word
 fn names_declared_as<'a>(src: &'a str, ty: &str) -> Vec<&'a str> {
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices(ty)
+    crate::lexer::match_indices_mm(src, ty)
         .filter_map(|(j, _)| {
             if src.as_bytes().get(j + ty.len()).is_some_and(|&c| is_ident(c)) {
                 return None;
@@ -359,7 +359,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         let (owner, member) = (&arg[..ident_len], &rest[..member_len]);
         if member_len > 0 && rest[member_len..].trim_start().starts_with(')') {
             let consts = own_consts.get_or_insert_with(|| {
-                src.match_indices("const")
+                crate::lexer::match_indices_mm(src, "const")
                     .filter(|&(j, _)| j == 0 || !is_ident(src.as_bytes()[j - 1]))
                     .filter_map(|(j, _)| {
                         let decl = src[j + 5..].trim_start();
@@ -381,7 +381,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         let names = char_names.get_or_insert_with(|| names_declared_as(src, "char").into_iter().map(|n| (n, None)).collect());
         if let Some(k) = names.iter().position(|&(n, _)| n == ident) {
             let only_char = *names[k].1.get_or_insert_with(|| {
-                !src.match_indices(ident).any(|(j, _)| {
+                !crate::lexer::match_indices_mm(src, ident).any(|(j, _)| {
                     (j == 0 || !is_ident(src.as_bytes()[j - 1]))
                         && src[j + ident_len..].trim_start().strip_prefix(':').is_some_and(|t| {
                             let t = t.trim_start();
@@ -737,7 +737,7 @@ fn impls_cmp_trait(src: &str) -> bool {
 fn open_range(src: &str) -> bool {
     // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
     let b = src.as_bytes();
-    src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
+    src.contains("..)") && crate::lexer::match_indices_mm(src, "..)").any(|(i, _)| {
         let mut k = i;
         while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
             k -= 1;
@@ -750,7 +750,7 @@ fn open_range(src: &str) -> bool {
 #[cold]
 fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    for (i, _) in src.match_indices("..") {
+    for (i, _) in crate::lexer::match_indices_mm(src, "..") {
         let left = &src[..i];
         let mut before = left.trim_end();
         if before.ends_with("*/") || left[before.len()..].contains('\n')
@@ -880,7 +880,7 @@ const PANIC_MACROS: [&str; 7] = ["panic!(", "unreachable!(", "todo!(", "unimplem
 
 fn panic_with_args(src: &str) -> bool {
     PANIC_MACROS.iter().any(|m| {
-        src.match_indices(m).any(|(i, _)| {
+        crate::lexer::match_indices_mm(src, m).any(|(i, _)| {
             let rest = &src[i + m.len()..];
             let line = rest.split('\n').next().unwrap_or("");
             line.contains('{') && line.contains("\",")
@@ -1950,7 +1950,7 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
 
 /// The source calls `.get(..)` with a range, `s.get(2..)`: a `..` before the call's `)`
 fn get_of_range(src: &str) -> bool {
-    src.match_indices(".get(").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, ".get(").any(|(i, _)| {
         let rest = &src[i + 5..];
         let end = rest.find(')').unwrap_or(rest.len()).min(80);
         rest.get(..end).is_some_and(|a| a.contains(".."))
@@ -1961,7 +1961,7 @@ fn get_of_range(src: &str) -> bool {
 fn box_fn_value(src: &str) -> bool {
     let b = src.as_bytes();
     ["Box::new", "Box::as_ref", "Box::as_mut", "Box::into_raw"].iter().any(|pat| {
-        src.match_indices(pat).any(|(i, _)| {
+        crate::lexer::match_indices_mm(src, pat).any(|(i, _)| {
             let mut j = i + pat.len();
             // (a longer name, `Box::new_uninit`, is another)
             if j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
@@ -2474,7 +2474,7 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
     if !sc.has("Borrow") || !sc.has("impl") {
         return false;
     }
-    src.match_indices("Borrow").any(|(i, m)| {
+    crate::lexer::match_indices_mm(src, "Borrow").any(|(i, m)| {
         let mut r = src[i + m.len()..].trim_start();
         loop {
             if let Some(t) = r.strip_prefix("//") {
@@ -2508,7 +2508,7 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
 /// longer name, `s.starts_with(..)`
 fn range_field(src: &str) -> bool {
     [".start", ".end"].iter().any(|f| {
-        src.match_indices(f).any(|(i, m)| !src[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '('))
+        crate::lexer::match_indices_mm(src, f).any(|(i, m)| !src[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '('))
     })
 }
 
@@ -2520,7 +2520,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
     // right side only, not an array literal's `= [`)
     if sc.has("type ")
-        && src.match_indices("type ").any(|(i, _)| {
+        && crate::lexer::match_indices_mm(src, "type ").any(|(i, _)| {
             let r = &src[i + 5..];
             let r = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '\'');
             r.strip_prefix('=').map(str::trim_start).is_some_and(|r| r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| r.trim_start().starts_with(';')))
@@ -2533,7 +2533,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if !spaced && !path {
         return false;
     }
-    ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
+    ["Rc", "Arc"].iter().any(|name| crate::lexer::match_indices_mm(src, name).any(|(i, _)| {
         let r = src[i + name.len()..].trim_start();
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
@@ -2549,7 +2549,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
 
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
 fn box_of_slice_or_str(src: &str) -> bool {
-    src.match_indices("Box").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, "Box").any(|(i, _)| {
         src[i + 3..].trim_start().strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
             r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
@@ -2605,7 +2605,7 @@ fn imports_unix_prelude(src: &str) -> bool {
 
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
-    if !src.match_indices("io").any(|(at, _)| {
+    if !crate::lexer::match_indices_mm(src, "io").any(|(at, _)| {
         if at != 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
         }
@@ -2654,7 +2654,7 @@ fn has_ptr_spec(sc: &mut PreludeScan) -> bool {
         return false;
     }
     let b = sc.src.as_bytes();
-    sc.src.match_indices("p}").any(|(at, _)| {
+    crate::lexer::match_indices_mm(sc.src, "p}").any(|(at, _)| {
         // (back to the spec's `:`, over what a spec may hold; a `{` / `}` / quote / line break first means it is not
         // one. A `:` with another before it is the fill of `{::>8p}` when an alignment follows it, else a path's `::`)
         let lo = at.saturating_sub(128);
@@ -5719,7 +5719,7 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
 fn has_array_iteration_syntax(src: &str) -> bool {
     // Avoid tokenizing a whole crate just for calls on unrelated collections.
     let mut receivers = Vec::new();
-    let could_iterate_array = src.match_indices("into_iter").any(|(at, name)| {
+    let could_iterate_array = crate::lexer::match_indices_mm(src, "into_iter").any(|(at, name)| {
         let prefix = src[..at].trim_end();
         let Some(before_dot) = prefix.strip_suffix('.') else {
             return prefix.ends_with("::") && src[at + name.len()..].trim_start()
@@ -5828,7 +5828,7 @@ fn writes_array_len(src: &str) -> bool {
 /// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
 fn map_on_array(src: &str) -> bool {
     let b = src.as_bytes();
-    src.match_indices(".map(").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, ".map(").any(|(i, _)| {
         if i == 0 {
             return false;
         }
@@ -5886,7 +5886,7 @@ fn from_bytes_owners(src: &str) -> Vec<(&str, &'static str)> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = vec![];
     for m in ["from_le_bytes", "from_be_bytes", "from_ne_bytes"] {
-        for (i, _) in src.match_indices(m) {
+        for (i, _) in crate::lexer::match_indices_mm(src, m) {
             if b.get(i + m.len()).is_some_and(|&c| ident(c)) {
                 continue;
             }
