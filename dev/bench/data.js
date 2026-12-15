@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797306292447,
+  "lastUpdate": 1797306300824,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -507659,6 +507659,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/063893ea8d0e81b3021f7fbd5e281a2f71429588"
         },
         "date": 1797304196528,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 92.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1684,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6516,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da93226d8a1ac713bb167bd2931e7364a2042270",
+          "message": "Preserve future and callable types in Reqwest's dependencies (#2060)\n\n* Preserve concrete futures across branches before coercion\n\n* Infer parameters when calling Rc and Arc pointees\n\n* Resolve trait object bindings inherited from supertraits\n\n* Choose future branch types in the control flow lowerer\n\n* Keep the large expression frame out of nested calls",
+          "timestamp": "2026-12-15T12:29:42+09:00",
+          "tree_id": "ee1a842f9da6c520ef373ac38c53100ada097cae",
+          "url": "https://github.com/mizchi/zust/commit/da93226d8a1ac713bb167bd2931e7364a2042270"
+        },
+        "date": 1797306299662,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
