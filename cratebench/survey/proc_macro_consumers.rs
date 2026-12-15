@@ -36,6 +36,12 @@ fn main() {
     let rendered = rendered.to_string();
     assert_eq!(rendered.as_str(), "first , second");
 
+    let separated: syn::punctuated::Punctuated<_, syn::Token![,]> =
+        vec![quote!(first), quote!(second)].into_iter().collect();
+    let rendered = quote!(#separated);
+    let rendered = rendered.to_string();
+    assert_eq!(rendered.as_str(), "first , second");
+
     assert_eq!("build-ready".parse::<Tier>().unwrap(), Tier::BuildReady);
     let name = Tier::BuildReady.to_string();
     assert_eq!(name.as_str(), "build-ready");
