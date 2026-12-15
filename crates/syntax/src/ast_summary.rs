@@ -7038,8 +7038,30 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 sig.has_body = body.is_some();
                 // (`fn f(&self) -> impl Tr;` in a trait: each impl's method has its own type from its body; the
                 // declaration's type is a placeholder (calls through a type parameter do not know it))
+                let mut hidden = None;
                 if sig.ret == TySyn::Named(IMPL_RET.into()) && body.is_none() {
                     sig.ret = TySyn::Prim(Ty::Unit);
+                    // (a method of no lifetime or type parameters of its own, of a trait of none either, `fn create() ->
+                    // impl Form;`: its result through a type parameter is a hidden associated type of the trait,
+                    // `<T as Tr>::__rpitit_create`, with the bounds the `impl` writes (issue-102571). A call on a type
+                    // gives its impl's method's type, as before)
+                    if let Some(PTy::Impl(bs)) = &fs.ret
+                        && fs.generics.params.is_empty()
+                        && ow.generics.iter().all(|g| g.0 == "Self")
+                        && let Ok(mut names) = bound_names(bs)
+                    {
+                        // (`+ 'static`: the type outlives every lifetime; and Sized unless written `?Sized`, last, so
+                        // that Program::rpitit_shown shows the bounds as written)
+                        if bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'static")) {
+                            names.push("'static".to_owned());
+                        }
+                        if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
+                            names.push("Sized".to_owned());
+                        }
+                        let n = format!("{}{}", crate::types::RPITIT_PREFIX, fs.name);
+                        sig.ret = TySyn::Assoc(Box::new(ow.self_ty.clone()), n.clone());
+                        hidden = Some((n, names));
+                    }
                 }
                 // (a default method `fn bar() -> impl Sized { .. }`: the type is its body's, as for a free fn)
                 if sig.ret == TySyn::Named(IMPL_RET.into()) {
@@ -7052,6 +7074,9 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 // `panic::catch_unwind(|| Self::from_str(src))`))
                 if let Some(body) = body {
                     lift_closures(fs, body, &name, &mut sig, Some(&ow.self_ty), &mut sm)?;
+                }
+                if let Some((n, names)) = hidden {
+                    sm.assoc_bounds.push((ow.base.clone(), n, names));
                 }
                 sm.fns.push((name, sig));
                 mark_track_caller(item, &mut sm);
