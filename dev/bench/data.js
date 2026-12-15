@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797373559443,
+  "lastUpdate": 1797373570015,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -518418,6 +518418,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0cf015bd6c44fc652f355e9efa7c052019e91eb0"
         },
         "date": 1797370950971,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2205,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "63396115cbf232c457393c4d2efaf573c9e285d0",
+          "message": "Protect native macro workers and top-crate consumer paths (#2096)\n\n* Exercise uncovered catalog proc macros in the crate ratchet\n\n* Resolve qualified associated functions on Box\n\n* Keep match guard borrows out of the result\n\n* Preserve the standard socket address trait projection\n\n* Keep HashMap index value types for Quote repetition\n\n* Resolve partial collection types through FromIterator\n\n* Require native compilation for catalog proc macro consumers\n\n* Reject a different trait for a qualified Box function",
+          "timestamp": "2026-12-16T07:07:23+09:00",
+          "tree_id": "221189e4a3595d606dd5dffbe396823cc219c44d",
+          "url": "https://github.com/mizchi/zust/commit/63396115cbf232c457393c4d2efaf573c9e285d0"
+        },
+        "date": 1797373568520,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
