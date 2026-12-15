@@ -21,7 +21,22 @@ impl Count for &[u8; 2] {
     }
 }
 
+trait Marker {}
+impl Marker for &[u8; 4] {}
+
+trait Competing {
+    fn count_bytes(self, suffix: usize) -> usize;
+}
+
+impl<T: Marker> Competing for T {
+    fn count_bytes(self, suffix: usize) -> usize {
+        suffix
+    }
+}
+
 fn main() {
     assert_eq!(b"abc".count_bytes(2), 5);
     assert_eq!(b"ab".count_bytes(2), 12);
+    let array = b"abcd";
+    assert_eq!(array.count_bytes(12), 12);
 }

@@ -7628,7 +7628,15 @@ impl Cx<'_> {
             && !self.prog.ref_impl_defaults(method).is_empty()
         {
             let named = self.explicit_trait.as_ref().filter(|(name, _)| name == method).map(|(_, tr)| tr.as_str());
-            let overridden = self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t));
+            let has_array_method = |receiver| self.prog.prim_method(receiver, method).is_some_and(|id| {
+                self.prog.sigs[id as usize].has_self && self.self_fits(id, receiver)
+                    && (self.prog.blanket_method(method) != Some(id) || self.prog.blanket_applies(id, receiver))
+            });
+            let overridden = if matches!(inner, Ty::Array(..)) {
+                has_array_method(t)
+            } else {
+                self.prog.prim_self_method(t, method).is_some_and(|id| self.self_fits(id, t))
+            };
             if !overridden && (named.is_some() || !self.own_method_at(*inner, t, method)) {
                 let visible = |tr: &str| {
                     let short = tr.rsplit("__").next();
@@ -7649,7 +7657,7 @@ impl Cx<'_> {
                 if default.is_none()
                     && let Ty::Array(element, _) = *inner
                     && !mutable
-                    && self.prog.prim_self_method(*inner, method).is_none()
+                    && !has_array_method(*inner)
                     && !Program::std_inherent(Ty::Slice(element), method)
                 {
                     receiver_ty = Ty::Ref(false, intern(Ty::Slice(element)));
