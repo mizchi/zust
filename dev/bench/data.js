@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797332424456,
+  "lastUpdate": 1797332435159,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -314800,6 +314800,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 296.035,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4b3aa36f7f4af328459e6987da813ade957f01b",
+          "message": "Survey: write closed issues in issues.tsv as (N) (#2074)\n\nAlmost every row of cratebench/survey/issues.tsv named an issue that is\nclosed: the row stays after its fix lands, to name the fix, but the\nreports then showed the closed issue as the fix's tracking issue\n(#262 and #256 for reqwest's errors today).\n\nThe issue column is now N for an open issue, (N) for a closed one kept\nfor the record, or empty. A (N) row still names the fix; the reports\ncount it as having no open issue and show \"— (closed #N)\" (TODO.md:\n\"none yet (closed #N)\"), and the dashboard's table does the same. The\nhard-coded fixes for names zustc cannot find (#250, #254) are closed\ntoo. The by-issue tier table prints one line when no fix has an open\nissue. Rows: 50 of 52 are closed now; #28 and #144 stay open.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T19:45:53+09:00",
+          "tree_id": "183bcb7f84b035c0eae797293d27568bd6bf44f3",
+          "url": "https://github.com/mizchi/zust/commit/e4b3aa36f7f4af328459e6987da813ade957f01b"
+        },
+        "date": 1797332433711,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.075,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.453,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.98,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 44.066,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.932,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.594,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 25.492,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 491.092,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 298.723,
             "unit": "MiB"
           }
         ]
