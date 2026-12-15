@@ -16024,3 +16024,55 @@ fn part161_impl_trait_in_trait_objects_and_defining_uses_in_the_body() {
         ("trait Trait<T> {}\nimpl Trait<u32> for u8 {}\nfn f() -> Box<dyn Trait<impl Sized>> { Box::new(1u8) }\n", None, None),
     ]);
 }
+
+#[test]
+fn part161_defining_uses_follow_lexical_bindings() {
+    const UNKNOWN: &str = "type annotations needed (the return type of `hello` is not known from its body)";
+    let unrelated = Some((1, UNKNOWN));
+    part118_cases(&[
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+    }
+    if false {
+        let _value = [1i32, 2];
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        let (_value,) = ([1i32, 2],);
+        let _: &[i32] = &_value;
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        if let Some(_value) = Some([1i32, 2]) {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, unrelated, unrelated),
+        (r#"fn hello() -> [impl Sized; 2] {
+    if false {
+        let _value = hello();
+        {
+            let _value = [1u16, 2];
+            let _: &[u16] = &_value;
+        }
+        {
+            let _: &[i32] = &_value;
+        }
+    }
+    todo!()
+}
+"#, None, None),
+    ]);
+}

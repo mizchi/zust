@@ -29170,75 +29170,92 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
             _ => unify(a, b, out, 0),
         }
     }
-    fn stmts<'a>(b: &'a Block, out: &mut Vec<&'a Stmt>, depth: u32) {
-        if depth > 16 {
-            return;
-        }
-        for st in &b.stmts {
-            out.push(st);
-            match st {
-                Stmt::Expr(Expr::If(_, t, x), _) => {
-                    stmts(t, out, depth + 1);
-                    if let Some(x) = x.as_deref()
-                        && let Expr::Block(None, false, e) = x
-                    {
-                        stmts(e, out, depth + 1);
-                    }
-                }
-                Stmt::Expr(Expr::Block(None, false, b), _) => stmts(b, out, depth + 1),
-                _ => {}
-            }
-        }
-    }
-    let mut all = vec![];
-    stmts(&f.block, &mut all, 0);
-    fn name(p: &Pat) -> Option<&str> {
-        match p {
-            Pat::Ident(_, _, n, None) => Some(n.as_str()),
-            _ => None,
-        }
-    }
-    let is_me = |e: &Expr| matches!(e, Expr::Call(c, _) if matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me));
     fn local(e: &Expr) -> Option<&str> {
         match e {
-            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.as_str()),
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.as_str()),
             _ => None,
         }
     }
-    // (the locals holding the fn's own result, and those of a written type)
-    let mine: Vec<&str> = all.iter().filter_map(|st| match st {
-        Stmt::Let(p, None, Some(e), None, _) if is_me(e) => name(p),
-        _ => None,
-    }).collect();
-    if mine.is_empty() {
-        return None;
+    #[derive(Clone, Copy)]
+    enum Local<'a> {
+        Returned,
+        Written(&'a P),
+        Other,
     }
-    let typed: Vec<(&str, &P)> = all.iter().filter_map(|st| match st {
-        Stmt::Let(p, Some(t), Some(_), None, _) => name(p).zip(Some(t)),
-        _ => None,
-    }).collect();
-    let mut binds: Binds = vec![];
-    for st in &all {
-        match st {
-            Stmt::Let(_, Some(t), Some(e), None, _) => match e {
-                e if local(e).is_some_and(|x| mine.contains(&x)) => coerce(ret, t, &mut binds),
-                Expr::Ref(false, x) if local(x).is_some_and(|x| mine.contains(&x)) => {
-                    if let P::Ref(_, false, b) = t {
-                        unsize(ret, b, &mut binds, 0);
-                    }
-                }
-                _ => {}
-            },
-            Stmt::Expr(Expr::Assign(l, r, _), _) if local(l).is_some_and(|x| mine.contains(&x)) => {
-                if let Some(y) = local(r)
-                    && let Some((_, t)) = typed.iter().rev().find(|(n, _)| *n == y)
-                {
-                    coerce(t, ret, &mut binds);
-                }
+    type Locals<'a> = Vec<(&'a Pat, Local<'a>)>;
+    fn lookup<'a>(locals: &Locals<'a>, name: &str) -> Option<Local<'a>> {
+        locals.iter().rev().find_map(|(pat, kind)| {
+            let binds = match pat {
+                Pat::Ident(_, _, n, None) => n == name,
+                _ => crate::ast_closure::pat_binds_name_pub(pat, name),
+            };
+            binds.then_some(*kind)
+        })
+    }
+    fn returned(locals: &Locals<'_>, e: &Expr) -> bool {
+        matches!(local(e).and_then(|n| lookup(locals, n)), Some(Local::Returned))
+    }
+    fn condition_bindings<'a>(e: &'a Expr, locals: &mut Locals<'a>) {
+        match e {
+            Expr::Let(p, _) => locals.push((p, Local::Other)),
+            Expr::Binary(op, l, r, _) if op == "&&" => {
+                condition_bindings(l, locals);
+                condition_bindings(r, locals);
             }
+            Expr::Paren(e) => condition_bindings(e, locals),
             _ => {}
         }
     }
+    fn collect<'a>(block: &'a Block, me: &str, ret: &P, locals: &mut Locals<'a>, binds: &mut Binds, depth: u32) {
+        // Local items are in scope throughout their block and can shadow the function name.
+        if depth > 16 || block.stmts.iter().any(|st| matches!(st, Stmt::Item(_))) {
+            return;
+        }
+        let start = locals.len();
+        for st in &block.stmts {
+            match st {
+                Stmt::Let(pat, ty, init, els, _) => {
+                    if let (Some(t), Some(e)) = (ty, init) {
+                        if returned(locals, e) {
+                            coerce(ret, t, binds);
+                        } else if let (Expr::Ref(false, x), P::Ref(_, false, b)) = (e, t)
+                            && returned(locals, x)
+                        {
+                            unsize(ret, b, binds, 0);
+                        }
+                    }
+                    let kind = match (pat, ty, init, els) {
+                        (Pat::Ident(false, _, _, None), None, Some(Expr::Call(c, _)), None)
+                            if matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == me)
+                                && lookup(locals, me).is_none() => Local::Returned,
+                        (Pat::Ident(false, _, _, None), Some(t), _, _) => Local::Written(t),
+                        _ => Local::Other,
+                    };
+                    locals.push((pat, kind));
+                }
+                Stmt::Expr(Expr::Assign(l, r, _), _) if returned(locals, l) => {
+                    if let Some(Local::Written(t)) = local(r).and_then(|n| lookup(locals, n)) {
+                        coerce(t, ret, binds);
+                    }
+                }
+                Stmt::Expr(Expr::If(cond, t, e), _) => {
+                    let before_cond = locals.len();
+                    condition_bindings(cond, locals);
+                    collect(t, me, ret, locals, binds, depth + 1);
+                    locals.truncate(before_cond);
+                    if let Some(Expr::Block(None, false, e)) = e.as_deref() {
+                        collect(e, me, ret, locals, binds, depth + 1);
+                    }
+                }
+                Stmt::Expr(Expr::Block(None, false, b), _) => collect(b, me, ret, locals, binds, depth + 1),
+                _ => {}
+            }
+        }
+        locals.truncate(start);
+    }
+    let mut locals = f.sig.params.iter().map(|(pat, _)| (pat, Local::Other)).collect();
+    let mut binds = vec![];
+    collect(&f.block, me, ret, &mut locals, &mut binds, 0);
     fn fill(t: &P, binds: &Binds, depth: u32) -> Option<P> {
         if depth > 32 {
             return None;
