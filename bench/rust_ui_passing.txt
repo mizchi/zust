@@ -4099,6 +4099,7 @@ compile-fail	impl-trait/apit/impl-generic-mismatch-ab.rs
 compile-fail	impl-trait/associated-type-cycle.rs
 compile-fail	impl-trait/auto-trait-leakage/auto-trait-contains-err.rs
 run-pass	impl-trait/auto-trait-leakage/auto-trait-leak-rpass.rs
+compile-fail	impl-trait/auto-trait-leakage/auto-trait-leak.rs
 compile-fail	impl-trait/bare-trait-object-return.rs
 run-pass	impl-trait/basic-trait-impl.rs
 check-pass	impl-trait/bivariant-lifetime-liveness.rs
@@ -9083,6 +9084,7 @@ compile-fail	suggestions/non_ascii_ident.rs
 compile-fail	suggestions/non_copy_move_out_of_tuple.rs
 compile-fail	suggestions/only-replace-intended-coma-not-all-in-pattern.rs
 compile-fail	suggestions/only-suggest-removal-of-conversion-method-calls.rs
+compile-fail	suggestions/opaque-type-error.rs
 compile-fail	suggestions/option-content-move-from-tuple-match.rs
 compile-fail	suggestions/option-content-move.rs
 compile-fail	suggestions/option-content-move2.rs
