@@ -100,6 +100,12 @@ pub struct Rg {
     /// An `async fn`'s body, the closure its future runs (async_body): its address. Its result is the fn's written
     /// output, of the fn's regions (rg_closure_sig)
     pub async_body: usize,
+    /// That `async fn`'s output is an `impl Trait` (CloRg::opaque, rg_closure_sig): before edition 2024 for a fn that
+    /// is not generic, the lifetimes its bounds name (opaque_captures); a `+ 'a` bound's lifetime ('static too)
+    pub async_opaque: Option<(Option<Vec<String>>, Option<String>)>,
+    /// Within that body's closure: where the flows of its result are, the fn's body (rustc's span of the errors of
+    /// its hidden type)
+    pub opaque_at: Option<Sp>,
     /// The state of the check (RgSt), read through Deref: a function that never writes it reads an empty one
     pub st: Option<Box<RgSt>>,
 }
@@ -239,6 +245,8 @@ pub struct RgSt {
     /// lifetimes its bounds name, and 'static
     pub members: Vec<u32>,
     pub member_choices: Vec<u32>,
+    /// Where their errors are, if not at the latest flow into them: an `async fn`'s body (Rg::opaque_at)
+    pub member_at: Option<Sp>,
     /// How deep rel is in fn pointer types (rel_fn)
     pub fn_depth: u32,
     /// The pairs of regions (the value's, the place's, the variance) rel_fn relates within the outermost fn pointer
@@ -2864,7 +2872,8 @@ impl RgSt {
                 // (impl-trait/member-constraints/min-choice-reject-ambiguous.rs))
                 let fit: Vec<usize> = choices.iter().copied().filter(|&c| fits(c)).collect();
                 if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c])) {
-                    if let Some(&(_, sp)) = lower.iter().max_by_key(|x| (x.1.line, x.1.col)) {
+                    // (an `async fn`'s output: at its body, as rustc)
+                    if let Some(sp) = self.member_at.or_else(|| lower.iter().map(|x| x.1).max_by_key(|sp| (sp.line, sp.col))) {
                         errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
                     }
                 }
@@ -5465,10 +5474,12 @@ impl Cx<'_> {
         }
         let e0 = self.rg.edges.len();
         self.rg_constrain_dyn_local(e, t, sp);
-        self.rg.flow(prog, et, t, &tr, &rt, sp);
+        // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
+        let fsp = self.rg.opaque_at.unwrap_or(sp);
+        self.rg.flow(prog, et, t, &tr, &rt, fsp);
         if let Some(a) = self.rg.opaque_lt_r {
             for &r in &rt {
-                self.rg.edge(r, a, sp);
+                self.rg.edge(r, a, fsp);
             }
         }
         let e1 = self.rg.edges.len();
@@ -6571,7 +6582,7 @@ impl Cx<'_> {
     /// the callee's lifetimes and type parameters) or else its annotations: kept with the instances (Insts::closure_rg)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rg_closure_sig(&mut self, c: &Expr, cid: u32, params: &[Ty], ret: Ty, bound: Option<(String, Vec<String>, Vec<String>)>) {
-        let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
+        let Expr::Closure(_, inputs, ret_ann, body, cpos) = c else { return };
         let prog = self.prog;
         // (an `async fn`'s body: its result is the fn's output as written, `-> &'a u8` of `async fn f<'a, 'b>(..)`, whose
         //  regions are the fn's own; rustc checks the body as the fn's)
@@ -6582,6 +6593,14 @@ impl Cx<'_> {
             .filter(|r| count(prog, ret, 0) == Some(r.len()) && !r.is_empty());
         // (its captures' regions that are universal here: the function's own, related as it knows)
         let (caps, known, lts, self_tree, async_codes, ph) = self.rg_capture_codes(cid, async_ret.as_ref(), is_async_body);
+        // (an `async fn`'s `impl Trait` output (Rg::async_opaque): the codes of the lifetimes it names; not followed
+        // where one is not the fn's)
+        let opaque = is_async_body.then(|| self.rg.async_opaque.clone()).flatten().and_then(|(names, outlives)| {
+            let code = |l: &str| if l == "'static" { Some(R_STATIC) } else { lts.iter().find(|(n, _)| n == l).map(|x| x.1) };
+            let choices = names.and_then(|ns| ns.iter().map(|l| code(l)).collect::<Option<Vec<u8>>>());
+            let outlives = outlives.and_then(|l| code(&l));
+            (choices.is_some() || outlives.is_some()).then_some(crate::program::CloOpaque { choices, outlives, at: *cpos })
+        });
         let any_cap = caps.iter().any(|cs| cap_split(cs.clone()).1.is_some_and(|tr| tr.iter().any(|&c| c >= CLO_U || c < CAP_BOUND_END)));
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
@@ -6680,7 +6699,7 @@ impl Cx<'_> {
         }
         let mut g = self.insts.lock().unwrap();
         let async_body = is_async_body;
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph, opaque }));
         g.fx_log.push(cid);
     }
 
@@ -7132,6 +7151,25 @@ impl Cx<'_> {
         }
         if count(prog, self.ret, 0) == Some(rtr.len()) {
             rg.ret = Some(rtr);
+        }
+        // (an `async fn`'s body whose output is an `impl Trait` (CloRg::opaque): its result is the hidden type, of
+        // regions of its own, not the fn's: before edition 2024 each is one of the lifetimes the bounds name or
+        // 'static (rustc's member constraints, E0700: `async fn f(x: &u8) -> impl Sized { x }`), and each outlives a
+        // `+ 'a` bound's region (E0309 of a type parameter); reported at the fn's body, as rustc does. Not one that
+        // holds a closure, whose tree is of its captures)
+        if let Some(op) = clo.opaque.as_ref().filter(|_| !holds_closure(prog, self.ret, 0)) {
+            if let Some(tr) = rg.fresh(prog, self.ret).filter(|t| !t.is_empty()) {
+                if let Some(cs) = &op.choices {
+                    let mut choices: Vec<u32> = cs.iter().map(|&c| reg(&mut rg, c)).collect();
+                    choices.push(STATIC);
+                    rg.members = tr.clone();
+                    rg.member_choices = choices;
+                    rg.member_at = Some(op.at);
+                }
+                rg.opaque_lt_r = op.outlives.map(|c| reg(&mut rg, c));
+                rg.opaque_at = Some(op.at);
+                rg.ret = Some(tr);
+            }
         }
         // (regions from outside the closure: what the caller knows of them is not known here, nor needed; but the
         // function's own regions are related as it knows)

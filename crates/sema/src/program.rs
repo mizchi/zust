@@ -2345,6 +2345,19 @@ pub struct CloRg {
     pub async_body: bool,
     /// Those placeholders (an `async fn`'s body): each and its region's code
     pub ph: Vec<(u32, u8)>,
+    /// That body's fn's output is an `impl Trait` (regionck's Rg::async_opaque): what its result, the hidden type,
+    /// must be of the fn's regions
+    pub opaque: Option<CloOpaque>,
+}
+
+/// CloRg::opaque: before edition 2024, the codes of the lifetimes the bounds name, one of which (or 'static) each
+/// region of the hidden type must be (rustc's member constraints, E0700); a `+ 'a` bound's code, which each outlives;
+/// and where rustc reports either, the fn's body
+#[derive(Clone, Debug, Default)]
+pub struct CloOpaque {
+    pub choices: Option<Vec<u8>>,
+    pub outlives: Option<u8>,
+    pub at: crate::parse::Pos,
 }
 
 /// Program::prim_picks: a clone of the program starts it afresh
