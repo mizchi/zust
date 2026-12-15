@@ -7570,6 +7570,7 @@ fn rename_module_collisions_pass(
             mod_of_path.insert(m.0.clone(), i);
         }
     }
+    let trie = ModTrie::new(&mods);
     // 各スコープのトップレベルのアイテムの名前 (そのスコープの深さの `fn x` / `struct X` など)
     let mut defs: Vec<(Vec<u8>, usize, usize)> = vec![]; // (名前, スコープ, 名前のトークン)
     let mut extern_close: Vec<i32> = vec![];
@@ -7747,7 +7748,7 @@ fn rename_module_collisions_pass(
     //  entry `digest:common=crypto_common` of crates, `:common=crypto_common` for the root of the source (a bin's).
     //  As in rustc's extern prelude, every module of that crate sees the name, after its own names; the crate keeps its
     //  own name everywhere. (the crate's root: its module, or usize::MAX, the name) → the crate's module)
-    let crate_root = |m: usize| -> usize { if in_crate(m) { mod_of_path.get(&vec![mods[m].0[0].clone()]).copied().unwrap_or(usize::MAX) } else { usize::MAX } };
+    let crate_root = |m: usize| -> usize { if in_crate(m) { trie.get(ModTrie::ROOT, &mods[m].0[..1]).unwrap_or(usize::MAX) } else { usize::MAX } };
     let mut ext_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
@@ -7770,82 +7771,73 @@ fn rename_module_collisions_pass(
     }
     // (the module path a path from the extern prelude of the crate of scope `from` names: `common::block` →
     //  `crypto_common::block`)
-    let ext_path = |from: usize, segs: &[Vec<u8>]| -> Option<Vec<Vec<u8>>> {
+    // (as the module it names, if one: Some(None) where the path is the crate's but no module)
+    let ext_path = |from: usize, segs: &[Vec<u8>]| -> Option<Option<usize>> {
         if ext_alias.is_empty() {
             return None;
         }
         let t = *ext_alias.get(&(crate_root(from), segs.first()?.clone()))?;
-        let mut p = mods[t].0.clone();
-        p.extend(segs[1..].iter().cloned());
-        Some(p)
+        Some(trie.get(trie.node(t), &segs[1..]))
     };
     // モジュールのパス (`crate::a::b` / `a::b` / `self` / `super`) → mods の番号
+    // (the paths as ModTrie's nodes: from's module's, and its crate's root module's, joined with segments without being
+    // built)
     let resolve_mod = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
-        let mut base: Vec<Vec<u8>> = if from == usize::MAX { vec![] } else { mods[from].0.clone() };
+        let mut base: u32 = trie.node(from);
         // (クレートのモジュールの中の `crate::` はそのモジュール)
-        let croot: Vec<Vec<u8>> = if in_crate(from) { vec![mods[from].0[0].clone()] } else { vec![] };
+        let croot: Option<u32> = if in_crate(from) { trie.walk(ModTrie::ROOT, &mods[from].0[..1]) } else { None };
         let mut rest = segs;
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
-            base = croot.clone();
+            base = croot.unwrap_or(ModTrie::ROOT);
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"super") {
             // Follow explicit parent scopes before looking for imported modules there.
             while rest.first().is_some_and(|x| x.as_slice() == b"super") {
-                base.pop();
+                base = trie.parent(base);
                 rest = &rest[1..];
             }
         } else {
             // (相対パスで見つからなければ crate からとみなす)
-            let mut rel = base.clone();
-            rel.extend(rest.iter().cloned());
-            let hit = mod_of_path.get(&rel).copied();
+            let hit = trie.get(base, rest);
             // (a name of the crate's extern prelude, unless the scope binds the first name in the type namespace itself:
             // a module of that name (whose re-exports the path may go on through, `common::inner` with `pub use
             // crate::local::inner;` in it), or a type. Another crate's module of the name, which the root of the source
             // holds, is none of the crate's; a fn of the name is a value)
             if !ext_alias.is_empty() && !rest.is_empty() && rest.len() == segs.len() {
                 let own = |m: usize| !(crate_root(from) == usize::MAX && in_crate(m));
-                let mut first = base.clone();
-                first.push(segs[0].clone());
-                let local = mod_of_path.get(&first).copied().is_some_and(own) || ty_defs.contains(&(from, segs[0].clone()));
+                let local = trie.get(base, &segs[..1]).is_some_and(own) || ty_defs.contains(&(from, segs[0].clone()));
                 if !local {
                     if let Some(p) = ext_path(from, segs) {
-                        return mod_of_path.get(&p).copied();
+                        return p;
                     }
                 }
             }
             if let Some(i) = hit {
                 return Some(i);
             }
-            if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") {
-                let mut first = base.clone();
-                first.push(rest[0].clone());
-                if mod_of_path.contains_key(&first) {
-                    return None;
-                }
+            if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") && trie.get(base, &rest[..1]).is_some() {
+                return None;
             }
-            if !croot.is_empty() {
-                let mut rel = croot.clone();
-                rel.extend(rest.iter().cloned());
-                if let Some(i) = mod_of_path.get(&rel).copied() {
-                    return Some(i);
-                }
+            if let Some(croot) = croot
+                && let Some(i) = trie.get(croot, rest)
+            {
+                return Some(i);
             }
-            base = vec![];
+            base = ModTrie::ROOT;
         }
-        base.extend(rest.iter().cloned());
-        if base.is_empty() {
+        // (the empty path: the root of the source)
+        if base == ModTrie::ROOT && rest.is_empty() {
             return Some(usize::MAX);
         }
-        mod_of_path.get(&base).copied()
+        trie.get(base, rest)
     };
     // (a path from `::` (`::common::block`, edition 2018 on): the name of the crate's extern prelude, else a crate's
     // module; never a module or alias of the scope's. Then the crate root's module, as edition 2015 reads it)
     let resolve_lead = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         match ext_path(from, segs) {
-            Some(p) => mod_of_path.get(&p).copied(),
+            Some(p) => p,
             // (the crate's module by its own name: not through the names the root of the source (a bin) gives crates,
             // which are the bin's alone)
             None => mod_of_path.get(segs).copied().or_else(|| {
@@ -8175,9 +8167,7 @@ fn rename_module_collisions_pass(
                 .or_else(|| names.mod_alias.get(&(from, f.clone())).copied())
         });
         if let Some(m) = alias {
-            let mut p = mods[m].0.clone();
-            p.extend(segs[1..].iter().cloned());
-            return if segs.len() == 1 { Some(m) } else { mod_of_path.get(&p).copied() };
+            return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
         }
         resolve_mod(from, segs)
     };
@@ -8206,7 +8196,7 @@ fn rename_module_collisions_pass(
                 mods: &mods,
                 mod_pub: &mod_pub,
                 vis: &vis,
-                mod_of_path: &mod_of_path,
+                trie: &trie,
                 mod_alias: &mod_alias,
                 block_alias: &block_alias,
                 globs: $g,
@@ -10547,6 +10537,74 @@ fn other_ns_item(names: &Names, m: usize, n: &[u8], ns: u8, nn: &[u8]) -> Option
     }
 }
 
+/// The modules' paths (rename_module_collisions_pass's mods, and its mod_of_path: each path's first module) as a tree,
+/// a node for each path and each prefix of one: a module's path joined with segments (`super::a`, `crate::a::b`, an
+/// alias's `m::b`) is found from the module's node, without being built
+struct ModTrie<'a> {
+    /// (parent node, segment) → node
+    children: LMap<(u32, &'a [u8]), u32>,
+    parents: Vec<u32>,
+    /// the module of each node's path (the first one of it, as mod_of_path's)
+    module: Vec<Option<usize>>,
+    /// each module's node
+    of_mod: Vec<u32>,
+}
+
+impl<'a> ModTrie<'a> {
+    /// The empty path's node (the root of the source, usize::MAX as a module)
+    const ROOT: u32 = 0;
+
+    fn new(mods: &'a [(Vec<Vec<u8>>, usize, usize)]) -> Self {
+        let mut t = ModTrie { children: LMap::default(), parents: vec![0], module: vec![None], of_mod: Vec::with_capacity(mods.len()) };
+        for (i, m) in mods.iter().enumerate() {
+            let mut n = Self::ROOT;
+            for seg in &m.0 {
+                n = match t.children.get(&(n, seg.as_slice())) {
+                    Some(&c) => c,
+                    None => {
+                        let c = t.parents.len() as u32;
+                        t.children.insert((n, seg.as_slice()), c);
+                        t.parents.push(n);
+                        t.module.push(None);
+                        c
+                    }
+                };
+            }
+            if t.module[n as usize].is_none() {
+                t.module[n as usize] = Some(i);
+            }
+            t.of_mod.push(n);
+        }
+        t
+    }
+
+    /// Module m's node (the root's for usize::MAX)
+    fn node(&self, m: usize) -> u32 {
+        if m == usize::MAX { Self::ROOT } else { self.of_mod[m] }
+    }
+
+    fn parent(&self, n: u32) -> u32 {
+        self.parents[n as usize]
+    }
+
+    fn child(&self, n: u32, seg: &[u8]) -> Option<u32> {
+        self.children.get(&(n, seg)).copied()
+    }
+
+    /// The node of n's path with segs after it, if any path starts so
+    fn walk(&self, mut n: u32, segs: &[Vec<u8>]) -> Option<u32> {
+        for seg in segs {
+            n = self.child(n, seg)?;
+        }
+        Some(n)
+    }
+
+    /// The module of n's path with segs after it (mod_of_path's for the joined path)
+    fn get(&self, n: u32, segs: &[Vec<u8>]) -> Option<usize> {
+        self.walk(n, segs).and_then(|n| self.module[n as usize])
+    }
+}
+
 /// Name resolution through glob re-exports, globs of globs too, as the module `viewer` sees them: a glob brings the
 /// names visible from where it is written (`pub` ones, and all of an ancestor's: `use super::*;`), so a private
 /// `mod linux` in libc's unix/linux_like does not collide with new's `pub(crate) mod linux`. Each (viewer, module,
@@ -10556,7 +10614,8 @@ struct Names<'a> {
     mods: &'a [(Vec<Vec<u8>>, usize, usize)],
     /// whether each module is declared `pub` (in any form)
     mod_pub: &'a [bool],
-    mod_of_path: &'a LMap<Vec<Vec<u8>>, usize>,
+    /// the modules' paths (as mod_of_path's)
+    trie: &'a ModTrie<'a>,
     mod_alias: &'a LMap<(usize, Vec<u8>), usize>,
     block_alias: &'a [(usize, usize, Vec<u8>, usize, usize)],
     #[allow(dead_code)]
@@ -10598,10 +10657,8 @@ impl<'a> Names<'a> {
     /// m's child module seg, or one m imports by name (glibc's `bits` has `pub(crate) use super::sysdeps::..::{types};`),
     /// that viewer sees
     fn child(&self, viewer: usize, m: usize, seg: &[u8]) -> Option<usize> {
-        let mut p: Vec<Vec<u8>> = if m == usize::MAX { vec![] } else { self.mods[m].0.clone() };
-        p.push(seg.to_vec());
         let inner = self.within(viewer, m);
-        if let Some(&c) = self.mod_of_path.get(&p) {
+        if let Some(c) = self.trie.child(self.trie.node(m), seg).and_then(|n| self.trie.module[n as usize]) {
             if inner || self.mod_pub[c] {
                 return Some(c);
             }
