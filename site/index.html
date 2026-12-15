@@ -207,15 +207,16 @@
       // (the tests counted: the passing ones over the rate, as scripts/retro/extract.py counts them)
       if (n != null && v > 0) row.querySelector('.name small').textContent = `${fmt(n)} of ${fmt(Math.round(n / (v / 100)))}`;
     });
-  }).catch(() => {});
-  // (every kind together, from the retrospective's forecast dataset: the last CI run that measured every kind)
-  fetch('dashboard/data/forecast.json').then((r) => (r.ok ? r.json() : Promise.reject())).then((rows) => {
-    const a = rows.find((r) => r.kind === 'all');
-    if (!a) return;
-    const n = document.getElementById('ui-pending');
-    n.textContent = `All kinds, CI run ${a.commit.slice(0, 7)}: ${fmt(a.passing)} of ${fmt(a.applicable)} (${a.rate.toFixed(1)}%). `;
-    const l = document.createElement('a'); l.href = 'dashboard/#ui'; l.textContent = 'Over time, by kind.';
-    n.append(l); n.hidden = false;
+    // (every kind together, when the run measured every kind)
+    const ks = ['run_pass', 'check_pass', 'build_pass', 'compile_fail'];
+    if (ks.every((k) => u[k + '_passing'] != null && u[k + '_rate'] > 0)) {
+      const passing = ks.reduce((a, k) => a + u[k + '_passing'], 0);
+      const applicable = ks.reduce((a, k) => a + Math.round(u[k + '_passing'] / (u[k + '_rate'] / 100)), 0);
+      const p = document.getElementById('ui-pending');
+      p.textContent = `All kinds, CI run ${u.commit.slice(0, 7)}: ${fmt(passing)} of ${fmt(applicable)} (${(passing * 100 / applicable).toFixed(1)}%). `;
+      const l = document.createElement('a'); l.href = 'dashboard/#ui'; l.textContent = 'Over time, by kind.';
+      p.append(l); p.hidden = false;
+    }
   }).catch(() => {});
 })();
 </script>

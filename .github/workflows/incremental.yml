@@ -1,0 +1,104 @@
+name: Incremental
+
+# Every push to main: the builds of a GPUI app and a wasm-bindgen app (cratebench/incremental/apps), with cargo and with
+# zago (bench/incremental.py): cold, no-op, and after an edit of `fn main`. The rows are appended to
+# bench/incremental_log.tsv on main, in a commit that skips CI, and the retrospective dashboard shows them (the Pages
+# workflow runs after this one). Wall-clock times on a shared runner: they are recorded, not checked against a ceiling.
+#
+# Its own concurrency group, which a new push does not cancel: main moves more often than a run takes, and a run
+# cancelled each time would never measure. GitHub keeps one run pending at most, the newest.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: incremental
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # (as kpi-realworld.yml: the release profile as it is, with its LTO; kache and rust-cache for the build only)
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: v2.3.1
+          cache-executables: true
+          pr-comment: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "false"
+          shared-key: kpi
+          save-if: "false"
+      # (the linker zust's builds use in the other benchmarks)
+      - name: Install wild
+        run: command -v wild || cargo install --locked wild-linker@0.11.0
+      - name: Build
+        run: cargo build --release -p zustc -p zago
+      - name: Measure
+        env:
+          ZUST_INCREMENTAL_WORK: ${{ runner.temp }}/incremental
+          OUT: ${{ runner.temp }}/out
+        run: |
+          mkdir -p "$OUT"
+          python3 bench/incremental.py --reps 3 --json "$OUT/incremental.json" --log "$OUT/rows.tsv" --commit "${GITHUB_SHA::8}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: incremental
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+
+  # (the rows on main: appended to the log as main has it, so a run that ends after a later one still adds its own)
+  record:
+    needs: measure
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      statuses: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: incremental
+          path: ${{ runner.temp }}/out
+      - name: Append the rows to bench/incremental_log.tsv
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source scripts/publish-ci-report.sh
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for i in 1 2 3 4; do
+            git fetch -q origin main
+            git reset -q --hard FETCH_HEAD
+            # (the rows without their header line: the log has one)
+            tail -n +2 "$RUNNER_TEMP/out/rows.tsv" >> bench/incremental_log.tsv
+            git commit -q -m "Incremental builds measured on ${GITHUB_SHA::7} [skip ci]" bench/incremental_log.tsv
+            if publish_ci_report; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "::warning::could not append to bench/incremental_log.tsv (main moved on); the next push to main measures again"

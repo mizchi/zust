@@ -1,0 +1,12 @@
+[package]
+name = "incremental-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (not a member of zust's workspace)
+[workspace]
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"

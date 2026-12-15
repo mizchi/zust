@@ -47,7 +47,7 @@
       <a href="#tiles">Summary</a>
       <a href="#commits">Commits</a>
       <a href="#ui">tests/ui pass rate</a>
-      <a href="#progress">Open PRs and 90%</a>
+      <a href="#incr">GPUI and wasm-bindgen</a>
       <a href="#kpi">Speed KPIs</a>
       <a href="#code">Code size</a>
       <a href="#daily">By day</a>
@@ -94,25 +94,22 @@
     <div class="grid4" id="ui-grid"></div>
   </section>
 
-  <section class="sec" id="progress">
-    <h2>Open pull requests, and the way to 90%</h2>
-    <p class="note">What each open pull request adds to bench/rust_ui_ratchet.txt (the passing tests a branch may not
-      lose), against the base it was opened on: a PR stacked on another counts only its own part. Two PRs to main
-      that pass the same test count it twice. The days to 90% are at the pace of the CI runs on main in the two days
-      before the latest one: the same number of tests a day (linear), or the same share of the remaining tests a day
-      (geometric, which slows down as the easier tests are taken). Open pull requests as of <span id="pend-asof">—</span>.</p>
-    <div class="tiles small" id="fc-tiles"></div>
-    <div class="tablewrap"><table class="table" id="t-fc">
-      <thead><tr><th class="l">Kind</th><th>Applicable</th><th>Passing</th><th>Open PRs</th><th>With them</th><th>Needed for 90%</th><th>Tests a day</th><th>Days (linear)</th><th>Days (geometric)</th></tr></thead>
+  <section class="sec" id="incr">
+    <h2>Incremental builds of a GPUI app and a wasm-bindgen app</h2>
+    <p class="note">Measured by CI on each push to main (bench/incremental.py), with cargo (rustc's incremental debug
+      build) and with zago: a GPUI app (gpui 0.3.0, a window with a view) and a wasm-bindgen app (wasm-bindgen 0.2.130,
+      for wasm32-unknown-unknown). The edit build is the build after a line is added at the start of <code>fn main</code>,
+      the median of three. A zago build that fails shows the crate of its first error. Times are wall-clock seconds on a
+      GitHub runner, which move by 10–30% from run to run. Latest run: <span id="incr-asof">—</span>.</p>
+    <div class="tiles small" id="incr-tiles"></div>
+    <div class="tablewrap"><table class="table" id="t-incr">
+      <thead><tr><th class="l">App</th><th>Crates</th><th>cargo cold</th><th>cargo edit</th><th>zago cold</th><th>zago edit</th><th>zago / cargo, edit</th><th class="l">zago</th></tr></thead>
       <tbody></tbody>
     </table></div>
-    <details class="fold" open>
-      <summary>Open pull requests that raise the ratchet</summary>
-      <div class="tablewrap"><table class="table" id="t-pend">
-        <thead><tr><th class="l">PR</th><th class="l">Title</th><th class="l">Base</th><th>run-pass</th><th>check-pass</th><th>build-pass</th><th>compile-fail</th></tr></thead>
-        <tbody></tbody>
-      </table></div>
-    </details>
+    <div class="pair">
+      <figure><figcaption>GPUI app: edit build</figcaption><div class="chart" id="c-incr-gpui"></div></figure>
+      <figure><figcaption>wasm-bindgen app: edit build</figcaption><div class="chart" id="c-incr-wasm-bindgen"></div></figure>
+    </div>
   </section>
 
   <section class="sec" id="kpi">
@@ -146,13 +143,13 @@
   <details class="fold" id="method">
     <summary>How the numbers are made</summary>
     <ul>
-      <li>All data comes from <code>python3 scripts/retro/extract.py</code>, which reads git history, bench/kpi_log.tsv and the
-        benchmark history on the gh-pages branch. The Pages workflow reruns it after each benchmark run.</li>
+      <li>All data comes from <code>python3 scripts/retro/extract.py</code>, which reads git history, bench/kpi_log.tsv,
+        bench/incremental_log.tsv and the benchmark history on the gh-pages branch. The Pages workflow reruns it after
+        each benchmark run and each run of the Incremental workflow.</li>
       <li>Commits: <code>git log --no-merges</code> without github-actions[bot]. Days and hours are cut in UTC.</li>
       <li>KPI noise: the same binary measured again moves by about 0.01% (builds) and 0.1% (LSP).</li>
-      <li>Open pull requests: the Pages workflow lists them with the GitHub API when it builds the site; a PR's gain is
-        its head's bench/rust_ui_ratchet.txt less the one at its merge base with its base branch, by kind (0 for a kind
-        it has fewer of). The applicable tests are the last CI run's passing tests over its rate.</li>
+      <li>Incremental builds: bench/incremental_log.tsv, which the Incremental workflow appends to on main after each
+        push (one row per app and tool). cargo and zago build the same app in work directories of their own.</li>
       <li>Code size is counted on one first-parent commit every 3 hours. The peak on 11-16 is when the old and the new
         driver both existed.</li>
     </ul>
@@ -166,7 +163,7 @@
 
 <script>
 (() => {
-  const NAMES = ['hourly', 'ui', 'kpi', 'loc', 'daily', 'milestones', 'pending', 'forecast'];
+  const NAMES = ['hourly', 'ui', 'kpi', 'loc', 'daily', 'milestones', 'incremental'];
   const KINDS = [['run_pass', 'run-pass', 'builds, runs, same output'], ['check_pass', 'check-pass', 'accepted by zustc check'],
                  ['build_pass', 'build-pass', 'builds'], ['compile_fail', 'compile-fail', 'rejected at an annotated line']];
   const KPIS = [['edit_build_M', 'gen5000 edit one fn'], ['check_M', 'gen5000 check'], ['traits_check_M', 'traits check'],
@@ -446,44 +443,79 @@
     lines(document.getElementById('c-ecode'), rows, [['error_codes', 'Distinct error codes']], 'Distinct rustc error codes in the source over time', fmt);
   }
 
-  // ---- open pull requests and the forecast ----
-  function renderProgress(D, man) {
-    const all = D.forecast.find((r) => r.kind === 'all');
-    // (reached when nothing is needed; a rounded estimate of 0 with tests left is under a tenth of a day)
-    const days = (v, need) => (need === 0 ? 'reached' : v == null ? '—' : v < 0.1 ? 'less than 0.1 days' : `${v.toFixed(1)} days`);
-    const raised = D.pending.filter((r) => KINDS.some(([k]) => r[k + '_gain'] > 0));
-    document.getElementById('pend-asof').textContent = man.generated_at ? tfmt(new Date(man.generated_at)) : '—';
-    if (all) {
-      document.getElementById('fc-tiles').replaceChildren(
-        tile('All kinds on main', `${all.rate.toFixed(1)}%`, `${fmt(all.passing)} of ${fmt(all.applicable)} tests, CI run ${all.commit}`),
-        tile('With the open PRs', `${all.rate_with_pending.toFixed(1)}%`, `+${fmt(all.pending)} tests in ${raised.length} PRs`, all.pending > 0 ? 'good' : ''),
-        tile('Needed for 90%', fmt(all.needed), 'tests after the open PRs'),
-        tile('At the recent pace', days(all.days_linear, all.needed), `${all.pace_per_day == null ? '—' : fmt(all.pace_per_day)} tests a day; geometric ${days(all.days_geometric, all.needed)}`),
-      );
-    }
-    const name = (k) => (k === 'all' ? 'all kinds' : k);
-    document.querySelector('#t-fc tbody').replaceChildren(...D.forecast.map((r) => {
+  // ---- incremental builds of the GPUI and wasm-bindgen apps ----
+  const APPS = [['gpui', 'GPUI app'], ['wasm-bindgen', 'wasm-bindgen app']];
+  const secs = (v) => (v == null ? '—' : v < 10 ? `${v.toFixed(2)} s` : `${v.toFixed(1)} s`);
+  // (zago's state in a run: its edit build against cargo's, or where it stopped)
+  const zagoState = (z) => (!z ? 'not measured' : z.status === 'pass' ? 'builds'
+    : `${z.status === 'timeout' ? 'times out' : 'fails'}${z.failed_crate ? ` at ${z.failed_crate}` : ''}`);
+  function renderIncr(D) {
+    const rows = D.incremental.map((r) => ({...r, t: new Date(r.time)}));
+    const last = d3.max(rows, (r) => r.time);
+    document.getElementById('incr-asof').textContent = last ? `${rows.find((r) => r.time === last).commit}, ${tfmt(new Date(last))}` : 'none yet';
+    const latest = (app, tool) => rows.filter((r) => r.app === app && r.tool === tool).at(-1);
+    const tiles = [], trs = [];
+    APPS.forEach(([app, name]) => {
+      const c = latest(app, 'cargo'), z = latest(app, 'zago');
+      const ratio = c && z && c.edit_s != null && z.edit_s != null ? z.edit_s / c.edit_s : null;
+      if (ratio != null) tiles.push(tile(`${name}, edit build`, `${ratio.toFixed(2)}×`, `zago ${secs(z.edit_s)}, cargo ${secs(c.edit_s)}`, ratio <= 1.25 ? 'good' : 'bad'));
+      else if (z && z.status !== 'pass') tiles.push(tile(`${name}, zago`, z.status === 'timeout' ? 'times out' : 'fails',
+        `${z.failed_crate ? `at ${z.failed_crate}; ` : ''}cargo's edit build ${secs(c?.edit_s)}`, 'bad'));
+      else tiles.push(tile(`${name}, edit build`, '—', c || z ? `cargo ${secs(c?.edit_s)}, zago ${secs(z?.edit_s)}` : 'no run yet'));
       const tr = el('tr');
-      tr.append(el('td', {className: 'l mono'}, name(r.kind)), el('td', {}, fmt(r.applicable)), el('td', {}, `${fmt(r.passing)} (${r.rate.toFixed(1)}%)`),
-        el('td', {}, r.pending ? `+${fmt(r.pending)}` : '0'), el('td', {}, `${r.rate_with_pending.toFixed(1)}%`), el('td', {}, fmt(r.needed)),
-        el('td', {}, r.pace_per_day == null ? '—' : fmt(r.pace_per_day)), el('td', {}, days(r.days_linear, r.needed)), el('td', {}, days(r.days_geometric, r.needed)));
-      if (r.kind === 'all') tr.className = 'total';
-      return tr;
-    }));
-    const tb = document.querySelector('#t-pend tbody');
-    if (!D.pending.length) {
-      const tr = el('tr'); tr.append(el('td', {className: 'l', colSpan: 7}, 'No list of open pull requests in this build of the data.'));
-      tb.replaceChildren(tr);
+      const state = el('td', {className: 'l wrap'}, zagoState(z));
+      if (z && z.error) state.title = z.error;
+      tr.append(el('td', {className: 'l'}, name), el('td', {}, c && c.crates != null ? fmt(c.crates) : '—'),
+        el('td', {}, secs(c?.cold_s)), el('td', {}, secs(c?.edit_s)), el('td', {}, secs(z?.cold_s)), el('td', {}, secs(z?.edit_s)),
+        el('td', {}, ratio == null ? '—' : `${ratio.toFixed(2)}×`), state);
+      trs.push(tr);
+      incrChart(document.getElementById(`c-incr-${app}`), rows.filter((r) => r.app === app), name);
+    });
+    document.getElementById('incr-tiles').replaceChildren(...tiles);
+    if (!rows.length) {
+      const tr = el('tr'); tr.append(el('td', {className: 'l', colSpan: 8}, 'No run yet: the Incremental workflow writes bench/incremental_log.tsv on main.'));
+      trs.splice(0, trs.length, tr);
+    }
+    document.querySelector('#t-incr tbody').replaceChildren(...trs);
+  }
+  // (each tool's edit builds over time; a failed build has no point, and a run with one point is a dot)
+  function incrChart(node, rows, name) {
+    const C = series();
+    const ser = [['cargo', 'cargo'], ['zago', 'zago']].map(([k, n], i) => ({n, c: C[i], p: rows.filter((r) => r.tool === k && r.edit_s != null)}));
+    node.replaceChildren();
+    if (!ser.some((s) => s.p.length)) {
+      node.append(el('p', {className: 'note'}, 'No edit build measured yet.'));
       return;
     }
-    tb.replaceChildren(...raised.map((r) => {
-      const tr = el('tr');
-      const td = el('td', {className: 'l mono'}); td.append(el('a', {href: `https://github.com/mizchi/zust/pull/${r.pr}`}, `#${r.pr}`));
-      const base = el('td', {className: 'l mono'}, r.base === 'main' ? 'main' : (D.pending.find((q) => q.head === r.base) ? `#${D.pending.find((q) => q.head === r.base).pr}` : r.base));
-      tr.append(td, el('td', {className: 'l wrap'}, r.title + (r.draft ? ' (draft)' : '')), base,
-        ...KINDS.map(([k]) => el('td', {}, r[k + '_gain'] ? `+${fmt(r[k + '_gain'])}` : '')));
-      return tr;
-    }));
+    const lg = el('div', {className: 'legend'});
+    ser.forEach((s) => { const sp = el('span'); const sw = el('i'); sw.style.background = s.c; sp.append(sw, s.p.length ? s.n : `${s.n} (no build yet)`); lg.append(sp); });
+    node.append(lg);
+    const holder = el('div'); node.append(holder);
+    const {svg, W, h} = frame(holder, 220, `${name}: edit build time over time, cargo and zago`);
+    const pts = ser.flatMap((s) => s.p);
+    const y = d3.scaleLinear().domain([0, d3.max(pts, (r) => r.edit_s)]).nice();
+    const yt = y.ticks(5);
+    const m = {t: 10, r: 12, b: 24, l: measure(svg, yt.map(secs)) + 10};
+    y.range([h - m.b, m.t]);
+    const [t0, t1] = d3.extent(rows, (r) => r.t);
+    const x = d3.scaleTime().domain(t0 < t1 ? [t0, t1] : [d3.timeHour.offset(t0, -12), d3.timeHour.offset(t0, 12)]).range([m.l, W - m.r]);
+    axes(svg, x, y, m, W, h, secs, yt);
+    ser.forEach((s) => {
+      svg.append('path').datum(s.p).attr('fill', 'none').attr('stroke', s.c).attr('stroke-width', 1.6).attr('d', d3.line().x((r) => x(r.t)).y((r) => y(r.edit_s)));
+      svg.selectAll(null).data(s.p).enter().append('circle').attr('cx', (r) => x(r.t)).attr('cy', (r) => y(r.edit_s)).attr('r', 2.5).attr('fill', s.c);
+    });
+    const runs = [...new Set(rows.map((r) => r.time))].map((t) => ({t: new Date(t), time: t}));
+    const bis = d3.bisector((r) => r.t).center;
+    const focus = svg.append('line').attr('class', 'focus').attr('y1', m.t).attr('y2', h - m.b).style('display', 'none');
+    svg.append('rect').attr('fill', 'transparent').attr('x', m.l).attr('y', m.t).attr('width', W - m.l - m.r).attr('height', h - m.t - m.b)
+      .on('pointermove', (ev) => {
+        const run = runs[bis(runs, x.invert(d3.pointer(ev)[0]))];
+        const of = rows.filter((r) => r.time === run.time);
+        focus.attr('x1', x(run.t)).attr('x2', x(run.t)).style('display', null);
+        showTip(ev, [[`${tfmt(run.t)} · ${of[0].commit}`, 'mute'],
+          ...of.map((r) => [`${r.tool}: ${r.status === 'pass' ? `edit ${secs(r.edit_s)}, cold ${secs(r.cold_s)}` : zagoState(r)}`])]);
+      })
+      .on('pointerleave', () => { hideTip(); focus.style('display', 'none'); });
   }
 
   function renderDaily(D) {
@@ -496,11 +528,11 @@
     }));
   }
 
-  let D = null, M = null;
+  let D = null;
   function render() {
     if (!D) return;
     const S = summarize(D);
-    renderText(D, S); renderCommits(D); renderUI(D); renderProgress(D, M); renderKPI(D); renderCode(D); renderDaily(D);
+    renderText(D, S); renderCommits(D); renderUI(D); renderIncr(D); renderKPI(D); renderCode(D); renderDaily(D);
   }
   // The data directory follows the repo-retrospective/v1 contract: read the manifest, then the files it names.
   const getJSON = (f) => fetch(`data/${f}`).then((r) => { if (!r.ok) throw new Error(`${f}: ${r.status}`); return r.json(); });
@@ -509,7 +541,6 @@
       if (man.contract !== 'repo-retrospective/v1') throw new Error(`unsupported contract ${man.contract}`);
       const missing = NAMES.filter((n) => !man.datasets[n]);
       if (missing.length) throw new Error(`manifest lacks ${missing.join(', ')}`);
-      M = man;
       return Promise.all(NAMES.map((n) => getJSON(man.datasets[n].file)));
     })
     .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); })

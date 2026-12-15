@@ -1,0 +1,11 @@
+[package]
+name = "incremental-wasm-bindgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (not a member of zust's workspace)
+[workspace]
+
+[dependencies]
+wasm-bindgen = "=0.2.130"
