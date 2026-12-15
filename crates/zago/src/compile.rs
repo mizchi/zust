@@ -778,6 +778,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 continue;
             }
             found.extend(o.bins.iter().filter(|x| **x == b.name));
+            // (`zago test`: a bin is built as cargo builds it then, only for an integration test of its package to run
+            //  (`CARGO_BIN_EXE_<name>`); its unit tests are a test crate of their own, below)
+            if o.test && !pk.m.tests.iter().any(|t| missing_features(g, &r, n, t).is_empty() && test_unit_selected(o, &format!("{} (test {})", pk.m.name, t.name), t)) {
+                continue;
+            }
             // (`required-features`: a bin is built only when they are all on; asking for it by name says which miss:
             //  checked before any build script runs, with the names asked for)
             if !missing_features(g, &r, n, b).is_empty() {
@@ -856,15 +861,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     units.push((format!("{} (test {})", pk.m.name, t.name), t, true));
                 }
             }
-            // (`--lib`, `--bin x`, `--test x` ..: only those are built. `test = false` leaves a target out, unless it is
-            //  named (`--lib`, `--bin x`, `--test x`), as cargo runs it then; `--bins` and `--tests` do not name one)
-            let named = |w: &str| w == "(lib)" || (w.ends_with(')') && (w.starts_with("(bin ") || w.starts_with("(test ")));
-            units.retain(|u| {
-                if o.test_targets.is_empty() {
-                    return u.1.test;
-                }
-                o.test_targets.iter().any(|w| u.0.contains(w.as_str()) && (u.1.test || named(w)))
-            });
+            units.retain(|u| test_unit_selected(o, &u.0, u.1));
             for (label, t, with_lib) in units {
                 let mut deps = dev.clone();
                 if lib.is_some() {
@@ -1012,6 +1009,17 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
 
 /// The `required-features` of a bin that are off (`dep/feat` is a feature of the dependency `dep`, on the node this
 /// package's edge reaches)
+/// `zago test`: whether the test crate of a target is built (label: `pkg (lib)`, `pkg (bin x)`, `pkg (test x)`). With
+/// `--lib`, `--bin x`, `--test x` .. (BuildOpts::test_targets) only those are; `test = false` leaves a target out,
+/// unless it is named (`--lib`, `--bin x`, `--test x`), as cargo runs it then; `--bins` and `--tests` do not name one
+fn test_unit_selected(o: &BuildOpts, label: &str, t: &crate::manifest::Target) -> bool {
+    let named = |w: &str| w == "(lib)" || (w.ends_with(')') && (w.starts_with("(bin ") || w.starts_with("(test ")));
+    if o.test_targets.is_empty() {
+        return t.test;
+    }
+    o.test_targets.iter().any(|w| label.contains(w.as_str()) && (t.test || named(w)))
+}
+
 fn missing_features<'a>(g: &Graph, r: &resolve::Resolved, n: Node, b: &'a crate::manifest::Target) -> Vec<&'a String> {
     let on = |f: &String| -> bool {
         match f.split_once('/') {

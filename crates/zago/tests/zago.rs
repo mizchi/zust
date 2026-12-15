@@ -2195,6 +2195,31 @@ fn zago_outcomes(err: &str) -> std::collections::BTreeMap<String, String> {
     m
 }
 
+/// `zago test` builds a package's bins as `cargo test` does: only for its integration tests to run
+/// (`CARGO_BIN_EXE_`). A bin's unit tests are a test crate of their own, so a package without integration tests gets
+/// no bin
+#[test]
+fn test_builds_bins_only_for_integration_tests() {
+    let sc = Scratch::new("test-bins");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"tb\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"),
+        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"tb\"\nversion = \"0.1.0\"\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"hi\");\n}\n\n#[test]\nfn greets() {}\n"),
+    ]);
+    let m = sc.0.join("Cargo.toml");
+    let t = sc.0.join("t");
+    let (ok, _, err) = zago(&["test"], &m, &t);
+    assert!(ok, "{err}");
+    assert_eq!(zago_outcomes(&err).into_keys().collect::<Vec<_>>(), ["greets"], "{err}");
+    assert!(!t.join("zust/debug/tb").exists(), "the bin was built:\n{err}");
+    // (with an integration test, the bin is built for it)
+    sc.write(&[("tests/it.rs", "#[test]\nfn runs() {\n    assert!(std::path::Path::new(env!(\"CARGO_BIN_EXE_tb\")).exists());\n}\n")]);
+    let (ok, _, err) = zago(&["test"], &m, &t);
+    assert!(ok, "{err}");
+    assert_eq!(zago_outcomes(&err).into_keys().collect::<Vec<_>>(), ["greets", "runs"], "{err}");
+    assert!(t.join("zust/debug/tb").exists(), "{err}");
+}
+
 /// `zago test` runs the same tests as `cargo test`, with the same outcomes: the lib's unit tests (with a
 /// dev-dependency, `#[should_panic]` right and wrong, a `Result` test, two ignored), a bin's, and an integration test
 /// against the lib and the bin (`CARGO_BIN_EXE_`), from the package's directory. A failing test fails the run (101)

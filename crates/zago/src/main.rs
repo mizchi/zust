@@ -153,7 +153,8 @@ fn main() {
             "--all-features" => o.all_features = true,
             "--no-default-features" => o.no_default = true,
             "--target" => o.target = Some(val(&a)),
-            // (`zago test --bin x`: that bin's unit tests; the bins are all still built, for `CARGO_BIN_EXE_`)
+            // (`zago test --bin x`: that bin's unit tests; the bins are built only for the integration tests that run,
+            //  for `CARGO_BIN_EXE_`, as cargo builds them)
             "--bin" if cmd == "test" || cmd == "t" => only.push(format!("(bin {})", val(&a))),
             "--bin" => o.bins.push(val(&a)),
             "-j" | "--jobs" => o.jobs = Some(val(&a).parse().unwrap_or_else(|_| die("`-j` needs a number"))),
