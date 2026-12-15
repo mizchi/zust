@@ -100,6 +100,11 @@ fn iter_chain(src: &str) -> bool {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
+            // (a block's value, `-> impl DoubleEndedIterator<Item = T> { v.into_iter() }`: the iterator is what the fn
+            // returns, and its type is only the library's)
+            if j < b.len() && b[j] == b'}' {
+                return true;
+            }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
                 // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)

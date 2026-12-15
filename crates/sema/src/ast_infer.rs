@@ -8665,6 +8665,14 @@ impl Inf<'_> {
                 let base = self.prog.tuple_base(2);
                 self.adt(base, halves)
             }
+            // (a slice reference's, `<&[T] as IntoIterator>::into_iter`: its `iter`, `iter_mut` of a `&mut [T]`, as of a
+            // fn's tail for its `impl Iterator<Item = &T>` result)
+            "into_iter" if avs.is_empty() && let Some(Ty::Ref(m, Ty::Slice(_))) = self.resolve(r) => {
+                match self.prog.struct_index.get(if m { "IterMut" } else { "Iter" }) {
+                    Some(&b) => self.adt(b, vec![el]),
+                    None => self.var(),
+                }
+            }
             "iter" | "iter_mut" => {
                 let name = if n == "iter" { "Iter" } else { "IterMut" };
                 match self.prog.struct_index.get(name) {

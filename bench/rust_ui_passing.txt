@@ -4110,6 +4110,7 @@ compile-fail	impl-trait/confusing-lifetime-error-issue-79033.rs
 compile-fail	impl-trait/cross-return-site-inference.rs
 build-pass	impl-trait/defined-by-trait-resolution.rs
 check-pass	impl-trait/defining-use-uncaptured-non-universal-region-2.rs
+check-pass	impl-trait/defining-use-uncaptured-non-universal-region.rs
 compile-fail	impl-trait/diagnostics/fully-qualified-path-impl-trait.rs
 check-pass	impl-trait/different_where_bounds.rs
 check-pass	impl-trait/divergence.rs
@@ -4319,8 +4320,10 @@ check-pass	impl-trait/recursive-parent-trait-method-call.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant-closure.rs
 run-pass	impl-trait/region-escape-via-bound-contravariant.rs
 compile-fail	impl-trait/region-escape-via-bound.rs
+check-pass	impl-trait/rpit-assoc-pair-with-lifetime.rs
 compile-fail	impl-trait/rpit-not-sized.rs
 compile-fail	impl-trait/rpit/early_bound.rs
+check-pass	impl-trait/rpit/equal-lifetime-params-ok.rs
 check-pass	impl-trait/rpit/inherits-lifetime.rs
 compile-fail	impl-trait/rpit/non-defining-use-lifetimes.rs
 compile-fail	impl-trait/rpit/non-defining-use.rs
@@ -4688,6 +4691,7 @@ compile-fail	iterators/integral.rs
 run-pass	iterators/into-iterator-type-inference-shift.rs
 compile-fail	iterators/into_iter-when-iter-was-intended.rs
 compile-fail	iterators/invalid-iterator-chain-fixable.rs
+compile-fail	iterators/invalid-iterator-chain-in-return-position.rs
 compile-fail	iterators/invalid-iterator-chain-with-int-infer.rs
 compile-fail	iterators/invalid-iterator-chain.rs
 compile-fail	iterators/issue-28098.rs
@@ -4699,6 +4703,7 @@ compile-fail	iterators/iterator-does-not-need-into-iter.rs
 compile-fail	iterators/iterator-scope-collect-suggestion-81584.rs
 run-pass	iterators/iterator-type-inference-sum-15673.rs
 compile-fail	iterators/ranges.rs
+compile-fail	iterators/rpit-method-chain-no-ice.rs
 check-pass	iterators/rsplit-clone.rs
 compile-fail	iterators/string.rs
 compile-fail	iterators/vec-on-unimplemented.rs
@@ -5135,6 +5140,7 @@ check-pass	lint/issue-103317.rs
 compile-fail	lint/issue-103435-extra-parentheses.rs
 compile-fail	lint/issue-104392.rs
 compile-fail	lint/issue-104897.rs
+compile-fail	lint/issue-106991.rs
 check-pass	lint/issue-108155.rs
 check-pass	lint/issue-110573.rs
 check-pass	lint/issue-121070-let-range.rs
@@ -8190,6 +8196,7 @@ compile-fail	return/return-disjoint-regions.rs
 compile-fail	return/return-from-diverging.rs
 compile-fail	return/return-from-residual-sugg-issue-125997.rs
 compile-fail	return/return-impl-trait-bad.rs
+compile-fail	return/return-impl-trait.rs
 compile-fail	return/return-match-array-const.rs
 run-pass	return/return-nil.rs
 compile-fail	return/return-struct.rs
@@ -8943,6 +8950,7 @@ compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound-needing-mo
 compile-fail	suggestions/impl-on-dyn-trait-with-implicit-static-bound.rs
 compile-fail	suggestions/impl-trait-return-trailing-semicolon.rs
 compile-fail	suggestions/impl-trait-with-missing-bounds.rs
+compile-fail	suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs
 compile-fail	suggestions/import-trait-for-method-call.rs
 compile-fail	suggestions/import-visible-path-39175.rs
 compile-fail	suggestions/incompatible-types-in-try-expression-59756.rs
