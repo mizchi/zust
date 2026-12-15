@@ -1960,15 +1960,6 @@ impl Cx<'_> {
             None => None,
         };
         match e {
-            // (`&s[r.clone()]` / `s[r]` with a range value: the index of its written range, #304)
-            Expr::Index(..) | Expr::Ref(..) if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && self.range_value_index(e).is_some() => {
-                let Some(ne) = self.range_value_index(e) else { unreachable!() };
-                let ne: &Expr = self.keep_expr(ne);
-                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
-                self.expr(ne, expected)
-            }
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Struct(..) if self.ret_call == Some(e as *const Expr as usize) => {
                 self.ret_call = None;
                 self.dst_hint = self.sret;
@@ -1979,6 +1970,25 @@ impl Cx<'_> {
                 };
                 self.dst_hint = None;
                 r
+            }
+            // Calls can recurse through long chains of nested constructors. Leave
+            // the larger expression lowering frame off those recursive calls.
+            Expr::Call(..) => self.call(e, expected),
+            _ => self.expr_noncall(e, expected),
+        }
+    }
+
+    #[inline(never)]
+    fn expr_noncall(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        match e {
+            // (`&s[r.clone()]` / `s[r]` with a range value: the index of its written range, #304)
+            Expr::Index(..) | Expr::Ref(..) if crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) && self.range_value_index(e).is_some() => {
+                let Some(ne) = self.range_value_index(e) else { unreachable!() };
+                let ne: &Expr = self.keep_expr(ne);
+                if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                self.expr(ne, expected)
             }
             // (`&5` where a `&dyn Bar` is expected: the literal's type that type inference chose by the object's bound,
             // `u8` of the one `impl Bar for u8`, not the object)
@@ -2750,7 +2760,7 @@ impl Cx<'_> {
                 self.emit_return(v);
                 Ok(self.dead())
             }
-            Expr::Call(..) => self.call(e, expected),
+            Expr::Call(..) => unreachable!(),
             Expr::Closure(..) => self.closure_value(e, expected),
             Expr::Range(..) => self.range_value(e, expected),
             Expr::StructRest(pos) => Err(self.at(*pos, "base expression required after `..` (E0797)".into())),
