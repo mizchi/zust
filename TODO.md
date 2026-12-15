@@ -13,7 +13,8 @@ crate survey: each fix is ranked by the share of the surveyed crates' downloads 
 markers is written by `cratebench/survey/survey.py` (CI rewrites it after each survey on main); the full ranking is in
 [CRATES_SUPPORT.md](CRATES_SUPPORT.md#what-to-fix-by-importance) and on the
 [dashboard](https://mizchi.github.io/zust/crates/). Pick the top row whose issue is open; a row without an issue
-needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)).
+needs one filed first (then add it to [cratebench/survey/issues.tsv](cratebench/survey/issues.tsv)), and a row whose
+issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 

@@ -245,7 +245,7 @@
     const needs = (id) => fx.filter((g) => g.crates.includes(id));
     document.querySelector('#t-fail tbody').replaceChildren(...S.failing.map((c) => {
       const ns = needs(c.id), named = ns.filter((g) => g.issue), rest = ns.length - named.length;
-      const cell = el('td', {className: 'short', title: ns.map((g) => (g.issue ? `#${g.issue} ` : '') + g.fix).join('\n')});
+      const cell = el('td', {className: 'short', title: ns.map((g) => (g.issue ? `#${g.issue} ` : g.closed ? `(closed #${g.closed}) ` : '') + g.fix).join('\n')});
       named.forEach((g, i) => { if (i) cell.append(' '); cell.append(el('a', {href: ISSUES + g.issue}, `#${g.issue}`)); });
       if (rest) cell.append(`${named.length ? ' + ' : ''}${rest} without an issue`);
       if (!ns.length) cell.append('—');
@@ -294,7 +294,8 @@
     document.querySelector('#t-imp tbody').replaceChildren(...fx.slice(0, 40).map((g, i) => el('tr', {},
       el('td', {}, i + 1),
       el('td', {className: 'short', title: g.fix}, clip(g.fix, 90)),
-      el('td', {className: 'l'}, g.issue ? el('a', {href: ISSUES + g.issue}, `#${g.issue}`) : '—'),
+      el('td', {className: 'l'}, g.issue ? el('a', {href: ISSUES + g.issue}, `#${g.issue}`)
+        : g.closed ? el('span', {}, '— (closed ', el('a', {href: ISSUES + g.closed}, `#${g.closed}`), ')') : '—'),
       el('td', {}, `${g.share.toFixed(1)}%`), el('td', {}, g.crates.length),
       el('td', {className: 'short', title: g.alone.join(', ')}, g.alone.length ? `${g.alone.length}: ${g.alone.slice(0, 4).join(', ')}${g.alone.length > 4 ? ', …' : ''}` : '0'),
       el('td', {}, g.packages.length), el('td', {}, g.errors),
