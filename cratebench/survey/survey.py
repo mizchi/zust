@@ -584,7 +584,8 @@ def verify_proc_macro_consumers(rows, work):
         code, _, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=package)
         if code != 0:
             sys.exit(f"Proc macro consumer dependency resolution failed:\n{err}")
-        code, out, err, _ = sh([ZAGO, "run", "--locked"], cwd=package, env={"CARGO_TARGET_DIR": str(package / "target")})
+        code, out, err, _ = sh([ZAGO, "run", "--locked", "--proc-macro-compiler", "zustc"],
+                               cwd=package, env={"CARGO_TARGET_DIR": str(package / "target")})
         if code != 0:
             sys.exit(f"Proc macro consumers failed (exit {code}):\n{out}{err}")
     print("Macro consumers: async-trait, quote, strum_macros, syn, time-macros passed.")
