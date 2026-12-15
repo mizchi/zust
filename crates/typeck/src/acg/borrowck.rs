@@ -421,6 +421,12 @@ pub struct Bk {
     /// with the copied type: they hold what r holds, with each loan of a place that holds such values replaced by
     /// what that place's local holds (copy_masks, made by bk_check)
     copy_out: Vec<(u32, Ty, BorrowedContents)>,
+    /// Region of the autoref loan for a standard `Pin::as_mut` call.
+    pub pin_reborrows: Vec<(u32, u32)>,
+    /// Region tree of a pinned receiver whose pointee supplies the call result.
+    pin_copy_regions: Vec<(u32, Vec<u32>)>,
+    /// Access loans that can be replaced by their contents when polling a pin.
+    pin_access_loans: HashMap<u32, Vec<u32>>,
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
@@ -2437,8 +2443,9 @@ impl Bk {
                     // { next } => *next }` of `r = &mut self.state`))
                     if let Some((BorrowedContents::Pin, mask)) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut contents = Vec::new();
+                        let access = self.pin_access_loans.get(l).map_or(&[][..], Vec::as_slice);
                         ls.retain(|&loan| {
-                            if !mask[loan as usize] {
+                            if !mask[loan as usize] && !access.contains(&loan) {
                                 return true;
                             }
                             // A returned loan may point to another value of the future's type.
@@ -4137,7 +4144,29 @@ impl Cx<'_> {
 
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
-        self.bk_borrowed_contents(pin, future, BorrowedContents::Pin)
+        let copy = self.bk_borrowed_contents(pin, future, BorrowedContents::Pin);
+        if !self.bk.pin_reborrows.is_empty()
+            && let Some(regions) = self.bk.by_loc.iter().find_map(|(loc, &local)| {
+                (local == pin).then(|| self.rg.locals.get(loc)).flatten()
+            })
+            && !regions.is_empty()
+        {
+            self.bk.pin_copy_regions.push((copy, regions.clone()));
+        }
+        copy
+    }
+
+    pub(crate) fn bk_pin_reborrow(&mut self, call: &Expr) {
+        if !self.rg.on || self.rg.rerun || self.rg.closure.is_some() {
+            return;
+        }
+        let key = call as *const Expr as usize;
+        if let Some(&loan) = self.bk.recv_loans.get(&key)
+            && let Some(&(_, region)) = self.rg.owned_borrows.iter().chain(&self.rg.reborrows)
+                .find(|&&(source, _)| source == (key | super::regionck::RECV_KEY))
+        {
+            self.bk.pin_reborrows.push((loan, region));
+        }
     }
 
     /// A closure (instance sid) that only polls the pinned future `pin` (of type `Pin<&mut future>`) it captures by
@@ -7582,6 +7611,34 @@ impl Cx<'_> {
         }
         let mut bk = std::mem::take(&mut self.bk);
         bk.edges = self.b.cfg_edges();
+        if self.rg.on && !self.rg.rerun && !bk.pin_copy_regions.is_empty() {
+            for &(loan, region) in &bk.pin_reborrows {
+                let mut reached = vec![region];
+                let mut index = 0;
+                while reached.len() <= 64 && let Some(&r) = reached.get(index) {
+                    for next in self.rg.edges.iter().filter(|edge| edge.0 == r).map(|edge| edge.1)
+                        .chain(self.rg.known.iter().filter(|edge| edge.0 == r).map(|edge| edge.1))
+                    {
+                        if !reached.contains(&next) {
+                            reached.push(next);
+                        }
+                    }
+                    index += 1;
+                }
+                if reached.len() > 64 || reached.contains(&super::regionck::STATIC) {
+                    continue;
+                }
+                for (copy, regions) in &bk.pin_copy_regions {
+                    // Pin's reference region comes first. Keep every loan that
+                    // also reaches the pointee, which may carry it into the output.
+                    if let [access, contents @ ..] = regions.as_slice()
+                        && reached.contains(access) && !contents.iter().any(|r| reached.contains(r))
+                    {
+                        bk.pin_access_loans.entry(*copy).or_default().push(loan);
+                    }
+                }
+            }
+        }
         // (one mask for each copied type: it depends on the type and the loans only)
         let mut by_ty = Vec::new();
         for &(c, u, kind) in &bk.copy_out {

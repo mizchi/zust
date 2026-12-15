@@ -6154,7 +6154,7 @@ impl Cx<'_> {
                         *slot = Some(*a);
                     }
                 }
-                let (mut fid, _) = match self.resolve_call(d, &recv, sol, None, span) {
+                let (mut fid, selected) = match self.resolve_call(d, &recv, sol, None, span) {
                     Ok(x) => x,
                     // (a method whose where clauses this type does not meet has no entry, as in rustc: `fn m(&self)
                     // where Self::A: Foo` of `impl<T> Tr for T { type A = (); }`)
@@ -6171,6 +6171,17 @@ impl Cx<'_> {
                     }
                     Err(e) => return Err(e),
                 };
+                if self.user_code && tr == "Future" && !self.prog.tdb.user.contains(tr)
+                    && self.prog.names[d as usize].path_tail() == Some("poll")
+                    && let Ty::Struct(poll) = selected.ret && self.std_struct_name(poll) == "Poll"
+                    && let &[actual] = self.prog.structs[poll as usize].args.as_slice()
+                    && !self.prog.has_param(actual) && !self.prog.holds_placeholder(actual, 0)
+                    && let Some((_, expected)) = self.dyn_bindings(tr0).into_iter().find(|(name, _)| name == "Output")
+                    && !self.prog.has_param(expected) && !self.prog.holds_placeholder(expected, 0) && actual != expected
+                {
+                    return err(span, format!("type mismatch resolving `<{} as Future>::Output == {}`: it is `{}` (E0271)",
+                        self.prog.tn(t), self.prog.tn(expected), self.prog.tn(actual)));
+                }
                 // A method of a generic impl (`impl<T> Tr for W<T>`) is instantiated further
                 if (fid as usize) < self.prog.sigs.len() && self.prog.sigs[fid as usize].is_generic() {
                     let g = self.prog.sigs[fid as usize].generics.len();
