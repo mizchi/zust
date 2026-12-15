@@ -11348,11 +11348,21 @@ impl Program {
     }
 
     /// Read a trait impl predicate or associated value with the full argument list of each owning trait.
-    pub(crate) fn resolve_impl_bound_ty(
+    pub fn resolve_impl_bound_ty(
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
         self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+    }
+
+    /// The nominal type whose Future layout clause receives these predicates.
+    pub fn future_impl_base(&self, header: &crate::types::Summary, names: &[&str]) -> Option<u32> {
+        if header.impl_trait.as_deref() != Some("Future") || self.tdb.user.contains("Future") {
+            return None;
+        }
+        let ty = header.impl_self_ty.as_ref()?;
+        let Ty::Struct(id) = self.resolve_g(ty, names).ok()? else { return None };
+        self.tdb.has_future_output_binding(self, Ty::Struct(id)).then(|| self.base_of(id))
     }
 
     /// Resolve a bound argument in the environment that declared its projections.
@@ -14711,8 +14721,11 @@ impl Program {
             }
             _ => return None,
         };
-        let Ty::Dyn(bounds) = object else { return None };
-        self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        if let Ty::Dyn(bounds) = object {
+            self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        } else {
+            self.builtin_async_output(object)
+        }
     }
 
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
