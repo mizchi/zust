@@ -5604,7 +5604,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-record-method"), true);
         }
-        let const_generic_method = bool_method || array_view
+        let const_generic_method = bool_method || array_view || string_view
             || value_method && sig.params.len() == 1 && sig.ret == ow.self_ty;
         if sig.is_const && generic_constructor && sig.preds.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)))
