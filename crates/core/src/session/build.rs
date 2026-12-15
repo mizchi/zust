@@ -495,6 +495,111 @@ fn prep_spans(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((rest.get(..own)?, rest.get(own..end)?, rest.get(end..)?))
 }
 
+/// The interface part of a crate's expansion cache (`<crate>.prep`), read without the crate's own text (megabytes,
+/// which a dependency not compiled here does not need): the interface and its spans, the macros it exports, and
+/// where the own text is in the file. None unless the file is pkey's, read as the whole is (the header after the key
+/// with proc locations alone, proc_header; with macro spans, spans)
+struct PrepIface {
+    stub: String,
+    stub_spans: Option<crate::macro_spans::MacroSpans>,
+    exports: String,
+    own_at: u64,
+    own_len: usize,
+}
+
+fn read_prep_iface(path: &std::path::Path, pkey: &[u8], proc_header: bool, spans: bool) -> Option<PrepIface> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut read_at = |at: u64, n: usize| read_part(&mut f, at, n);
+    let head = read_at(0, len.min(4096) as usize)?;
+    let (k, rest) = split_line(&head)?;
+    if k != pkey {
+        return None;
+    }
+    let (has_spans, rest) = if proc_header {
+        rest.strip_prefix(b"proc locations\n").map_or((false, rest), |rest| (true, rest))
+    } else {
+        (spans, rest)
+    };
+    // (the spans' lengths, the own text's spans (not read) and the interface's)
+    let mut at = (head.len() - rest.len()) as u64;
+    let mut stub_spans = None;
+    if has_spans {
+        let (line, after) = split_line(rest)?;
+        let (own, stub) = std::str::from_utf8(line).ok()?.split_once(' ')?;
+        let (own, stub): (u64, usize) = (own.parse().ok()?, stub.parse().ok()?);
+        at += (rest.len() - after.len()) as u64;
+        if stub > 0 {
+            stub_spans = Some(crate::macro_spans::MacroSpans::from_bytes(&read_at(at + own, stub)?)?);
+        }
+        at += own + stub as u64;
+    }
+    let lens = read_at(at, len.checked_sub(at)?.min(48) as usize)?;
+    let (own_len, after) = split_line(&lens)?;
+    let (exports_len, after) = split_line(after)?;
+    let own_len: usize = std::str::from_utf8(own_len).ok()?.parse().ok()?;
+    let exports_len: usize = std::str::from_utf8(exports_len).ok()?.parse().ok()?;
+    let own_at = at + (lens.len() - after.len()) as u64;
+    let rest_at = own_at.checked_add(own_len as u64)?;
+    let rest = String::from_utf8(read_at(rest_at, len.checked_sub(rest_at)? as usize)?).ok()?;
+    let exports_start = rest.len().checked_sub(exports_len)?;
+    if !rest.is_char_boundary(exports_start) {
+        return None;
+    }
+    let exports = rest[exports_start..].to_string();
+    let mut stub = rest;
+    stub.truncate(exports_start);
+    Some(PrepIface { stub, stub_spans, exports, own_at, own_len })
+}
+
+/// n bytes of f from at
+fn read_part(f: &mut std::fs::File, at: u64, n: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut b = vec![0u8; n];
+    f.read_exact(&mut b).ok()?;
+    Some(b)
+}
+
+/// The own texts of the crates prepared for a build (own_v), with those of the dependencies whose expansion cache
+/// gave only their interface (read_prep_iface): where they are, read when asked, and the cache's key, which tells
+/// the text as its text_key would
+#[derive(Default)]
+struct OwnTexts {
+    lazy: Vec<Option<(std::path::PathBuf, u64, usize)>>,
+    keys: Vec<Option<String>>,
+}
+
+impl OwnTexts {
+    fn new(n: usize) -> Self {
+        OwnTexts { lazy: vec![None; n], keys: vec![None; n] }
+    }
+
+    /// The own text of crate j (own: own_v[j]'s)
+    fn text<'a>(&self, own: &'a str, j: usize) -> std::borrow::Cow<'a, str> {
+        let Some((path, at, len)) = &self.lazy[j] else { return std::borrow::Cow::Borrowed(own) };
+        let read = std::fs::File::open(path.as_path()).ok().and_then(|mut f| read_part(&mut f, *at, *len));
+        // (the file changed under the build: its own text is not this one's, as an error)
+        std::borrow::Cow::Owned(read.and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| {
+            panic!("internal: the expansion cache {} changed while it was read", path.display())
+        }))
+    }
+
+    /// A key of crate j's own text (own: own_v[j]'s), for kept_text_by: by its expansion's cache key, without
+    /// reading it, when it was kept or made under one
+    fn key(&self, own: &str, j: usize) -> Key {
+        match &self.keys[j] {
+            Some(k) => {
+                let mut h = KeyHasher::new();
+                h.add("expansion");
+                h.add(k);
+                h.finish()
+            }
+            None => crate::key::text_key(own.as_bytes()),
+        }
+    }
+}
+
 fn object_hash(b: &[u8]) -> crate::key::Key {
     crate::key::text_key(b)
 }
@@ -1921,14 +2026,20 @@ impl Session {
     /// from has no text: nothing is kept). With ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an
     /// error
     fn kept_text(&self, out_dir: &std::path::Path, name: &str, what: &str, inputs: &[&str], make: impl Fn() -> Option<String>) -> Option<String> {
+        let keys: Vec<Key> = if self.opts.no_cache { vec![] } else { inputs.iter().map(|x| crate::key::text_key(x.as_bytes())).collect() };
+        self.kept_text_by(out_dir, name, what, &keys, make)
+    }
+
+    /// kept_text, by its inputs' keys (each input's text_key, or a key that tells it as well: OwnTexts::key)
+    fn kept_text_by(&self, out_dir: &std::path::Path, name: &str, what: &str, keys: &[Key], make: impl Fn() -> Option<String>) -> Option<String> {
         if self.opts.no_cache {
             return make();
         }
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add(what);
-        for x in inputs {
-            h.add(&crate::key::text_key(x.as_bytes()));
+        for k in keys {
+            h.add(k);
         }
         let key = key_hex(h.finish());
         let p = out_dir.join(format!("{name}.{what}").as_str());
@@ -4019,11 +4130,13 @@ impl Session {
             let mut pub_uses: Vec<Option<Vec<(String, String, String)>>> = vec![None; crates.len()];
             let mut location_exports = vec![None; crates.len()];
             let mut macro_aliases = vec![None; crates.len()];
+            // (the own texts of the dependencies kept with their interface only, read when asked)
+            let mut own_texts = OwnTexts::new(crates.len());
             let mut defs: Vec<String> = (0..crates.len()).map(|i| {
                 let mut qualified = String::new();
                 if need[i] {
                     let source = &loaded[i].as_ref().unwrap().0;
-                    let exported = self.kept_text(out_dir, &crates[i].name, "macro-defs", &[source], || Some(crate::macros::macro_defs(source))).unwrap_or_default();
+                    let exported = self.kept_text_by(out_dir, &crates[i].name, "macro-defs", &[text_keys[i]], || Some(crate::macros::macro_defs(source))).unwrap_or_default();
                     crate::macros::append_dependency_macros(&mut qualified, &exported, &crates[i].name);
                 }
                 qualified
@@ -4053,8 +4166,9 @@ impl Session {
                             && let Some((source, _)) = &own_v[j]
                         {
                             let aliases = macro_aliases[j].get_or_insert_with(|| {
-                                let make = || crate::macros::exported_macro_aliases(source, &crates[j].name, &defs[j]);
-                                match self.kept_text(out_dir, &crates[j].name, "macro-aliases", &[source, &defs[j]], || encode_paths(&make())) {
+                                let make = || crate::macros::exported_macro_aliases(&own_texts.text(source, j), &crates[j].name, &defs[j]);
+                                let keys = [own_texts.key(source, j), crate::key::text_key(defs[j].as_bytes())];
+                                match self.kept_text_by(out_dir, &crates[j].name, "macro-aliases", &keys, || encode_paths(&make())) {
                                     Some(text) => decode_paths(&text),
                                     None => make(),
                                 }
@@ -4098,11 +4212,16 @@ impl Session {
                     for &j in &dependencies {
                         if crates[j].proc_macro.is_none() {
                             let uses = pub_uses[j].get_or_insert_with(|| {
-                                let source = &own_v[j].as_ref().or(loaded[j].as_ref()).unwrap().0;
-                                let make = || encode_triples(&crate::pm::pub_uses(source));
-                                match self.kept_text(out_dir, &crates[j].name, "pub-uses", &[source], make) {
+                                // (its own text, else its text as loaded: read only when it is not kept)
+                                let (source, key) = match &own_v[j] {
+                                    Some((own, _)) => (own.as_str(), own_texts.key(own, j)),
+                                    None => (loaded[j].as_ref().unwrap().0.as_str(), text_keys[j]),
+                                };
+                                let text = || if own_v[j].is_some() { own_texts.text(source, j) } else { std::borrow::Cow::Borrowed(source) };
+                                let make = || encode_triples(&crate::pm::pub_uses(&text()));
+                                match self.kept_text_by(out_dir, &crates[j].name, "pub-uses", &[key], make) {
                                     Some(text) => decode_triples(&text),
-                                    None => crate::pm::pub_uses(source),
+                                    None => crate::pm::pub_uses(&text()),
                                 }
                             });
                             if crates[j].aliases.is_empty() {
@@ -4150,7 +4269,16 @@ impl Session {
                             let source = unwrap_workspace_lib(source, &crates[j]);
                             let make = || crate::macros::exported_builtin_macros(source, &crates[j].name);
                             let encode = || encode_paths(&make().into_iter().map(|(path, m)| (path, builtin_name(m).to_string())).collect::<Vec<_>>());
-                            match self.kept_text(out_dir, &crates[j].name, "builtin-macros", &[source], encode) {
+                            // (the text as loaded, by its key, unwrapped as its spec tells)
+                            let key = {
+                                let mut h = KeyHasher::new();
+                                h.add("unwrapped");
+                                h.add(&text_keys[j]);
+                                h.add(&crates[j].lib);
+                                h.add(&crates[j].name);
+                                h.finish()
+                            };
+                            match self.kept_text_by(out_dir, &crates[j].name, "builtin-macros", &[key], encode) {
                                 Some(text) => decode_paths(&text).into_iter().filter_map(|(path, m)| Some((path, builtin_of(&m)?))).collect::<Vec<_>>(),
                                 None => make(),
                             }
@@ -4258,6 +4386,35 @@ impl Session {
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
+                // (a dependency not compiled here, kept: its interface and exports read, not its own text, which
+                // own_texts reads when asked (a library's macro aliases and re-exports, kept by its cache key))
+                if cache_expansion && !compiled[i] && std::env::var_os("ZUSTC_NO_LAZY_OWN").is_none()
+                    && let Some(p) = read_prep_iface(pp.as_path(), pkey.as_bytes(), track_proc_locations && !track_macro_spans, track_macro_spans)
+                {
+                    // (a cached proc macro's output, as when the whole is read: its own text looked at only until
+                    // one is found)
+                    let pm = crate::lexer::PM_MARK;
+                    if !pms.is_empty() && !crate::lexer::PM_EXPANDED.load(std::sync::atomic::Ordering::Relaxed) {
+                        let lazy = Some((pp.clone(), p.own_at, p.own_len));
+                        let own_marked = || OwnTexts { lazy: vec![lazy.clone()], keys: vec![None] }.text("", 0).contains(pm);
+                        if p.stub.contains(pm) || p.exports.contains(pm) || own_marked() {
+                            crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let mut map = map;
+                    map.macro_spans = None;
+                    dep_v[i] = prepare_stub.then(|| {
+                        let mut stub_map = map.clone();
+                        stub_map.macro_spans = p.stub_spans;
+                        (p.stub, stub_map)
+                    });
+                    own_v[i] = Some((String::new(), map));
+                    own_texts.lazy[i] = Some((pp.clone(), p.own_at, p.own_len));
+                    own_texts.keys[i] = Some(pkey.clone());
+                    self.ws_expanded[i] = true;
+                    crate::macros::append_dependency_macros(&mut defs[i], &p.exports, &crates[i].name);
+                    continue;
+                }
                 let old_prep = cache_expansion.then(|| std::fs::read(pp.as_path()).ok()).flatten();
                 if let Some(old) = old_prep.as_deref() {
                     if let Some((k, rest)) = split_line(old) {
@@ -4305,6 +4462,7 @@ impl Session {
                                     (body[own_len..exports_start].to_string(), stub_map)
                                 });
                                 own_v[i] = Some((body[..own_len].to_string(), map));
+                                own_texts.keys[i] = Some(pkey.clone());
                                 self.ws_expanded[i] = true;
                                 crate::macros::append_dependency_macros(&mut defs[i], &body[exports_start..], &crates[i].name);
                                 continue;
@@ -4494,6 +4652,9 @@ impl Session {
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 dep_v[i] = stub;
                 own_v[i] = Some((exp, map));
+                if cache_expansion {
+                    own_texts.keys[i] = Some(pkey.clone());
+                }
                 self.ws_expanded[i] = true;
             }
             if self.opts.time {
