@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797317768756,
+  "lastUpdate": 1797317779078,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -509514,6 +509514,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/21f9b208e0f96ab206b8133f5d2e79493b2e2d29"
         },
         "date": 1797315129211,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2202,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1687,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6524,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4af679a3d2055c2c32a56202e20db80cf5d4c921",
+          "message": "Resolve associated types through layered service and future bounds (#2068)\n\n* Infer associated responses after selecting the request type\n\n* Propagate caller trait arguments through borrowed receivers\n\n* Validate associated projections used during type layout\n\n* Resolve future outputs through inherited and blanket bounds\n\n* Preserve trait arguments in field types and caller bounds",
+          "timestamp": "2026-12-15T15:40:10+09:00",
+          "tree_id": "dc1bc55deb5510b4c30c3960c4165f99e0291f60",
+          "url": "https://github.com/mizchi/zust/commit/4af679a3d2055c2c32a56202e20db80cf5d4c921"
+        },
+        "date": 1797317777614,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
