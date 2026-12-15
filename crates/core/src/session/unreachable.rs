@@ -44,9 +44,15 @@ pub(super) fn first_error(
             && !original[at + 7..].starts_with(ident)
     });
     // (another crate's fn (one of a dependency's, in a workspace crate's source) is only a name in `calls`, the walk
-    // being of the crate's own fns: one that is no free fn is not looked at, and one whose text has no `!`, which a
-    // result of `!` needs, is not parsed. The name's entry is the same: `calls` takes a name's fns in any order)
+    // being of the crate's own fns: one that is no free fn is not looked at, and one whose text writes no result of
+    // `!` is not parsed. The name's entry is the same: `calls` takes a name's fns in any order)
     let ol = if own_lines > 0 { own_lines } else { written_lines.len() };
+    // (a fn whose result may be `!`: `-> !`, or an async one's `-> __AsyncFut<!>`. Another `!` (a macro's call, `!=`)
+    // makes none)
+    let may_be_never = |text: &str| text.match_indices('!').any(|(i, _)| {
+        let before = text[..i].trim_end();
+        before.ends_with("->") || before.ends_with('<')
+    });
     let mut other_fns: Vec<&str> = vec![];
     let functions: Vec<_> = items.iter().filter_map(|item| {
         let text = src.get(item.start..item.end)?;
@@ -55,7 +61,7 @@ pub(super) fn first_error(
             if item.kind != ItemKind::Normal {
                 return None;
             }
-            if !text.contains('!') && let Some(name) = fn_item_name(text) {
+            if !may_be_never(text) && let Some(name) = fn_item_name(text) {
                 other_fns.push(name);
                 return None;
             }
