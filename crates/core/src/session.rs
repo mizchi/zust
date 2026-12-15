@@ -5796,7 +5796,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                     });
                 }
                 let holed = f.sig.ret.as_ref().and_then(|t| match t {
-                    crate::parse::Ty::Impl(_) => crate::ast_summary::opaque_fn_type(t).map(|_| t.clone()),
+                    crate::parse::Ty::Impl(bounds) => {
+                        (prog.has_std_future_output_bound(bounds) || crate::ast_summary::opaque_fn_type(t).is_some()).then(|| t.clone())
+                    }
                     _ => Some(opaque_holes(t)),
                 });
                 prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));

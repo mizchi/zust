@@ -6875,6 +6875,11 @@ impl Cx<'_> {
 
     /// 組み込みの AsRef の結果の型
     pub(crate) fn as_ref_ty(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        if let Some(Ty::Box(slice @ Ty::Slice(_))) = self.peek(recv).map(|ty| self.strip_refs(ty))
+            && !self.prog.user_traits.contains("AsRef")
+        {
+            return Some(Ty::Ref(false, slice));
+        }
         let (target, _, seq) = self.as_ref_target(recv, expected)?;
         if target == "Vec" {
             return Some(Ty::Ref(false, intern(self.strip_refs(self.peek(recv)?))));

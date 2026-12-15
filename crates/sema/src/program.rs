@@ -4884,15 +4884,24 @@ impl Program {
         let associated_projection_names = p.assoc_bounds.keys()
             .filter_map(|(tr, name)| (p.targ_traits.contains(tr) || conversion_error_projection(tr, name)).then_some(name.clone()))
             .collect::<FxSet<_>>();
-        if !associated_projection_names.is_empty() {
+        let standard_futures = p.impld_traits.contains("Future") && !p.user_traits.contains("Future");
+        if !associated_projection_names.is_empty() || standard_futures {
             let mut qualified = Vec::new();
+            let future_projections = standard_futures.then(|| {
+                associated_projection_names.iter().cloned()
+                    .chain(["Output", "Ok", "Error"].map(str::to_string)).collect::<FxSet<_>>()
+            });
             for (ii, (it, summary)) in items.iter().zip(sums).enumerate() {
                 let crate::lexer::ItemKind::ImplMember(header) = it.kind else { continue };
+                let future = standard_futures && sums[header as usize].impl_trait.as_deref()
+                    .and_then(|tr| tr.path_tail()) == Some("Future");
                 let generics = &sums[header as usize].impl_generics;
                 for (index, assoc) in summary.assocs.iter().enumerate() {
-                    if has_bound_projection(&assoc.value, &associated_projection_names) {
+                    let owner_names = future_projections.as_ref().filter(|_| future && assoc.name == "Output")
+                        .unwrap_or(&associated_projection_names);
+                    if has_bound_projection(&assoc.value, owner_names) {
                         let mut value = assoc.value.clone();
-                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), false, 0);
+                        qualify_bound_projections(&p, &mut value, generics, owner_names, Some(&assoc.self_ty), false, 0);
                         qualified.push((ii, index, value));
                     }
                 }
@@ -8485,6 +8494,14 @@ impl Program {
             while let Ty::Ref(_, i) = b {
                 b = *i;
             }
+            // Box<T> implements AsRef<T>, including unsized slices.
+            if let Ty::Box(target) = b && !self.user_traits.contains("AsRef")
+                && inner.strip_prefix('<').and_then(|want| want.strip_suffix('>'))
+                    .and_then(|want| crate::ast_summary::ty_of_text(want, None))
+                    .is_some_and(|want| self.resolve(&want) == Ok(*target))
+            {
+                return true;
+            }
             // (std's String / Vec / PathBuf, not a program's type of the name)
             let name = match b {
                 Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
@@ -9267,6 +9284,17 @@ impl Program {
             self.fill_trait_type_defaults(tr, object, &mut positional).map_err(|_| ())?;
         }
         Ok(Some((positional, parts)))
+    }
+
+    /// An opaque result may get its `Future::Output` equality through a supertrait.
+    pub fn has_std_future_output_bound(&self, bounds: &[crate::parse::Bound]) -> bool {
+        use crate::parse::{Bound, GArg};
+        !self.user_traits.contains("Future") && bounds.iter().any(|bound| {
+            let Bound::Trait(false, path) = bound else { return false };
+            let Some(segment) = path.segs.last() else { return false };
+            segment.args.iter().any(|arg| matches!(arg, GArg::Bind(name, _) if name == "Output"))
+                && (segment.name == "Future" || self.object_binding_owner(&segment.name, "Output") == Some("Future"))
+        })
     }
 
     /// An object binding has one declaring trait, including inherited members.
@@ -11338,6 +11366,23 @@ impl Program {
     pub(crate) fn resolve_callable_bound_type(
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<Ty>,
     ) -> R<Ty> {
+        if self_ty.is_none()
+            && let TySyn::Assoc(base, member) = ty
+            && matches!(&**base, TySyn::Named(name) if name == "Self")
+            && matches!(member.as_str(), "Ok" | "Error")
+            && let Some((index, (_, bounds))) = generics.iter().enumerate().find(|(_, (name, _))| name == "Self")
+        {
+            // Trait methods such as `and_then` name the associated type of
+            // a supertrait on their implicit Self parameter.
+            let mut owners = bounds.iter().filter_map(|bound| bound_projection_owner(self, base, bound, member));
+            if let Some((owner, args)) = owners.next()
+                && args.is_empty() && owners.all(|other| other.0 == owner && other.1.is_empty())
+                && self.tdb.future_projection_pattern(&owner, member).is_some()
+            {
+                let name = format!("{}{owner}:{member}", crate::ast_types::TRAIT_ASSOC);
+                return Ok(Ty::Assoc(intern_assoc(AssocTy { base: Ty::Param(index as u8), name })));
+            }
+        }
         let qualified = self.qualify_parameter_bound_type(ty, generics, None);
         self.resolve_bound_g(qualified.as_ref().unwrap_or(ty), names, self_ty)
     }
@@ -11568,8 +11613,9 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
-                            || matches!(n, "Ok" | "Error") && self.tdb.future_projection_pattern(tr, n).is_some()
-                            || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
+                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
+                            || tr == "Future" && n == "Output" && !self.user_traits.contains(tr)
+                            || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
                         _ => n.to_string(),
@@ -19863,7 +19909,15 @@ impl Program {
         if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
             return None;
         }
-        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
+        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output"))
+            .filter(|&o| !self.has_param(o) || self.has_param(t))
+            .or_else(|| {
+                if self.has_param(t) || !self.tdb.has_future_output_binding(self, t) {
+                    return None;
+                }
+                self.tdb.normalize_layout_projection(self, t, "Output", "Future", Some(&[]))
+                    .filter(|&o| !self.has_param(o))
+            })
     }
 
     /// Resolve HashMap iterator projections before the prelude's collection methods are available.

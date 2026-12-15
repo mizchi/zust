@@ -2,6 +2,26 @@
 use zustc::{Options, Session};
 
 #[test]
+fn boxed_slice_as_ref_matches_its_element_type() {
+    let source = r#"
+fn accept<T: AsRef<[u8]>>(_value: T) {}
+fn byte_count<T: AsRef<[u8]>>(value: &T) -> usize { value.as_ref().len() }
+
+fn main() {
+    let data: Box<[u8]> = vec![1, 2, 3].into_boxed_slice();
+    assert_eq!(byte_count(&data), 3);
+    accept(data);
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let diagnostics = check(&source.replace("AsRef<[u8]>", "AsRef<[u16]>"));
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Box<[u8]>: AsRef<[u16]>")), "{diagnostics:?}");
+}
+
+#[test]
 fn opaque_future_infers_inherited_output_binding() {
     let source = r#"
 use std::{future::{self, Future}, pin::Pin, task::{Context, Poll}};
