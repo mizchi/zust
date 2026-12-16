@@ -6941,7 +6941,7 @@ impl Cx<'_> {
             written
         };
         let Ty::Struct(sid) = target else { return None };
-        if prog.has_param(target) || self.own_collect(recv, m) {
+        if prog.has_param(target) {
             return None;
         }
         let first = prog.method(sid, via)?;
@@ -6958,7 +6958,7 @@ impl Cx<'_> {
             Some(g) => g.iter().copied().find(|&c| fits(c))?,
             None => Some(first).filter(|&c| fits(c))?,
         };
-        Some((id, target))
+        (!self.own_collect(recv, m)).then_some((id, target))
     }
 
     /// Fill a written collect target's holes using its FromIterator impls, e.g. `Punctuated<_, Comma>`.
@@ -7000,6 +7000,12 @@ impl Cx<'_> {
                 s.has_self
                     && prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     && match s.self_ty {
+                        // Consider extension methods only when their trait may hold for this receiver.
+                        Some(Ty::Param(_)) | None if m == "collect" => {
+                            s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_none_or(|tr| {
+                                !prog.tdb.excludes_rigid(prog, base, tr)
+                            })
+                        }
                         Some(Ty::Param(_)) | None => true,
                         Some(st) => {
                             let st = self.strip_refs(st);
@@ -11932,8 +11938,19 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         let mut sol = initial_types.clone();
+        let box_pin = self.prog.names[id as usize] == "__exr_box_pin";
+        // A pinned slice provides the literal's element type. Box::pin
+        // still needs the sized array before its result can be unsized.
+        if box_pin && decided == 0
+            && let [arg] = args && let Expr::Array(elements) = borrowck::value_tail(arg)
+            && let Some(Ty::Struct(pin)) = expected && self.prog.is_prelude_pin(pin)
+            && let [Ty::Box(Ty::Slice(element))] = self.prog.structs[pin as usize].args.as_slice()
+            && let [slot] = sol.as_mut_slice()
+        {
+            *slot = Some(Ty::Array(element, elements.len() as u32));
+        }
         // `Box::pin(future::pending())` first pins the concrete pending future, then unsizes it to the expected object.
-        if self.prog.names[id as usize] == "__exr_box_pin" && sol == [None]
+        if box_pin && sol == [None]
             && let [arg] = args && let Expr::Call(function, arguments) = strip_paren(arg)
             && arguments.is_empty() && let Expr::Path(_, path) = &**function
             && path.segs.last().is_some_and(|segment| segment.args.is_empty())

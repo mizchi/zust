@@ -1734,13 +1734,21 @@ impl Cx<'_> {
             && ws != gs
             && self.prog.is_prelude_pin(ws)
             && self.prog.is_prelude_pin(gs)
-            && let [Ty::Box(Ty::Dyn(tr))] = self.prog.structs[ws as usize].args.as_slice()
+            && let [Ty::Box(target)] = self.prog.structs[ws as usize].args.as_slice()
             && let [Ty::Box(inner)] = self.prog.structs[gs as usize].args.as_slice()
             && !inner.is_unsized()
         {
-            let ptr = self.load_pointer_word(v, 0);
-            let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
-            return Ok((Some(fat), want));
+            if let Ty::Dyn(tr) = **target {
+                let ptr = self.load_pointer_word(v, 0);
+                let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
+                return Ok((Some(fat), want));
+            }
+            if let (Ty::Slice(element), Ty::Array(array_element, len)) = (**target, **inner)
+                && array_element == element
+            {
+                let ptr = self.load_pointer_word(v, 0);
+                return Ok((Some(self.make_fat(ptr, len as i64)), want));
+            }
         }
         // Convert a pinned boxed future into the representation of an opaque future result.
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
