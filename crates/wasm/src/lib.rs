@@ -1576,23 +1576,24 @@ pub fn compile(fb: &FunctionBuilder, zero: &[StackSlot], _opt: bool) -> Result<(
     b.frame = frame as u32;
     b.l_label = b.new_local(T_I32);
     b.l_fp = b.new_local(T_I64);
-    b.l_saved_sp = b.new_local(T_I64);
-    // prologue: the frame below the stack pointer (a stack overflow takes it into the null page: a trap)
+    b.l_saved_sp = b.new_local(T_I32);
+    // Check the frame in wide arithmetic before committing the memory32 stack pointer.
     if b.frame > 0 {
         b.gget(G_SP);
-        b.lset(b.l_saved_sp);
-        b.gget(G_SP);
+        b.ltee(b.l_saved_sp);
+        b.op(0xAD); // i64.extend_i32_u
         b.i64c(b.frame as i64);
         b.op(0x7D);
         // (the base aligned down to the strictest slot's alignment: offsets are aligned from it)
         b.i64c(-(max_align as i64));
         b.op(0x83);
         b.ltee(b.l_fp);
-        b.gset(G_SP);
-        b.lget(b.l_fp);
         b.i64c(NULL_PAGE as i64);
         b.op(0x53);
         b.ops(&[0x04, 0x40, 0x00, 0x0B]);
+        b.lget(b.l_fp);
+        b.op(0xA7); // i32.wrap_i64
+        b.gset(G_SP);
         // (slots that must start as 0: drop flags)
         for z in zero {
             let (off, size) = (b.slot.get(z.0 as usize).copied().unwrap_or(0), b.slot_size.get(z.0 as usize).copied().unwrap_or(0));
@@ -2687,7 +2688,7 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     write_module_with_runtime(funcs, datas, false)
 }
 
-/// The freestanding standard library for modules with WIT component metadata. Explicit imports still use the
+/// The freestanding standard library for components and JS bindings. Explicit imports use the
 /// interfaces declared by the guest, and user-provided definitions may satisfy the standard library's calls.
 pub fn write_component_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, String> {
     write_module_with_runtime(funcs, datas, true)
@@ -2925,14 +2926,12 @@ fn write_module_with_runtime(funcs: &[FuncDef], datas: &[DataDef], freestanding:
     uleb(&mut s, pages);
     uleb(&mut s, MAX_PAGES);
     section(&mut m, 5, &s);
-    // globals: stack pointer, heap top (mutable i64)
+    // The wasm32 stack pointer is i32. The internal heap top uses i64.
     let mut s = vec![];
     uleb(&mut s, 2);
-    for v in [(NULL_PAGE + STACK_SIZE) as i64, heap_base as i64] {
-        s.push(T_I64);
-        s.push(0x01);
-        s.push(0x42);
-        sleb(&mut s, v);
+    for (ty, init, value) in [(T_I32, 0x41, NULL_PAGE + STACK_SIZE), (T_I64, 0x42, heap_base)] {
+        s.extend_from_slice(&[ty, 0x01, init]);
+        sleb(&mut s, value as i64);
         s.push(0x0B);
     }
     section(&mut m, 6, &s);
