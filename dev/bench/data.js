@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797408668161,
+  "lastUpdate": 1797410795520,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -224507,6 +224507,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 55.183,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e722bff7643404799a30d92ee80aea100be1e74d",
+          "message": "Run generated wasm-bindgen bindings in the crate support ratchet (#2110)\n\n* Use the memory32 stack ABI for wasm-bindgen modules\n\n* Marshal aggregates at the Wasm C ABI boundary\n\n* Keep the associated type owner in trait default methods\n\n* Protect generated wasm-bindgen bindings with a Node.js runtime test\n\n* Compare generated Wasm bindings with the rustc output\n\n* Record Rustc output for the default-method projection fixture\n\n* Keep Wasm ABI and default projection checks off common paths\n\n* Qualify only the default method projections used by its signature\n\n* Index associated type definitions for qualified lookup\n\n* Reuse qualified projection candidates and matching storage\n\n* Collect default projections directly from the signature\n\n* Keep Wasm aggregate result lowering off the native path",
+          "timestamp": "2026-12-16T17:32:25+09:00",
+          "tree_id": "710348d101a360e2e8eb6d60cd9f75c5de69ad34",
+          "url": "https://github.com/mizchi/zust/commit/e722bff7643404799a30d92ee80aea100be1e74d"
+        },
+        "date": 1797410794132,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 150.881,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.637,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.853,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 44.931,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 34.031,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 386.398,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 146.276,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 820.175,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 649.073,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.644,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 68.956,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 210.523,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 65.629,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 1902.023,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.563,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 632.076,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 4043.514,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.413,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.259,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.931,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.487,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.15,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 144.434,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.223,
             "unit": "ms"
           }
         ]
