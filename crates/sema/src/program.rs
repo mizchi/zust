@@ -11593,7 +11593,7 @@ impl Program {
             let mut owners = bounds.iter().filter_map(|bound| bound_projection_owner(self, base, bound, member));
             if let Some((owner, args)) = owners.next()
                 && args.is_empty() && owners.all(|other| other.0 == owner && other.1.is_empty())
-                && self.tdb.future_projection_pattern(&owner, member).is_some()
+                && self.tdb.result_projection_pattern(&owner, member).is_some()
             {
                 let name = format!("{}{owner}:{member}", crate::ast_types::TRAIT_ASSOC);
                 return Ok(Ty::Assoc(intern_assoc(AssocTy { base: Ty::Param(index as u8), name })));
@@ -11829,7 +11829,7 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
-                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
+                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.result_projection_pattern(tr, n).is_some())
                             || n == "Iter" && matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs")
                             || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
                                 && !self.user_traits.contains(tr)
@@ -19376,7 +19376,16 @@ impl Program {
             let ty = self.subst(ty, arguments);
             (!self.has_param(ty) && !self.mentions_assoc(ty)).then_some(ty)
         }).collect::<Option<Vec<_>>>()?;
-        self.unique_assoc_of_targs(*arguments.get(index)?, &owner, &values, member)
+        let receiver = *arguments.get(index)?;
+        self.unique_assoc_of_targs(receiver, &owner, &values, member).or_else(|| {
+            if values.is_empty() && matches!(member.as_str(), "Ok" | "Error")
+                && !self.has_param(receiver) && !self.names_placeholder(receiver, 0)
+            {
+                self.tdb.infer_result_projection(self, receiver, &owner, member)
+            } else {
+                None
+            }
+        })
     }
 
     /// The associated type name of concrete type t (u32 for `impl Iterator for Counter { type Item = u32; }`)
@@ -19870,6 +19879,12 @@ impl Program {
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
         if self.tdb.user.contains(tr) {
+            if matches!(name, "Ok" | "Error") && args.is_none_or(<[Ty]>::is_empty)
+                && !self.has_param(t) && !self.names_placeholder(t, 0)
+                && let Some(value) = self.tdb.infer_result_projection(self, t, tr, name)
+            {
+                return Some(value);
+            }
             return self.tdb.normalize_open_projection(self, t, name, tr, args);
         }
         if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
@@ -20188,7 +20203,12 @@ impl Program {
                         return Some(v);
                     }
                     let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
-                        (a.trait_name == "Future" && name == "Output").then_some("Future")
+                        if a.trait_name == "Future" && name == "Output" {
+                            return Some("Future");
+                        }
+                        (matches!(name, "Ok" | "Error")
+                            && self.tdb.result_projection_pattern(&a.trait_name, name).is_some())
+                            .then_some(a.trait_name.as_str())
                     });
                     if let Some(tr) = owner.filter(|&tr| tr == a.trait_name)
                         && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
