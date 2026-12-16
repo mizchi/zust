@@ -1355,7 +1355,8 @@ pub struct Session {
     /// build the same, so opening a file pays nothing for it
     prog_keep: Option<ProgKeep>,
     /// (a workspace crate's analysis, Session::analyze) Where its program is kept between builds (`<crate>.prog`: the
-    /// last one built, by what its build read, prog_disk_key), read in place of building one that reads the same
+    /// last one built, by what its build read, prog_disk_key; `<crate>.prog2`, prog2_path: the one it replaced), read
+    /// in place of building one that reads the same
     prog_path: Option<std::path::PathBuf>,
     /// The program the analysis built, to be written to prog_path once the analysis stands (the prediction of its
     /// preparation found right)
@@ -1761,7 +1762,16 @@ impl Session {
             drop_aside(x);
         }
         if let Some((path, key, prog)) = self.prog_write.take() {
-            self.write_aside(path, move || encode_program(key, &prog));
+            // (the program it replaces is kept beside it (prog2_path) when it is of another key: a build and a check,
+            // or an edit and its revert, take turns and each finds its own)
+            let (old, prev) = (path.clone(), prog2_path(&path));
+            self.write_aside(path, move || {
+                if program_key(&old).is_some_and(|k| k != key) {
+                    let _ = std::fs::remove_file(&prev);
+                    let _ = std::fs::rename(&old, &prev);
+                }
+                encode_program(key, &prog)
+            });
         }
         let deps = &mut self.sel.deps;
         if deps.fresh || deps.kept.keys().any(|k| !deps.used.contains(k)) {
@@ -3695,11 +3705,13 @@ impl Session {
                 pre
             }
             (None, Some(p), Some(k)) => {
-                let read = decode_program(p, k);
+                let read = decode_program(p, k).map(|p| (p, "read"));
+                // (the one before it)
+                let read = read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read (the previous)")));
                 if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
-                    eprintln!("program: {}", if read.is_some() { "read" } else { "built" });
+                    eprintln!("program: {}", read.as_ref().map_or("built", |r| r.1));
                 }
-                read
+                read.map(|r| r.0)
             }
             (kept, _, _) => kept,
         };
@@ -10968,6 +10980,20 @@ fn decode_program(path: &std::path::Path, key: Key) -> Option<Program> {
     let mut b = head.to_vec();
     f.read_to_end(&mut b).ok()?;
     read_program(&b, key)
+}
+
+/// The key of the program kept at `path`
+fn program_key(path: &std::path::Path) -> Option<Key> {
+    use std::io::Read;
+    let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let k = head.strip_prefix(PROGRAM_MAGIC)?;
+    Some(Key::from_le_bytes(k.try_into().ok()?))
+}
+
+/// Where the program a build replaced at `path` is kept (one slot more: see the write at the analysis's end)
+fn prog2_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("prog2")
 }
 
 /// The program kept at `path`, with its key, whatever the key
@@ -31290,6 +31316,7 @@ fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
 
 /// The program a workspace crate's last analysis kept at path, decoded on a thread (prog_prefetch)
 fn spawn_program_read(path: std::path::PathBuf) -> Option<std::thread::JoinHandle<Option<(Key, Program)>>> {
+    // (not the one before it (prog2_path): decoding both slows a check's front more than the second's read saves)
     std::thread::Builder::new().name("prog".into()).spawn(move || decode_any_program(&path)).ok()
 }
 

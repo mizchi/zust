@@ -529,6 +529,12 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
     if rec.key != key || rec.spans_in.is_some() != spans_in.is_some() {
         return Err("r1");
     }
+    // (the record's own input: what it made of it (the build of an error, after the build that took it out again
+    // found nothing to build and prepared nothing))
+    if rec.input == src && rec.spans_in.as_ref() == spans_in {
+        let scope = made.scope.map(|s| Box::new(s.clone()));
+        return Ok(Predicted { text: made.text.to_string(), fix: made.fix.to_vec(), spans: made.spans.cloned(), scope });
+    }
     predict_lines(rec, made, src, spans_in).or_else(|why| {
         if why == "r2" {
             return Err(why);
