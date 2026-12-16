@@ -72,6 +72,9 @@ LINUX_CONSUMERS = {
                     '    unsafe { function(i32::from(value)) }\n}\n',
     "windows-result": 'pub fn succeeded(code: i32) -> bool {\n'
                       '    windows_result::HRESULT(code).is_ok()\n}\n',
+    "windows-strings": 'pub fn round_trip(input: &str) -> String {\n'
+                       '    let wide = windows_strings::HSTRING::from(input);\n'
+                       '    format!("{}", wide.display())\n}\n',
 }
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"

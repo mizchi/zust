@@ -281,7 +281,7 @@
 280	unicode-normalization	0.1.26	164559477	lib	text	
 281	static_assertions	1.1.0	164319016	lib	helpers	
 282	memoffset	0.9.1	164024864	lib	helpers	
-283	windows-strings	0.100.0	163555509	other-platform	system	
+283	windows-strings	0.100.0	163555509	lib	system
 284	md-5	0.11.0	163308261	lib	crypto-hash	
 285	fixedbitset	0.5.9	161683745	lib	data-structures	
 286	spki	0.8.1	161240874	lib	crypto-hash	
