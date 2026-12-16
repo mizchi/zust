@@ -24,12 +24,17 @@ pub(super) struct AsmOperand {
     pub(super) value: Expr,
 }
 
+pub(super) enum SyscallOutput {
+    Tied,
+    Split(Box<Expr>),
+}
+
 pub(super) enum AsmEffect {
     Barrier,
     LockedNot(clif::Type),
     ScalarSqrt(Ty),
     ScalarFma(Ty),
-    LinuxSyscall { registers: Vec<usize>, output: Option<Box<Expr>> },
+    LinuxSyscall { registers: Vec<usize>, output: Option<SyscallOutput> },
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
@@ -57,7 +62,7 @@ fn parse_linux_syscall(
     let mut registers = Vec::new();
     let mut operands = Vec::new();
     let mut output = None;
-    let mut clobbers = 0u8;
+    let mut clobbers = 0u32;
     let mut options = 0u8;
     for (index, part) in parts.iter().enumerate() {
         let start = offset;
@@ -98,7 +103,14 @@ fn parse_linux_syscall(
             let bit = match register {
                 "\"rcx\"" => 1,
                 "\"r11\"" => 2,
-                _ => return None,
+                "\"r9\"" => 4,
+                _ => {
+                    let xmm = register.strip_prefix("\"xmm")?.strip_suffix('"')?.parse::<u32>().ok()?;
+                    if xmm >= 16 {
+                        return None;
+                    }
+                    1 << (3 + xmm)
+                }
             };
             if !tail.is_empty() || last.text != "_" || clobbers & bit != 0 {
                 return None;
@@ -126,10 +138,15 @@ fn parse_linux_syscall(
                         _ => {}
                     }
                     depth == 0 && t[0].text == "=" && t[1].text == ">"
-                })?;
-                let out_start = tail.get(arrow + 2).unwrap_or(last).lo as usize;
-                output = Some(Box::new(read(out_start, part.len())?));
-                read(expr_start, tail[arrow].lo as usize)?
+                });
+                if let Some(arrow) = arrow {
+                    let out_start = tail.get(arrow + 2).unwrap_or(last).lo as usize;
+                    output = Some(SyscallOutput::Split(Box::new(read(out_start, part.len())?)));
+                    read(expr_start, tail[arrow].lo as usize)?
+                } else {
+                    output = Some(SyscallOutput::Tied);
+                    read(expr_start, part.len())?
+                }
             }
             _ => return None,
         };
@@ -140,7 +157,8 @@ fn parse_linux_syscall(
     }
     if !registers.contains(&0) || options & NOSTACK == 0 || (options & NORETURN != 0) != ud2
         || ud2 && (clobbers != 0 || options & (PRESERVES_FLAGS | READONLY) != 0)
-        || !ud2 && (clobbers != 3 || output.is_none())
+        || !ud2 && (clobbers & 3 != 3 || output.is_none())
+        || clobbers & 4 != 0 && registers.contains(&6)
     {
         return None;
     }
@@ -2792,7 +2810,7 @@ impl Cx<'_> {
         }
     }
 
-    fn linux_syscall_asm(&mut self, registers: Vec<usize>, operands: Vec<AsmOperand>, output: Option<Box<Expr>>) -> R<V> {
+    fn linux_syscall_asm(&mut self, registers: Vec<usize>, operands: Vec<AsmOperand>, output: Option<SyscallOutput>) -> R<V> {
         if self.prog.target != crate::target::Target::X86_64Linux {
             return err(self.mstart, "syscall inline assembly requires x86-64 Linux");
         }
@@ -2803,9 +2821,17 @@ impl Cx<'_> {
         };
         let zero = self.b.ins().iconst(PTR, 0);
         let mut args = [zero; 7];
+        let mut tied = None;
         for (slot, operand) in registers.into_iter().zip(operands) {
             let e: &Expr = self.keep_expr(operand.value);
-            let (value, ty) = self.expr(e, None)?;
+            let (value, ty) = if slot == 0 && matches!(output, Some(SyscallOutput::Tied)) {
+                let place = self.asm_output_place(e)?;
+                self.bk_acc(e, borrowck::Acc::Modify);
+                tied = Some((e, place));
+                self.read(place)
+            } else {
+                self.expr(e, None)?
+            };
             if ty == Ty::Never {
                 return Ok((None, Ty::Never));
             }
@@ -2822,7 +2848,24 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
         let result = self.b.inst_results(call)[0];
-        let e: &Expr = self.keep_expr(*output);
+        let (e, place) = match output {
+            SyscallOutput::Tied => tied.expect("syscall with tied rax"),
+            SyscallOutput::Split(output) => {
+                let e: &Expr = self.keep_expr(*output);
+                (e, self.asm_output_place(e)?)
+            }
+        };
+        let ty = place.ty();
+        let Some(reg_type) = register_type(ty) else {
+            return err(expr_start(e), format!("cannot use type {} as a syscall output", self.prog.tn(ty)));
+        };
+        let result = if reg_type == PTR { result } else { self.b.ins().ireduce(reg_type, result) };
+        self.bk_assign(e, &[]);
+        self.write(place, Some(result));
+        Ok((None, Ty::Unit))
+    }
+
+    fn asm_output_place(&mut self, e: &Expr) -> R<Place> {
         if !is_place_expr(e) || self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none()) {
             return err(expr_start(e), "invalid asm output");
         }
@@ -2834,15 +2877,7 @@ impl Cx<'_> {
         let place = self.place(e);
         self.bk.place_mut = mutable;
         self.bk.place_depth -= 1;
-        let place = place?;
-        let ty = place.ty();
-        let Some(reg_type) = register_type(ty) else {
-            return err(expr_start(e), format!("cannot use type {} as a syscall output", self.prog.tn(ty)));
-        };
-        let result = if reg_type == PTR { result } else { self.b.ins().ireduce(reg_type, result) };
-        self.bk_assign(e, &[]);
-        self.write(place, Some(result));
-        Ok((None, Ty::Unit))
+        place
     }
 
     /// Index check: out of range, panics with `index out of bounds: the len is L but the index is I`.
