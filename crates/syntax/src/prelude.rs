@@ -2419,6 +2419,59 @@ impl<'a> PreludeScan<'a> {
         Some(found)
     }
 
+    /// The names f finds in the source, in order: by part where it has one (f on the text before the dependencies'
+    /// part and after it, and f's names in the part kept by its text and key, as any_by_part keeps its answers).
+    /// The part's ends are item boundaries, which no name f finds spans. ZUSTC_FRONT_PART_VERIFY compares them with
+    /// f's on the whole text
+    fn names_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> Vec<&str>) -> Vec<String> {
+        let src = self.src;
+        let owned = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<String>>();
+        let Some(part) = self.part.as_mut() else { return owned(f(src)) };
+        let (a, z) = (part.a, part.z);
+        let to_bytes = |v: Vec<&str>| Some(v.join("\n").into_bytes());
+        let of_bytes = |b: Vec<u8>| -> Vec<String> {
+            if b.is_empty() { vec![] } else { String::from_utf8_lossy(&b).split('\n').map(str::to_owned).collect() }
+        };
+        let mut out = owned(f(&src[..a]));
+        let k = kept_key("prelude scan: the dependencies' part names", &part.key, key.as_bytes());
+        match part.deps.get_or(k, || to_bytes(f(&src[a..z]))) {
+            Some(b) => out.extend(of_bytes(b)),
+            None => out.extend(owned(f(&src[a..z]))),
+        }
+        let after = match &part.tail {
+            Some(t) => part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part names", t, key.as_bytes()), || to_bytes(f(&src[z..]))).map(of_bytes),
+            None => None,
+        };
+        out.extend(after.unwrap_or_else(|| owned(f(&src[z..]))));
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && out != owned(f(src)) {
+            panic!("internal: the prelude scan's kept names by part differ for {key:?}");
+        }
+        out
+    }
+
+    /// Whether f is true of the items (the source's, in order): by part where the source has one (f of the items
+    /// before the dependencies' part and after it, and f's answer of the part's kept by its text and key: the part's
+    /// items are the same at the same text). ZUSTC_FRONT_PART_VERIFY compares it with f of all of them
+    fn items_any_by_part(&mut self, key: &str, items: &[SrcItem], f: &dyn Fn(&[SrcItem]) -> bool) -> bool {
+        let Some(part) = self.part.as_mut() else { return f(items) };
+        let (a, z) = (part.a, part.z);
+        let (i, j) = (items.partition_point(|it| it.start < a), items.partition_point(|it| it.start < z));
+        if items[i..j].last().is_some_and(|it| it.end > z) {
+            return f(items);
+        }
+        let found = f(&items[..i]) || f(&items[j..]) || {
+            let k = kept_key("prelude scan: the dependencies' part's items any", &part.key, key.as_bytes());
+            match part.deps.get_or(k, || Some(vec![f(&items[i..j]) as u8])) {
+                Some(b) => b.first() == Some(&1),
+                None => f(&items[i..j]),
+            }
+        };
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(items) {
+            panic!("internal: the prelude scan's kept answer of the dependencies' part's items differs for {key:?}");
+        }
+        found
+    }
+
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
     /// these are in no source, and f reads all of it)
     fn any_pre(&mut self, key: &str, pre: &[&str], f: &dyn Fn(&str) -> bool) -> bool {
@@ -3090,7 +3143,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`c"..."`: codegen makes it a call of __exr_cstr_lit, a `&'static CStr`; before the `no_std` return, which a
     //  program needing nothing else takes)
-    if has_cstr_literal(user_src) {
+    if sc.any("prelude: a c string literal", &has_cstr_literal) {
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
@@ -4727,7 +4780,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         "binary_search_by_key", "BinaryHeap", "sort_by_cached_key",
     ];
     // (the prelude's Reverse impls PartialOrd / Ord and SipHasher impls Default)
-    let user_impls = user_impl_traits(user_src);
+    let user_impls = sc.names_by_part("prelude: the traits the program impls", &user_impl_traits);
     let weak_default = (need.contains("__RcWeak") || need.contains("__ArcWeak"))
         && (need.contains("default") || need.contains("Default"));
     if weak_default {
@@ -4765,12 +4818,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if dyn_cmp_super {
         need.extend(["__exr_eq_dyn", "__exr_pcmp_dyn", "__exr_pcmp_m", "__exr_pcmp_fl", "__exr_cmp", "__exr_ordering", "__exr_pord_code", "__exr_ord_i32"]);
     }
-    let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
+    let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
-    let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
+    let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
     for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {
-        if need.contains(tr) && !op_impls.contains(&tr) && names_operator_bound(user_src, user_items, tr) {
+        if need.contains(tr) && !op_impls.contains(&tr)
+            && sc.items_any_by_part(&format!("prelude: a bound names {tr}"), user_items, &|items| names_operator_bound(user_src, items, tr))
+        {
             op_impls.push(tr);
             need.insert(method);
         }
