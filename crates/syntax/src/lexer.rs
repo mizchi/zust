@@ -46,6 +46,10 @@ pub struct SrcItem {
     pub line: usize,
     /// 正規化トークン列のハッシュ。impl のメンバはヘッダのハッシュも含む
     pub hash: Key,
+    /// The hash of the definition: `hash` without the item's doc attributes (`#[doc = ".."]`, which a derive's
+    /// input has for its doc comments), for what a type's definition decides (the layout's deep hash). `hash` where
+    /// it has none
+    pub def_hash: Key,
     /// アイテム内の識別子トークン (byte range)。参照関係の構文的な過大近似に使う
     pub idents: Vec<(u32, u32)>,
     /// Whether the item contains a decimal floating-point literal.
@@ -146,6 +150,11 @@ struct St<'a> {
     /// アイテムの先頭の (pub などを除いた) 識別子 (最大 2 個、byte range)
     head: [(u32, u32); 2],
     n_head: usize,
+    /// Where in buf the last `#` token starts; the start of a doc attribute whose `]` is to come; the current
+    /// item's doc attributes in buf (def_hash)
+    hash_at: usize,
+    doc_open: Option<usize>,
+    doc_cuts: Vec<(usize, usize)>,
 }
 
 impl St<'_> {
@@ -193,6 +202,10 @@ impl St<'_> {
                     | b'$'
             );
         let joint = op && self.prev_punct && !self.prev_ws;
+        let at = self.buf.len();
+        if op && self.s[st] == b'#' {
+            self.hash_at = at;
+        }
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
         self.buf.push(kind << 1 | joint as u8);
         let text = if text.is_empty() { &self.s[st..en] } else { text };
@@ -203,6 +216,13 @@ impl St<'_> {
             item.2.push((st as u32, en as u32));
         }
         self.prev_ws = false;
+        // (a doc attribute's `]`, which doc_attr_text saw next after its text)
+        if let Some(from) = self.doc_open
+            && self.s[st] == b']'
+        {
+            self.doc_cuts.push((from, self.buf.len()));
+            self.doc_open = None;
+        }
     }
 }
 
@@ -299,6 +319,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         seen_ident: false,
         head: [(0, 0); 2],
         n_head: 0,
+        hash_at: 0,
+        doc_open: None,
+        doc_cuts: vec![],
     };
     // `use` / `const` / `static` / `type` は `}` ではなく `;` で終わる (`use a::{b, c};` / `const P: T = T { .. };`)
     let mut semi_only = false;
@@ -379,6 +402,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             i = end;
             if doc_attr_text(s, start, end) {
                 st.tok_text(start, end, 1u8, b"\"\"");
+                st.doc_open = Some(st.hash_at);
             } else {
                 tok!(start, i, 1u8);
             }
@@ -537,6 +561,32 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 ItemKind::Normal
             };
             h.add(&st.buf[..]);
+            let hash = h.finish();
+            // (the definition's: the hash the item would have without its doc attributes, and its header without
+            // its: as `hash` is made, of what is left of buf)
+            let header = match kind {
+                ItemKind::ImplMember(hi) | ItemKind::TraitMember(hi) => Some(&items[hi as usize]),
+                _ => None,
+            };
+            let def_hash = if st.doc_cuts.is_empty() && header.is_none_or(|it| it.def_hash == it.hash) {
+                hash
+            } else {
+                let mut kept = Vec::with_capacity(st.buf.len());
+                let mut at = 0;
+                for &(a, z) in &st.doc_cuts {
+                    kept.extend_from_slice(&st.buf[at..a]);
+                    at = z;
+                }
+                kept.extend_from_slice(&st.buf[at..]);
+                let mut d = KeyHasher::new();
+                if let Some(it) = header {
+                    d.add(&it.def_hash);
+                }
+                d.add(&kept[..]);
+                d.finish()
+            };
+            st.doc_cuts.clear();
+            st.doc_open = None;
             st.buf.clear();
             st.seen_ident = false;
             st.n_head = 0;
@@ -553,7 +603,8 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 start: sp,
                 end: i,
                 line: ln,
-                hash: h.finish(),
+                hash,
+                def_hash,
                 idents,
                 float_literal,
                 kind,
@@ -2301,6 +2352,20 @@ mod aliased {
         assert_ne!(hashes("const D: &str = \"a\"; fn doc() {}"), hashes("const D: &str = \"b\"; fn doc() {}"));
         assert_ne!(hashes("fn f() { let doc = \"a\"; }"), hashes("fn f() { let doc = \"b\"; }"));
         assert_ne!(hashes("fn f() { m![doc = \"a\"]; }"), hashes("fn f() { m![doc = \"b\"]; }"));
+    }
+
+    #[test]
+    fn definition_hash_leaves_out_doc_attributes() {
+        // (the hash an item has without its doc attributes, also a member's whose header has one; the others' as
+        // they are)
+        let defs = |src: &str| split(src).unwrap().iter().map(|it| it.def_hash).collect::<Vec<_>>();
+        let docs = "# [derive (Debug ) ] # [doc = \" one\" ] pub struct S { # [doc = \"x\"] pub a: u8 }\n#[doc = \"h\"] impl S { #[doc = \"m\"] fn f() {} }\nfn g() {}";
+        let none = "# [derive (Debug ) ] pub struct S { pub a: u8 }\nimpl S { fn f() {} }\nfn g() {}";
+        assert_eq!(defs(docs), hashes(none));
+        assert_ne!(hashes(docs), hashes(none));
+        assert_ne!(defs("#[doc = \"a\"] struct S { a: u8 }"), defs("#[doc = \"a\"] struct S { a: u16 }"));
+        assert_eq!(defs("#[serde(rename = \"a\")] struct S;"), hashes("#[serde(rename = \"a\")] struct S;"));
+        assert_ne!(defs("#[serde(rename = \"a\")] struct S;"), defs("#[serde(rename = \"b\")] struct S;"));
     }
 
     #[test]

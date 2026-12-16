@@ -154,7 +154,12 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
             ItemKind::TraitMember(h) => (4, h),
             ItemKind::InnerAttr => (5, 0),
         };
-        b.push(tag);
+        // (and the definition's hash after the item's, where it is another: tag's high bit)
+        let own_def = it.def_hash != it.hash;
+        b.push(tag | u8::from(own_def) << 7);
+        if own_def {
+            b.extend_from_slice(&it.def_hash.to_le_bytes());
+        }
         put_u32(&mut b, h);
         b.push(it.float_literal as u8);
         put_u32(&mut b, u32::try_from(it.idents.len()).ok()?);
@@ -182,6 +187,8 @@ fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>>
         let line = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + lines;
         let hash = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
         let tag = take(1)?[0];
+        let def_hash = if tag & 0x80 != 0 { crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) } else { hash };
+        let tag = tag & 0x7f;
         let h = u32::from_le_bytes(take(4)?.try_into().ok()?) + n;
         let kind = match tag {
             0 => ItemKind::Normal,
@@ -197,7 +204,7 @@ fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>>
         let raw = take(ni * 8)?;
         let at = at as u32;
         let idents = raw.chunks_exact(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()) + at, u32::from_le_bytes(c[4..8].try_into().unwrap()) + at)).collect();
-        out.push(SrcItem { start, end, line, hash, idents, float_literal, kind });
+        out.push(SrcItem { start, end, line, hash, def_hash, idents, float_literal, kind });
     }
     r.is_empty().then_some(out)
 }
@@ -231,7 +238,7 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let rest = match deps.tail_key(src, z) {
         Some(t) => {
             let mut h = crate::key::KeyHasher::new();
-            h.add("front: the items after the dependency items");
+            h.add("front: the items after the dependency items 2");
             h.add(&t);
             let tail = &src[z..];
             Some(deps.get_or(h.finish(), || put_items(&lexer::split(tail).ok()?))?)
@@ -244,7 +251,7 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     };
     let key = {
         let mut h = crate::key::KeyHasher::new();
-        h.add("front: dependency items");
+        h.add("front: dependency items 2");
         h.add(&src[a..z]);
         h.finish()
     };
@@ -265,11 +272,11 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
 }
 
 fn clone_item(it: &SrcItem) -> SrcItem {
-    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, idents: it.idents.clone(), float_literal: it.float_literal, kind: it.kind }
+    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, def_hash: it.def_hash, idents: it.idents.clone(), float_literal: it.float_literal, kind: it.kind }
 }
 
 fn same_items(a: &[SrcItem], b: &[SrcItem]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.start == b.start && a.end == b.end && a.line == b.line && a.hash == b.hash && a.idents == b.idents && a.kind == b.kind)
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.start == b.start && a.end == b.end && a.line == b.line && a.hash == b.hash && a.def_hash == b.def_hash && a.idents == b.idents && a.kind == b.kind)
 }
 
 fn count_nl(b: &[u8]) -> usize {

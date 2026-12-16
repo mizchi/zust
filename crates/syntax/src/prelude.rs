@@ -5565,6 +5565,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             end: start + text.len(),
             line: cur_line,
             hash: it.hash,
+            def_hash: it.hash,
             idents: it.idents.iter().map(|&(a, b)| (shift(a), shift(b))).collect(),
             float_literal: false,
             kind,

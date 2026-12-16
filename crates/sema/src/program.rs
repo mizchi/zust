@@ -5095,7 +5095,9 @@ impl Program {
                                 kh.add(&sdefs[sid as usize].1);
                                 hs.push(kh.finish());
                             } else if (sid as usize) < n_defs {
-                                hs.push(items[sdefs[sid as usize].0].hash);
+                                // (the definition's hash: its doc attributes are not its layout's, and a doc comment
+                                // a derive's input has is one)
+                                hs.push(items[sdefs[sid as usize].0].def_hash);
                                 if drop_names.contains(sdefs[sid as usize].1.as_str()) {
                                     hs.push(0xd0d0);
                                 }
