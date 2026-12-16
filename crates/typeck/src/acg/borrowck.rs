@@ -7009,9 +7009,9 @@ impl Cx<'_> {
         }
     }
 
-    /// bk_frame_end_call_from, where the arguments at `apart` (a callable's elided reference parameters, whose
-    /// regions the result cannot name) give the result nothing: not what their locals hold either
-    pub(crate) fn bk_frame_end_call_apart<E: std::ops::Deref<Target = Expr>>(&mut self, args: &[E], from: &[usize], apart: &[usize]) {
+    /// Collect a callable's result sources, while keeping the loans of its independent reference arguments
+    /// out of the result. For an explicit borrow at `contents_apart`, also exclude the pointee's local.
+    pub(crate) fn bk_frame_end_call_apart<E: std::ops::Deref<Target = Expr>>(&mut self, args: &[E], from: &[usize], apart: &[usize], contents_apart: &[usize]) {
         if !self.bk_on() {
             return;
         }
@@ -7020,7 +7020,20 @@ impl Cx<'_> {
         for (i, a) in args.iter().enumerate() {
             let mut v = vec![];
             self.bk_direct(a, &mut v);
-            if apart.contains(&i) { gone.extend(v) } else { kept.extend(v) }
+            if apart.contains(&i) {
+                gone.extend(v);
+            } else {
+                kept.extend(v);
+            }
+            // An explicit borrow records the pointee's local separately from
+            // its access loan. Keep that local if another argument also uses it.
+            if !contents_apart.is_empty() && let Expr::Ref(_, place) = strip_paren(a) {
+                if contents_apart.contains(&i) {
+                    self.bk_held(place, &mut gone);
+                } else {
+                    self.bk_held(place, &mut kept);
+                }
+            }
         }
         let f = self.bk.frames.pop().unwrap_or_default();
         for s in f {

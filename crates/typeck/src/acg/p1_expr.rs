@@ -8318,16 +8318,20 @@ impl Cx<'_> {
         b
     }
 
-    pub(crate) fn callable_param_independent_inputs(&self, func: &Expr, nargs: usize) -> Vec<usize> {
-        let Expr::Path(None, path) = strip_paren(func) else { return vec![] };
-        let Some(name) = ident_of(path) else { return vec![] };
-        self.callable_param_independent_inputs_of(name, nargs)
+    fn callable_param_independent_inputs(&self, func: &Expr, nargs: usize) -> (Vec<usize>, Vec<usize>) {
+        let Expr::Path(None, path) = strip_paren(func) else { return Default::default() };
+        let Some(name) = ident_of(path) else { return Default::default() };
+        self.callable_param_input_loans(name, nargs)
     }
 
     pub(crate) fn callable_param_independent_inputs_of(&self, name: &str, nargs: usize) -> Vec<usize> {
+        self.callable_param_input_loans(name, nargs).0
+    }
+
+    fn callable_param_input_loans(&self, name: &str, nargs: usize) -> (Vec<usize>, Vec<usize>) {
         // A result made of the enclosing function's type parameters
         // cannot name a reference lifetime bound by the callback.
-        fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn) -> bool {
+        fn independent(prog: &crate::program::Program, sig: &FnSig, ty: &crate::types::TySyn, allow_poll: bool) -> bool {
             use crate::types::TySyn;
             match ty {
                 TySyn::Prim(_) => true,
@@ -8338,29 +8342,59 @@ impl Cx<'_> {
                             && super::regionck::count(prog, Ty::Struct(id), 0) == Some(0)
                     })),
                 TySyn::App(name, args) if matches!(name.as_str(), "Box" | "__p_Box") && !prog.aliases.contains_key(name) => {
-                    args.iter().all(|ty| independent(prog, sig, ty))
+                    args.iter().all(|ty| independent(prog, sig, ty, allow_poll))
                 }
-                TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty)),
-                TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option") => {
+                TySyn::Tuple(types) => types.iter().all(|ty| independent(prog, sig, ty, allow_poll)),
+                TySyn::App(name, args) if matches!(name.as_str(), "Result" | "Option" | "__p_Result" | "__p_Option")
+                    || allow_poll && matches!(name.as_str(), "Poll" | "__p_Poll") =>
+                {
                     !prog.aliases.contains_key(name)
                         && prog.struct_index.get(name).is_some_and(|id| {
                             prog.struct_item.get(*id as usize).is_some_and(|&item| item >= prog.std_items_from)
                         })
-                        && args.iter().all(|ty| independent(prog, sig, ty))
+                        && args.iter().all(|ty| independent(prog, sig, ty, allow_poll))
                 }
                 _ => false,
             }
         }
         (|| {
-            if !self.bk.params.contains(&self.bk_local_of(name)?) {
+            let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
+            // Generic arguments include captured parameters in a closure.
+            if self.scopes.iter().rposition(|scope| scope.iter().any(|binding| binding.0 == name)) != Some(0) {
                 return None;
             }
-            let (_, parameter) = self.generic_args.iter().find(|(local, _)| local == name)?;
             let sig = &self.prog.sigs[self.root as usize];
             let (_, bounds) = sig.generics.iter().find(|(generic, _)| generic == parameter)?;
-            let bound = bounds.iter().find(|bound| crate::ast_summary::parse_fn_bound(bound)
-                .is_some_and(|(_, parameters, result)| parameters.len() == nargs && independent(self.prog, sig, &result)))?;
-            crate::ast_summary::fn_bound_elided_inputs(bound)
+            let directly_passed = self.bk.params.contains(&self.bk_local_of(name)?);
+            let (bound, parameters, outer_only) = bounds.iter().find_map(|bound| {
+                let (_, parameters, result) = crate::ast_summary::parse_fn_bound(bound)?;
+                if parameters.len() != nargs {
+                    return None;
+                }
+                let outer_only = directly_passed && independent(self.prog, sig, &result, false);
+                (outer_only || independent(self.prog, sig, &result, true)).then_some((bound, parameters, outer_only))
+            })?;
+            let mut access = Vec::new();
+            let mut contents = Vec::new();
+            for (index, anonymous) in crate::ast_summary::fn_bound_elided_inputs(bound)? {
+                // Keep the contents when the pointee may carry a region chosen
+                // by the caller, including through a type argument or an alias.
+                if let Some(anonymous) = anonymous
+                    && let crate::types::TySyn::Ref(_, pointee) = &parameters[index]
+                    && let crate::types::TySyn::Named(name) = &**pointee
+                    && !sig.generics.iter().any(|(param, _)| param == name)
+                    && !self.prog.aliases.contains_key(name)
+                    && let Some(&id) = self.prog.struct_index.get(name)
+                    && self.prog.structs[id as usize].generics.is_empty()
+                    && (anonymous == 0 || self.prog.adt_regions.get(&id).is_some_and(|r| r.lts.len() == anonymous))
+                {
+                    access.push(index);
+                    contents.push(index);
+                } else if outer_only {
+                    access.push(index);
+                }
+            }
+            Some((access, contents))
         })().unwrap_or_default()
     }
 
@@ -8618,10 +8652,10 @@ impl Cx<'_> {
                 // arguments of the bound's elided reference parameters, `f(core, context)`; what the others borrow)
                 if let Ok((_, rt)) = &r {
                     if self.bk_on() && self.bk_ty(*rt).1 {
-                        let apart = self.callable_param_independent_inputs(func, args.len());
+                        let (apart, contents) = self.callable_param_independent_inputs(func, args.len());
                         if !apart.is_empty() {
                             let from: Vec<usize> = (0..args.len()).filter(|i| !apart.contains(i)).collect();
-                            self.bk_frame_end_call_apart(&args, &from, &apart);
+                            self.bk_frame_end_call_apart(&args, &from, &apart, &contents);
                             return r;
                         }
                     }
@@ -8701,10 +8735,10 @@ impl Cx<'_> {
                     }
                 };
                 if holds && !static_ret {
-                    let independent_inputs = self.callable_param_independent_inputs(func, args.len());
+                    let (independent_inputs, contents) = self.callable_param_independent_inputs(func, args.len());
                     let from: Vec<usize> = f.params.iter().enumerate()
                         .filter_map(|(i, &p)| (self.bk_ty(p).1 && !independent_inputs.contains(&i)).then_some(i)).collect();
-                    self.bk_frame_end_call_apart(&args, &from, &independent_inputs);
+                    self.bk_frame_end_call_apart(&args, &from, &independent_inputs, &contents);
                     // (and the reborrows of those arguments' places of a `&mut`, without the region check)
                     for (i, ln) in std::mem::take(&mut self.bk.fnptr_reborrows) {
                         if from.contains(&i) {
