@@ -636,6 +636,7 @@ def verify_wasm_consumer(rows, work, name):
         sys.exit(f"Wasm {name} {result['status']}: {result['first_error']}")
     print(f"Wasm consumer: {name} {row['version']} builds for {WASM_TARGET}.")
 
+
 def cmd_verify(a):
     required = ratchet.read(PASSING)
     if a.base is not None:

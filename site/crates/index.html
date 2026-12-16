@@ -151,8 +151,8 @@
         crates.tsv, a probe package in a temporary directory, with the crate pinned with <code>=</code> and the versions of
         cratebench/survey/Cargo.lock. cargo fetches the sources from crates.io; nothing is vendored.</li>
       <li><code>zago check</code> gives each crate of the probe's graph its errors; when there are none,
-        <code>zago build</code> compiles and links the crate and its dependencies. A status is the first that applies: zago
-        cannot plan the graph, the crate's own code has errors, a dependency's code has errors, the build fails, it builds.</li>
+        <code>zago build</code> compiles and links the crate and its dependencies. The status shows the first failed step
+        or a successful build. Probes with a runtime check also have to pass that check.</li>
       <li>The proc-macro crates of the list are not probed on their own: zago builds and runs them for the crates that
         use them. The survey counts a crate when it has a probe for Linux or Wasm.</li>
       <li>CI runs the survey after each push to main that changes the compiler and commits the results; this page is
