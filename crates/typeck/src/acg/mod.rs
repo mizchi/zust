@@ -3518,9 +3518,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
-        if !self.prog.trait_super_args.is_empty()
-            && let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref()
-        {
+        if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
         self.prog.resolve_env_edition(t, &self.env, self.edition())

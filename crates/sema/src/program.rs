@@ -22152,7 +22152,7 @@ impl Program {
 
     /// Resolve a type written in a default method with its supertrait's arguments.
     pub fn resolve_trait_body_type(&self, ty: &TySyn, trait_name: &str, env: &TyEnv, edition: u16) -> R<Ty> {
-        if syn_has_assoc(ty)
+        if !self.trait_super_args.is_empty() && syn_has_assoc(ty)
             && (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
             && let Some(projection) = self.qualify_inherited_body_projections(ty, trait_name)
         {
