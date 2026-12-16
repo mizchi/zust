@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797385335428,
+  "lastUpdate": 1797385344182,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -430952,6 +430952,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.241,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7e4716f20c2acc58db10a895fee3589c5ef7d25",
+          "message": "Build js-sys for Wasm and protect it in the crate ratchet (#2101)\n\n* Resolve primitive Self::try_from calls across crate boundaries\n\n* Reuse source brace matches when checking nested items\n\n* Infer tuple argument types from closed function pointer bounds\n\n* Propagate closed function pointer bindings through chained calls\n\n* Infer and call closures through callable trait-object bounds\n\n* Resolve associated items on callable trait objects\n\n* Keep callable associated constants for each signature\n\n* Pass unit by value to blanket trait methods\n\n* Select inherited method arguments from where-Self bounds\n\n* Resolve paths through public standard crate reexports\n\n* Infer conversion targets for generic enum payloads\n\n* Infer generic Clone function items from callback arguments\n\n* Protect the Wasm js-sys consumer in the crate ratchet",
+          "timestamp": "2026-12-16T10:29:21+09:00",
+          "tree_id": "b553b44437ff73b9803f7d537f54ecc4139181a0",
+          "url": "https://github.com/mizchi/zust/commit/f7e4716f20c2acc58db10a895fee3589c5ef7d25"
+        },
+        "date": 1797385343323,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.818,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.909,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.258,
             "unit": "%"
           }
         ]
