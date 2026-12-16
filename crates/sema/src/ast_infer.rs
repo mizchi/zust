@@ -4507,6 +4507,15 @@ impl Inf<'_> {
                                 let t = self.assoc_const_ty(&segs).unwrap();
                                 self.known(t)
                             }
+                            // Read a qualified unit constructor's written arguments before method lookup.
+                            _ if let Some(sid) = self.struct_by_turbofish(p)
+                                && !self.prog.structs[sid as usize].is_enum
+                                && self.prog.structs[sid as usize].fields.is_empty()
+                                && self.fn_by(p).is_none()
+                                && let Some(ty) = self.variant_turbofish(p, sid) =>
+                            {
+                                self.known(ty)
+                            }
                             // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
                             _ => match self.prog.struct_index.get(crate::types::std_unit_name(&segs)).copied() {
                                 Some(sid)
