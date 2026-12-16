@@ -5853,7 +5853,7 @@ impl Inf<'_> {
         // `p.cast()` without a turbofish points to what the use wants: hashbrown's
         // `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]`. And
         // `ptr::null::<T>()` likewise supplies the pointee for a method such as `wrapping_add`.
-        // `ptr::dangling()` and `ptr::without_provenance(n)` can also infer it from their uses.
+        // A dangling pointer or a pointer reconstructed from an address can infer the pointee from uses.
         if let Expr::Path(None, p) = f {
             let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
             let in_ptr = p.segs.len() == 1 || p.segs.iter().rev().nth(1).is_some_and(|s| s.name == "ptr");
@@ -5893,7 +5893,9 @@ impl Inf<'_> {
             })
                 && (p.segs.len() != 1 || self.lookup(last).is_none())
                 && self.prog.fn_by_p(&PPath::of(p), self.env.self_sid).is_none();
-            if (null || matches!(last, "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")) && in_ptr && self.fn_by_name_absent(p) {
+            if (null || matches!(last, "without_provenance" | "without_provenance_mut" | "with_exposed_provenance" | "with_exposed_provenance_mut" | "dangling" | "dangling_mut"))
+                && in_ptr && self.fn_by_name_absent(p)
+            {
                 for a in args {
                     let av = self.expr(a);
                     let u = self.known(Ty::Usize);
@@ -6038,11 +6040,7 @@ impl Inf<'_> {
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
                     if let Some(t) = self.prog.numeric_associated_owner(&segs[0].name, self.clo_root.map(|r| r.0)) {
                         let a = self.expr(&args[0]);
-                        let n = match t {
-                            Ty::F32 => 4,
-                            Ty::F64 => 8,
-                            _ => t.bits() / 8,
-                        };
+                        let n = self.prog.size_align(t).0;
                         let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
@@ -9246,7 +9244,8 @@ impl Inf<'_> {
         }
         if let Some(t) = recv_ty.filter(|t| t.is_int()) {
             if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") {
-                return self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                let width = self.prog.size_align(t).0;
+                return self.known(Ty::Array(intern(Ty::U8), width));
             }
             // (the unsigned integer of the same width)
             if name == "unsigned_abs" || name == "cast_unsigned" && t.signed() {

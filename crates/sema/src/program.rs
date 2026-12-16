@@ -753,18 +753,19 @@ impl It {
         if self.character {
             return "char";
         }
+        if self.ptr {
+            return if self.signed { "isize" } else { "usize" };
+        }
         match (self.bits, self.signed) {
             (1, false) => "bool",
             (8, false) => "u8",
             (16, false) => "u16",
             (32, false) => "u32",
-            (64, false) if self.ptr => "usize",
             (64, false) => "u64",
             (128, false) => "u128",
             (8, true) => "i8",
             (16, true) => "i16",
             (32, true) => "i32",
-            (64, true) if self.ptr => "isize",
             (64, true) => "i64",
             _ => "i128",
         }
@@ -1281,6 +1282,7 @@ pub struct Program {
     pub deny_unused_mut: bool,
     /// the source allows (or warns of) `overflowing_literals`, at the crate or an item: no "literal out of range"
     pub allow_overflowing_literals: bool,
+    pub allow_arithmetic_overflow: bool,
     /// The names a `use` of the program's has a path through (`E` of `use E::*;` / `use m::E::{A, B};`): an enum of
     /// one of these names may have its variants in scope, so a binding of a variant's name may be the variant
     pub use_prefixes: Vec<String>,
@@ -3791,13 +3793,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
-        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[], crate::target::Target::default())
     }
 
     /// Dependency signatures are checked during compilation of their owning crate.
-    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items, target);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -3806,7 +3808,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -3931,7 +3933,7 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
-            target: crate::target::Target::default(),
+            target,
             item_editions,
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
@@ -3939,6 +3941,7 @@ impl Program {
             deny_unused_alloc: false,
             deny_unused_mut: false,
             allow_overflowing_literals,
+            allow_arithmetic_overflow: false,
             use_prefixes: Vec::new(),
             use_leaves: Vec::new(),
             imported_variants: vec![],
@@ -13744,7 +13747,7 @@ impl Program {
         let decl = if ty == Ty::Char || ty == Ty::Unit && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char) {
             Some(It::CHAR)
         } else {
-            It::of_ty(ty)
+            It::of_ty(ty).map(|kind| self.target_const_int(kind))
         };
         // (its places are in its initializer's text, not the source's)
         let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
@@ -14849,7 +14852,23 @@ impl Program {
         u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)
     }
 
+    #[inline]
     fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        if !self.target.is_wasm() {
+            return self.eval_t_expr(e, depth, want, env);
+        }
+        let want = want.map(|kind| self.target_const_int(kind));
+        let (value, kind) = self.eval_t_expr(e, depth, want, env)?;
+        Ok(match kind {
+            Some(kind) if kind.ptr && kind.bits == 64 => {
+                let kind = self.target_const_int(kind);
+                (kind.wrap(value), Some(kind))
+            }
+            _ => (value, kind),
+        })
+    }
+
+    fn eval_t_expr(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
         let eval = |e, depth, want| self.eval_t_in(e, depth, want, env);
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
@@ -14874,7 +14893,8 @@ impl Program {
                 // (unsuffixed: the type the context wants, `const M: u8 = 255`)
                 Ok(match it.or(want) {
                     Some(it) => {
-                        if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit()) {
+                        let it = self.target_const_int(it);
+                        if (env.is_some() || it.ptr && self.target.is_wasm()) && t.starts_with(|c: char| c.is_ascii_digit()) {
                             self.check_const_literal_range(v as u128, it, false, *pos)?;
                         }
                         (it.wrap(v), Some(it))
@@ -14887,7 +14907,7 @@ impl Program {
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
-                let it = It::of_name(&target);
+                let it = It::of_name(&target).map(|kind| self.target_const_int(kind));
                 if target == "bool" {
                     let (value, actual) = eval(x, depth, None)?;
                     if actual == Some(It::BOOL) {
@@ -16152,16 +16172,35 @@ impl Program {
 
     /// `u8::MAX` and the like, with their type (`BITS` is a u32)
     fn prim_const_t(&self, t: Ty, name: &str) -> R<(i128, Option<It>)> {
-        let v = prim_assoc_const(t, name).ok_or("unsupported constant")?;
+        let v = self.prim_assoc_const(t, name).ok_or("unsupported constant")?;
         Ok((
             v,
             match name {
                 "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
                 _ if t == Ty::Char => Some(It::CHAR),
                 _ if t.is_float() => Some(It::I32),
-                _ => It::of_ty(t),
+                _ => It::of_ty(t).map(|kind| self.target_const_int(kind)),
             },
         ))
+    }
+
+    pub fn prim_assoc_const(&self, t: Ty, name: &str) -> Option<i128> {
+        prim_assoc_const(self.target_integer_type(t), name)
+    }
+
+    pub fn target_integer_type(&self, t: Ty) -> Ty {
+        match (self.target.is_wasm(), t) {
+            (true, Ty::Isize) => Ty::I32,
+            (true, Ty::Usize) => Ty::U32,
+            _ => t,
+        }
+    }
+
+    fn target_const_int(&self, mut kind: It) -> It {
+        if kind.ptr {
+            kind.bits = 8 * self.target.pointer_size();
+        }
+        kind
     }
 
     /// The (built-in) generic definition of an n-element tuple
@@ -22400,6 +22439,10 @@ impl Program {
         }
     }
 
+    pub fn pointer_size(&self) -> u32 {
+        self.target.pointer_size()
+    }
+
     pub fn size_align(&self, t: Ty) -> (u32, u32) {
         match t {
             Ty::Struct(id) => {
@@ -22411,7 +22454,8 @@ impl Program {
                 let (s, a) = self.size_align(*e);
                 (s.wrapping_mul(n), a)
             }
-            t if t.is_fat() => (16, 8),
+            t if t.is_fat() => (2 * self.pointer_size(), self.pointer_size()),
+            t if t.is_pointer_sized() => (self.pointer_size(), self.pointer_size()),
             // (an unsized tail has size 0 and the element's alignment: the tail of `S<[T]>` sits where `S<[T; N]>`'s does)
             Ty::Slice(e) => (0, self.size_align(*e).1),
             Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) => (0, 1),

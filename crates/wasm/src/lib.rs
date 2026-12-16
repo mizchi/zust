@@ -2857,7 +2857,7 @@ fn write_module_with_runtime(funcs: &[FuncDef], datas: &[DataDef], freestanding:
         func_types.push(type_of(sig, &mut types));
         bodies.push(body);
     }
-    // data bytes with their relocations (8-byte addresses / table indices)
+    // Linear memory holds memory32 addresses and table indices.
     let mut segs: Vec<(u64, Vec<u8>)> = vec![];
     for d in datas {
         let mut bytes = d.1.clone();
@@ -2868,8 +2868,9 @@ fn write_module_with_runtime(funcs: &[FuncDef], datas: &[DataDef], freestanding:
                 None => elem(n, &mut table, &mut table_idx)?,
             };
             let o = *off as usize;
-            if o + 8 <= bytes.len() {
-                bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            if o + 4 <= bytes.len() {
+                let word = u32::try_from(v).map_err(|_| format!("wasm32: data relocation for `{n}` exceeds memory32"))?;
+                bytes[o..o + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
         if !bytes.iter().all(|&x| x == 0) {

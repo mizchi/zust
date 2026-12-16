@@ -35,6 +35,12 @@ fn main() {
         p.copy_to_nonoverlapping(p.add(6), 1);
     }
     println!("{:?}", buf);
+    let mut value = 19u8;
+    let address = (&raw mut value) as usize;
+    let writable: *mut u8 = core::ptr::with_exposed_provenance_mut(address);
+    unsafe { *writable = 23; }
+    let readable = ptr::with_exposed_provenance::<u8>(address);
+    assert_eq!(unsafe { *readable }, 23);
     let q: *mut u64 = ptr::without_provenance_mut(8);
     let r: *const u8 = ptr::without_provenance(3);
     println!("{} {} {}", q.addr(), r.addr(), (q as *const u64).is_aligned());
