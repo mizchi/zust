@@ -39,7 +39,9 @@ also fails it. The `main` ruleset requires the **Crate support ratchet** check f
 and requires the PR branch to be up to date before merging. The ratchet also runs a
 consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
 punctuated tokens in Syn and repetition over map values in Quote. It uses the survey versions
-and requires zustc to compile the three proc-macro workers.
+and requires zustc to compile the three proc-macro workers. A Wasm consumer separately checks
+and builds the catalog's default `js-sys` profile and its `wasm-bindgen` dependency for
+`wasm32-unknown-unknown`. That probe uses rustc for host procedural macros.
 
 The full survey on main fails its **Crate support on main** check on regressions. Its results are
 available as a workflow artifact. Successful surveys publish the current results and add every newly
