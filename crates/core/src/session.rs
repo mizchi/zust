@@ -1377,6 +1377,9 @@ pub struct Session {
     sum_keys_path: Option<std::path::PathBuf>,
     /// The files being written on threads of their own (write_aside), waited for by finish_writes
     writes: Vec<std::thread::JoinHandle<()>>,
+    /// (Options::exits_after) What an analysis left to free (drop_later): freed aside when the next one starts, or by
+    /// the exit after the last
+    deferred: Vec<Box<dyn Send>>,
 }
 
 /// What a workspace crate's analysis reads of its last build's, read on threads before it starts (Session::
@@ -1412,7 +1415,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1693,6 +1696,9 @@ impl Session {
     pub fn analyze_then<T>(&mut self, src0: &str, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
+        if !self.deferred.is_empty() {
+            drop_aside(std::mem::take(&mut self.deferred));
+        }
         let Some(path) = self.spec_path.take() else {
             let r = self.analyze_once(src0);
             let t = r.as_ref().ok().map(|a| then(self, a));
@@ -1859,6 +1865,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.finish_writes();
+        if !self.deferred.is_empty() {
+            drop_aside(std::mem::take(&mut self.deferred));
+        }
     }
 }
 
@@ -1869,6 +1878,17 @@ impl Session {
         self.finish_writes();
         if self.opts.exits_after {
             std::mem::forget(self);
+        }
+    }
+
+    /// Drops v aside (drop_aside), or, in a process that exits after the session (Options::exits_after), when the next
+    /// analysis starts: freeing a crate's summaries and analysis, tens of ms of a thread, would take a core from the
+    /// preparation's verification that a check waits for (and the last analysis's is not freed at all)
+    pub(crate) fn drop_later<T: Send + 'static>(&mut self, v: T) {
+        if self.opts.exits_after {
+            self.deferred.push(Box::new(v));
+        } else {
+            drop_aside(v);
         }
     }
 
@@ -5580,7 +5600,7 @@ impl Session {
             self.sum_keep = Some(k);
         } else {
             // (freed beside what follows: thousands of them, each of many parts)
-            drop_aside(sums);
+            self.drop_later(sums);
         }
         Ok(a)
     }
@@ -21448,7 +21468,7 @@ impl Session {
         }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
-        drop_aside(a);
+        self.drop_later(a);
         d
     }
 
