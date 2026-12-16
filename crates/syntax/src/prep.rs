@@ -767,21 +767,12 @@ pub fn marked(p: Prep) -> String {
 pub(crate) fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
     let Some(info) = &p.moved else { return p.text };
     let b = p.text.as_bytes();
-    let total_nl = b.iter().filter(|&&c| c == b'\n').count();
+    let total_nl = crate::newlines::count(b);
     let tail_nl: usize = info.iter().map(|&(_, nl)| nl + 1).sum::<usize>() + 1;
     // (the body has the input's lines; then `\n` and each piece, then a last `\n`)
     let Some(body_nl) = total_nl.checked_sub(tail_nl) else { return p.text };
-    let mut nl = 0;
-    let mut sep = 0;
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'\n' {
-            if nl == body_nl {
-                sep = i;
-                break;
-            }
-            nl += 1;
-        }
-    }
+    // (the body's last `\n`: the text's (body_nl + 1)-th)
+    let sep = crate::newlines::after_nth(b, body_nl + 1).map_or(0, |e| e - 1);
     let mut out = String::with_capacity(p.text.len() + info.len() * 20);
     out.push_str(&p.text[..sep]);
     let mut at = sep;
@@ -795,14 +786,8 @@ pub(crate) fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> Stri
         if spans.is_some() {
             edits.push((start, start, mark.len()));
         }
-        let mut e = start;
-        let mut seen = 0;
-        while e < b.len() && !(b[e] == b'\n' && seen == pnl) {
-            if b[e] == b'\n' {
-                seen += 1;
-            }
-            e += 1;
-        }
+        // (to its (pnl + 1)-th `\n` from start, or the end)
+        let e = b.get(start..).and_then(|r| crate::newlines::after_nth(r, pnl + 1)).map_or(b.len().max(start), |x| start + x - 1);
         out.push_str(&p.text[start..e]);
         at = e;
     }

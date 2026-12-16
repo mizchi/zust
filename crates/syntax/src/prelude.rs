@@ -2013,8 +2013,13 @@ fn box_fn_value(src: &str) -> bool {
 }
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
-fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bool {
-    let b = scan.src.as_bytes();
+fn type_function_path(scan: &mut PreludeScan<'_>, owner: &str, function: &str) -> bool {
+    scan.any_at_by_part(&format!("a path to a type's function {owner}::{function}"), owner, &|text, k| type_function_path_at(text, k, owner, function))
+}
+
+/// Whether the match of owner at k in text is the path type_function_path looks for
+fn type_function_path_at(text: &str, k: usize, owner: &str, function: &str) -> bool {
+    let b = text.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
         loop {
@@ -2086,7 +2091,7 @@ fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bo
         }
         b[i..].starts_with(function.as_bytes()) && !b.get(i + function.len()).is_some_and(|&c| word(c))
     };
-    scan.any_text_match(owner, is_path)
+    is_path(k)
 }
 
 /// The prelude function used for a standard PartialOrd method item.
@@ -2181,6 +2186,9 @@ fn names_with_of(b: &[u8]) -> Option<(Vec<&str>, bool)> {
 
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
 /// Text outside the items (such as a leading `#![no_std]`) is checked directly. LSP skips unchanged items
+/// The most items PreludeScan::any asks one by one (keeping each one's answer); a source of more is read whole
+const ANY_BY_ITEM: usize = 64;
+
 struct PreludeScan<'a> {
     src: &'a str,
     spans: Vec<(usize, usize, crate::key::Key)>,
@@ -2279,17 +2287,20 @@ impl<'a> PreludeScan<'a> {
     fn new(src: &'a str, user_items: &[SrcItem], memo: &'a mut crate::fxhash::FxMap<(crate::key::Key, u64), bool>) -> PreludeScan<'a> {
         let mut spans: Vec<(usize, usize, crate::key::Key)> = user_items.iter().map(|it| (it.start, it.end, it.hash)).collect();
         spans.sort_by_key(|x| x.0);
+        // (only `any` of a source of a few items reads them, item by item: a larger one is read whole, or by part)
         let mut gaps = String::new();
-        let mut at = 0;
-        for &(a, b, _) in &spans {
-            if a > at && !src[at..a].trim().is_empty() {
-                gaps.push_str(&src[at..a]);
-                gaps.push('\n');
+        if spans.len() <= ANY_BY_ITEM {
+            let mut at = 0;
+            for &(a, b, _) in &spans {
+                if a > at && !src[at..a].trim().is_empty() {
+                    gaps.push_str(&src[at..a]);
+                    gaps.push('\n');
+                }
+                at = at.max(b);
             }
-            at = at.max(b);
-        }
-        if at < src.len() {
-            gaps.push_str(&src[at..]);
+            if at < src.len() {
+                gaps.push_str(&src[at..]);
+            }
         }
         // (drop the old records when too many pile up)
         if memo.len() > 1 << 20 {
@@ -2479,6 +2490,11 @@ impl<'a> PreludeScan<'a> {
         found
     }
 
+    /// f of the whole source, by part where it has one (any_by_part: f's answer for the dependencies' part kept)
+    fn whole_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> bool {
+        self.any_by_part(key, f).unwrap_or_else(|| f(self.src))
+    }
+
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
     /// these are in no source, and f reads all of it)
     fn any_pre(&mut self, key: &str, pre: &[&str], f: &dyn Fn(&str) -> bool) -> bool {
@@ -2492,7 +2508,7 @@ impl<'a> PreludeScan<'a> {
     fn any(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> bool {
         // (one look at the whole source, as `has` does: running f on every item was 12% of a no-op build of a
         // large program, and the memo only helps an LSP edit)
-        if self.spans.len() > 64 {
+        if self.spans.len() > ANY_BY_ITEM {
             return self.any_by_part(key, f).unwrap_or_else(|| f(self.src));
         }
         let mut kh: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2557,6 +2573,50 @@ impl<'a> PreludeScan<'a> {
             Some(x) => x,
             None => self.src.contains(pat),
         }
+    }
+
+    /// Whether accept is true at a match of pat (overlapping ones too, as any_text_match), by part where the source
+    /// has one: the matches before the dependencies' part and across its ends looked at in the whole text, and
+    /// accept's answer at the part's matches, in the part's text alone, kept by the part's text and key (accept's
+    /// name); the text after the part's by its text, when it is kept so (ScanPart::tail). accept reads the text it is
+    /// given around the match: the part's ends are item boundaries, which the paths and calls it reads do not cross.
+    /// ZUSTC_FRONT_PART_VERIFY compares the answer with the whole text's
+    fn any_at_by_part(&mut self, key: &str, pat: &str, accept: &dyn Fn(&str, usize) -> bool) -> bool {
+        let src = self.src;
+        // (the matches that start at lo..hi of t)
+        let scan = |t: &str, lo: usize, hi: usize| -> bool {
+            let p = pat.as_bytes();
+            let end = (hi + p.len().saturating_sub(1)).min(t.len());
+            if p.is_empty() || lo >= end {
+                return false;
+            }
+            let finder = memchr::memmem::Finder::new(p);
+            let mut from = lo;
+            while let Some(i) = finder.find(&t.as_bytes()[from..end]) {
+                if accept(t, from + i) {
+                    return true;
+                }
+                from += i + 1;
+            }
+            false
+        };
+        let Some(part) = self.part.as_mut() else {
+            return self.any_text_match(pat, |at| accept(src, at));
+        };
+        let (a, z) = (part.a, part.z);
+        let extra = [key.as_bytes(), b"\0", pat.as_bytes()].concat();
+        let kept = |b: Option<Vec<u8>>| b.map(|b| b.first() == Some(&1));
+        let found = scan(src, 0, a) || scan(src, z.saturating_sub(pat.len().saturating_sub(1)), z)
+            || match &part.tail {
+                Some(t) => kept(part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part matches", t, &extra), || Some(vec![scan(&src[z..], 0, src.len() - z) as u8]))),
+                None => None,
+            }.unwrap_or_else(|| scan(src, z, src.len()))
+            || kept(part.deps.get_or(kept_key("prelude scan: the dependencies' part matches", &part.key, &extra), || Some(vec![scan(&src[a..z], 0, z - a) as u8])))
+                .unwrap_or_else(|| scan(src, a, z));
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != scan(src, 0, src.len()) {
+            panic!("internal: the prelude scan's matches by part differ from the whole text's for {key:?}");
+        }
+        found
     }
 
     fn any_text_match(&self, pat: &str, mut accept: impl FnMut(usize) -> bool) -> bool {
@@ -3120,7 +3180,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
-    let calls_bounds = |name| crate::lexer::match_indices_mm(user_src, name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
+    let mut calls_bounds = |name: &str| sc.any_at_by_part(&format!("a method call {name}"), name, &|t, at| method_call_at(t.as_bytes(), at, at + name.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
@@ -3157,16 +3217,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if crate::prelude_names::PARTIAL_ORDER_METHOD_NAMES.iter().any(|&method| need.contains(method))
         && sc.has_text("Ord")
     {
-        sc.any_text_match("::", |at| {
-            let segment = skip_trivia(&user_src[at + 2..]);
-            let segment = segment.strip_prefix("r#").unwrap_or(segment);
-            if let Some(helper) = segment.get(..2).and_then(partial_order_fn)
-                && !segment[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        // (a path to one of them, `PartialOrd::lt`, `<T as PartialOrd>::ge`: each asked by part)
+        for name in ["lt", "le", "gt", "ge"] {
+            let at_path = |t: &str, at: usize| {
+                let segment = skip_trivia(&t[at + 2..]);
+                let segment = segment.strip_prefix("r#").unwrap_or(segment);
+                segment.get(..2) == Some(name) && !segment[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            };
+            if sc.any_at_by_part(&format!("a path to the PartialOrd method {name}"), "::", &at_path)
+                && let Some(helper) = partial_order_fn(name)
             {
                 need.insert(helper);
             }
-            false
-        });
+        }
     }
     // (`X::eq`, `<X as PartialEq>::ne` and `PartialOrd::partial_cmp` as values, of std's impls or a derive's, which
     // have no fn: the glue acg's qualified_ord_value makes the value of)
@@ -3429,7 +3492,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
-    if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {
+    // (writes_array_len by part, kept for the dependencies' part: the scan of their megabytes. A `[` that is no array's
+    //  does not run on past an item's end, which a `}` or a call's `(` ends it at)
+    if sc.has(".map(") && (sc.whole_by_part("prelude: writes an array type or a repeat", &writes_array_len) || map_on_array(sc.src)) {
         need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
@@ -3492,7 +3557,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("identity");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && type_function_path(&sc, "Box", "from") {
+    if sc.has("Box") && type_function_path(&mut sc, "Box", "from") {
         need.extend(["__exr_box_new", "__core_identity"]);
         if sc.has("Error") {
             need.insert("__exr_box_from_error");
@@ -3524,19 +3589,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
-    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
+    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&mut sc, "BinaryHeap", "from_iter") {
         need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`BTreeMap::from_iter(xs)` as written: the Vec of them, as the collection's `from` takes it)
     if need.contains("from_iter") {
         for c in ["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque"] {
-            if need.contains(c) && type_function_path(&sc, c, "from_iter") {
+            if need.contains(c) && type_function_path(&mut sc, c, "from_iter") {
                 need.extend(["Vec", "from", "reverse", "pop", "insert", "push_back", "with_capacity", "len"]);
                 need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
             }
         }
     }
-    if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
+    if need.contains("Vec") && need.contains("from_iter") && type_function_path(&mut sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`Path::to_owned` as a path: a Path's `to_path_buf`, Program::fn_by_p; also spaced as `array :: from_fn` above,
@@ -3570,13 +3635,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
     if sc.has("Weak") {
         // (the word next to a `::`, after whatever is no part of a name: `Option<rc::Weak<T>>`, `use std::{sync};`)
-        let segment = |m: &str| {
-            let b = sc.src.as_bytes();
+        let mut segment = |m: &str| {
             let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            crate::lexer::match_indices_mm(sc.src, m).any(|(i, _)| {
+            sc.any_at_by_part(&format!("a path segment {m}"), m, &|t, i| {
+                let b = t.as_bytes();
                 let end = i + m.len();
                 (i == 0 || !is_id(b[i - 1])) && !b.get(end).is_some_and(|&c| is_id(c))
-                    && (sc.src[end..].trim_start().starts_with("::") || sc.src[..i].trim_end().ends_with("::"))
+                    && (t[end..].trim_start().starts_with("::") || t[..i].trim_end().ends_with("::"))
             })
         };
         if segment("rc") {
@@ -3642,7 +3707,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("from_bytes") && sc.has("OsStr") {
         need.insert("__exr_os_str_of_bytes");
     }
-    if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
+    if sc.has("OsStrExt") && type_function_path(&mut sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
     if need.contains("into_vec") && need.contains("OsString") {
@@ -4921,7 +4986,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
     }
-    if need.contains("String") && need.contains("as_ref") && type_function_path(&sc, "String", "as_ref") {
+    if need.contains("String") && need.contains("as_ref") && type_function_path(&mut sc, "String", "as_ref") {
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);
     }
@@ -5070,7 +5135,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
     // An alias to Option can call `Alias::from` even when `Option::from` does not appear verbatim.
-    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(&sc, "Option", "from")
+    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(&mut sc, "Option", "from")
         || user_items.iter().any(|item| {
             let mut idents = item.idents.iter().map(|&(a, b)| &user_src[a as usize..b as usize]);
             matches!(idents.find(|word| matches!(*word, "type" | "use" | "fn" | "struct" | "enum")), Some("type" | "use"))

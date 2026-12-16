@@ -310,8 +310,10 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// parentheses around ..`, at the `(`
 pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
-    // (the starts of the lines of the source as written, read once something is found)
+    // (the starts of the lines of the source as written, read once something is found: the crate's own (the items
+    // looked at are on them), not its dependencies' megabytes after them)
     let mut lines0: Option<Vec<usize>> = None;
+    let own0 = if own_lines == 0 { src0 } else { &src0[..crate::session::line_start_at(src0, own_lines + 1).unwrap_or(src0.len())] };
     let scope_marked = !around.is_empty();
     let mut moved_lines: Vec<_> = marks.iter().map(|&(_, line)| line).collect();
     moved_lines.sort_unstable();
@@ -325,7 +327,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
         if !moved_lines.is_empty() && text.contains("fn ") {
             let last = it.line + text.bytes().filter(|&c| c == b'\n').count();
             if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last) {
-                let lines = lines0.get_or_insert_with(|| crate::session::line_starts(src0));
+                let lines = lines0.get_or_insert_with(|| crate::session::line_starts(own0));
                 let column = |at| at - src[..at].rfind('\n').map_or(0, |i| i + 1);
                 if let Some((a, b)) = lines.get(it.line - 1).zip(lines.get(last - 1)) {
                     let range = (a + column(start), b + column(end));
@@ -388,7 +390,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
             continue;
         }
         let starts: Vec<usize> = crate::session::line_starts(text);
-        let l0 = lines0.get_or_insert_with(|| crate::session::line_starts(src0));
+        let l0 = lines0.get_or_insert_with(|| crate::session::line_starts(own0));
         let first_col = start - src[..start].rfind('\n').map_or(0, |k| k + 1);
         let original_at = |o: usize| {
             let row = starts.partition_point(|&offset| offset <= o) - 1;

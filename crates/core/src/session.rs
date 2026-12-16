@@ -7654,9 +7654,15 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     // (the items each hoisted one's line is in (from its first line to its last), in their order: by a sweep over the
     // lines, the hoisted ones by their line, the others put in as their first line is reached and taken out once their
     // last one is passed)
-    let ends: Vec<usize> = items.iter().zip(&starts).map(|(it, &a)| a + crate::newlines::count(text_of(it).as_bytes())).collect();
+    // (only the items that start by the last hoisted one's line can be around one: a workspace crate's dependencies'
+    // thousands come after its own lines. Their last lines are counted, the others' are never read)
+    let last_line = hoisted.iter().map(|&h| starts[h]).max().unwrap_or(0);
+    let mut by_start: Vec<usize> = (0..items.len()).filter(|&g| starts[g] <= last_line).collect();
+    let mut ends: Vec<usize> = vec![0; items.len()];
+    for &g in &by_start {
+        ends[g] = starts[g] + crate::newlines::count(text_of(&items[g]).as_bytes());
+    }
     let around: Vec<Vec<usize>> = {
-        let mut by_start: Vec<usize> = (0..items.len()).collect();
         by_start.sort_by_key(|&g| starts[g]);
         let mut by_line: Vec<usize> = (0..hoisted.len()).collect();
         by_line.sort_by_key(|&q| starts[hoisted[q]]);
@@ -23790,9 +23796,15 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
         return None;
     }
     (traits, impls, impls_ext) = (vec![], vec![], vec![]);
+    // (a header that has one of the names as a word: each name looked for in it, the few there are, rather than its
+    // words split out and each looked up, for the thousands of a dependency's headers)
+    let word = |c: char| c.is_alphanumeric() || c == '_';
     let named = |it: &SrcItem| {
         let raw = src.get(it.start..it.end).unwrap_or("");
-        raw[..raw.find('{').unwrap_or(raw.len())].split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| names.contains(w))
+        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
+        names.iter().any(|n| !n.is_empty() && head.match_indices(n.as_str()).any(|(i, _)| {
+            !head[..i].chars().next_back().is_some_and(word) && !head[i + n.len()..].chars().next().is_some_and(word)
+        }))
     };
     for (it, &dep) in heads.iter().zip(heads_ext) {
         if !dep || named(it) {

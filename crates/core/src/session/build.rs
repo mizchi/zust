@@ -3248,7 +3248,7 @@ fn externs_of(
 }
 
 fn n_lines(s: &str) -> u32 {
-    s.as_bytes().iter().filter(|&&c| c == b'\n').count() as u32
+    crate::newlines::count(s.as_bytes()) as u32
 }
 
 impl Session {
