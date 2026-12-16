@@ -29,12 +29,27 @@ pub(super) enum SyscallOutput {
     Split(Box<Expr>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum X86Transfer {
+    Load,
+    Store,
+    PortIn,
+    PortOut,
+}
+
+impl X86Transfer {
+    pub(super) fn has_output(self) -> bool {
+        matches!(self, Self::Load | Self::PortIn)
+    }
+}
+
 pub(super) enum AsmEffect {
     Barrier,
     LockedNot(clif::Type),
     ScalarSqrt(Ty),
     ScalarFma(Ty),
     LinuxSyscall { registers: Vec<usize>, output: Option<SyscallOutput> },
+    X86Transfer { transfer: X86Transfer, width: u32 },
     ConditionalMove {
         nonzero: bool,
         comparison_bits: Option<u32>,
@@ -163,6 +178,79 @@ fn parse_linux_syscall(
         return None;
     }
     Some((AsmEffect::LinuxSyscall { registers, output }, operands))
+}
+
+/// Parse x86 moves through a register address and the immediate-width DX/AX port instructions.
+fn parse_x86_transfer(
+    parts: &[String], source: &str, offset: usize, base: crate::parse::Pos,
+) -> Option<(AsmEffect, Vec<AsmOperand>)> {
+    let [template, first, second, rest @ ..] = parts else { return None };
+    let template_text = template.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut words = template_text.split_ascii_whitespace();
+    let instruction = words.next()?;
+    let destination = words.next()?.strip_suffix(',')?;
+    let operand = words.next()?;
+    if words.next().is_some() {
+        return None;
+    }
+    let (transfer, written) = match (instruction, destination, operand) {
+        ("mov", data, "[{}]") => (X86Transfer::Load, data),
+        ("mov", "[{}]", data) => (X86Transfer::Store, data),
+        ("in", data, "dx") => (X86Transfer::PortIn, data),
+        ("out", "dx", data) => (X86Transfer::PortOut, data),
+        _ => return None,
+    };
+    let is_port = matches!(transfer, X86Transfer::PortIn | X86Transfer::PortOut);
+    let (width, register) = match (is_port, written) {
+        (false, "{}") => (8, "reg_byte"),
+        (false, "{:x}") => (16, "reg"),
+        (false, "{:e}") => (32, "reg"),
+        (false, "{:r}") => (64, "reg"),
+        (true, "al") => (8, "\"al\""),
+        (true, "ax") => (16, "\"ax\""),
+        (true, "eax") => (32, "\"eax\""),
+        _ => return None,
+    };
+    let rest = if rest.last().is_some_and(|part| part.trim().is_empty()) { &rest[..rest.len() - 1] } else { rest };
+    if let [options] = rest {
+        let tokens = tokenize(options).ok()?;
+        let [operator, open, entries @ .., close] = tokens.as_slice() else { return None };
+        if operator.text != "options" || open.text != "(" || close.text != ")" {
+            return None;
+        }
+        for entry in entries.chunks(2) {
+            if !(matches!(entry[0].text.as_str(), "nostack" | "preserves_flags") || is_port && entry[0].text == "nomem"
+                || !is_port && transfer.has_output() && entry[0].text == "readonly")
+                || entry.get(1).is_some_and(|token| token.text != ",")
+            {
+                return None;
+            }
+        }
+    } else if !rest.is_empty() {
+        return None;
+    }
+
+    let operand_at = |text: &str, offset, direction, register| {
+        let tokens = tokenize(text).ok()?;
+        let [dir, open, reg, close, value, ..] = tokens.as_slice() else { return None };
+        if dir.text != direction || open.text != "(" || reg.text != register || close.text != ")" {
+            return None;
+        }
+        let start = value.lo as usize;
+        let at = crate::parse::pos_at(source, offset + start, base);
+        let value = crate::parse::parse_expr_at(&text[start..], at).ok()?;
+        Some(AsmOperand { name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value })
+    };
+    let first_offset = offset + template.len() + 1;
+    let second_offset = first_offset + first.len() + 1;
+    let (address, data) = if matches!(transfer, X86Transfer::Load) {
+        (operand_at(second, second_offset, "in", "reg")?, operand_at(first, first_offset, "out", register)?)
+    } else {
+        let address_register = if is_port { "\"dx\"" } else { "reg" };
+        let data_direction = if transfer.has_output() { "out" } else { "in" };
+        (operand_at(first, first_offset, "in", address_register)?, operand_at(second, second_offset, data_direction, register)?)
+    };
+    Some((AsmEffect::X86Transfer { transfer, width }, vec![address, data]))
 }
 
 /// The type of an x86 `lock not` memory operand addressed by the macro's only register.
@@ -333,6 +421,12 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
     let parts = split_top(inner, ",")?;
     if parts.first().is_some_and(|template| template.trim() == "\"syscall\"") {
         return parse_linux_syscall(&parts, g, g.find(inner)?, base);
+    }
+    if parts.first().is_some_and(|template| template.trim().strip_prefix('"')
+        .is_some_and(|text| text.starts_with("mov ") || text.starts_with("in ") || text.starts_with("out ")))
+        && let Some(transfer) = parse_x86_transfer(&parts, g, g.find(inner)?, base)
+    {
+        return Some(transfer);
     }
     let mut templates = vec![];
     let mut operands: Vec<AsmOperand> = vec![];
@@ -2683,6 +2777,9 @@ impl Cx<'_> {
                 if let AsmEffect::LinuxSyscall { registers, output } = effect {
                     return self.linux_syscall_asm(registers, operands, output);
                 }
+                if let AsmEffect::X86Transfer { transfer, width } = effect {
+                    return self.x86_transfer_asm(transfer, width, operands);
+                }
                 if let AsmEffect::LockedNot(width) = effect {
                     if self.prog.target != crate::target::Target::X86_64Linux {
                         return err(self.mstart, "`lock not` inline assembly requires x86-64");
@@ -2862,6 +2959,53 @@ impl Cx<'_> {
         let result = if reg_type == PTR { result } else { self.b.ins().ireduce(reg_type, result) };
         self.bk_assign(e, &[]);
         self.write(place, Some(result));
+        Ok((None, Ty::Unit))
+    }
+
+    fn x86_transfer_asm(&mut self, transfer: X86Transfer, width: u32, operands: Vec<AsmOperand>) -> R<V> {
+        if self.prog.target != crate::target::Target::X86_64Linux {
+            return err(self.mstart, "this inline assembly requires x86-64");
+        }
+        let [address, data] = <[AsmOperand; 2]>::try_from(operands).ok().expect("x86 transfer operands");
+        let address: &Expr = self.keep_expr(address.value);
+        let data: &Expr = self.keep_expr(data.value);
+        let (value, ty) = self.expr(address, None)?;
+        if ty == Ty::Never {
+            return Ok((None, Ty::Never));
+        }
+        let register = |ty: Ty, width| ty.is_int() && ty.bits() == width
+            || width == 64 && matches!(ty, Ty::Ptr(_, inner) | Ty::Ref(_, inner) if !inner.is_fat());
+        let address_width = if matches!(transfer, X86Transfer::PortIn | X86Transfer::PortOut) { 16 } else { 64 };
+        let Some(address_value) = value.filter(|_| register(ty, address_width)) else {
+            return err(expr_start(address), format!("inline assembly address must use a {address_width}-bit register"));
+        };
+        let name = match transfer {
+            X86Transfer::Load => "load",
+            X86Transfer::Store => "store",
+            X86Transfer::PortIn => "in",
+            X86Transfer::PortOut => "out",
+        };
+        let symbol = format!("__exr_x86_asm_{name}{width}");
+        let invalid_data = || err(expr_start(data), format!("inline assembly data must use a {width}-bit register"));
+        if transfer.has_output() {
+            let output = self.asm_output_place(data)?;
+            if !register(output.ty(), width) {
+                return invalid_data();
+            }
+            let function = self.b.import_function(&symbol, vec![clif_ty(output.ty()).unwrap()]);
+            let call = self.b.ins().call(function, &[address_value]);
+            let result = self.b.inst_results(call)[0];
+            self.bk_assign(data, &[]);
+            self.write(output, Some(result));
+        } else {
+            let (value, ty) = self.expr(data, None)?;
+            if ty == Ty::Never {
+                return Ok((None, Ty::Never));
+            }
+            let Some(value) = value.filter(|_| register(ty, width)) else { return invalid_data() };
+            let function = self.b.import_function(&symbol, vec![]);
+            self.b.ins().call(function, &[address_value, value]);
+        }
         Ok((None, Ty::Unit))
     }
 

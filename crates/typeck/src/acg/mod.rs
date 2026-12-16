@@ -1894,6 +1894,11 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                         for operand in &operands {
                             visit(&operand.value, out, mm);
                         }
+                        if let p5_loops_macros::AsmEffect::X86Transfer { transfer, .. } = &effect
+                            && transfer.has_output() && let Some(name) = root(&operands[1].value)
+                        {
+                            out.insert(name);
+                        }
                         if let p5_loops_macros::AsmEffect::LinuxSyscall { registers, output: Some(output) } = effect {
                             let place = match &output {
                                 p5_loops_macros::SyscallOutput::Split(place) => &**place,
