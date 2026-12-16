@@ -137,7 +137,9 @@ pub struct Analysis {
     /// An error the type check precedes: reported only where it finds none (E0451, rustc's privacy pass)
     pub late_err: Option<String>,
     /// 宣言の指紋: fn アイテムは要約 (シグネチャ・クロージャ)、ほかのアイテムはテキストのハッシュを並べたもの。
-    /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印)
+    /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印). A declaration's hash is
+    /// the one without its doc attributes (def_hash), and the expansion contexts the items' own (ranges_key), so a
+    /// doc comment's edit or an edit that moves the items leaves it as it was
     pub iface_fp: u64,
     pub src: String,
     /// src's prep::hoist_marks
@@ -2455,7 +2457,14 @@ impl Session {
         let iface_fp = {
             let mut h = KeyHasher::new();
             if binding_key != 0 { h.add(&binding_key); }
-            if macro_spans_key != 0 { h.add(&macro_spans_key); }
+            // (the items' contexts, which an edit that moves the items leaves as they are; the whole spans' key when
+            // the items are not in order)
+            if macro_spans_key != 0 {
+                match macro_spans.as_ref().and_then(|s| s.ranges_key(items.iter().map(|it| (it.start, it.end)))) {
+                    Some(k) => h.add(&k),
+                    None => h.add(&macro_spans_key),
+                }
+            }
             h.add(&self.ctx.dep_ranges.len());
             // (the edition changes what a body's check finds: tail temporaries)
             h.add(&edition);
@@ -2466,8 +2475,10 @@ impl Session {
             let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
+                // (a declaration's hash without its doc attributes (def_hash), which a derive's input has where the
+                // source has doc comments, the hash leaving out comments: nothing the build or a body's check reads)
                 if !is_fn || self.opts.opt {
-                    h.add(&it.hash);
+                    h.add(&it.def_hash);
                     continue;
                 }
                 let encoded = || {
@@ -10799,8 +10810,8 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
     }
 }
 
-/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash,
-/// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
+/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash
+/// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
 /// The refs memo (analyze_once) as bytes: the items' hashes and their three lists, in the hashes' order

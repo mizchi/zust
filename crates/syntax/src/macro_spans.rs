@@ -482,6 +482,39 @@ impl MacroSpans {
         h.finish()
     }
 
+    /// A key of the contexts the ranges of the text have (its items, in order and apart), which moving a range leaves
+    /// as it is: for each range with an origin other than the root's in it, its index, its origin at its start and its
+    /// changes by their offsets from its start. None when the ranges are not in order and apart
+    pub fn ranges_key(&self, ranges: impl Iterator<Item = (usize, usize)>) -> Option<u128> {
+        let mut h = crate::key::KeyHasher::new();
+        h.add(&origin_words(self.root));
+        h.add(&self.next_expansion);
+        let (mut ci, mut last_end) = (0, 0);
+        for (i, (start, end)) in ranges.enumerate() {
+            if start < last_end || end < start {
+                return None;
+            }
+            last_end = end;
+            while self.changes.get(ci).is_some_and(|&(at, _)| at <= start) {
+                ci += 1;
+            }
+            let first = ci.checked_sub(1).map_or(self.root, |k| self.changes[k].1);
+            let from = ci;
+            while self.changes.get(ci).is_some_and(|&(at, _)| at < end) {
+                ci += 1;
+            }
+            if first != self.root || from < ci {
+                h.add(&(i as u64));
+                h.add(&origin_words(first));
+                for &(at, o) in &self.changes[from..ci] {
+                    h.add(&((at - start) as u64));
+                    h.add(&origin_words(o));
+                }
+            }
+        }
+        Some(h.finish())
+    }
+
     /// The byte form kept in the expansion cache (`<crate>.prep`) and the speculation's record (`<crate>.pspec`), all
     /// that to_text writes, in a fraction of its bytes and of the time to read it back (from_bytes): varints, each change
     /// as its offset and its expansion from the last change's, and its edition by a code in its flags
