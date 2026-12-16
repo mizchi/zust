@@ -18,8 +18,18 @@ const instance = new WebAssembly.Instance(module, {
     },
 });
 const guest = instance.exports;
-const pointer = guest.cabi_realloc(0, 0, 1, text.length);
-assert.ok(pointer > 0);
-new Uint8Array(guest.memory.buffer).set(text, pointer);
-assert.equal(guest["string-length"](pointer, text.length), 7);
+function writeText() {
+    const pointer = guest.cabi_realloc(0, 0, 1, text.length);
+    assert.ok(pointer > 0);
+    new Uint8Array(guest.memory.buffer).set(text, pointer);
+    return pointer;
+}
+assert.equal(guest["string-length"](writeText(), text.length), 7);
 assert.equal(guest["host-string-length"](), 7);
+const result = guest.echo(writeText(), text.length);
+const pair = new DataView(guest.memory.buffer, result, 8);
+const pointer = pair.getUint32(0, true);
+const length = pair.getUint32(4, true);
+assert.equal(length, text.length);
+assert.deepEqual(new Uint8Array(guest.memory.buffer, pointer, length), text);
+guest.cabi_post_echo(result);

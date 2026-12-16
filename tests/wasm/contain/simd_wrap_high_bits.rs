@@ -3,7 +3,7 @@ use std::arch::wasm32::*;
 
 fn main() {
     let x = [0u8; 64];
-    let a = x.as_ptr() as usize + (1usize << 32);
+    let a = x.as_ptr() as u64 + (1u64 << 32);
     unsafe { v128_store(std::hint::black_box(a) as *mut v128, i32x4_splat(-1)) };
     println!("after {}", x[0]);
 }

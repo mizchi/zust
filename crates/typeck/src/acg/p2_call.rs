@@ -14118,10 +14118,14 @@ impl Cx<'_> {
             Some(r) => (true, r),
             None => (false, d),
         };
-        if lit_fits(t, d, neg) {
+        if self.lit_fits(t, d, neg) {
             return Ok(());
         }
         err(SP, format!("literal out of range for `{}`", self.prog.tn(t)))
+    }
+
+    pub(crate) fn lit_fits(&self, t: Ty, digits: &str, neg: bool) -> bool {
+        lit_fits(self.prog.target_integer_type(t), digits, neg)
     }
 
     pub(crate) fn lit(&mut self, text: &str, expected: Option<Ty>) -> R<V> {
@@ -14184,6 +14188,7 @@ impl Cx<'_> {
                     .parse::<i128>()
                     .or_else(|_| i.base10_digits().parse::<u128>().map(|v| v as i128))
                     .map_err(|e| e.to_string())?;
+                let n = self.target_integer_literal(ty, n);
                 let v = self.int_const(ty, n);
                 Ok((Some(v), ty))
             }
@@ -16450,7 +16455,7 @@ impl Cx<'_> {
 }
 
 /// The literal of decimal digits (negated when neg) is in the integer type t's range
-pub(crate) fn lit_fits(t: Ty, digits: &str, neg: bool) -> bool {
+fn lit_fits(t: Ty, digits: &str, neg: bool) -> bool {
     // (the digits that fit any value of the width, as most literals do, need no parse: up to 2 for 8 bits ..)
     let (bits, short) = match t {
         Ty::I8 | Ty::U8 => (8, 2),

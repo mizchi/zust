@@ -201,7 +201,7 @@ const SKIPPED: u8 = {
 };
 #[derive(Clone, Copy)]
 enum E3 {
-    A = (1 << 63) >> 63,
+    A = (1 << (isize::BITS - 1)) >> (isize::BITS - 1),
     B = unsafe { 1 + 2 },
     C = (unsafe { 2 + 2 }),
 }

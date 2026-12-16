@@ -5,6 +5,7 @@ wit_bindgen::generate!({
             import measure: func(value: string) -> u32;
             export string-length: func(value: string) -> u32;
             export host-string-length: func() -> u32;
+            export echo: func(value: string) -> string;
         }
     ",
 });
@@ -18,6 +19,10 @@ impl Guest for Component {
 
     fn host_string_length() -> u32 {
         measure("héllö")
+    }
+
+    fn echo(value: String) -> String {
+        value
     }
 }
 

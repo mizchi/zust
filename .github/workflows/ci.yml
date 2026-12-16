@@ -29,6 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
+          targets: wasm32-wasip1
       # (kache, a rustc wrapper, keeps what each compiler run makes, in the GitHub Actions cache, by its inputs with the
       # checkout's paths left out: a crate this run compiles as an earlier run did (main, the pull request's last push)
       # is copied, the test binaries too. rust-cache keeps the registry and the installed tools, not target/)

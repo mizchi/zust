@@ -3187,6 +3187,7 @@ impl Session {
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
         let allow_overflowing_literals = lint_allowed("overflowing_literals");
+        let allow_arithmetic_overflow = self.opts.target.is_wasm() && lint_allowed("arithmetic_overflow");
         let allow_implicit_autorefs = lint_allowed("dangerous_implicit_autorefs");
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
@@ -3610,6 +3611,7 @@ impl Session {
             }
         }
         prog.overflow_checks = !self.opts.opt;
+        prog.allow_arithmetic_overflow = allow_arithmetic_overflow;
         prog.deny_unreachable = deny_unreachable;
         prog.variant_binding_levels = binding_levels;
         prog.variant_binding_key = binding_key;
@@ -31153,6 +31155,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
+        | (p.allow_arithmetic_overflow as u16) << 8
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10

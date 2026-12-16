@@ -179,12 +179,6 @@ impl Cx<'_> {
                 // (not `-2f32`: digits with a float's suffix are a float, negated below)
                 if let Some(Lit::Int(i)) = lit::lit(t).filter(|l| !matches!(l, Lit::Int(i) if matches!(i.suffix(), "f32" | "f64"))) {
                     let lit_e: &Expr = strip_paren(x);
-                    // (`-129i8` / `let x: i8 = -129;`: past the type, overflowing_literals; `-128i8` is not)
-                    if let (Some(t), true) = (Ty::from_suffix(i.suffix()).or(expected.filter(|t| t.is_int())), self.user_code && !self.prog.allow_overflowing_literals) {
-                        if t.signed() && !super::p2_call::lit_fits(t, i.base10_digits(), true) {
-                            return err(SP, format!("literal out of range for `{}`", self.prog.tn(t)));
-                        }
-                    }
                     let ty = Ty::from_suffix(i.suffix())
                         .or(expected.filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(lit_e as *const Expr as usize)).copied().filter(|t| t.is_int()))
@@ -195,8 +189,12 @@ impl Cx<'_> {
                         .or_else(|| (!self.texts.types.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
                         .unwrap_or(Ty::I32);
                     if ty.signed() {
+                        if self.user_code && !self.prog.allow_overflowing_literals && !self.lit_fits(ty, i.base10_digits(), true) {
+                            return err(SP, format!("literal out of range for `{}`", self.prog.tn(ty)));
+                        }
                         if let Ok(n) = i.base10_digits().parse::<u128>() {
-                            let v = self.int_const(ty, (n as i128).wrapping_neg());
+                            let value = self.target_integer_literal(ty, (n as i128).wrapping_neg());
+                            let v = self.int_const(ty, value);
                             return Ok((Some(v), ty));
                         }
                     }
@@ -1866,17 +1864,35 @@ impl Cx<'_> {
             if !lt.is_int() || !rt.is_int() {
                 return err(SP, "shift of non-integer");
             }
-            if self.overflow_checks && !self.iconst_of(r).is_some_and(|k| (0..lt.bits() as i64).contains(&k)) {
+            let target_type = self.prog.target_integer_type(lt);
+            let width = i64::from(target_type.bits());
+            let amount = self.iconst_of(r);
+            let valid = amount.is_some_and(|k| (0..width).contains(&k));
+            if target_type != lt && self.user_code && !self.prog.allow_arithmetic_overflow
+                && let Some(k) = amount && !valid
+            {
+                let direction = if op == "<<" { "left" } else { "right" };
+                return err(SP, format!("attempt to shift {direction} by `{k}`, which would overflow"));
+            }
+            if self.overflow_checks && !valid {
                 // A shift by the type's width or more (a negative amount is large as unsigned too)
-                let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, r, lt.bits() as i64);
+                let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, r, width);
                 self.ovf_panic(bad, if op == "<<" { 7 } else { 8 }, expr_start(b_expr));
             }
+            let r = if target_type != lt && !valid { self.b.ins().band_imm_u(r, width - 1) } else { r };
             let ins = self.b.ins();
-            return Ok(match op {
+            let result = match op {
                 "<<" => ins.ishl(l, r),
                 _ if lt.signed() => ins.sshr(l, r),
                 _ => ins.ushr(l, r),
-            });
+            };
+            if target_type != lt && op == "<<" {
+                let operand = self.normalize_target_integer(lt, l);
+                let normal = self.b.ins().icmp(IntCC::Equal, l, operand);
+                let narrowed = self.normalize_target_integer(lt, result);
+                return Ok(self.b.ins().select(normal, narrowed, result));
+            }
+            return Ok(result);
         }
         // The prelude's char range (`'a'..='e'`) gets the next char with `v + 1`
         if lt == Ty::Char && rt.is_int() && matches!(op, "+" | "-") {

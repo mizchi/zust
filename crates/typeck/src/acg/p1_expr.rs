@@ -3370,7 +3370,8 @@ impl Cx<'_> {
                 if !ok {
                     return err(SP, format!("unsupported cast `{}` as `{}`", self.prog.tn(from), self.prog.tn(to)));
                 }
-                Ok((Some(self.convert(v.unwrap(), from, to)), to))
+                let value = self.convert(v.unwrap(), from, to);
+                Ok((Some(self.normalize_target_integer(to, value)), to))
             }
             Expr::Macro(p, g, sp) => {
                 let saved = std::mem::replace(&mut self.mbase, sp.at);
@@ -3650,7 +3651,7 @@ impl Cx<'_> {
     /// suffix takes an expected integer type it fits
     fn lit_mismatch(&self, l: &str, neg: bool, t: Ty) -> bool {
         let float = matches!(t, Ty::F32 | Ty::F64);
-        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !super::p2_call::lit_fits(t, d, neg));
+        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !self.lit_fits(t, d, neg));
         match lit::lit(l) {
             Some(Lit::Int(i)) => match i.suffix() {
                 "" if t.is_int() => past(t, i.base10_digits()),

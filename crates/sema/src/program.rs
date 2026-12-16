@@ -753,18 +753,19 @@ impl It {
         if self.character {
             return "char";
         }
+        if self.ptr {
+            return if self.signed { "isize" } else { "usize" };
+        }
         match (self.bits, self.signed) {
             (1, false) => "bool",
             (8, false) => "u8",
             (16, false) => "u16",
             (32, false) => "u32",
-            (64, false) if self.ptr => "usize",
             (64, false) => "u64",
             (128, false) => "u128",
             (8, true) => "i8",
             (16, true) => "i16",
             (32, true) => "i32",
-            (64, true) if self.ptr => "isize",
             (64, true) => "i64",
             _ => "i128",
         }
@@ -1281,6 +1282,7 @@ pub struct Program {
     pub deny_unused_mut: bool,
     /// the source allows (or warns of) `overflowing_literals`, at the crate or an item: no "literal out of range"
     pub allow_overflowing_literals: bool,
+    pub allow_arithmetic_overflow: bool,
     /// The names a `use` of the program's has a path through (`E` of `use E::*;` / `use m::E::{A, B};`): an enum of
     /// one of these names may have its variants in scope, so a binding of a variant's name may be the variant
     pub use_prefixes: Vec<String>,
@@ -3939,6 +3941,7 @@ impl Program {
             deny_unused_alloc: false,
             deny_unused_mut: false,
             allow_overflowing_literals,
+            allow_arithmetic_overflow: false,
             use_prefixes: Vec::new(),
             use_leaves: Vec::new(),
             imported_variants: vec![],
@@ -13744,7 +13747,7 @@ impl Program {
         let decl = if ty == Ty::Char || ty == Ty::Unit && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char) {
             Some(It::CHAR)
         } else {
-            It::of_ty(ty)
+            It::of_ty(ty).map(|kind| self.target_const_int(kind))
         };
         // (its places are in its initializer's text, not the source's)
         let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
@@ -14849,7 +14852,23 @@ impl Program {
         u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)
     }
 
+    #[inline]
     fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        if !self.target.is_wasm() {
+            return self.eval_t_expr(e, depth, want, env);
+        }
+        let want = want.map(|kind| self.target_const_int(kind));
+        let (value, kind) = self.eval_t_expr(e, depth, want, env)?;
+        Ok(match kind {
+            Some(kind) if kind.ptr && kind.bits == 64 => {
+                let kind = self.target_const_int(kind);
+                (kind.wrap(value), Some(kind))
+            }
+            _ => (value, kind),
+        })
+    }
+
+    fn eval_t_expr(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
         let eval = |e, depth, want| self.eval_t_in(e, depth, want, env);
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
@@ -14874,7 +14893,8 @@ impl Program {
                 // (unsuffixed: the type the context wants, `const M: u8 = 255`)
                 Ok(match it.or(want) {
                     Some(it) => {
-                        if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit()) {
+                        let it = self.target_const_int(it);
+                        if (env.is_some() || it.ptr && self.target.is_wasm()) && t.starts_with(|c: char| c.is_ascii_digit()) {
                             self.check_const_literal_range(v as u128, it, false, *pos)?;
                         }
                         (it.wrap(v), Some(it))
@@ -14887,7 +14907,7 @@ impl Program {
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
-                let it = It::of_name(&target);
+                let it = It::of_name(&target).map(|kind| self.target_const_int(kind));
                 if target == "bool" {
                     let (value, actual) = eval(x, depth, None)?;
                     if actual == Some(It::BOOL) {
@@ -16159,18 +16179,28 @@ impl Program {
                 "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
                 _ if t == Ty::Char => Some(It::CHAR),
                 _ if t.is_float() => Some(It::I32),
-                _ => It::of_ty(t),
+                _ => It::of_ty(t).map(|kind| self.target_const_int(kind)),
             },
         ))
     }
 
     pub fn prim_assoc_const(&self, t: Ty, name: &str) -> Option<i128> {
-        let storage_type = match (self.target.is_wasm(), t) {
+        prim_assoc_const(self.target_integer_type(t), name)
+    }
+
+    pub fn target_integer_type(&self, t: Ty) -> Ty {
+        match (self.target.is_wasm(), t) {
             (true, Ty::Isize) => Ty::I32,
             (true, Ty::Usize) => Ty::U32,
             _ => t,
-        };
-        prim_assoc_const(storage_type, name)
+        }
+    }
+
+    fn target_const_int(&self, mut kind: It) -> It {
+        if kind.ptr {
+            kind.bits = 8 * self.target.pointer_size();
+        }
+        kind
     }
 
     /// The (built-in) generic definition of an n-element tuple

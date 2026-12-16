@@ -3792,6 +3792,22 @@ impl Cx<'_> {
         self.b.ins().store(mf(), value, address, offset);
     }
 
+    fn normalize_target_integer(&mut self, ty: Ty, value: Value) -> Value {
+        if self.prog.target_integer_type(ty) == ty {
+            return value;
+        }
+        let word = self.b.ins().ireduce(types::I32, value);
+        self.scalar_from_storage(ty, PTR, types::I32, word)
+    }
+
+    fn target_integer_literal(&self, ty: Ty, value: i128) -> i128 {
+        match (ty, self.prog.target_integer_type(ty)) {
+            (Ty::Isize, Ty::I32) => (value as i32) as i128,
+            (Ty::Usize, Ty::U32) => (value as u32) as i128,
+            _ => value,
+        }
+    }
+
     fn check_memory32_address(&mut self, value: Value) {
         let outside_memory32 = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
         self.b.ins().trapnz(outside_memory32, TrapCode::unwrap_user(0));

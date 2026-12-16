@@ -63,7 +63,7 @@ pub extern "C" fn call_memory32_from_rust() -> u32 {
 pub extern "C" fn call_memory32_import(address: u64) -> u32 {
     static IMPORT: unsafe extern "C" fn(*const u8, usize, isize, u64) -> isize = adjust;
     let function = std::hint::black_box(IMPORT);
-    let result = unsafe { function(address as usize as *const u8, 7, -2, 0x1_0000_0017) };
+    let result = unsafe { function(address as *const u8, 7, -2, 0x1_0000_0017) };
     if result == -42 { 42 } else { 0 }
 }
 

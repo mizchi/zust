@@ -5,7 +5,7 @@ fn hello() {
 }
 fn main() {
     let f: fn() = hello;
-    let bad = std::hint::black_box(f as usize + (1usize << 32));
+    let bad = std::hint::black_box(f as u64 + (1u64 << 32)) as *const ();
     let g: fn() = unsafe { std::mem::transmute(bad) };
     g();
     println!("after");
