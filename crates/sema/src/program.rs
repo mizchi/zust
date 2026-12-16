@@ -5633,6 +5633,29 @@ impl Program {
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
                 }
+                // A default body's signature must keep its associated types with their
+                // declaring trait when instantiating the body for an implementor.
+                if let crate::lexer::ItemKind::TraitMember(header) = it.kind
+                    && let Some(trait_name) = &ss.trait_of
+                    && ss.has_body && !bound_projection_names.is_empty()
+                    && ss.params.iter().chain([&ss.ret]).any(syn_has_assoc)
+                {
+                    let args: Vec<_> = sums[header as usize].trait_generics.iter()
+                        .filter(|(param, _)| !param.starts_with('#'))
+                        .map(|(param, _)| TySyn::Named(param.clone())).collect();
+                    for name in &bound_projection_names {
+                        if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            continue;
+                        }
+                        let projection = if args.is_empty() {
+                            TySyn::Assoc(Box::new(trait_self.clone()), format!("{}{trait_name}:{name}", crate::ast_types::TRAIT_ASSOC))
+                        } else {
+                            let parts = std::iter::once(trait_self.clone()).chain(args.iter().cloned()).collect();
+                            TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{trait_name}#{name}", crate::ast_types::TARGS_PREFIX))
+                        };
+                        own.push((name.clone(), vec![], projection));
+                    }
+                }
                 // Preserve Self::Output of a positional Index supertrait.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
                     && let Some((_, bounds)) = sums[header as usize].trait_generics.iter().find(|(name, _)| name == "#supers_args")
