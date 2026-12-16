@@ -4161,10 +4161,12 @@ impl Cx<'_> {
             _ => None,
         };
         let listed = use_list.clone().unwrap_or_default();
+        // (a trait's method or its impl's: its `impl Trait` captures every lifetime in scope in every edition)
+        let rpitit = sig.impl_trait.is_some() || sig.trait_of.is_some();
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
-            && (self.edition() < 2024 || use_list.is_some())
+            && (self.edition() < 2024 && !rpitit || use_list.is_some())
             && !sig.is_generic()
             && self.rg.inst_args.is_empty()
             && (opaque_future || matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if !bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"))
@@ -4356,7 +4358,7 @@ impl Cx<'_> {
             && match &f.sig.ret {
                 Some(crate::parse::Ty::Impl(bs)) => {
                     bs.iter().any(|b| matches!(b, crate::parse::Bound::Lifetime(l) if l == "'static"))
-                        || (self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && crate::regions::captures_no_lifetime(bs))
+                        || (self.edition() < 2024 && !rpitit && !sig.is_generic() && self.rg.inst_args.is_empty() && crate::regions::captures_no_lifetime(bs))
                 }
                 _ => false,
             };
@@ -4376,6 +4378,7 @@ impl Cx<'_> {
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
         self.rg.member_lts = None;
+        self.rg.member_unwritten = false;
         // (an `impl Trait` result's bounds that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
         // trait an impl of which relates regions: obligations of its hidden type, checked after rg_begin)
         self.rg.opaque_hr.clear();
@@ -4436,9 +4439,29 @@ impl Cx<'_> {
             prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
         };
         let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
-        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+        // (a `use<..>` list: the lifetimes it names, in every edition; in edition 2024, and for a trait's method or its
+        // impl's, every lifetime in scope ("*": the fn's universal regions), so that the hidden type's region is one of
+        // them: `pick(a, b)` of `&'a u8` and `&'b u8` is of neither (E0700). Not where a binding of the bounds is an
+        // `impl Trait` of its own, whose hidden type's regions have choices of their own)
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                self.rg.member_lts = crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty());
+                let use_lts: Option<Vec<String>> = bs.iter().find(|b| is_use(b)).and_then(|b| match b {
+                    crate::parse::Bound::Trait(_, p) => Some(p.segs[0].args.iter().filter_map(|a| match a {
+                        crate::parse::GArg::Lifetime(l) => Some(l.clone()),
+                        _ => None,
+                    }).collect()),
+                    _ => None,
+                });
+                self.rg.member_lts = if let Some(ls) = use_lts {
+                    Some(ls).filter(|ls| !ls.is_empty() && !ls.iter().any(|l| l == "'_"))
+                } else if self.edition() < 2024 && !rpitit {
+                    crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty())
+                } else if !f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
+                    Some(vec!["*".to_string()])
+                } else {
+                    None
+                };
+                self.rg.member_unwritten = crate::regions::captures_no_lifetime(&bs.iter().filter(|b| !is_use(b)).cloned().collect::<Vec<_>>());
             }
         }
         // (an `async fn`'s `impl Trait` output: what its body's closure's result, the hidden type, must be of the fn's
