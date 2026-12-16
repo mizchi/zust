@@ -5332,7 +5332,19 @@ impl Session {
                 Some(r) => r,
                 None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir),
             };
-            let (r, ch, ns) = r?;
+            let (r, ch, ns) = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    // (the crates' texts and items, as a check's above: not freed here before the error is shown)
+                    let held = (loaded, own_v, dep_v, dep_items_all, reach_of);
+                    if self.opts.exits_after {
+                        std::mem::forget(held);
+                    } else {
+                        crate::session::drop_aside(held);
+                    }
+                    return Err(e);
+                }
+            };
             if !self.opts.no_cache {
                 if let Some((_, f2)) = fp2s.iter().find(|x| x.0 == i) {
                     let _ = crate::fsw::write(out_dir.join(format!("{}.fp2", crates[i].name).as_str()), f2);

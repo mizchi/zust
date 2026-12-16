@@ -22,7 +22,8 @@ unsafe extern "C" {
     fn c_getpid() -> i32;
 }
 
-/// The cache file: MAGIC, number of entries (varint), (low 64 bits of the key, length (varint), contents) *
+/// The cache file: MAGIC, number of entries (varint), (low 64 bits of the key, length (varint), contents) *, and the
+/// segments appended to it (append), each a number of entries and the entries
 /// (shared: a clone is another handle to the same bytes, read on another thread, Session::prefetch_summaries)
 #[derive(Clone)]
 pub struct BuildCache {
@@ -109,16 +110,13 @@ impl BuildCache {
             return c;
         }
         let mut r = Rd { d: &data, pos: 8 };
-        let Some(n) = r.uv() else { return c };
         let mut idx = FxMap::default();
-        for _ in 0..n {
-            let (Some(k), Some(len)) = (r.u64(), r.uv()) else { return c };
-            let start = r.pos;
-            if r.take(len as usize).is_none() {
-                return c;
-            }
-            idx.insert(k, (start, start + len as usize));
+        if !read_segment(&mut r, &mut idx) {
+            return c;
         }
+        // (the segments appended to it (append), each read whole or not at all: one cut short is being written, or its
+        // writer stopped. A later segment's entry of a key is the one kept)
+        while r.pos < data.len() && read_segment(&mut r, &mut idx) {}
         c.index = std::sync::Arc::new(idx);
         c.data = std::sync::Arc::new(data);
         c
@@ -126,6 +124,22 @@ impl BuildCache {
 
     pub fn len(&self) -> usize {
         self.index.len()
+    }
+
+    /// Appends entries to the file at path as a segment of its own (the number of entries, then the entries as save
+    /// writes them), in one write: for a few entries beside many kept, as a failed build's (the file must be there,
+    /// and is what save wrote, with its segments). The number of bytes written
+    pub fn append(path: &std::path::Path, entries: &[(Key, &[u8])]) -> Result<usize, String> {
+        use std::io::Write;
+        let mut out = vec![];
+        put_uv(&mut out, entries.len() as u64);
+        for (k, b) in entries {
+            out.extend_from_slice(&(*k as u64).to_le_bytes());
+            put_bytes(&mut out, b);
+        }
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&out).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(out.len())
     }
 
     /// The keys of every entry (the low 64 bits a key is written with: get finds each)
@@ -167,6 +181,23 @@ impl BuildCache {
         }
         Ok(out.len())
     }
+}
+
+/// Reads a segment of a cache file into idx (its number of entries, then each: the key's low 64 bits, the length, the
+/// bytes): false, idx as it was, if it is cut short
+fn read_segment(r: &mut Rd<'_>, idx: &mut FxMap<u64, (usize, usize)>) -> bool {
+    let Some(n) = r.uv() else { return false };
+    let mut seg = Vec::with_capacity((n as usize).min(1 << 20));
+    for _ in 0..n {
+        let (Some(k), Some(len)) = (r.u64(), r.uv()) else { return false };
+        let start = r.pos;
+        if r.take(len as usize).is_none() {
+            return false;
+        }
+        seg.push((k, (start, start + len as usize)));
+    }
+    idx.extend(seg);
+    true
 }
 
 /// A reference to a fn: an ordinary fn by name (tag 0), an instance by (original fn name, type arguments) (tag 2), an empty vtable slot (tag 6), a vtable's number entry (tag 7)

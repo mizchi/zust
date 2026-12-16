@@ -1459,6 +1459,17 @@ impl Session {
             self.used.clear();
             return;
         }
+        // (the file read is kept whole: what it lacks is appended to it, a few entries beside thousands (an error in
+        // the fn edited), or the file is written again with them when there is none to append to)
+        if self.disk.len() > 0 {
+            let mut keys: Vec<Key> = self.used.iter().copied().filter(|&k| self.disk.get(k).is_none()).collect();
+            keys.sort_unstable();
+            let refs: Vec<(Key, &[u8])> = keys.into_iter().filter_map(|k| Some((k, &self.mem.get(&k)?[..]))).collect();
+            if crate::build_cache::BuildCache::append(path, &refs).is_ok() {
+                self.used.clear();
+                return;
+            }
+        }
         for k in self.disk.keys() {
             self.used.insert(k);
         }
