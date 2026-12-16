@@ -1377,12 +1377,34 @@ impl<'p> Solver<'p> {
                         && matches!(a.self_ty, Ty::Struct(sid) if prog.base_of(sid) == b)
                 });
                 let Some(def) = defs.next() else {
-                    // The prelude's blanket IntoIterator for Iterator has no
-                    // associated type definition specific to this ADT.
-                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") && self.known_in_full(v, 0) {
-                        let receiver = self.resolve(v)?;
-                        let iter = self.prog.assoc_of(receiver, name)?;
-                        return Some(self.known(iter));
+                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") {
+                        if self.known_in_full(v, 0) {
+                            let receiver = self.resolve(v)?;
+                            return self.prog.assoc_of(receiver, name).map(|iter| self.known(iter));
+                        }
+                        if prog.user_traits.contains("IntoIterator") {
+                            return None;
+                        }
+                        // Iterator adapters and owning collection iterators
+                        // can preserve their still-open element type.
+                        let len = u8::try_from(l).ok().filter(|&len| len < crate::program::HOLE)?;
+                        let parameters = (0..len).map(Ty::Param).collect();
+                        let receiver = Ty::Struct(prog.instantiate(b, parameters).ok()?);
+                        let iter = prog.std_into_iter_assoc(receiver, name)?;
+                        if iter == receiver {
+                            let next = &prog.sigs[prog.method(b, "next")? as usize];
+                            return (next.impl_trait.as_deref() == Some("Iterator")
+                                && !prog.user_traits.contains("Iterator")
+                                && next.self_ty.is_some_and(|ty| {
+                                    prog.match_ty_exact(ty, receiver, &mut vec![None; next.generics.len()])
+                                }))
+                                .then_some(v);
+                        }
+                        if prog.struct_item.get(b as usize).is_none_or(|&item| item < prog.std_items_from) {
+                            return None;
+                        }
+                        let mut vars = self.adt_vars_of(st, l).into_iter().map(Some).collect();
+                        return Some(self.known_g(iter, &mut vars));
                     }
                     return None;
                 };
