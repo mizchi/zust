@@ -787,6 +787,27 @@ fn callable_impl_inference_requires_the_future_bounds() {
 }
 
 #[test]
+fn iterator_map_with_future_extension_in_scope() {
+    let source = r#"
+use std::future::Future;
+
+trait FutureExt: Future + Sized {
+    fn map<F, T>(self, _: F) -> T where F: FnOnce(Self::Output) -> T {
+        unreachable!()
+    }
+}
+impl<F: Future> FutureExt for F {}
+
+fn main() {
+    let iter = (0..3u32).map(|value| value * 2);
+    let _: Vec<u32> = iter.collect();
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn calls_through_type_parameters_require_callable_bounds() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "fn invoke<F CALLABLE>(f: F) { f(); }\nfn main() { invoke(|| {}); }";
