@@ -460,6 +460,8 @@ pub struct Bk {
     masks: Vec<(BorrowedContents, Vec<bool>)>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
+    /// Capture loans that only serve to call a captureless receiver inside an eager map.
+    pub eager_callback_loans: Vec<u32>,
     /// `fut.await` lowered as `__exr_await(fut)` of a copy of fut: by the address of the `.await`, the future that
     /// was lowered (bk_direct follows its loans)
     pub awaited: HashMap<usize, &'static Expr>,
@@ -5671,6 +5673,52 @@ impl Cx<'_> {
             )
     }
 
+    /// A captureless callable has no stored borrows. A method returning a fixed
+    /// associated type can use it without lending the receiver's place to the result.
+    pub(crate) fn bk_captureless_callable_receiver(&self, callback: &Expr, name: &str, fields: &[String]) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let Expr::MethodCall(receiver, method, generics, args, _) = call else { return false };
+        if method != "call_mut" || !generics.is_empty() || args.iter().any(|arg| mentions(arg, name) || has_macro(arg)) {
+            return false;
+        }
+        let mut place = strip_paren(receiver);
+        let mut path = Vec::new();
+        while let Expr::Field(base, field, _) = place {
+            path.push(field);
+            place = strip_paren(base);
+        }
+        if !matches!(place, Expr::Path(None, p) if ident_of(p) == Some(name))
+            || !fields.iter().eq(path.iter().rev().take(fields.len()).copied())
+        {
+            return false;
+        }
+        let Some(ty @ Ty::Struct(id)) = self.peek(receiver).map(|ty| self.strip_refs(ty)) else { return false };
+        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(id)).and_then(|id| self.prog.closures.get(id)) else { return false };
+        if !closure.captures.is_empty() || self.prog.ref_dispatch.contains_key(method)
+            || self.prog.multi_blanket_methods.contains(method)
+        {
+            return false;
+        }
+        let mut parameters = self.env.params.iter().filter(|(_, value)| *value == ty);
+        let (Some((parameter, _)), None) = (parameters.next(), parameters.next()) else { return false };
+        let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.iter().find(|(name, _)| name == parameter) else { return false };
+        let mut candidates = super::bound_method_candidates(self.prog, bounds, method);
+        let (Some((id, _)), None) = (candidates.next(), candidates.next()) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.is_unsafe && !sig.is_extern && sig.impl_trait.is_none()
+            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(0))))
+            && sig.ret_from & (crate::types::OPAQUE_FROM | 1) == 0
+            && sig.regions.is_none()
+            && matches!(sig.ret, Ty::Assoc(projection) if projection.base == Ty::Param(0) && !projection.name.starts_with("#gat:"))
+    }
+
     /// Follow a known Deref impl only when the current step has no method candidate.
     fn bk_short_receiver_method(&self, mut sid: u32, name: &str) -> Option<(Ty, u32)> {
         for _ in 0..8 {
@@ -7777,9 +7825,14 @@ impl Cx<'_> {
                 // returned. Not `find(|a| ..)`, whose result does not)
                 let holds = matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan");
                 // (and what it holds by value holds: `it.map(|_| r)` with `r = st.as_str()`, E0515)
+                let eager_map = !self.bk.eager_callback_loans.is_empty() && name == "map"
+                    && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                        Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
                 for a in args.iter().filter(|_| holds) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                        out.extend(ls.iter().copied().filter(|loan| {
+                            !eager_map || !self.bk.eager_callback_loans.contains(loan)
+                        }).map(Src::Loan));
                     }
                     if let Some(ls) = self.bk.cap_held.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         out.extend(ls.iter().map(|&l| Src::Local(l)));
