@@ -1744,10 +1744,16 @@ fn wasm32_runs_like_native() {
     // runs, so a checkout under a directory with a space works)
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let host = "node tests/wasm/run.mjs";
+    let wasi = Command::new("rustc").args(["--print", "target-libdir", "--target", "wasm32-wasip1"]).output()
+        .is_ok_and(|out| out.status.success() && Path::new(String::from_utf8_lossy(&out.stdout).trim()).is_dir());
     let bs = Scratch::new("build-script-wasm");
     copy_dir(&fixture("build-script"), &bs.0);
     let mut cases: Vec<(String, std::path::PathBuf)> = vec![("path-ws".into(), fixture("path-ws/Cargo.toml")), ("build-script".into(), bs.0.join("Cargo.toml"))];
     for n in ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"] {
+        if n == "rustc-hash" && !wasi {
+            eprintln!("note: install wasm32-wasip1 to compare rustc-hash against a 32-bit build");
+            continue;
+        }
         let m = fixture(&format!("{n}/Cargo.toml"));
         let (ok, _, err) = cargo(&["fetch", "--locked"], &m, &tdir(n));
         assert!(ok, "cargo fetch {n}: {err}");
@@ -1755,8 +1761,18 @@ fn wasm32_runs_like_native() {
     }
     // (the crates on every core: each builds twice and runs under node)
     let bad: Vec<String> = par::par_map(&cases, |(n, m)| -> Option<String> {
-        let (ok, want, err) = zago(&["run"], m, &tdir(&format!("{n}-native")));
-        assert!(ok, "zago run {n}: {err}");
+        let (ok, want, err) = if n == "rustc-hash" {
+            // FxHasher selects its mixing constants and rotations by pointer width.
+            run(Command::new("cargo")
+                .args(["run", "--quiet", "--locked", "--offline", "--target", "wasm32-wasip1", "--manifest-path"])
+                .arg(m)
+                .env("CARGO_TARGET_DIR", tdir("rustc-hash-wasi"))
+                .env("CARGO_TARGET_WASM32_WASIP1_RUNNER", "node tests/wasm/wasi.mjs")
+                .current_dir(&root))
+        } else {
+            zago(&["run"], m, &tdir(&format!("{n}-native")))
+        };
+        assert!(ok, "reference run {n}: {err}");
         // (what depends on the target: the build script reads `CARGO_CFG_*` for wasm32; `cfg(unix)` is off there)
         let want = match n.as_str() {
             "build-script" => want.replace("cfg x86_64 linux 64", "cfg wasm32 unknown 32"),

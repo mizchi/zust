@@ -2066,12 +2066,14 @@ impl Cx<'_> {
             }
             "rotate_left" | "rotate_right" => {
                 let b = arg(self, 0, Ty::U32)?;
+                let word_type = self.scalar_storage_type(t, ct);
+                let a = self.scalar_to_storage(t, a);
                 let v = if name == "rotate_left" {
                     self.b.ins().rotl(a, b)
                 } else {
                     self.b.ins().rotr(a, b)
                 };
-                (Some(v), t)
+                (Some(self.scalar_from_storage(t, ct, word_type, v)), t)
             }
             // (x86-64 is little-endian: `to_le` is the value, `to_be` swaps its bytes)
             "to_le" => (Some(a), t),
