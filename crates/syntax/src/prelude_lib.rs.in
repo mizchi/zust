@@ -964,6 +964,12 @@ impl<T, E> Result<T, E> {
             Err(e) => Err(f(e)),
         }
     }
+    pub fn map_or_else<U, D: FnOnce(E) -> U, F: FnOnce(T) -> U>(self, default: D, map: F) -> U {
+        match self {
+            Ok(value) => map(value),
+            Err(error) => default(error),
+        }
+    }
     pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
         match self {
             Ok(v) => f(v),
