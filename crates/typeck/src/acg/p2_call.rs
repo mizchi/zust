@@ -3636,6 +3636,64 @@ impl Cx<'_> {
                     return self.call_fn(bid, Some((v, t)), &args, tf, expected, SP);
                 }
             }
+            // (a struct by value that the impl's bounds do not hold of, where they hold of a reference to it: `s.bar()`
+            // of `impl<T: Foo> Bar for T` with only `impl Foo for &S`. rustc's probe passes over Self = S, whose where
+            // clauses fail, to the autoref step's `&S`, then `&mut S` (traits/impl-trait-chain-14229.rs). And through
+            // Boxes and references, step by step of the derefs, each by value, then `&`, then `&mut`: `(&*b).bar()` of
+            // a `Box<S>`, `(*r).bar()` of a `&&S` (a copy of the `&S`), `(&**r).bar()` of a `&Box<S>`. Not a type
+            // parameter's placeholder, whose bounds may give the impl)
+            let mut steps: Vec<Ty> = Vec::new();
+            let mut cur = pt;
+            while let Some(t) = cur.filter(|_| steps.len() < 6) {
+                steps.push(t);
+                cur = match t {
+                    Ty::Ref(_, i) | Ty::Box(i) => Some(*i),
+                    _ => None,
+                };
+            }
+            let found = (by_value && !own && bounds.is_some() && steps.last().is_some_and(|&t| matches!(t, Ty::Struct(sid) if !self.prog.is_placeholder(sid))))
+                .then(|| steps.iter().enumerate().find_map(|(k, &t)| (0..3).find(|&a| holds([t, Ty::Ref(false, intern(t)), Ty::Ref(true, intern(t))][a])).map(|a| (k, a))))
+                .flatten();
+            let last = steps.last().copied();
+            // (and not past an earlier step another impl of the trait has the method at: `(&r).into_maybe_abi()` of a
+            // `&&S` with `impl MaybeIntoAbi for &&S`, beside the blanket impl whose bounds hold of `&S`, is the impl
+            // for `&&S`'s, as rustc's probe takes the receiver's own type first (tests/probe/w1_items4.rs))
+            let found = found.filter(|&(k, a)| {
+                let Some(tr) = self.prog.sigs[bid as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()) else { return true };
+                !(0..=k).any(|j| (0..if j == k { a } else { 3 }).any(|b| {
+                    let t = steps[j];
+                    let st = [t, Ty::Ref(false, intern(t)), Ty::Ref(true, intern(t))][b];
+                    self.prog.trait_fn_for(tr, method, st).is_some_and(|id| id != bid)
+                }))
+            });
+            if let Some((k, a)) = found
+                && let Some(Ty::Struct(sid)) = last
+                // (the first step belongs to the paths above but for a struct's autoref and a Box by value, moved into
+                // the call; past it, by value only a shared reference, which is copied out: a struct is moved out of
+                // what holds it (E0507, below))
+                && (k > 0 || a > 0 && steps.len() == 1 || a == 0 && matches!(steps[0], Ty::Box(_)))
+                && (a > 0 || k == 0 || matches!(steps[k], Ty::Ref(false, _)))
+                && (k == 0 || self.prog.self_method(sid, method).is_none())
+            {
+                let sp = crate::parse::Span { start: expr_start(recv), at: expr_start(recv) };
+                let mut place = Expr::clone(recv);
+                for _ in 0..k {
+                    place = Expr::Unary("*".into(), Box::new(place), sp);
+                }
+                let by_ref = if a > 0 { paren(Expr::Ref(a == 2, Box::new(place))) } else { paren(place) };
+                if k > 0 || a == 0 {
+                    // (the call itself, with Self = the step's type: the receiver expression `(&*b)` is not one the typer
+                    // saw)
+                    self.check_unsafe_call(bid, msp.start)?;
+                    let by_ref: &Expr = self.keep_expr(by_ref);
+                    let (v, t) = self.expr(by_ref, None)?;
+                    let Some(v) = v else { return Ok((None, Ty::Never)) };
+                    let args: Vec<&Expr> = margs.iter().collect();
+                    return self.call_fn(bid, Some((v, t)), &args, tf, expected, SP);
+                }
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_ref), method.to_string(), gargs.clone(), margs.clone(), msp));
+                return self.expr(ne, expected);
+            }
         }
         // `b.as_ref()` / `b.as_mut()` (b: Box<T> / &Box<T>): 中身への参照 (Box と参照は同じ表現)
         if matches!(method, "as_ref" | "as_mut") && margs.is_empty() {

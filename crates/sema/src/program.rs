@@ -8346,7 +8346,12 @@ impl Program {
             return Certainty::any(impls.iter().filter(|(im, _)| *im == m).map(|(_, bs)| {
                 Certainty::all(bs.iter().map(|b| {
                     let name = b.split('<').next().unwrap_or(b).trim();
-                    if !self.user_traits.contains(name) { Certainty::Yes } else { self.goal(*inner, name) }
+                    // The prelude's `Future for &mut F` requires the referent to be a future.
+                    if name == "Future" || self.user_traits.contains(name) {
+                        self.goal(*inner, name)
+                    } else {
+                        Certainty::Yes
+                    }
                 }))
             }));
         };
