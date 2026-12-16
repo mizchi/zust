@@ -6411,6 +6411,16 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
     })
 }
 
+pub fn borrow_mut_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        u8::from(match path {
+            [root, module, name] => matches!(root.as_slice(), b"std" | b"core") && module == b"borrow" && name == b"BorrowMut",
+            [root, module] => matches!(root.as_slice(), b"std" | b"core") && module == b"borrow" && binding == b"*",
+            _ => false,
+        })
+    })
+}
+
 fn trait_import_scopes(
     src: &str, tokens: Option<&[(u8, usize, usize)]>, mask: impl Fn(&[Vec<u8>], &[u8]) -> u8,
 ) -> Vec<UseScope> {

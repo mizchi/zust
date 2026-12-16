@@ -1721,7 +1721,7 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                 }
             }
             // (`x.inc()` with `fn inc(&mut self)` of a number: x is borrowed mutably)
-            Expr::MethodCall(r, m, ..) if !mm.is_empty() && mm.contains(m.as_str()) => {
+            Expr::MethodCall(r, m, ..) if m == "borrow_mut" || !mm.is_empty() && mm.contains(m.as_str()) => {
                 if let Some(n) = root(r) {
                     out.insert(n);
                 }
@@ -6237,7 +6237,7 @@ impl Cx<'_> {
     /// コード生成せずに型だけ推測する (整数リテラルの型決定用)。
     pub fn peek(&self, e: &Expr) -> Option<Ty> {
         // (組み込みの AsRef: 型推論の結果より先に)
-        if let Expr::MethodCall(r, m, type_args, a, _) = e {
+        if let Expr::MethodCall(r, m, type_args, a, span) = e {
             if m == "as_ref" && a.is_empty() {
                 if let Some(t) = self.as_ref_ty(r, None) {
                     return Some(t);
@@ -6248,6 +6248,11 @@ impl Cx<'_> {
                 if let Some((_, t)) = self.borrow_rewrite(r, None, false) {
                     return Some(t);
                 }
+            }
+            if m == "borrow_mut" && a.is_empty() && type_args.is_empty()
+                && let Some((_, ty)) = self.borrow_mut_rewrite(r, None, span.at)
+            {
+                return Some(ty);
             }
             // (a slice's, an array's or a str's `len()`: a usize, also where inference has no record of the call, a
             // `vec![0; input.len().saturating_mul(2)]`'s length read again from the macro's text (miniz_oxide))
