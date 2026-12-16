@@ -2866,6 +2866,45 @@ fn mkdir_all(dir: &std::path::Path) -> R<()> {
 /// The variables of a crate's environment whose values are paths of the project (zago's): see add_crate_cfg
 const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
 
+/// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
+/// definitions)
+const LINT_CONTEXT: [&str; 2] = ["deprecated_safe_2024", "rust_2024_compatibility"];
+
+/// What the workspace build reads of a crate's loaded text: its key, whether it names a PATH_ENV variable, whether it
+/// may use `file!()`, and whether it names each of LINT_CONTEXT. Made when the crate is loaded and kept with its loading
+/// (write_load_cache): a dependency's text, megabytes, is not hashed and searched again by each build that reads it
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TextFacts {
+    key: Key,
+    path_env: bool,
+    file_macro: bool,
+    lints: [bool; 2],
+}
+
+impl TextFacts {
+    /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags' hex digit
+    fn to_word(self) -> String {
+        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3;
+        format!("{}:{bits:x}", key_hex(self.key))
+    }
+
+    fn of_word(w: &str) -> Option<TextFacts> {
+        let (k, b) = w.split_once(':')?;
+        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 16)?;
+        let key = parse_hex(k).filter(|_| k.len() == 32)?;
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
+    }
+
+    fn of(text: &str) -> TextFacts {
+        TextFacts {
+            key: crate::key::text_key(text.as_bytes()),
+            path_env: names_path_env(text),
+            file_macro: crate::macros::may_use_file_macro(text),
+            lints: LINT_CONTEXT.map(|lint| memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some()),
+        }
+    }
+}
+
 /// Whether a crate's text names one of PATH_ENV (`env!("OUT_DIR")`)
 fn names_path_env(text: &str) -> bool {
     let t = text.as_bytes();
@@ -3072,7 +3111,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     fn write_load_cache(
         &self, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, text: &str, map: &crate::srcmap::SrcMap,
-        env: Vec<(String, Option<String>)>, loaded_at: std::time::SystemTime,
+        env: Vec<(String, Option<String>)>, loaded_at: std::time::SystemTime, facts: Option<TextFacts>,
     ) {
         if map.volatile && std::env::var_os("ZUSTC_NO_VOLATILE_LOAD_CACHE").is_some() {
             let _ = std::fs::remove_file(path);
@@ -3095,7 +3134,8 @@ impl Session {
             listing.push_str(k);
             listing.push('\n');
         }
-        let mut out = format!("zload1 {} {}\n", key_hex(self.load_key(c, cfg, &inputs)), listing.len()).into_bytes();
+        let facts = facts.map_or_else(|| "-".to_string(), |f| f.to_word());
+        let mut out = format!("zload2 {} {} {facts}\n", key_hex(self.load_key(c, cfg, &inputs)), listing.len()).into_bytes();
         out.extend_from_slice(listing.as_bytes());
         out.extend_from_slice(&payload);
         // (written whole, then put in place: another build reads either the old one or this)
@@ -3304,7 +3344,7 @@ impl Session {
                             // (the bodies left out, by the line their stand-in is on)
                             its_fns.dropped = fns.iter().filter_map(|f| match f.body {
                                 Some((a, _, true)) if leave(f.line, f.ord) => {
-                                    let nl = t.as_bytes()[f.at..a].iter().filter(|&&c| c == b'\n').count() as u32;
+                                    let nl = crate::newlines::count(&t.as_bytes()[f.at..a]) as u32;
                                     Some((f.line + nl, bodies::place(f.line, f.ord)))
                                 }
                                 _ => None,
@@ -3897,6 +3937,9 @@ impl Session {
         // (the kept loadings read beside each other, a few crates to a thread by their files' sizes: a dependency's are
         // megabytes, read, decoded and checked against its files' stamps. Those not kept are loaded below)
         let mut kept: Vec<Option<Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)>>> = vec![None; crates.len()];
+        // (the facts of each text as it is loaded (not a test's, which gets a harness): kept with its loading, or made when
+        // it is loaded)
+        let mut kept_facts: Vec<Option<TextFacts>> = vec![None; crates.len()];
         if !cfg!(target_arch = "wasm32") && caches.iter().filter(|p| p.is_some()).count() > 1 {
             let size = |i: usize| caches[i].as_ref().and_then(|p| std::fs::metadata(p.as_path()).ok()).map_or(0, |m| m.len());
             let mut by_size: Vec<(u64, usize)> = (0..crates.len()).filter(|&i| caches[i].is_some()).map(|i| (size(i), i)).collect();
@@ -3911,18 +3954,21 @@ impl Session {
             }
             let cid = self.cid;
             let (cfgs, caches) = (&cfgs, &caches);
-            let got: Vec<Vec<(usize, Option<_>)>> = std::thread::scope(|sc| {
+            let got: Vec<Vec<(usize, Option<_>, Option<TextFacts>)>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = parts.into_iter().map(|(_, is)| sc.spawn(move || {
                     is.into_iter().map(|i| {
                         let c = &crates[i];
                         let wrap = (c.lib && !c.test).then_some(c.name.as_str());
-                        (i, caches[i].as_ref().and_then(|p| cached_load(cid, p.as_path(), c, &cfgs[i], wrap)))
+                        let x = caches[i].as_ref().and_then(|p| cached_load(cid, p.as_path(), c, &cfgs[i], wrap));
+                        let facts = x.as_ref().and_then(|x| x.3).filter(|_| !c.test);
+                        (i, x.map(|(t, m, e, _)| (t, m, e)), facts)
                     }).collect()
                 })).collect();
                 hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
             });
-            for (i, x) in got.into_iter().flatten() {
+            for (i, x, facts) in got.into_iter().flatten() {
                 kept[i] = Some(x);
+                kept_facts[i] = facts;
             }
         }
         let (load, mut env_reads) = crate::cfg::recording_env_reads(|| -> R<()> {
@@ -3933,7 +3979,11 @@ impl Session {
             let wrap = (c.lib && !c.test).then_some(c.name.as_str());
             let hit = match kept[i].take() {
                 Some(x) => x,
-                None => cache.as_ref().and_then(|p| cached_load(self.cid, p.as_path(), c, cfg, wrap)),
+                None => {
+                    let x = cache.as_ref().and_then(|p| cached_load(self.cid, p.as_path(), c, cfg, wrap));
+                    kept_facts[i] = x.as_ref().and_then(|x| x.3).filter(|_| !c.test);
+                    x.map(|(t, m, e, _)| (t, m, e))
+                }
             };
             if let Some((text, map, env)) = hit {
                 cached_env.extend(env);
@@ -3942,6 +3992,7 @@ impl Session {
                 loaded[i] = Some((text, map));
                 continue;
             }
+            kept_facts[i] = None;
             let (got, env) = crate::cfg::recording_env_reads(|| crate::srcmap::load_crate_overlay(c.root.as_path(), &c.display, &cfg, &self.ws_overlay));
             let (text, map) = match got {
                 Ok(v) => v,
@@ -3951,11 +4002,19 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
+            // (the facts of the text as it is loaded, kept with it: not a test's, which gets a harness)
+            let wrapped = (c.lib && !c.test).then(|| format!("pub mod {} {{ {text}\n}}\n", c.name));
+            kept_facts[i] = (!c.test).then(|| TextFacts::of(wrapped.as_deref().unwrap_or(&text)));
             if let Some(p) = &cache {
-                self.write_load_cache(p, c, &cfg, &text, &map, env, loaded_at);
+                self.write_load_cache(p, c, &cfg, &text, &map, env, loaded_at, kept_facts[i]);
             }
-            let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
-            let text = if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text };
+            let text = match wrapped {
+                Some(w) => w,
+                None => {
+                    let text = if c.test { with_harness(&text, &c.display, &cfg) } else { text };
+                    if c.lib { format!("pub mod {} {{ {text}\n}}\n", c.name) } else { text }
+                }
+            };
             loaded[i] = Some((text, map));
         }
         Ok(())
@@ -3988,7 +4047,16 @@ impl Session {
         let mut ifaces: Vec<Key> = vec![0; crates.len()];
         // (each loaded text's key, once: the interface's key and the fingerprint read it, and the texts are megabytes)
         let t_keys = now_ns();
-        let text_keys: Vec<Key> = loaded.iter().map(|l| l.as_ref().map_or(0, |(t, _)| crate::key::text_key(t.as_bytes()))).collect();
+        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() {
+            for (l, f) in loaded.iter().zip(&kept_facts) {
+                if let (Some((t, _)), Some(f)) = (l, f) {
+                    assert_eq!(*f, TextFacts::of(t), "internal: the kept facts of a loaded text differ from its own");
+                }
+            }
+        }
+        let text_keys: Vec<Key> = loaded.iter().zip(&kept_facts)
+            .map(|(l, f)| f.map_or_else(|| l.as_ref().map_or(0, |(t, _)| crate::key::text_key(t.as_bytes())), |f| f.key))
+            .collect();
         if self.opts.time {
             eprintln!("  {:<12} {:>8.2} ms", "(text keys)", (now_ns() - t_keys) as f64 / 1e6);
         }
@@ -4019,7 +4087,7 @@ impl Session {
         }
         // (whether a crate or a dependency of it names a path of the project in its environment: add_crate_cfg)
         // (only for a crate that has such a variable: the texts are searched once each, when asked)
-        let mut names_paths: Vec<Option<bool>> = vec![None; crates.len()];
+        let mut names_paths: Vec<Option<bool>> = kept_facts.iter().map(|f| f.map(|f| f.path_env)).collect();
         let mut paths: Vec<bool> = vec![false; crates.len()];
         for i in 0..crates.len() {
             if crates[i].env.iter().any(|(k, _)| PATH_ENV.contains(&k.as_str())) {
@@ -4334,7 +4402,7 @@ impl Session {
                     }
                 }
                 let source_files = if !pms.is_empty() || !builtin_reexports.is_empty()
-                    || crate::macros::may_use_file_macro(&text) || crate::macros::may_use_file_macro(&dd)
+                    || kept_facts[i].map_or_else(|| crate::macros::may_use_file_macro(&text), |f| f.file_macro) || crate::macros::may_use_file_macro(&dd)
                 {
                     Some(map.source_files(false).into_boxed_slice())
                 } else {
@@ -4398,8 +4466,9 @@ impl Session {
                 }
                 let mixed = macro_editions.iter().any(|&(_, _, definition)| definition != edition);
                 let needs_lint_context = !macro_editions.is_empty()
-                    && ["deprecated_safe_2024", "rust_2024_compatibility"].iter().any(|lint| {
-                        memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some() || memchr::memmem::find(dd.as_bytes(), lint.as_bytes()).is_some()
+                    && LINT_CONTEXT.iter().enumerate().any(|(k, lint)| {
+                        kept_facts[i].map_or_else(|| memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some(), |f| f.lints[k])
+                            || memchr::memmem::find(dd.as_bytes(), lint.as_bytes()).is_some()
                     });
                 let track_macro_spans = mixed || needs_lint_context;
                 let track_proc_locations = pms.iter().any(crate::pm::Lib::has_native_worker);
@@ -5218,18 +5287,20 @@ fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &Workspac
     h.finish()
 }
 
-/// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now), when
-/// nothing it read has changed (load_key). None otherwise, and the crate is loaded again
+/// A crate's loading as write_load_cache kept it: (text, map, the variables it read with their values now, the facts of
+/// the text as loaded (TextFacts: with `wrap` or not, not a test's)), when nothing it read has changed (load_key). None
+/// otherwise, and the crate is loaded again
 /// (with `wrap`, the text comes in `pub mod <wrap> { .. }`, made in the buffer it was read into: a dependency's
 ///  megabytes are copied once, not again to decode them and to wrap them)
 fn cached_load(
     cid: Key, path: &std::path::Path, c: &CrateSpec, cfg: &crate::cfg::CfgSet, wrap: Option<&str>,
-) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>)> {
+) -> Option<(String, crate::srcmap::SrcMap, Vec<(String, Option<String>)>, Option<TextFacts>)> {
     let mut bytes = std::fs::read(path).ok()?;
     let nl = bytes.iter().position(|&b| b == b'\n')?;
     let head = std::str::from_utf8(&bytes[..nl]).ok()?;
     let mut words = head.split(' ');
-    let (Some("zload1"), Some(key), Some(len), None) = (words.next(), words.next(), words.next(), words.next()) else { return None };
+    let (Some("zload2"), Some(key), Some(len), Some(facts), None) = (words.next(), words.next(), words.next(), words.next(), words.next()) else { return None };
+    let facts = if facts == "-" { None } else { Some(TextFacts::of_word(facts)?) };
     let len: usize = len.parse().ok()?;
     let listing = std::str::from_utf8(bytes.get(nl + 1..nl + 1 + len)?).ok()?;
     let mut inputs = WorkspaceInputs::default();
@@ -5260,5 +5331,5 @@ fn cached_load(
         }
         None => drop(bytes.drain(..a)),
     }
-    Some((String::from_utf8(bytes).ok()?, map, inputs.env))
+    Some((String::from_utf8(bytes).ok()?, map, inputs.env, facts))
 }

@@ -1332,7 +1332,7 @@ pub fn fns_after_prune(fns: &[FnAt], src: &str, cuts: &[(usize, usize)]) -> FnBo
     let mut gone = Vec::with_capacity(cuts.len());
     let mut sum = 0usize;
     for &(s, e) in cuts {
-        sum += (e - s) - b[s..e].iter().filter(|&&c| c == b'\n').count();
+        sum += (e - s) - crate::newlines::count(&b[s..e]);
         gone.push(sum);
     }
     // (the bytes taken out before offset x, and whether x is inside a cut)
@@ -1379,7 +1379,9 @@ pub fn drop_bodies_at(src: &str, bodies: &[FnAt], drop: &dyn Fn(u32, u32) -> boo
         out.push(' ');
         out.push_str(DROPPED_BODY);
         out.push(' ');
-        out.extend(s[a..z].iter().filter(|&&c| c == b'\n').map(|_| '\n'));
+        for _ in 0..crate::newlines::count(&s[a..z]) {
+            out.push('\n');
+        }
         edits.push((a, z, out.len() - st));
         last = z;
     }
@@ -1422,10 +1424,8 @@ pub fn prune_at(src: &str, cuts: &[(usize, usize)], spans: Option<&mut MacroSpan
     for &(start, end) in cuts {
         out.push_str(&src[last..start]);
         let at = out.len();
-        for &c in &b[start..end] {
-            if c == b'\n' {
-                out.push('\n');
-            }
+        for _ in 0..crate::newlines::count(&b[start..end]) {
+            out.push('\n');
         }
         if spans.is_some() {
             edits.push((start, end, out.len() - at));
