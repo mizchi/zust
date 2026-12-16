@@ -502,7 +502,10 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
-        if let Some(pt) = receiver_ty {
+        // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
+        // Clone`: the value's clone, a `P<T>`, below)
+        let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
+        if let Some(pt) = receiver_ty.filter(|_| !by_where) {
             if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
                 let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
                 if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {

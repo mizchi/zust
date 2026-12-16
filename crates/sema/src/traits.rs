@@ -1866,7 +1866,7 @@ impl TraitDb {
 
     /// Tests an integer candidate against all the arguments written on a bound. Here i32 is
     /// a specific candidate, so it cannot stand for another integer as a defaulted literal can.
-    pub(crate) fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
+    pub fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
         let Some(pr) = pred_of(p, t, bound, &[]) else { return Ans::Overflow };
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)

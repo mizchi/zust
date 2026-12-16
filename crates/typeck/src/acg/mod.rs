@@ -144,8 +144,9 @@ const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, s
 /// A placeholder instance's error that holds whatever its type parameters are: an operator its bounds do not give, or
 /// mismatched types of two types written
 /// out (no projection `T::Item` / `<T as Tr>::X`, no `impl` / `dyn` type, no hole, no lifetime), as `x` of
-/// `impl Debug` returned as a String (a placeholder is `T#`)
-pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> bool {
+/// `impl Debug` returned as a String (a placeholder is `T#`). `letters`: the program's types named by one letter
+/// (`struct H;`), which are no parameters left unsubstituted
+pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letters: &[&str]) -> bool {
     // (a local where a constant goes (E0435), a binding of a variant's name (E0170): hold whatever the parameters are)
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
@@ -215,10 +216,11 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
             return false;
         }
     }
-    // (a hole `_`, or a type parameter left unsubstituted (`T0`): what inference did not reach)
+    // (a hole `_`, or a type parameter left unsubstituted (`T0`, `T` of `P<T>`): what inference did not reach. Not a
+    // type of one letter of the program's, `struct H;`)
     let unknown = |t: &str| {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
-            w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
+            w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()) && !letters.contains(&w))
         })
     };
     // (a `()` where a type with a trait object is expected (a body with no tail, `-> Rc<&dyn Fn(&T)>`): no coercion
@@ -1332,7 +1334,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
             let concrete_mismatch = recheck_static == Some(false) && e.split_once("mismatched types: expected `")
-                .is_some_and(|(_, types)| !types.contains('#') && placeholder_mismatch(e, &[], &[]));
+                .is_some_and(|(_, types)| !types.contains('#') && placeholder_mismatch(e, &[], &[], &[]));
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
@@ -1562,7 +1564,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
     let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#');
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    // (the program's own types named by one letter, `struct H;`, none of the fn's parameters so named)
+    let letters: Vec<&str> = if placeholder && r.is_err() {
+        prog.struct_index.iter().filter(|&(n, &sid)| n.len() == 1 && prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from) && !sig.generics.iter().any(|(g, _)| g == n)).map(|(n, _)| n.as_str()).collect()
+    } else {
+        vec![]
+    };
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
