@@ -2721,16 +2721,12 @@ impl TraitDb {
     /// Whether neither the standard impls nor a program's Borrow impl can supply this view.
     #[cold]
     pub fn excludes_standard_borrow(&self, p: &Program, key: Ty, query: Ty) -> bool {
-        if self.user.contains("Borrow") {
-            return false;
-        }
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
+        !self.user.contains("Borrow") && self.holds_borrow(p, key, "Borrow", query) == Ans::No
     }
 
-    pub(crate) fn holds_borrow_mut(&self, p: &Program, receiver: Ty, target: Ty) -> Ans {
+    pub(crate) fn holds_borrow(&self, p: &Program, receiver: Ty, borrow: &str, target: Ty) -> Ans {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, receiver, "BorrowMut", "BorrowMut", Some(&[target]))
+        cx.solve(FUEL, receiver, borrow, borrow, Some(&[target]))
     }
 
     /// A default method still requires an impl of the trait with its inferred arguments.
