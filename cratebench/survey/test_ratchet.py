@@ -165,8 +165,8 @@ class IssueRuleTests(unittest.TestCase):
             ("h2-0.4.21/src/proto/connection.rs:348:87: moving a captured value out of a closure is not supported", 2088),
             ("h2-0.4.21/src/proto/streams/streams.rs:1795:18: mismatched types: expected "
              "`&mut h2__proto__streams__buffer__Buffer<h2__frame__Frame<_>>`, found `&mut MutexGuard<"
-             "h2__proto__streams__buffer__Buffer<h2__frame__Frame<hyper__proto__h2__SendBuf<bytes__bytes__Bytes>>>>`", 2089),
-            ("h2-0.4.21/src/proto/connection.rs:166:1752: type annotations needed for `Option<..>`", 2090),
+             "h2__proto__streams__buffer__Buffer<h2__frame__Frame<hyper__proto__h2__SendBuf<bytes__bytes__Bytes>>>>`", (None, 2089)),
+            ("h2-0.4.21/src/proto/connection.rs:166:1752: type annotations needed for `Option<..>`", (None, 2090)),
             ("h2-0.4.21/src/codec/framed_write.rs:248:44: calls on a value of an opaque type (`impl Trait`) reached in "
              "this form (a closure's result, a pattern's binding, a method's result) are not supported for "
              "`impl<T> bytes__buf__buf_mut__BufMut for &T` (#144)", 144),
