@@ -1890,15 +1890,17 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
-fn has_self_projection(ty: &TySyn, self_ty: &TySyn, member: &str) -> bool {
-    let has = |ty: &TySyn| has_self_projection(ty, self_ty, member);
+fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, names: &FxSet<String>, found: &mut Vec<&'a String>) {
+    let mut collect = |ty| collect_self_projections(ty, self_ty, names, found);
     match ty {
-        TySyn::Assoc(base, name) => {
-            if &**base == self_ty { name == member } else { has(base) }
+        TySyn::Assoc(base, name) if &**base == self_ty => {
+            if names.contains(name) && !found.contains(&name) {
+                found.push(name);
+            }
         }
-        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => has(inner),
-        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(has),
-        _ => false,
+        TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => collect(inner),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().for_each(collect),
+        _ => {}
     }
 }
 
@@ -5397,12 +5399,6 @@ impl Program {
             }
             names
         };
-        let mut default_projection_names: FxMap<String, Vec<String>> = FxMap::default();
-        for (owner, name) in p.assoc_bounds.keys() {
-            if bound_projection_names.contains(name) {
-                default_projection_names.entry(owner.clone()).or_default().push(name.clone());
-            }
-        }
         // 3. Functions
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
@@ -5664,15 +5660,19 @@ impl Program {
                 // A default body's signature must keep its associated types with their
                 // declaring trait when instantiating the body for an implementor.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
-                    && ss.has_body
+                    && ss.has_body && !bound_projection_names.is_empty()
                     && let Some(trait_name) = &ss.trait_of
-                    && let Some(names) = default_projection_names.get(trait_name)
                 {
                     let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
-                    let written = |name: &&String| ss.params.iter().chain([&ss.ret])
-                        .any(|ty| has_self_projection(ty, self_ty, name));
+                    let mut names = vec![];
+                    for ty in ss.params.iter().chain([&ss.ret]) {
+                        collect_self_projections(ty, self_ty, &bound_projection_names, &mut names);
+                    }
                     let mut args = None;
-                    for name in names.iter().filter(written) {
+                    for name in names {
+                        if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            continue;
+                        }
                         let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
                             .filter(|(param, _)| !param.starts_with('#'))
                             .map(|(param, _)| TySyn::Named(param.clone())).collect::<Vec<_>>());
