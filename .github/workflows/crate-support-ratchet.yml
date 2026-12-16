@@ -44,6 +44,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build zustc and zago
         run: cargo build --release --locked -p zustc -p zago
+      - name: Run generated wasm-bindgen bindings
+        shell: bash
+        run: |
+          # Match the version pinned in the wasm-bindgen-runtime fixture.
+          binding_dist=wasm-bindgen-0.2.130-x86_64-unknown-linux-musl
+          binding_dir="$RUNNER_TEMP/wasm-bindgen-cli"
+          mkdir -p "$binding_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$binding_dir/cli.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$binding_dist.tar.gz"
+          printf '%s  %s\n' 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f \
+            "$binding_dir/cli.tar.gz" | sha256sum --check
+          tar -xzf "$binding_dir/cli.tar.gz" -C "$binding_dir" --strip-components=1 "$binding_dist/wasm-bindgen"
+          ZUST_WASM_BINDGEN_CLI="$binding_dir/wasm-bindgen" \
+            cargo test --release --locked -p zago --test zago wasm_bindgen_runs_with_node_glue -- --exact
       - name: Build the protected crate profiles
         shell: bash
         run: |
