@@ -5113,19 +5113,40 @@ impl Cx<'_> {
             && member.name == "clone" && member.args.is_empty()
             && !self.prog.user_traits.contains("Clone")
             && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
-            && let Some(ty @ Ty::Struct(sid)) = self.path_self_ty(p)
-            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
-            && self.prog.implements(ty, "Clone")
             && let Some(&id) = self.prog.index.get("__exr_clone")
         {
-            let mut glue = p.clone();
-            glue.global = false;
-            let owner = crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() });
-            glue.segs = vec![crate::parse::Seg {
-                name: "__exr_clone".to_string(), args: vec![GArg::Ty(owner)], fn_args: None, text: "__exr_clone".to_string(),
-            }];
-            let glue = self.keep_expr(Expr::Path(None, glue));
-            return self.fn_value(glue, id, _expected);
+            let owner_path = Path { segs: vec![owner.clone()], ..p.clone() };
+            let inferred = if owner.args.is_empty() {
+                let receiver = match _expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
+                    Some(Ty::Fn(signature)) => signature.params.first().copied(),
+                    _ => self.fn_value_bound.as_ref().and_then(|args| args.first().copied()),
+                };
+                match receiver {
+                    Some(Ty::Ref(false, value @ Ty::Struct(sid)))
+                        if !self.prog.has_param(*value)
+                            && self.prog.struct_by_p(&PPath::of(&owner_path), self.self_sid)
+                                .is_some_and(|owner| self.prog.base_of(owner) == self.prog.base_of(*sid)) => Some(*value),
+                    _ => None,
+                }
+            } else { None };
+            if let Some(ty @ Ty::Struct(sid)) = inferred.or_else(|| self.path_self_ty(p))
+                && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+                && self.prog.implements(ty, "Clone")
+            {
+                let mut glue = path_of("__exr_clone");
+                glue.pos = p.pos;
+                let expected = if inferred.is_some() {
+                    Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                        foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
+                    })))
+                } else {
+                    let owner = crate::parse::Ty::Path(None, owner_path);
+                    glue.segs[0].args.push(GArg::Ty(owner));
+                    _expected
+                };
+                let glue = self.keep_expr(Expr::Path(None, glue));
+                return self.fn_value(glue, id, expected);
+            }
         }
         // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X, and for a primitive,
         // `<u8 as Clone>::clone`, whose clone is a copy)

@@ -273,6 +273,24 @@ fn main() { assert_eq!(lower(Err(Code(42))), 42); }
 }
 
 #[test]
+fn generic_clone_item_uses_the_callback_parameter_type() {
+    let source = r#"
+fn with<F>(callback: F) -> Option<String>
+where F: FnOnce(&Option<String>) -> Option<String> {
+    let value = Some(String::from("value"));
+    callback(&value)
+}
+fn main() {
+    let f: fn(&Option<u32>) -> Option<u32> = Option::clone;
+    assert_eq!(f(&Some(42)), Some(42));
+    assert_eq!(with(Option::clone).unwrap(), "value");
+}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
