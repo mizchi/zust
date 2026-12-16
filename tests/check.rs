@@ -9638,6 +9638,32 @@ fn main() { let _ = u8::convert(10); }
 }
 
 #[test]
+fn standard_borrow_mut_uses_the_call_sites_trait_scope() {
+    let source = r#"
+mod imported {
+    use std::borrow::BorrowMut as _;
+    pub fn run() {
+        let mut value = 0u8;
+        let _: &mut u8 = value.borrow_mut();
+    }
+}
+fn main() {
+    imported::run();
+    let mut value = 0u8;
+    let _: &mut u8 = value.borrow_mut();
+}
+"#;
+    let mut session = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].msg.contains("no method `borrow_mut`"), "{diagnostics:?}");
+
+    let source = format!("use std::borrow::BorrowMut as _;\n{source}");
+    let diagnostics = session.check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn competing_numeric_from_uses_the_call_sites_trait_scope() {
     let definition = "mod cast {
         pub trait NumCast: Sized { fn from(arg: u8) -> Option<Self>; }

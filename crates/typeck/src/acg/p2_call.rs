@@ -3151,7 +3151,7 @@ impl Cx<'_> {
             }
         }
         if method == "borrow_mut" && margs.is_empty() && gargs.is_empty()
-            && let Some((rewritten, target)) = self.bound_borrow_mut(recv, expected.or_else(|| self.peek(e)))
+            && let Some((rewritten, target)) = self.borrow_mut_rewrite(recv, expected, msp.at)
         {
             let rewritten = self.keep_expr(rewritten);
             return self.lower_borrow(rewritten, e, Some(target));
@@ -6812,41 +6812,71 @@ impl Cx<'_> {
             .or_else(|| (!matches!(base, Ty::Struct(_)) && any_bound()).then(|| self.borrow_as(recv, t, base, t)).flatten())
     }
 
-    /// Reborrow the receiver for a reflexive standard BorrowMut bound.
+    /// Lower a visible standard BorrowMut call to a mutable borrow or a standard view.
     #[cold]
-    fn bound_borrow_mut(&self, recv: &Expr, expected: Option<Ty>) -> Option<(Expr, Ty)> {
-        if self.prog.tdb.user.contains("BorrowMut") || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr != "BorrowMut") {
+    pub(crate) fn borrow_mut_rewrite(&self, recv: &Expr, expected: Option<Ty>, pos: Sp) -> Option<(Expr, Ty)> {
+        let prog = self.prog;
+        if prog.tdb.user.contains("BorrowMut") || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr != "BorrowMut") {
             return None;
         }
-        let result @ Ty::Ref(true, target) = expected? else { return None };
         let ty = self.peek(recv)?;
-        let deref = match ty {
-            ty if ty == *target => false,
-            Ty::Ref(true, inner) if inner == target => true,
-            _ => return None,
-        };
-        if matches!(self.strip_refs(ty), Ty::Struct(id) if self.prog.method(id, "borrow_mut").is_some()) {
+        let base = self.strip_refs(ty);
+        if self.own_collect(recv, "borrow_mut")
+            || matches!(base, Ty::Struct(id) if prog.method(id, "borrow_mut").is_some())
+        {
             return None;
         }
-        let generics = &self.prog.sigs[self.root as usize].generics;
-        let from_parameter = self.gen_ty(recv, 0).and_then(|ty| match self.strip_refs(ty) {
-            Ty::Param(index) => Some(index as usize),
+        let wanted = match expected {
+            Some(Ty::Ref(true, target)) if !prog.has_param(*target) => Some(*target),
             _ => None,
+        };
+        let declared = self.declared_param(recv);
+        let generics = &prog.sigs[self.root as usize].generics;
+        let bounds = generics.iter().filter(|(name, _)| match declared {
+            Some(declared) => declared == name,
+            None => self.env.params.iter().any(|(param, instance)| param == name && (*instance == ty || *instance == base)),
+        }).flat_map(|(_, bounds)| bounds).filter_map(|bound| {
+            let (name, args) = crate::ast_summary::bound_args(bound)?;
+            let [target] = args.as_slice() else { return None };
+            (name.rsplit("::").next() == Some("BorrowMut")).then(|| prog.resolve_env_bound_type(target, generics, &self.env).ok()).flatten()
         });
-        let bound = generics.iter().enumerate().any(|(index, (name, bounds))| {
-            from_parameter.is_none_or(|parameter| parameter == index)
-                && self.env.params.iter().any(|(param, ty)| param == name && ty == target)
-                && bounds.iter().any(|bound| {
-                    let Some((name, args)) = crate::ast_summary::bound_args(bound) else { return false };
-                    matches!(args.as_slice(), [argument] if name == "BorrowMut"
-                        && self.prog.resolve_env_bound_type(argument, generics, &self.env) == Ok(*target))
-                })
-        });
-        if !bound {
+        let mut bounds = bounds.filter(|&target| wanted.is_none_or(|wanted| wanted == target));
+        let bound = bounds.next();
+        if bound.is_some_and(|first| bounds.any(|target| target != first)) {
             return None;
         }
-        let place = if deref { Expr::Unary("*".into(), Box::new(recv.clone()), Default::default()) } else { recv.clone() };
-        Some((Expr::Ref(true, Box::new(place)), result))
+        let target = if let Some(bound) = bound {
+            bound
+        } else {
+            let (line, column) = self.origin.diagnostic_pos(pos);
+            let at = prog.trait_import_position(line, column.saturating_sub(1));
+            let imported = prog.borrow_mut_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                .is_some_and(|&(_, _, mask)| mask != 0);
+            if self.explicit_trait.is_none() && !imported {
+                return None;
+            }
+            wanted.or_else(|| (!crate::traits::has_standard_borrow_mut_view(prog, ty)).then_some(ty))?
+        };
+        let result = Ty::Ref(true, intern(target));
+        let mut place = recv.clone();
+        let mut receiver = ty;
+        loop {
+            if receiver == target {
+                return Some((Expr::Ref(true, Box::new(place)), result));
+            }
+            if crate::traits::standard_borrows_mutably(prog, receiver, target) {
+                let rewritten = match receiver {
+                    Ty::Struct(id) if self.std_struct_name(id) == "Vec" => mcall(paren(place), "as_mut_slice", vec![]),
+                    Ty::Struct(id) if self.std_struct_name(id) == "String" => mcall(paren(place), "as_mut_str", vec![]),
+                    Ty::Array(..) => Expr::Ref(true, Box::new(Expr::Index(Box::new(place), Box::new(Expr::Range(None, None, false)), Default::default()))),
+                    _ => Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(place), Default::default()))),
+                };
+                return Some((rewritten, result));
+            }
+            let (Ty::Ref(true, inner) | Ty::Box(inner)) = receiver else { return None };
+            place = Expr::Unary("*".into(), Box::new(place), Default::default());
+            receiver = *inner;
+        }
     }
 
     /// The `from_iter` of a FromIterator impl of the program's for the type a `collect()` call makes (its turbofish's,

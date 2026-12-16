@@ -394,8 +394,12 @@ fn fmt_imports(src: &str, items: &[SrcItem]) -> u8 {
 /// Whether the items' `use` declarations (fn bodies' too) bring std's Borrow into scope: `use std::borrow::Borrow;`,
 /// `.. as _`, `core::borrow::{self, Borrow}`, a glob of a `borrow` path. Not a trait of the program's named Borrow
 /// (Program::borrow_imported)
-fn borrow_imported(src: &str, items: &[SrcItem]) -> bool {
-    use_imports(src, items, "borrow", |name| u16::from(name == "Borrow")) != 0
+fn borrow_imports(src: &str, items: &[SrcItem]) -> u16 {
+    use_imports(src, items, "borrow", |name| match name {
+        "Borrow" => 1,
+        "BorrowMut" => 2,
+        _ => 0,
+    })
 }
 
 /// The bits of the names under a path ending in `module` that the items' `use` declarations import (fn bodies' too), by
@@ -3974,7 +3978,12 @@ impl Session {
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
         if src[..user_end].contains("borrow") {
-            prog.borrow_imported = borrow_imported(&src, &items[..user]);
+            let imports = borrow_imports(&src, &items[..user]);
+            prog.borrow_imported = imports & 1 != 0;
+            if imports & 2 != 0 && src[..user_end].contains("borrow_mut") {
+                prog.borrow_mut_scopes = lexer::borrow_mut_scopes(src0, src0_toks.as_deref());
+                prog.trait_import_hoists.clone_from(&marks);
+            }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
@@ -5009,11 +5018,14 @@ impl Session {
             }
         }
         let blanket_check_source = self.checking.then(|| prog.blanket_import_source()).flatten();
-        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
+        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
             || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_source.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
+            if !prog.borrow_mut_scopes.is_empty() {
+                hash.add(&prog.borrow_mut_scopes);
+            }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
             }
@@ -18391,6 +18403,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
+        let borrow_mut_scopes = !a.prog.borrow_mut_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -18404,6 +18417,7 @@ impl Session {
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
+                    || borrow_mut_scopes && source.contains("borrow_mut")
                 {
                     h.add(&key);
                     h.add(&a.items[item].line);
@@ -18626,7 +18640,7 @@ impl Session {
                     h.add(&a.items[ri as usize].hash);
                     h.add(&origin.line_base);
                     hash_variant_imports(r as usize, h);
-                    if scalar_scopes || io_scopes || blanket_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -18644,14 +18658,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
