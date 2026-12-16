@@ -1449,6 +1449,19 @@ impl Session {
         Ok(n)
     }
 
+    /// The cache of a build that failed: the entries it put and used, and the earlier ones it did not use (it stopped at
+    /// the error, before it looked them up)
+    pub(crate) fn save_cache_failed(&mut self, path: &std::path::Path) {
+        if self.opts.no_cache || !self.used.iter().any(|&k| self.disk.get(k).is_none()) {
+            self.used.clear();
+            return;
+        }
+        for k in self.disk.keys() {
+            self.used.insert(k);
+        }
+        let _ = self.save_cache_keep(path);
+    }
+
     /// save_cache と同じだが、メモリの上のエントリは残す (ワークスペースで次のクレートが使う)
     fn save_cache_keep(&mut self, path: &std::path::Path) -> Result<usize, String> {
         if self.opts.no_cache {

@@ -51,14 +51,21 @@ impl Session {
         self.opts.jobs.min(n / per_job).max(1)
     }
 
-    /// Compiles ids (split across forked child processes when jobs > 1 and there are many). The results are in the same order as ids
-    fn compile_many(&self, a: &Analysis, insts: &Mutex<Insts>, ids: &[u32]) -> R<Vec<Blob>> {
+    /// Compiles ids (split across forked child processes when jobs > 1 and there are many). The results are in the same
+    /// order as ids, each fn's: the first error is the build's, and the fns compiled are kept all the same (here, up to
+    /// the first error)
+    fn compile_many(&self, a: &Analysis, insts: &Mutex<Insts>, ids: &[u32]) -> R<Vec<R<Blob>>> {
         let jobs = self.compile_jobs(ids.len());
         // (forked only from a process of one thread (single_threaded))
         if cfg!(target_arch = "wasm32") || jobs <= 1 || !single_threaded() {
             let mut out = vec![];
             for &id in ids {
-                out.push(compile_id(a, insts, id)?);
+                let r = compile_id(a, insts, id);
+                let failed = r.is_err();
+                out.push(r);
+                if failed {
+                    break;
+                }
             }
             return Ok(out);
         }
@@ -137,11 +144,11 @@ impl Session {
         let mut out = vec![];
         for (i, r) in res.into_iter().enumerate() {
             match r {
-                Some(Ok(d)) => out.push(crate::build_cache::decode_blob(&d, &a.prog, insts).ok_or("internal: cannot decode a compiled function")?),
-                Some(Err(m)) => return Err(m),
+                Some(Ok(d)) => out.push(crate::build_cache::decode_blob(&d, &a.prog, insts).ok_or_else(|| "internal: cannot decode a compiled function".to_string())),
+                Some(Err(m)) => out.push(Err(m)),
                 None => {
                     // (the child crashed: compile that fn here (if it gives an error, that error comes out))
-                    out.push(compile_id(a, insts, ids[i])?);
+                    out.push(compile_id(a, insts, ids[i]));
                 }
             }
         }
@@ -266,7 +273,18 @@ impl Session {
             }
             let compiled = self.compile_many(a, &insts, &misses)?;
             rep.fns_compiled += misses.len();
+            // (the first error in the wave's order is the build's; the fns compiled before and beside it are kept in the
+            // cache, which a build that fails saves too (build_one): the next build of the same text compiles none of
+            // them again)
+            let mut failed = None;
             for (&id, b) in misses.iter().zip(compiled) {
+                let b = match b {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        continue;
+                    }
+                };
                 if !self.opts.no_cache {
                     let mut e = vec![];
                     {
@@ -276,6 +294,9 @@ impl Session {
                     self.put(keys[&id], e);
                 }
                 blobs.insert(id, b);
+            }
+            if let Some(e) = failed {
+                return Err(e);
             }
             wave = std::mem::take(&mut insts.lock().unwrap().pending);
             // (the fns that an expanded body calls are not reachable from the caller's names: also compile the non-generic fns that relocations point to)
@@ -3833,7 +3854,14 @@ impl Session {
                     r = BuildReport { bodies_retried: true, ..BuildReport::default() };
                     drop = Some(&all);
                 }
-                Err((_, e)) => return Err(e),
+                Err((_, e)) => {
+                    // (what it compiled, with what the last build kept: the edit that fixes the error, and the next
+                    // build of the same error, read them)
+                    if !self.opts.no_cache {
+                        self.save_cache_failed(cp.as_path());
+                    }
+                    return Err(e);
+                }
             }
         };
         r.items_parsed = a.n_parsed;
