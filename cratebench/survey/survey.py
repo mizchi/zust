@@ -20,9 +20,8 @@ does not use). cargo fetches the sources from crates.io. Then, for x86_64 Linux:
   3. with --tests, for the crates that build: the crate's own tests (lib, bins, tests/; not doc tests), copied from
      its crates.io package into the work directory, under `cargo test` and `zago test`, compared test by test.
 A crate's status is the first of: graph-fail (zago cannot plan the graph), errors (its own code has errors),
-blocked (its code is fine or unread, a dependency's is not), build-fail, builds. Proc-macro crates are not probed on
-their own: zago builds and runs them for the crates that use them, which test them. Crates for another target are
-listed but not probed on x86_64 Linux; neither kind is counted.
+blocked (its code is fine or unread, a dependency's is not), build-fail, runtime-fail, builds. Proc-macro profiles
+compile and run a consumer using a native zustc worker. The report counts profiles that have a probe.
 """
 import argparse
 import collections
@@ -80,6 +79,25 @@ LINUX_CONSUMERS = {
     "windows-strings": 'pub fn round_trip(input: &str) -> String {\n'
                        '    let wide = windows_strings::HSTRING::from(input);\n'
                        '    format!("{}", wide.display())\n}\n',
+}
+NATIVE_MACRO_PROBES = Path(HERE) / "native_macro_probes"
+MACRO_COMPANIONS = {
+    "clap_derive": {"clap": ""},
+    "darling_macro": {"darling": "", "syn": ""},
+    "futures-macro": {"futures": ""},
+    "pin-project-internal": {"pin-project": ""},
+    "prost-derive": {"prost": ""},
+    "ref-cast-impl": {"ref-cast": ""},
+    "serde_derive": {"serde": "", "serde_json": ""},
+    "strum_macros": {"strum": ""},
+    "thiserror-impl": {"thiserror": ""},
+    "time-macros": {"time": ""},
+    "tokio-macros": {"tokio": "rt"},
+    "tracing-attributes": {"tracing": ""},
+    "yoke-derive": {"yoke": ""},
+    "zerocopy-derive": {"zerocopy": "derive"},
+    "zerofrom-derive": {"zerofrom": ""},
+    "zerovec-derive": {"zerovec": "alloc,derive"},
 }
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
@@ -277,24 +295,38 @@ def probe_dependency(r):
     return f'{r["name"]} = {dep}\n'
 
 
-def probe_manifest(r, member=False, cdylib=False):
-    crate_type = 'crate-type = ["cdylib"]\n' if cdylib else ""
+def macro_source(row):
+    source = NATIVE_MACRO_PROBES / f'{row["name"]}.rs'
+    return source if not row["features"] and source.is_file() else None
+
+
+def probe_manifest(r, member=False, cdylib=False, macro_defaults=None):
+    dependencies = probe_dependency(r)
+    target = '[lib]\npath = "lib.rs"\n'
+    if cdylib:
+        target += 'crate-type = ["cdylib"]\n'
+    if macro_defaults is not None:
+        target = '[[bin]]\nname = "probe-' + dir_of(r) + '"\npath = "main.rs"\n'
+        for name, features in MACRO_COMPANIONS.get(r["name"], {}).items():
+            dependencies += probe_dependency(macro_defaults[name] | {"features": features})
     return (f'[package]\nname = "probe-{dir_of(r)}"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
-            f'[lib]\npath = "lib.rs"\n{crate_type}\n[dependencies]\n{probe_dependency(r)}' + ("" if member else "\n[workspace]\n"))
+            f'{target}\n[dependencies]\n{dependencies}' + ("" if member else "\n[workspace]\n"))
 
 
 def cmd_lock(a):
     work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
     ws = os.path.join(work, "lock")
     shutil.rmtree(ws, ignore_errors=True)
-    rows = [r for r in read_list() if r["kind"] != "other-platform"
-            or wasm_profile(r)]
+    catalog = read_list()
+    defaults = {r["name"]: r for r in catalog if not r["features"]}
+    rows = [r for r in catalog if r["kind"] != "other-platform" or wasm_profile(r)]
     members = []
     for r in rows:
         d = os.path.join(ws, dir_of(r))
         os.makedirs(d)
-        open(os.path.join(d, "Cargo.toml"), "w").write(probe_manifest(r, member=True))
-        open(os.path.join(d, "lib.rs"), "w").write("")
+        is_macro = macro_source(r) is not None
+        Path(d, "Cargo.toml").write_text(probe_manifest(r, member=True, macro_defaults=defaults if is_macro else None))
+        Path(d, "main.rs" if is_macro else "lib.rs").write_text("fn main() {}\n" if is_macro else "")
         members.append(dir_of(r))
     open(os.path.join(ws, "Cargo.toml"), "w").write(
         '[workspace]\nresolver = "2"\nmembers = [\n' + "".join(f'  "{m}",\n' for m in members) + "]\n")
@@ -322,8 +354,8 @@ def lines_of(d):
     return n
 
 
-def graph(meta, root_pkg):
-    """the packages zustc compiles for the probe (normal dependencies, not through a proc macro), by id"""
+def graph(meta, include_proc_macros=False):
+    """Normal dependencies that zustc compiles for the probe."""
     pk = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     seen, st = [], [meta["resolve"]["root"]]
@@ -333,7 +365,7 @@ def graph(meta, root_pkg):
             j = d["pkg"]
             if j in seen or not any(k["kind"] is None for k in d["dep_kinds"]):
                 continue
-            if any("proc-macro" in t["kind"] for t in pk[j]["targets"]):
+            if not include_proc_macros and any("proc-macro" in t["kind"] for t in pk[j]["targets"]):
                 continue
             seen.append(j)
             st.append(j)
@@ -437,9 +469,14 @@ def probe(r, work, jobs, tests):
     d = Path(work) / "probes" / (f"wasm32-{name}" if wasm else dir_of(r))
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
-    (d / "Cargo.toml").write_text(probe_manifest(r, cdylib=wasm and name != "js-sys"))
+    fixture = macro_source(r)
+    defaults = {entry["name"]: entry for entry in read_list() if not entry["features"]} if fixture else None
+    (d / "Cargo.toml").write_text(probe_manifest(r, cdylib=wasm and name != "js-sys",
+                                                macro_defaults=defaults))
     source = d / "lib.rs"
-    if wasm and name == "wit-bindgen":
+    if fixture:
+        shutil.copy(fixture, d / "main.rs")
+    elif wasm and name == "wit-bindgen":
         shutil.copy(Path(HERE) / "wit_bindgen_guest.rs", source)
     elif wasm and name == "wasm-bindgen":
         source.write_text('use wasm_bindgen::prelude::*;\n#[wasm_bindgen]\n'
@@ -467,6 +504,30 @@ def probe(r, work, jobs, tests):
         out["seconds"] = round(time.time() - t0, 1)
     return out, packages
 
+def probe_macro_consumer(r, d, jobs, out, worker):
+    target_dir = d / "target"
+    code, _, err, _ = sh([ZAGO, "build", "--offline", "--locked", "--time", "--proc-macro-compiler", "zustc",
+                          "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)})
+    (d / "build.log").write_text(err)
+    if code != 0:
+        first = next((line for line in err.splitlines() if line.startswith("error")),
+                     (err.strip().splitlines() or [f"zago build exited with {code}"])[-1])
+        out.update(status="timeout" if code is None else "build-fail", first_error=short(first, [str(d)])[:300])
+        return
+    if not any(f"proc-macro worker {worker} {action}:" in err
+               for action in ("built by zustc", "reused", "from the store")):
+        out.update(status="build-fail", first_error=f"zago did not report a native zustc worker for {worker}")
+        return
+    exe = target_dir / "zust" / "debug" / f"probe-{dir_of(r)}"
+    code, stdout, err, _ = sh([str(exe)], cwd=d)
+    (d / "run.log").write_text(stdout + err)
+    if code == 0:
+        out["status"] = "builds"
+    else:
+        first = (err.strip() or stdout.strip() or f"consumer exited with {code}").splitlines()[0]
+        out.update(status="timeout" if code is None else "runtime-fail", first_error=first[:300])
+
+
 def probe_in(r, d, work, jobs, tests, out, packages):
     name = r["name"]
     # (cargo drops what this probe does not use from the shared lock, and keeps the versions)
@@ -480,10 +541,18 @@ def probe_in(r, d, work, jobs, tests, out, packages):
     src_dir = os.path.dirname(top["manifest_path"])
     out["lines"] = lines_of(os.path.join(src_dir, "src")) or lines_of(src_dir)
     out["build_rs"] = any("custom-build" in t["kind"] for t in top["targets"])
-    if any("proc-macro" in t["kind"] for t in top["targets"]):
+    worker = next((t["name"] for t in top["targets"] if "proc-macro" in t["kind"]), None)
+    if out.get("probe") == "native-proc-macro":
+        if not worker:
+            out.update(status="survey-error", first_error=f"{name} has no proc-macro target")
+            return
+        out["graph"] = len(graph(meta, include_proc_macros=True))
+        probe_macro_consumer(r, d, jobs, out, worker.replace("-", "_"))
+        return
+    if worker:
         out.update(kind="proc-macro", status="skipped")
         return
-    pkgs = graph(meta, top)
+    pkgs = graph(meta)
     out["graph"] = len(pkgs)
     by_lib = {lib_name(p): p["id"] for p in pkgs}
     dirs = {p["id"]: os.path.dirname(p["manifest_path"]) for p in pkgs}
@@ -578,6 +647,8 @@ def base(r, **kw):
                blocked_by=[])
     if wasm_profile(r):
         out.update(kind="lib", target=WASM_TARGET)
+    elif macro_source(r):
+        out.update(kind="proc-macro", target=TARGET, probe="native-proc-macro")
     elif r["name"] in LINUX_CONSUMERS:
         out["target"] = TARGET
     return out | kw
@@ -725,7 +796,7 @@ def kind_of(msg):
 
 
 def summarize(res):
-    C = [c for c in res["crates"].values() if c["kind"] == "lib"]
+    C = [c for c in res["crates"].values() if c["kind"] == "lib" or c.get("probe") == "native-proc-macro"]
     P = res["packages"]
     dl = sum(c["downloads"] for c in C) or 1
     count = {s: [c for c in C if c["status"] == s] for s in STATUSES}
@@ -908,7 +979,7 @@ def fixes(res):
             pkg_fixes.setdefault(k, set()).add(key)
     for c in sorted(s["C"], key=lambda c: c["rank"]):
         need = set()
-        if c["status"] in ("graph-fail", "build-fail", "timeout"):
+        if c["status"] in ("graph-fail", "build-fail", "runtime-fail", "timeout"):
             # (the message without its envelope: the dependency's name, zago's probe name, so that one error in
             #  several probes is one fix; the package it names, or the crate's own, for the name's class)
             m = BUILD_ENVELOPE.match(c["first_error"])
@@ -950,22 +1021,23 @@ def write_report(res, history):
     s = summarize(res)
     C, count, dl = s["C"], s["count"], s["dl"]
     allc = list(res["crates"].values())
-    n_pm = sum(c["kind"] == "proc-macro" for c in allc)
+    n_pm = sum(c["kind"] == "proc-macro" and c["status"] == "skipped" for c in allc)
     n_os = sum(c["kind"] == "other-platform" for c in allc)
     o = ["# Crate support", "",
          "<!-- Generated by cratebench/survey/survey.py from cratebench/survey/results.json: do not edit by hand -->", "",
          f"Which of crates.io's most used crates zustc builds today: the top {res.get('top', len(allc))} crates by recent "
          f"downloads and {len(allc) - res.get('top', len(allc))} more ([crates.tsv](cratebench/survey/crates.tsv), "
          f"[extra.tsv](cratebench/survey/extra.tsv): tokio with all its features, embassy, embedded crates), each one "
-         f"as the only dependency of a probe library with its default features (or the ones named), built by zago for "
-         f"x86_64 Linux or the Wasm target shown in the table. Measured {res['date']} on `{res['commit']}` "
+         f"probed with its default features (or the ones named), built by zago for x86_64 Linux or the Wasm target "
+         f"shown in the table. Proc-macro probes build and run a consumer with a native worker. Measured {res['date']} "
+         f"on `{res['commit']}` "
          f"in {res['seconds'] // 60} min. The same data, with its history: the "
          f"[dashboard](https://mizchi.github.io/zust/crates/). How it is made: [cratebench/survey/](cratebench/survey/README.md).", "",
          "## Summary", "",
          "| status | crates | share of their downloads | meaning |", "|---|---:|---:|---|"]
     meaning = {"builds": "zago builds it and every dependency",
                "build-fail": "the check finds nothing, the build fails (code generation, linking)",
-               "runtime-fail": "the Wasm consumer builds but fails its execution check",
+               "runtime-fail": "the consumer builds but fails its execution check",
                "blocked": "its own code checks (or is not read), a dependency's does not",
                "errors": "zustc reports errors in its own code",
                "panic": "zago or zustc panicked (exit 101) with no error reported: a compiler bug, its message is the error",
@@ -978,8 +1050,8 @@ def write_report(res, history):
         if v or st in ("builds", "errors", "blocked"):
             o.append(f"| {st} | {len(v)} / {len(C)} ({pct(len(v), len(C))}) | {pct(sum(c['downloads'] for c in v), dl)} | {meaning[st]} |")
     o += ["",
-          f"- Not counted: {n_pm} proc-macro crates (zago builds and runs them for the crates that use them, which test "
-          f"them) and {n_os} crates for another target.",
+          f"- Outside the measured profiles: {n_pm} proc-macro crates without a consumer probe and "
+          f"{n_os} crates for other targets.",
           f"- Errors zustc reports in the probes' graphs: **{s['n_err']}** in {len(s['with_err'])} of "
           f"{len(s['P'])} packages. A lower bound: zustc stops reading a crate at a syntax or macro error, and checks "
           "each function only up to its first error, so fixing one can show more."]
