@@ -9429,6 +9429,35 @@ impl Cx<'_> {
         if let Some(r) = self.default_call(c, expected)? {
             return Ok(r);
         }
+        // The parser omits the inferred Self of `<_ as From<Vec<_>>>::from(v)`.
+        // With Vec as the result the conversion is reflexive.
+        if let (Expr::Path(None, p), [x], Some(ty)) = (&**func, cargs.as_slice(), expected)
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && self.lookup("From").is_none() && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let Ok(source @ Ty::Struct(sid)) = self.parse_ty(source)
+            && self.std_struct_name(sid) == "Vec"
+            && !has_hole(self.prog, ty) && hole_fits(self.prog, source, ty)
+            && self.peek(x).is_none_or(|arg| hole_fits(self.prog, arg, ty))
+        {
+            return self.expr_with_fixed_type(x, ty);
+        }
+        // The inverse spelling gets the element type from its Vec argument.
+        if let (Expr::Path(q, p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "Into" && method.name == "into" && method.args.is_empty()
+            && self.lookup("Into").is_none() && !self.prog.tdb.user.contains("Into")
+            && let [GArg::Ty(target)] = tr.args.as_slice()
+            && let Ok(target @ Ty::Struct(sid)) = self.parse_ty(target)
+            && has_hole(self.prog, target) && self.std_struct_name(sid) == "Vec"
+            && let Some(ty) = self.peek(x).filter(|&ty| !has_hole(self.prog, ty))
+            && hole_fits(self.prog, target, ty)
+            && q.as_deref().is_none_or(|q| self.parse_ty(q).is_ok_and(|source| hole_fits(self.prog, source, ty)))
+            && expected.is_none_or(|want| hole_fits(self.prog, want, ty))
+        {
+            return self.expr_with_fixed_type(x, ty);
+        }
         // The reflexive std From impl, including `<T as From<T>>::from(x)` from an inherited bound.
         if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
             && let [tr, method] = p.segs.as_slice()

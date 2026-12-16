@@ -42,7 +42,8 @@ punctuated tokens in Syn and repetition over map values in Quote. It uses the su
 and requires zustc to compile the three proc-macro workers. A Wasm consumer separately checks
 and builds the catalog's default `js-sys` and `wit-bindgen` profiles for
 `wasm32-unknown-unknown`. Both probes use rustc for host procedural macros. Node also runs
-the guest's exported allocator and passes UTF-8 strings through a guest export and a host import.
+the guest's exported allocator. It checks UTF-8 strings in both directions across a host import,
+a list of 32-bit integers, and a tuple containing a number and a string.
 
 The full survey on main fails its **Crate support on main** check on regressions. Its results are
 available as a workflow artifact. Successful surveys publish the current results and add every newly
