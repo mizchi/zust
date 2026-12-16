@@ -167,7 +167,7 @@
 166	ring	0.17.14	249497861	lib	crypto-hash	
 167	zerocopy-derive	0.8.66	248470312	lib	helpers	
 168	rustc_version	0.4.1	247524310	lib	build-macro	
-169	r-efi	7.2.0	247431517	other-platform	system	
+169	r-efi	7.2.0	247431517	lib	system
 170	unicode-width	0.2.3	247356949	lib	text	
 171	sha1	0.11.0	246575429	lib	crypto-hash	
 172	hyper-rustls	0.27.10	244868251	lib	crypto-hash	

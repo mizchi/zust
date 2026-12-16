@@ -61,6 +61,9 @@ TARGET = "x86_64-unknown-linux-gnu"
 WASM_TARGET = "wasm32-unknown-unknown"
 WASM_CONSUMERS = ("js-sys", "wasm-bindgen", "wit-bindgen")
 LINUX_CONSUMERS = {
+    "r-efi": 'pub fn guid_tail() -> u8 {\n'
+             '    let guid = r_efi::base::Guid::from_fields(0, 0, 0, 0, 0, &[10, 11, 12, 13, 14, 15]);\n'
+             '    guid.as_fields().5[5]\n}\n',
     "wasm-bindgen-shared": 'pub fn export_name() -> String {\n'
                            '    wasm_bindgen_shared::struct_function_export_name("Widget", "open")\n}\n',
     "windows-link": 'windows_link::link!("c" "C" fn abs(value: i32) -> i32);\n'
