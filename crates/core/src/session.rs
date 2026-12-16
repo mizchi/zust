@@ -2116,6 +2116,41 @@ impl Session {
                 }
             }
         }
+        // (E0228: object types the context gives no default lifetime, outside bodies: a type argument of a struct or
+        // enum of the program whose parameter has two lifetime bounds, or the value of a binding to a trait given a
+        // lifetime argument. Only an item that writes `dyn` after a `=`, or names such a struct or enum, is read
+        // again)
+        {
+            let mut ambiguous: crate::fxhash::FxMap<&str, Vec<bool>> = Default::default();
+            let mut lt_traits: Vec<&str> = vec![];
+            for sm in &sums[..user_src] {
+                if let Some(r) = sm.adt_regions.as_deref().filter(|r| r.ty_outlives.len() > 1) {
+                    let v: Vec<bool> = sm.adt_generics.iter().map(|n| {
+                        let mut cs: Vec<u8> = r.ty_outlives.iter().filter(|(t, _)| t == n).map(|x| x.1).collect();
+                        cs.sort_unstable();
+                        cs.dedup();
+                        cs.len() > 1
+                    }).collect();
+                    if v.contains(&true) {
+                        for n in sm.structs.iter().map(|s| s.0.as_str()).chain(sm.enums.iter().map(|e| e.0.as_str())) {
+                            ambiguous.insert(n, v.clone());
+                        }
+                    }
+                }
+                if let Some(t) = sm.trait_decl.as_deref().filter(|_| sm.hdr_regions.as_deref().is_some_and(|r| !r.lts.is_empty())) {
+                    lt_traits.push(t);
+                }
+            }
+            for it in &items[..user_src] {
+                let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("dyn")) else { continue };
+                if !bound_dyn(text) && !(!ambiguous.is_empty() && ambiguous.keys().any(|n| names_word(text, n))) {
+                    continue;
+                }
+                if let Some(e) = crate::ast_summary::indeterminate_object_lifetimes(&src, it, &ambiguous, &lt_traits) {
+                    return Err(e);
+                }
+            }
+        }
         // (E0310: the program's fields that pass a type parameter to a struct or enum of the program that bounds it by
         // 'static, where the item does not declare it so: the definitions are known now. Only the items whose fields
         // name one are read again)
@@ -9500,6 +9535,37 @@ fn deferred_after_parse(e: String, src: &str, later: &[SrcItem]) -> String {
         }
     }
     e
+}
+
+/// text writes `dyn` as a binding's value or a default (after a `=`, through parentheses, brackets and raw pointers:
+/// `Item = dyn Bar`, `Item = *const dyn Bar`): what may be the value of an associated type's binding to a trait given
+/// a lifetime argument (E0228, ast_summary::indeterminate_object_lifetimes)
+fn bound_dyn(text: &str) -> bool {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut from = 0;
+    while let Some(k) = text[from..].find("dyn").map(|k| k + from) {
+        from = k + 3;
+        if (k > 0 && word(b[k - 1])) || b.get(k + 3).is_some_and(|&c| word(c)) {
+            continue;
+        }
+        let mut j = k;
+        loop {
+            while j > 0 && (b[j - 1].is_ascii_whitespace() || matches!(b[j - 1], b'(' | b'[' | b'*')) {
+                j -= 1;
+            }
+            let before = &text[..j];
+            if let Some(r) = before.strip_suffix("const").or_else(|| before.strip_suffix("mut")).filter(|r| r.ends_with(|c: char| c.is_whitespace() || c == '*')) {
+                j = r.len();
+                continue;
+            }
+            break;
+        }
+        if j > 0 && b[j - 1] == b'=' && !(j > 1 && matches!(b[j - 2], b'=' | b'!' | b'<' | b'>')) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The names text writes generic arguments starting with a lifetime to, `Name<'`
