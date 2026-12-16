@@ -48,6 +48,7 @@ crossbeam-utils
 crypto-common
 darling
 darling_core
+darling_macro
 data-encoding
 defmt
 der
