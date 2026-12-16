@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797406470163,
+  "lastUpdate": 1797406480498,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -321640,6 +321640,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 296.449,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc1b27cc2d798994ac56e4066c3d6150fea1dfad",
+          "message": "Resolve crate self-alias macros and add Result::map_or_else (#2111)\n\n* Resolve exported macros through crate self aliases\n\n* Support Result::map_or_else in the prelude\n\n* Record the Result::map_or_else regression output",
+          "timestamp": "2026-12-16T16:17:58+09:00",
+          "tree_id": "b1fb49ca9d13a274a75d30d801659f81777571e7",
+          "url": "https://github.com/mizchi/zust/commit/cc1b27cc2d798994ac56e4066c3d6150fea1dfad"
+        },
+        "date": 1797406479238,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.237,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.945,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.774,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 64.384,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.502,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.182,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 21.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 624.675,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 296.273,
             "unit": "MiB"
           }
         ]
