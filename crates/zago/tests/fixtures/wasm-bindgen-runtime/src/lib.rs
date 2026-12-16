@@ -1,8 +1,8 @@
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
-pub fn increment(value: u32) -> u32 {
-    value + 1
+pub fn add(left: u32, right: u32) -> u32 {
+    left + right
 }
 
 #[wasm_bindgen]

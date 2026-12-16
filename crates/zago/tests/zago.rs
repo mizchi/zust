@@ -1876,6 +1876,8 @@ fn wasm_bindgen_runs_with_node_glue() {
     let target = Scratch::new("wasm-bindgen-runtime");
     let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
     assert!(ok, "cargo fetch wasm-bindgen runtime fixture: {err}");
+    let (ok, _, err) = cargo(&["build", "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+    assert!(ok, "cargo build wasm-bindgen runtime fixture: {err}");
     let (ok, _, err) = zago(
         &["build", "--offline", "--locked", "--target", "wasm32-unknown-unknown", "--proc-macro-compiler", "rustc", "-j", "2"],
         &manifest,
@@ -1883,19 +1885,28 @@ fn wasm_bindgen_runs_with_node_glue() {
     );
     assert!(ok, "zago build wasm-bindgen runtime fixture: {err}");
 
-    let module = target.0.join("zust/wasm32-unknown-unknown/debug/wasm_bindgen_runtime.wasm");
-    let output = target.0.join("node");
-    let (ok, _, err) = run(Command::new(cli).arg(module).args(["--target", "nodejs", "--out-name", "probe", "--out-dir"]).arg(&output));
-    assert!(ok, "generate wasm-bindgen JavaScript: {err}");
-    let (ok, _, err) = run(Command::new("node").arg("-e").arg(
-        "const assert = require('node:assert/strict');
-         const { increment, utf16_len, echo } = require(process.argv[1]);
-         const text = 'hé🙂';
-         assert.equal(increment(41), 42);
-         assert.equal(utf16_len(text), text.length);
-         assert.equal(echo(text), text);"
-    ).arg(output.join("probe.js")));
-    assert!(ok, "run generated wasm-bindgen JavaScript: {err}");
+    let module = "wasm32-unknown-unknown/debug/wasm_bindgen_runtime.wasm";
+    let run_bindings = |label, module: PathBuf| {
+        let output = target.0.join(label);
+        let (ok, _, err) = run(Command::new(&cli)
+            .arg(module)
+            .args(["--target", "nodejs", "--out-name", "probe", "--out-dir"])
+            .arg(&output));
+        assert!(ok, "{label}: generate wasm-bindgen JavaScript: {err}");
+        let (ok, out, err) = run(Command::new("node").arg("-e").arg(
+            "const assert = require('node:assert/strict');
+             const { add, utf16_len, echo } = require(process.argv[1]);
+             const text = 'hé🙂';
+             const values = [add(19, 23), utf16_len(text), echo(text)];
+             assert.deepEqual(values, [42, text.length, text]);
+             console.log(JSON.stringify(values));"
+        ).arg(output.join("probe.js")));
+        assert!(ok, "{label}: run generated wasm-bindgen JavaScript: {err}");
+        out
+    };
+    let reference = run_bindings("rustc-node", target.0.join(module));
+    let actual = run_bindings("zust-node", target.0.join("zust").join(module));
+    assert_eq!(actual, reference);
 }
 
 #[test]
