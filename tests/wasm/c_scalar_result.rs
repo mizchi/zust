@@ -19,6 +19,7 @@ pub struct Wrapped<T: WasmValue>(T::Value, T::Padding);
 #[link(wasm_import_module = "host")]
 unsafe extern "C" {
     fn give(value: u32) -> Wrapped<u32>;
+    fn adjust(pointer: *const u8, count: usize, offset: isize, wide: u64) -> isize;
 }
 
 #[unsafe(no_mangle)]
@@ -56,6 +57,14 @@ pub extern "C" fn memory32(size: usize, offset: isize, pointer: *const u8, wide:
 #[unsafe(no_mangle)]
 pub extern "C" fn call_memory32_from_rust() -> u32 {
     memory32(19, -1, 0x80000000usize as *const u8, 0x1_0000_0017) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_memory32_import(address: u64) -> u32 {
+    static IMPORT: unsafe extern "C" fn(*const u8, usize, isize, u64) -> isize = adjust;
+    let function = std::hint::black_box(IMPORT);
+    let result = unsafe { function(address as usize as *const u8, 7, -2, 0x1_0000_0017) };
+    if result == -42 { 42 } else { 0 }
 }
 
 fn main() {}

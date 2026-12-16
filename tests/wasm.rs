@@ -164,7 +164,18 @@ fn wasm_c_scalar_abi() {
     let output = Command::new("node").arg("-e").arg(
         "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
          const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
-         const instance = new WebAssembly.Instance(m, { env, host: { give: value => value + 1 } });
+         let hostCalls = 0;
+         const host = {
+             give: value => value + 1,
+             adjust(pointer, count, offset, wide) {
+                 hostCalls++;
+                 if (pointer >>> 0 !== 0x80000000 || count !== 7 || offset !== -2 || wide !== 0x100000017n) {
+                     throw new Error('wrong memory32 argument on host import');
+                 }
+                 return -42;
+             },
+         };
+         const instance = new WebAssembly.Instance(m, { env, host });
          for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
              if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
                  throw new Error(`wrong ABI for ${name}`);
@@ -173,6 +184,15 @@ fn wasm_c_scalar_abi() {
          if (instance.exports.memory32(19, -1, 0x80000000, 0x100000017n) !== 42
              || instance.exports.call_memory32_from_rust() !== 42) {
              throw new Error('wrong memory32 ABI at the module boundary or in the Rust call');
+         }
+         if (instance.exports.call_memory32_import(0x80000000n) !== 42 || hostCalls !== 1) {
+             throw new Error('wrong memory32 return on host import');
+         }
+         require('node:assert/strict').throws(
+             () => instance.exports.call_memory32_import(0x180000000n), WebAssembly.RuntimeError
+         );
+         if (hostCalls !== 1) {
+             throw new Error('out-of-range pointer reached the host');
          }"
     ).arg(module).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
