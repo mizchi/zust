@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797404087140,
+  "lastUpdate": 1797404096617,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -432794,6 +432794,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 84.11,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5aad203a9d56d7ecac5dbc4b5d569c89445fb174",
+          "message": "Survey five more portable crate APIs on Linux (#2109)\n\n* Load slice conversion for inferred UTF-8 string inputs\n\n* Survey portable binding helpers on Linux\n\n* Infer bool conversions in primitive comparison arguments\n\n* Survey r-efi data types on Linux\n\n* Resolve associated bounds after method callable inference\n\n* Survey Windows string conversion on Linux\n\n* Record Rustc outputs for the portable probe fixtures\n\n* Exercise callable inference with an owned UTF-16 iterator",
+          "timestamp": "2026-12-16T15:39:36+09:00",
+          "tree_id": "19daa533761bef6b3b8b21829bfaa56ae545af2a",
+          "url": "https://github.com/mizchi/zust/commit/5aad203a9d56d7ecac5dbc4b5d569c89445fb174"
+        },
+        "date": 1797404095537,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 85.185,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 53.846,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 74.074,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 84.257,
             "unit": "%"
           }
         ]
