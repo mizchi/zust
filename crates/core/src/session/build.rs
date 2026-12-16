@@ -3019,9 +3019,16 @@ impl WorkspaceInputs {
     }
 
     fn hash_into(&self, h: &mut KeyHasher) {
+        self.hash_into_with(h, |_| true);
+    }
+
+    /// hash_into, the state of only the files `changing` names (the others by their paths)
+    fn hash_into_with(&self, h: &mut KeyHasher, changing: impl Fn(&std::path::Path) -> bool) {
         for f in &self.files {
             h.add(&f.to_string_lossy());
-            h.add(&file_stat(f));
+            if changing(f) {
+                h.add(&file_stat(f));
+            }
         }
         for (k, v) in &self.env {
             h.add(k);
@@ -5340,11 +5347,22 @@ fn native_libs(src: &str, items: &[SrcItem], dirs: &[std::path::PathBuf]) -> Vec
 /// read (cached_load)
 fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
     let mut h = KeyHasher::new();
-    h.add("crate load 1");
+    h.add("crate load 2");
     h.add(&cid);
     h.add(&format!("{c:?}"));
     h.add(&format!("{cfg:?}"));
-    inputs.hash_into(&mut h);
+    // (a crate whose sources do not change (a registry package, CrateSpec::shared): the files in its package's directory
+    // by their paths, as cargo takes such a package: its id says what they are, and a crate of hundreds of files
+    // (tokio) is not looked at file by file at each build. Any other file it read by its state: its build script's
+    // OUT_DIR, which a run of the script writes again, a file elsewhere)
+    let var = |k: &str| c.env.iter().find(|(n, _)| n == k).map(|(_, d)| std::path::Path::new(d.as_str()));
+    match (c.shared, var("CARGO_MANIFEST_DIR")) {
+        (true, Some(pkg)) => {
+            let out = var("OUT_DIR");
+            inputs.hash_into_with(&mut h, |f| !f.starts_with(pkg) || out.is_some_and(|d| f.starts_with(d)));
+        }
+        _ => inputs.hash_into(&mut h),
+    }
     h.finish()
 }
 

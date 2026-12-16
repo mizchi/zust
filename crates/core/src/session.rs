@@ -16723,8 +16723,8 @@ fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart> {
         return None;
     }
     let mut h = KeyHasher::new();
-    h.add("dependency part");
-    h.add(rest);
+    h.add("dependency part 2");
+    h.add(&crate::key::text_key(rest.as_bytes()));
     Some(DepPart { at: nl + 1, lines: own_lines as u32, key: h.finish() })
 }
 

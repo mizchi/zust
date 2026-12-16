@@ -262,8 +262,8 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     };
     let key = {
         let mut h = crate::key::KeyHasher::new();
-        h.add("front: dependency items 3");
-        h.add(&src[a..z]);
+        h.add("front: dependency items 4");
+        h.add(&crate::key::text_key(src[a..z].as_bytes()));
         h.finish()
     };
     let part = &src[a..z];

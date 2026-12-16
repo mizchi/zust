@@ -1511,8 +1511,8 @@ pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], de
     let Some((a, z)) = deps.range(user_src) else { return shadowed_defs(user_src, items) };
     let key = {
         let mut h = crate::key::KeyHasher::new();
-        h.add("front: shadowed definitions");
-        h.add(&user_src[a..z]);
+        h.add("front: shadowed definitions 2");
+        h.add(&crate::key::text_key(user_src[a..z].as_bytes()));
         h.finish()
     };
     let kept = deps.get_or(key, || {
@@ -1920,8 +1920,15 @@ fn names_of(b: &[u8]) -> Option<Vec<String>> {
 fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
     let mut h = crate::key::KeyHasher::new();
     h.add(what);
+    // (a part of megabytes, the dependencies', by its text_key: a few times fewer instructions than hashing it here)
     for p in parts {
-        h.add(p);
+        if p.len() >= 1 << 16 {
+            h.add(&1u8);
+            h.add(&crate::key::text_key(p.as_bytes()));
+        } else {
+            h.add(&0u8);
+            h.add(p);
+        }
     }
     h.finish()
 }

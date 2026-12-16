@@ -272,7 +272,7 @@ impl<'a> Runner<'a> {
         let g = self.g;
         let pk = &g.pkgs[n.0].m;
         // (auto: the compiler that built it last time, while the sources it is built from are the same)
-        let srcs = hash(&std::iter::once(n).chain(closure.iter().copied()).map(|m| src_fp(&g.pkgs[m.0].m.dir, &self.skip)).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+        let srcs = hash(&std::iter::once(n).chain(closure.iter().copied()).map(|m| self.pkg_src_fp(m)).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
         let memo = dir.join("compiler");
         let last = std::fs::read_to_string(&memo).ok();
         let last_rustc = self.compiler == Compiler::Auto && last.as_deref() == Some(format!("rustc {srcs}").as_str());
@@ -305,6 +305,13 @@ impl<'a> Runner<'a> {
         })?;
         note(format!("rustc {srcs}"));
         Ok(exe)
+    }
+
+    /// The fingerprint of the sources of n's package: a registry or git package's do not change, and its id says what
+    /// they are (as for its host library, and as cargo takes them); a path package's, its files' (src_fp), walked
+    fn pkg_src_fp(&self, n: Node) -> String {
+        let p = &self.g.pkgs[n.0];
+        if p.source.is_some() { format!("id {}", p.id) } else { src_fp(&p.m.dir, &self.skip) }
     }
 
     /// The extern names of the build-dependencies of n (or the normal ones of a host library m), with their nodes
@@ -510,7 +517,7 @@ impl<'a> Runner<'a> {
         env.retain(|(k, _)| k != "OUT_DIR");
         c.envs(env.iter().map(|(k, v)| (k, v))).current_dir(&pk.dir).arg(script);
         // (not again while the command and the package's files are the same)
-        let key = hash(&[&rustc_id(), &format!("{c:?}"), &deps_fp.join(","), &src_fp(&pk.dir, &self.skip)]);
+        let key = hash(&[&rustc_id(), &format!("{c:?}"), &deps_fp.join(","), &self.pkg_src_fp(n)]);
         let kp = rd.join("key");
         if exe.is_file() && std::fs::read_to_string(&kp).is_ok_and(|k| k == key) {
             return Ok(exe);
