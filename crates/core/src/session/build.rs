@@ -502,12 +502,25 @@ fn prep_spans(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 struct PrepIface {
     stub: String,
     stub_spans: Option<crate::macro_spans::MacroSpans>,
+    /// (the interface's spans when they hold proc-macro locations alone (the places of diagnostics) and are large:
+    /// decoded on a thread of their own while the next crates are prepared, LateSpans)
+    late_spans: Option<LateSpans>,
     exports: String,
     own_at: u64,
     own_len: usize,
 }
 
-fn read_prep_iface(path: &std::path::Path, pkey: &[u8], proc_header: bool, spans: bool) -> Option<PrepIface> {
+/// A dependency's interface spans being decoded on a thread (read_prep_iface): taken before anything reads the
+/// interfaces' spans (precise_fp, ws_source)
+struct LateSpans {
+    path: std::path::PathBuf,
+    decoding: std::thread::JoinHandle<Option<crate::macro_spans::MacroSpans>>,
+}
+
+/// (an interface's spans of at least this many bytes are decoded on a thread, LateSpans)
+const LATE_SPANS_BYTES: usize = 64 << 10;
+
+fn read_prep_iface(path: &std::path::Path, pkey: &[u8], proc_header: bool, spans: bool, stub_wanted: bool) -> Option<PrepIface> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut read_at = |at: u64, n: usize| read_part(&mut f, at, n);
@@ -523,14 +536,24 @@ fn read_prep_iface(path: &std::path::Path, pkey: &[u8], proc_header: bool, spans
     };
     // (the spans' lengths, the own text's spans (not read) and the interface's)
     let mut at = (head.len() - rest.len()) as u64;
-    let mut stub_spans = None;
+    let (mut stub_spans, mut late_spans) = (None, None);
     if has_spans {
         let (line, after) = split_line(rest)?;
         let (own, stub) = std::str::from_utf8(line).ok()?.split_once(' ')?;
         let (own, stub): (u64, usize) = (own.parse().ok()?, stub.parse().ok()?);
         at += (rest.len() - after.len()) as u64;
-        if stub > 0 {
-            stub_spans = Some(crate::macro_spans::MacroSpans::from_bytes(&read_at(at + own, stub)?)?);
+        // (not read when the interface is not: a crate whose dependents are built from its own text)
+        if stub > 0 && stub_wanted {
+            let b = std::sync::Arc::new(read_at(at + own, stub)?);
+            let late = proc_header && stub >= LATE_SPANS_BYTES;
+            let decoding = late.then(|| {
+                let b = b.clone();
+                std::thread::Builder::new().name("spans".into()).spawn(move || crate::macro_spans::MacroSpans::from_bytes(&b)).ok()
+            }).flatten();
+            match decoding {
+                Some(decoding) => late_spans = Some(LateSpans { path: path.to_path_buf(), decoding }),
+                None => stub_spans = Some(crate::macro_spans::MacroSpans::from_bytes(&b)?),
+            }
         }
         at += own + stub as u64;
     }
@@ -549,7 +572,7 @@ fn read_prep_iface(path: &std::path::Path, pkey: &[u8], proc_header: bool, spans
     let exports = rest[exports_start..].to_string();
     let mut stub = rest;
     stub.truncate(exports_start);
-    Some(PrepIface { stub, stub_spans, exports, own_at, own_len })
+    Some(PrepIface { stub, stub_spans, late_spans, exports, own_at, own_len })
 }
 
 /// n bytes of f from at
@@ -3384,8 +3407,12 @@ impl Session {
             }
             map.files.extend(m.files.iter().cloned());
             if let Some(joined) = &mut map.macro_spans {
+                // (a dependency whose spans are no contexts (expansion_contexts: proc-macro locations alone, for the
+                // places of diagnostics, as its own build read them) is joined as one without spans, its text in the
+                // root context of its edition: as when no crate of the build has contexts. Tens of thousands of
+                // expansions that change nothing, else carried through the preparation and its record)
                 if track_contexts {
-                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), spans.as_ref());
+                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), expansion_contexts(m).and(spans.as_ref()));
                 }
                 if let Some(spans) = &spans {
                     joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
@@ -4235,6 +4262,8 @@ impl Session {
         self.ws_expanded = vec![false; crates.len()];
         if prepare {
             let t2 = now_ns();
+            // (the kept interfaces' spans decoded on threads (LateSpans): set in dep_v below, before the fingerprints)
+            let mut late_spans: Vec<(usize, LateSpans)> = vec![];
             let mut pm_workers = crate::pm::Workers::default();
             let mut need = vec![false; crates.len()];
             let mut need_dep = vec![false; crates.len()];
@@ -4515,7 +4544,7 @@ impl Session {
                 // (a dependency not compiled here, kept: its interface and exports read, not its own text, which
                 // own_texts reads when asked (a library's macro aliases and re-exports, kept by its cache key))
                 if cache_expansion && !compiled[i] && std::env::var_os("ZUSTC_NO_LAZY_OWN").is_none()
-                    && let Some(p) = read_prep_iface(pp.as_path(), pkey.as_bytes(), track_proc_locations && !track_macro_spans, track_macro_spans)
+                    && let Some(p) = read_prep_iface(pp.as_path(), pkey.as_bytes(), track_proc_locations && !track_macro_spans, track_macro_spans, prepare_stub)
                 {
                     // (a cached proc macro's output, as when the whole is read: its own text looked at only until
                     // one is found)
@@ -4529,6 +4558,9 @@ impl Session {
                     }
                     let mut map = map;
                     map.macro_spans = None;
+                    if let Some(late) = p.late_spans {
+                        late_spans.push((i, late));
+                    }
                     dep_v[i] = prepare_stub.then(|| {
                         let mut stub_map = map.clone();
                         stub_map.macro_spans = p.stub_spans;
@@ -4842,6 +4874,21 @@ impl Session {
                 for (j, key, items) in got.into_iter().flatten() {
                     item_keys[j] = Some(key);
                     pre_items[j] = Some(items);
+                }
+            }
+            for (j, late) in late_spans {
+                match late.decoding.join().ok().flatten() {
+                    Some(spans) => {
+                        if let Some((_, map)) = dep_v[j].as_mut() {
+                            map.macro_spans = Some(spans);
+                        }
+                    }
+                    // (as a lazily read own text (OwnTexts::text): the cache changed under the build. Removed, it is made
+                    // again by the next build)
+                    None => {
+                        let _ = std::fs::remove_file(late.path.as_path());
+                        return Err(format!("internal: the expansion cache {} changed while it was read (removed: build again)", late.path.display()));
+                    }
                 }
             }
             for (i, fp) in std::mem::take(&mut stale) {

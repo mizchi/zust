@@ -7348,8 +7348,13 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
             let first = text.split('\n').next().unwrap_or("");
             let end = first.floor_char_boundary(first.len().min(40));
             let head = &first[..end];
+            if head.trim().is_empty() {
+                return 0;
+            }
+            // (the head's first place in the line it was written on: memmem, as a long expanded line is searched for each
+            // item hoisted from it)
             let written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
-            return written.find(head).filter(|_| !head.trim().is_empty()).map_or(0, |at| written[..at].chars().count() as u32);
+            return memchr::memmem::find(written.as_bytes(), head.as_bytes()).map_or(0, |at| written[..at].chars().count() as u32);
         }
         // (most items start their line: no counting)
         let col = if it.start == 0 || src.as_bytes().get(it.start - 1) == Some(&b'\n') {
