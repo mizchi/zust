@@ -71,6 +71,10 @@ pub struct Rg {
     /// What those bindings make equal: a region of the impl's value (of the result's tree) and one of the value
     /// written, related at each value returned (rg_ret_at), where rustc reports them
     pub opaque_eqs: Vec<(u32, u32)>,
+    /// What the header of that impl declares of its type parameters, `T: 'a` and `T::Item: 'a`
+    /// (Program::assoc_ty_outlives): a region of the parameter's type in the hidden type (or of what its projection
+    /// gives) and the region it must outlive, related where those pairs are
+    pub opaque_outs: Vec<(u32, u32)>,
     /// The hidden type's own regions, fresh, which those pairs are of, where the result's tree is not (one the
     /// signature's codes give, `'_` for each region of `-> impl Trait + '_`): each value returned flows to it too
     pub opaque_tree: Option<RT>,
@@ -5213,7 +5217,7 @@ impl Cx<'_> {
             return;
         }
         let Some(tree) = self.rg.fresh(prog, t).filter(|tr| !tr.is_empty() && count(prog, t, 0) == Some(tr.len())) else { return };
-        let mut eqs = vec![];
+        let (mut eqs, mut outs) = (vec![], vec![]);
         for (tr_name, name, val) in &binds {
             let mut found = None;
             let mut several = false;
@@ -5229,42 +5233,28 @@ impl Cx<'_> {
             }
             let (Some((ai, sol)), false) = (found, several) else { continue };
             let a = &prog.assocs[ai as usize];
-            // (a value that names no region of its own keeps no codes (`type Item = T` of `impl<'a, T> Iterator for
-            // Q<'a, T>`): its regions are its type arguments', and the self type's regions are none of its)
-            let (codes, self_slots) = match prog.assoc_regions.get(&ai) {
-                Some((c, s, _, _)) => (c.clone(), s.clone()),
-                None if count(prog, a.value, 0) == Some(0) => match count(prog, a.self_ty, 0) {
-                    Some(k) => (vec![], vec![R_STATIC; k]),
-                    None => continue,
-                },
-                None => continue,
-            };
             let Some(all) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
             let Ok(wty) = self.parse_ty(val) else { continue };
             if prog.subst(a.value, &all) != wty {
                 continue;
             }
-            let n = codes.iter().chain(&self_slots).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
-            let mut found_l: Vec<Option<u32>> = vec![None; n];
-            let mut found_t: Vec<Option<RT>> = vec![None; sol.len()];
-            // (the self type's codes as proj_impl reads them)
-            let want = count(prog, a.self_ty, 0);
-            let ss: Vec<u8> = self_slots.iter().copied().filter(|&c| c != R_FN).collect();
-            let ss: Vec<u8> = if want == Some(ss.len()) { ss } else { ss.into_iter().filter(|&c| c != R_ELIDED_ADT).collect() };
-            let (mut at, mut si) = (0, 0);
-            if want != Some(ss.len()) || proj_split(prog, a.self_ty, t, &tree, &mut at, &ss, &mut si, &mut found_l, &mut found_t, 0).is_none() {
-                continue;
-            }
-            let mut targs: Vec<Option<RT>> = vec![];
-            for (k, &st) in all.iter().enumerate() {
-                let tr = match found_t[k].take() {
-                    Some(tr) => Some(tr),
-                    None => self.rg.fresh(prog, st),
+            let Some((vt, lts, targs)) = self.rg_impl_value(ai, &all, t, &tree) else { continue };
+            // (what the impl's header declares of its type parameters, `T::Item: Foo + 'a`: their regions, or those of
+            // the projection's value, outlive 'a (suggestions/lifetimes/trait-object-nested-in-impl-trait.rs))
+            for (k, assoc, c) in prog.assoc_ty_outlives.get(&ai).into_iter().flatten() {
+                let (k, c) = (*k as usize, *c);
+                let y = if c == R_STATIC { STATIC } else if let Some(&y) = lts.get(c as usize) { y } else { continue };
+                let (Some(&pt), Some(Some(ptr))) = (all.get(k), targs.get(k)) else { continue };
+                let rs = match assoc {
+                    None => ptr.clone(),
+                    Some((name, traits)) => {
+                        let ptr = ptr.clone();
+                        let Some(rs) = self.rg_proj_value(name, traits, pt, &ptr) else { continue };
+                        rs
+                    }
                 };
-                targs.push(tr);
+                outs.extend(rs.into_iter().map(|x| (x, y)));
             }
-            let lts: Vec<u32> = found_l.into_iter().map(|v| v.unwrap_or_else(|| self.rg.var())).collect();
-            let Some(vt) = self.rg.instantiate(prog, a.value, Some(&codes), &lts, &targs, &mut |me| me.var()) else { continue };
             let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
             let mut written = vec![];
             sl.slots(val, false, &mut written);
@@ -5278,15 +5268,83 @@ impl Cx<'_> {
             }
             eqs.extend(vt.into_iter().zip(wt));
         }
-        if eqs.is_empty() {
+        if eqs.is_empty() && outs.is_empty() {
             return;
         }
         self.rg.opaque_eqs = eqs;
+        self.rg.opaque_outs = outs;
         if self.rg.ret.as_ref().is_none_or(|r| r.is_empty()) {
             self.rg.ret = Some(tree);
         } else {
             self.rg.opaque_tree = Some(tree);
         }
+    }
+
+    /// The regions of associated type ai's value for the self type t of tree tree, which matches the impl's with its
+    /// type parameters all: the value's tree, the impl's lifetimes (those t has where the impl's self type writes
+    /// them, else fresh), and its type parameters' trees (t's parts, else fresh)
+    fn rg_impl_value(&mut self, ai: u32, all: &[Ty], t: Ty, tree: &RT) -> Option<(RT, Vec<u32>, Vec<Option<RT>>)> {
+        let prog = self.prog;
+        let a = &prog.assocs[ai as usize];
+        // (a value that names no region of its own keeps no codes (`type Item = T` of `impl<'a, T> Iterator for
+        // Q<'a, T>`): its regions are its type arguments', and the self type's regions are none of its)
+        let (codes, self_slots) = match prog.assoc_regions.get(&ai) {
+            Some((c, s, _, _)) => (c.clone(), s.clone()),
+            None if count(prog, a.value, 0) == Some(0) => (vec![], vec![R_STATIC; count(prog, a.self_ty, 0)?]),
+            None => return None,
+        };
+        // (and the lifetimes its header's `T: 'a` names)
+        let tyo = prog.assoc_ty_outlives.get(&ai).into_iter().flatten().map(|x| &x.2);
+        let n = codes.iter().chain(&self_slots).chain(tyo).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
+        let mut found_l: Vec<Option<u32>> = vec![None; n];
+        let mut found_t: Vec<Option<RT>> = vec![None; all.len()];
+        // (the self type's codes as proj_impl reads them)
+        let want = count(prog, a.self_ty, 0);
+        let ss: Vec<u8> = self_slots.iter().copied().filter(|&c| c != R_FN).collect();
+        let ss: Vec<u8> = if want == Some(ss.len()) { ss } else { ss.into_iter().filter(|&c| c != R_ELIDED_ADT).collect() };
+        let (mut at, mut si) = (0, 0);
+        if want != Some(ss.len()) {
+            return None;
+        }
+        proj_split(prog, a.self_ty, t, tree, &mut at, &ss, &mut si, &mut found_l, &mut found_t, 0)?;
+        let mut targs: Vec<Option<RT>> = vec![];
+        for (k, &st) in all.iter().enumerate() {
+            let tr = match found_t[k].take() {
+                Some(tr) => Some(tr),
+                None => self.rg.fresh(prog, st),
+            };
+            targs.push(tr);
+        }
+        let lts: Vec<u32> = found_l.into_iter().map(|v| v.unwrap_or_else(|| self.rg.var())).collect();
+        let vt = self.rg.instantiate(prog, a.value, Some(&codes), &lts, &targs, &mut |me| me.var())?;
+        Some((vt, lts, targs))
+    }
+
+    /// The regions of `<t as Tr>::name` for t of tree tree, Tr one of traits (any, where there are none): the value
+    /// of the one impl's associated type of the name whose self type t matches (`&'a T` of `impl<'a, T> Iterator for
+    /// Iter<'a, T>`, for `Iter<'s, Box<dyn Foo>>`: 's and the object's)
+    fn rg_proj_value(&mut self, name: &str, traits: &[String], t: Ty, tree: &RT) -> Option<RT> {
+        let prog = self.prog;
+        if prog.has_param(t) || count(prog, t, 0) != Some(tree.len()) {
+            return None;
+        }
+        let mut found = None;
+        for (i, a) in prog.assocs.iter().enumerate() {
+            if a.name != name || a.ngat != 0 || !traits.is_empty() && !traits.iter().any(|tr| a.trait_name.rsplit("::").next() == Some(tr.as_str())) {
+                continue;
+            }
+            let mut sol = vec![None; a.ngen];
+            if prog.match_ty(a.self_ty, t, &mut sol) && !matches!((a.self_ty, t), (Ty::Ref(m1, _), Ty::Ref(m2, _)) if m1 != m2) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((i as u32, sol));
+            }
+        }
+        let (ai, sol) = found?;
+        let all = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+        let vt = self.rg_impl_value(ai, &all, t, tree)?.0;
+        (count(prog, prog.subst(prog.assocs[ai as usize].value, &all), 0) == Some(vt.len())).then_some(vt)
     }
 
     /// A path to an item of a trait on a type it writes (`<fn(&u8) as Foo>::ASSOC`, `<&'a u8 as Foo>::f()`): the
@@ -5581,7 +5639,7 @@ impl Cx<'_> {
                 self.rg.edge(r, a, fsp);
             }
         }
-        if !self.rg.opaque_eqs.is_empty() {
+        if !self.rg.opaque_eqs.is_empty() || !self.rg.opaque_outs.is_empty() {
             if let Some(ot) = self.rg.opaque_tree.clone() {
                 self.rg.flow(prog, et, t, &tr, &ot, fsp);
                 // (the hidden type outlives the result's `+ 'x` as well: a binding equal to 'y needs 'y: 'x)
@@ -5594,6 +5652,9 @@ impl Cx<'_> {
             for (x, y) in self.rg.opaque_eqs.clone() {
                 self.rg.edge(x, y, fsp);
                 self.rg.edge(y, x, fsp);
+            }
+            for (x, y) in self.rg.opaque_outs.clone() {
+                self.rg.edge(x, y, fsp);
             }
         }
         let e1 = self.rg.edges.len();

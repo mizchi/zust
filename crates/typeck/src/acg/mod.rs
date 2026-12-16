@@ -4399,6 +4399,7 @@ impl Cx<'_> {
         // generic, whose hidden type is known)
         self.rg.opaque_binds.clear();
         self.rg.opaque_eqs.clear();
+        self.rg.opaque_outs.clear();
         self.rg.opaque_tree = None;
         if self.user_code && self.rg.closure.is_none() && self.rg.inst_args.is_empty() && !sig.is_generic() && self.rg.async_body == 0 && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
