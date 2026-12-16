@@ -5375,6 +5375,12 @@ impl Program {
             }
             names
         };
+        let mut default_projection_names: FxMap<String, Vec<String>> = FxMap::default();
+        for (owner, name) in p.assoc_bounds.keys() {
+            if bound_projection_names.contains(name) {
+                default_projection_names.entry(owner.clone()).or_default().push(name.clone());
+            }
+        }
         // 3. Functions
         // (each trait impl's own associated types, by its header: `Self::X` in its methods' signatures is its own X, with
         // the impl's parameters as they are, also when X names a parameter only the trait's arguments bind (`impl<E>
@@ -5636,17 +5642,15 @@ impl Program {
                 // A default body's signature must keep its associated types with their
                 // declaring trait when instantiating the body for an implementor.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
+                    && ss.has_body
                     && let Some(trait_name) = &ss.trait_of
-                    && ss.has_body && !bound_projection_names.is_empty()
+                    && let Some(names) = default_projection_names.get(trait_name)
                     && ss.params.iter().chain([&ss.ret]).any(syn_has_assoc)
                 {
                     let args: Vec<_> = sums[header as usize].trait_generics.iter()
                         .filter(|(param, _)| !param.starts_with('#'))
                         .map(|(param, _)| TySyn::Named(param.clone())).collect();
-                    for name in &bound_projection_names {
-                        if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
-                            continue;
-                        }
+                    for name in names {
                         let projection = if args.is_empty() {
                             TySyn::Assoc(Box::new(trait_self.clone()), format!("{}{trait_name}:{name}", crate::ast_types::TRAIT_ASSOC))
                         } else {
