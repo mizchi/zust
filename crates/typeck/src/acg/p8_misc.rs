@@ -12,12 +12,12 @@ fn tf_of(tf: &[GArg]) -> Option<&[GArg]> {
 
 impl Cx<'_> {
     pub(crate) fn scalar_to_bytes(&mut self, value: Value, ty: Ty, big_endian: bool) -> V {
-        let len = ty.bits() / 8;
+        let len = self.prog.size_align(ty).0;
         let bits = if ty.is_float() {
             let int = if ty == Ty::F32 { types::I32 } else { types::I64 };
             self.b.ins().bitcast(int, MemFlagsData::new(), value)
         } else {
-            value
+            self.scalar_to_storage(ty, value)
         };
         // Native stores use little-endian byte order on the supported targets.
         let bits = if big_endian && len > 1 { self.b.ins().bswap(bits) } else { bits };
@@ -235,6 +235,10 @@ impl Cx<'_> {
         match loc {
             Loc::Var(v) => Some(self.b.use_var(v)),
             Loc::Slot(ss) if t.is_agg() => Some(self.b.ins().stack_addr(PTR, ss, 0)),
+            Loc::Slot(ss) if self.stores_word_narrowly(t) => {
+                let address = self.b.ins().stack_addr(PTR, ss, 0);
+                Some(self.load_scalar(t, clif_ty(t).unwrap_or(PTR), address, 0))
+            }
             Loc::Slot(ss) => Some(self.b.ins().stack_load(clif_ty(t).unwrap_or(PTR), ss, 0)),
             Loc::Ptr(v) => Some(v),
             Loc::Zst(_) | Loc::ForTail(_) => None,
@@ -265,8 +269,8 @@ impl Cx<'_> {
                         return err(span, "internal: bad slice place");
                     };
                     let fat = self.addr_plus(a, o);
-                    let base = self.b.ins().load(PTR, mf(), fat, 0);
-                    let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                    let base = self.load_pointer_word(fat, 0);
+                    let len = self.load_fat_metadata(fat, 0);
                     return Ok((base, len, *e, rmode));
                 }
                 Ty::Ref(m, Ty::Slice(e)) => {
@@ -275,8 +279,8 @@ impl Cx<'_> {
                         Place::Var(v, _) => self.b.use_var(v),
                         _ => return err(span, "internal: bad slice place"),
                     };
-                    let base = self.b.ins().load(PTR, mf(), fat, 0);
-                    let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                    let base = self.load_pointer_word(fat, 0);
+                    let len = self.load_fat_metadata(fat, 0);
                     return Ok((base, len, **e, Some(rmode.unwrap_or(m))));
                 }
                 Ty::Ref(m, _) => {
@@ -705,7 +709,7 @@ impl Cx<'_> {
                     // (types that need drop even though they are scalar, such as Box, are cloned before being returned)
                     let tmp = self.temp(t);
                     self.clone_into(src, tmp, t)?;
-                    let v = self.b.ins().load(ct, mf(), tmp, 0);
+                    let v = self.load_scalar(t, ct, tmp, 0);
                     self.b.ins().return_(&[v]);
                 }
                 None => {
@@ -801,8 +805,8 @@ impl Cx<'_> {
             Ty::Box(inner @ (Ty::Str | Ty::Slice(_))) => {
                 let e = if let Ty::Slice(e) = inner { **e } else { Ty::U8 };
                 let (es, align) = self.prog.size_align(e);
-                let op = self.b.ins().load(PTR, mf(), src, 0);
-                let n = self.b.ins().load(types::I64, mf(), src, 8);
+                let op = self.load_pointer_word(src, 0);
+                let n = self.load_fat_metadata(src, 0);
                 // (no bytes for zero-sized elements: the allocation is one byte, at the least)
                 let bytes = self.b.ins().imul_imm_s(n, es as i64);
                 let one = self.b.ins().iconst(types::I64, 1);
@@ -831,15 +835,14 @@ impl Cx<'_> {
                 } else {
                     self.libc_call("memcpy", &[np, op, bytes]);
                 }
-                self.b.ins().store(mf(), np, dst, 0);
-                self.b.ins().store(mf(), n, dst, 8);
+                self.store_fat_parts(dst, np, n);
                 Ok(())
             }
             Ty::Box(inner) if !matches!(inner, Ty::Dyn(_)) => {
                 let (size, align) = self.prog.size_align(*inner);
                 let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
                 let np = self.alloc_box(sz, align)?;
-                let op = self.b.ins().load(PTR, mf(), src, 0);
+                let op = self.load_pointer_word(src, 0);
                 self.clone_elem(op, np, *inner)?;
                 self.b.ins().store(mf(), np, dst, 0);
                 Ok(())
@@ -1043,7 +1046,7 @@ impl Cx<'_> {
                 Some(ct) => {
                     let tmp = self.temp(t);
                     self.default_into(tmp, t)?;
-                    let v = self.b.ins().load(ct, mf(), tmp, 0);
+                    let v = self.load_scalar(t, ct, tmp, 0);
                     self.b.ins().return_(&[v]);
                 }
                 None => {
@@ -1061,8 +1064,7 @@ impl Cx<'_> {
             let (_, align) = self.prog.size_align(**element);
             let data = self.b.ins().iconst(PTR, i64::from(align));
             let len = self.b.ins().iconst(PTR, 0);
-            self.b.ins().store(mf(), data, dst, 0);
-            self.b.ins().store(mf(), len, dst, 8);
+            self.store_fat_parts(dst, data, len);
             return Ok(());
         }
         // A hand-written `impl Default for S`, or `impl Default for &'_ S` (`S::__ref_default`: clap's `&Styles`, the
@@ -1259,7 +1261,7 @@ impl Cx<'_> {
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
             let address = self.data_addr_val(data)?;
-            return Ok((Some(self.b.ins().load(PTR, mf(), address, 0)), t));
+            return Ok((Some(self.load_pointer_word(address, 0)), t));
         }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time

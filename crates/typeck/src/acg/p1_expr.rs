@@ -1196,7 +1196,7 @@ impl Cx<'_> {
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i) | Ty::Ptr(_, i)) if i.is_dst_struct() => Place::Mem(self.addr_plus(a, o), 0, *i),
                 Place::Var(v, Ty::Ref(_, i) | Ty::Box(i) | Ty::Ptr(_, i)) if i.is_dst_struct() => Place::Mem(self.b.use_var(v), 0, *i),
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
-                    let ptr = self.b.ins().load(PTR, mf(), a, o);
+                    let ptr = self.load_pointer_word(a, o);
                     Place::Mem(ptr, 0, *i)
                 }
                 Place::Var(v, Ty::Ref(_, i) | Ty::Box(i)) => {
@@ -1595,7 +1595,7 @@ impl Cx<'_> {
         // `&Box<T>` → `&T` (deref coercion: `e = x;` with x: &Box<Expr>)
         if let (Some(want @ Ty::Ref(m2, we)), Some(val), Ty::Ref(m1, Ty::Box(bi))) = (expected, v, t) {
             if *we == **bi && !bi.is_unsized() && (m1 || !m2) {
-                let p = self.b.ins().load(PTR, mf(), val, 0);
+                let p = self.load_pointer_word(val, 0);
                 return Ok((Some(p), want));
             }
         }
@@ -1605,7 +1605,7 @@ impl Cx<'_> {
             && let [Ty::Box(inner) | Ty::Ref(_, inner)] = self.prog.structs[*pin as usize].args.as_slice()
             && inner == &target
         {
-            let ptr = if target.is_unsized() { value } else { self.b.ins().load(PTR, mf(), value, 0) };
+            let ptr = if target.is_unsized() { value } else { self.load_pointer_word(value, 0) };
             return Ok((Some(ptr), want));
         }
         // (a value of a closure type with no captures where a fn pointer is expected: its fn-pointer instance)
@@ -1738,7 +1738,7 @@ impl Cx<'_> {
             && let [Ty::Box(inner)] = self.prog.structs[gs as usize].args.as_slice()
             && !inner.is_unsized()
         {
-            let ptr = self.b.ins().load(PTR, mf(), v, 0);
+            let ptr = self.load_pointer_word(v, 0);
             let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
             return Ok((Some(fat), want));
         }
@@ -1791,12 +1791,12 @@ impl Cx<'_> {
                     }
                     (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
                         self.fn_item_into_dyn(e, inner, tr)?;
-                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let p = self.load_pointer_word(v, 0);
                         let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
                         return Ok((Some(fat), want));
                     }
                     (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
-                        let p = self.b.ins().load(PTR, mf(), v, 0);
+                        let p = self.load_pointer_word(v, 0);
                         let fat = self.make_fat(p, n as i64);
                         return Ok((Some(fat), want));
                     }
@@ -1870,7 +1870,7 @@ impl Cx<'_> {
             && (m1 || !m)
             && self.unsized_deref_of(**inner, m).is_some_and(|(_, _, ty)| ty == want)
         {
-            let data = self.b.ins().load(PTR, mf(), v0, 0);
+            let data = self.load_pointer_word(v0, 0);
             if let Some(r) = self.deref_coerce_user(data, *sid, *target, m, expr_start(e))? {
                 return Ok((Some(r), want));
             }
@@ -3197,7 +3197,7 @@ impl Cx<'_> {
                     // word)
                     // (a raw dyn pointer, the address of its (data, vtable) pair: likewise the data word)
                     (Ty::Ptr(_, a), Ty::Ptr(_, b)) if a.is_unsized() && !b.is_unsized() => {
-                        return Ok((v.map(|a| self.b.ins().load(PTR, mf(), a, 0)), to));
+                        return Ok((v.map(|a| self.load_pointer_word(a, 0)), to));
                     }
                     // (a slice's or str's raw pointer as a `dyn` one, or back: their metadata differ, a length and a
                     // vtable. `f_raw as *mut _` where a `*mut dyn Debug` is expected takes that pointee, E0606 as rustc)
@@ -3206,7 +3206,7 @@ impl Cx<'_> {
                     }
                     // (`p as usize` of a fat raw pointer: its address, the data word)
                     (Ty::Ptr(_, a), t) if a.is_unsized() && matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {
-                        return Ok((v.map(|a| self.b.ins().load(PTR, mf(), a, 0)), to));
+                        return Ok((v.map(|a| self.load_pointer_word(a, 0)), to));
                     }
                     // A reference or raw pointer to a sized struct can supply the metadata for its unsized tail.
                     (Ty::Ref(m, gi) | Ty::Ptr(m, gi), Ty::Ptr(pm, wi)) if wi.is_dst_struct() && let Some(meta) = self.unsize_tail(*wi, *gi) => {
@@ -3370,7 +3370,8 @@ impl Cx<'_> {
                 if !ok {
                     return err(SP, format!("unsupported cast `{}` as `{}`", self.prog.tn(from), self.prog.tn(to)));
                 }
-                Ok((Some(self.convert(v.unwrap(), from, to)), to))
+                let value = self.convert(v.unwrap(), from, to);
+                Ok((Some(self.normalize_target_integer(to, value)), to))
             }
             Expr::Macro(p, g, sp) => {
                 let saved = std::mem::replace(&mut self.mbase, sp.at);
@@ -3650,7 +3651,7 @@ impl Cx<'_> {
     /// suffix takes an expected integer type it fits
     fn lit_mismatch(&self, l: &str, neg: bool, t: Ty) -> bool {
         let float = matches!(t, Ty::F32 | Ty::F64);
-        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !super::p2_call::lit_fits(t, d, neg));
+        let past = |t: Ty, d: &str| (neg && !t.signed()) || (self.user_code && !self.prog.allow_overflowing_literals && !self.lit_fits(t, d, neg));
         match lit::lit(l) {
             Some(Lit::Int(i)) => match i.suffix() {
                 "" if t.is_int() => past(t, i.base10_digits()),
@@ -4022,7 +4023,7 @@ impl Cx<'_> {
         match pl {
             // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
             Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
-                let p = self.b.ins().load(PTR, mf(), a, o);
+                let p = self.load_pointer_word(a, o);
                 Ok((Some(p), Ty::Ref(m, x)))
             }
             Place::Mem(a, o, t) => Ok((Some(self.addr_plus(a, o)), Ty::Ref(m, intern(t)))),
@@ -4319,12 +4320,12 @@ impl Cx<'_> {
                         }
                     }
                     let mut v = match pl {
-                        Place::Mem(a, o, _) => self.b.ins().load(PTR, mf(), a, o),
+                        Place::Mem(a, o, _) => self.load_pointer_word(a, o),
                         Place::Var(v, _) => self.b.use_var(v),
                         _ => unreachable!(),
                     };
                     for _ in 0..n {
-                        v = self.b.ins().load(PTR, mf(), v, 0);
+                        v = self.load_pointer_word(v, 0);
                     }
                     if !m && (self.rg_on() || self.rg.eligible) {
                         self.rg.coerced.push((e as *const Expr as usize, n));
@@ -5614,7 +5615,7 @@ impl Cx<'_> {
                     }
                     l => self.loc_addr(l).unwrap(),
                 };
-                self.b.ins().store(mf(), addr, a, off as i32);
+                self.store_scalar(ft, addr, a, off as i32);
             }
         }
         Ok((Some(a), st))
@@ -5872,9 +5873,9 @@ impl Cx<'_> {
             // an object's table is the drop glue, the size and the alignment, which the principal's has after its
             // methods)
             let at = self.vtable_drop_index(crate::types::dyn_autos(got).0) * 8;
-            let table = self.b.ins().load(PTR, mf(), fat, 8);
+            let table = self.load_fat_metadata(fat, 0);
             let metadata = self.b.ins().iadd_imm(table, at as i64);
-            let data = self.b.ins().load(PTR, mf(), fat, 0);
+            let data = self.load_pointer_word(fat, 0);
             return Some(self.make_fat_v(data, metadata));
         };
         // The callable trait objects share their single call slot and the same metadata layout.
@@ -5904,12 +5905,12 @@ impl Cx<'_> {
     /// The object fat (the address of its pair) of trait object g with the table of its slot-th supertrait
     /// (vtable_supers) as its metadata
     fn dyn_super_table(&mut self, fat: Value, g: &str, slot: usize) -> Value {
-        let table = self.b.ins().load(PTR, mf(), fat, 8);
+        let table = self.load_fat_metadata(fat, 0);
         let offset_slot = self.prog.dyn_vtable_methods(dyn_base(g)).count() + 3 + slot;
         let biased_offset = self.b.ins().load(PTR, mf(), table, (offset_slot * 8) as i32);
         let offset = self.b.ins().iadd_imm(biased_offset, -SUPER_VTABLE_BIAS);
         let upcast = self.b.ins().iadd(table, offset);
-        let data = self.b.ins().load(PTR, mf(), fat, 0);
+        let data = self.load_pointer_word(fat, 0);
         self.make_fat_v(data, upcast)
     }
 
@@ -6015,8 +6016,7 @@ impl Cx<'_> {
         };
         let vt = self.vtable_sym(k as u32);
         let fat = self.temp(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str(crate::types::dyn_autos(tr).0)))));
-        self.b.ins().store(mf(), v, fat, 0);
-        self.b.ins().store(mf(), vt, fat, 8);
+        self.store_fat_parts(fat, v, vt);
         Ok(fat)
     }
 
@@ -6452,7 +6452,7 @@ impl Cx<'_> {
         sig.variadic = false;
         let data = match callee {
             Indirect::Vtable { object, receiver_by_address, .. } => {
-                let pointer = self.b.ins().load(PTR, mf(), object, 0);
+                let pointer = self.load_pointer_word(object, 0);
                 if receiver_by_address {
                     // Concrete Pin<&T>, Rc<T> and Arc<T> are one-pointer aggregates.
                     let receiver = self.temp(Ty::Ptr(false, intern(Ty::U8)));
@@ -6521,7 +6521,7 @@ impl Cx<'_> {
                 if t == pt || self.prog.has_param(pt) {
                     break;
                 }
-                v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
+                v = Some(if inner.is_fat() { val } else { self.load_pointer_word(val, 0) });
                 t = match inner {
                     Ty::Box(x) => Ty::Ref(m, x),
                     i => *i,
@@ -6540,7 +6540,7 @@ impl Cx<'_> {
         self.bk.fnptr_reborrows = reborrows;
         let fp = match callee {
             Indirect::Vtable { object, index, .. } => {
-                let vt = self.b.ins().load(PTR, mf(), object, 8);
+                let vt = self.load_fat_metadata(object, 0);
                 self.b.ins().load(PTR, mf(), vt, 8 * index as i32)
             }
             Indirect::Ptr(fp, _) => fp,
@@ -8167,7 +8167,7 @@ impl Cx<'_> {
                         refs = true;
                     }
                     if !i.is_agg() {
-                        v = self.b.ins().load(PTR, mf(), v, 0);
+                        v = self.load_pointer_word(v, 0);
                     }
                     t = *i;
                 }
@@ -8176,7 +8176,7 @@ impl Cx<'_> {
                     let inner = self.prog.unwind_safe_inner(t).unwrap();
                     if !inner.is_agg() {
                         let Some(ct) = clif_ty(inner) else { break };
-                        v = self.b.ins().load(ct, mf(), v, 0);
+                        v = self.load_scalar(inner, ct, v, 0);
                     }
                     t = inner;
                 }
@@ -8446,8 +8446,8 @@ impl Cx<'_> {
                 }
                 let r = self.dyn_fn_call(v, s, &args, SP);
                 if once && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
-                    let data = self.b.ins().load(PTR, mf(), v, 0);
-                    let table = self.b.ins().load(PTR, mf(), v, 8);
+                    let data = self.load_pointer_word(v, 0);
+                    let table = self.load_fat_metadata(v, 0);
                     let takes_captures = self.b.ins().load(types::I64, mf(), table, CALLABLE_CAPTURE_OWNER_OFFSET);
                     let drop_env = self.b.create_block();
                     let release = self.b.create_block();
@@ -9428,6 +9428,35 @@ impl Cx<'_> {
         }
         if let Some(r) = self.default_call(c, expected)? {
             return Ok(r);
+        }
+        // The parser omits the inferred Self of `<_ as From<Vec<_>>>::from(v)`.
+        // With Vec as the result the conversion is reflexive.
+        if let (Expr::Path(None, p), [x], Some(ty)) = (&**func, cargs.as_slice(), expected)
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && self.lookup("From").is_none() && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let Ok(source @ Ty::Struct(sid)) = self.parse_ty(source)
+            && self.std_struct_name(sid) == "Vec"
+            && !has_hole(self.prog, ty) && hole_fits(self.prog, source, ty)
+            && self.peek(x).is_none_or(|arg| hole_fits(self.prog, arg, ty))
+        {
+            return self.expr_with_fixed_type(x, ty);
+        }
+        // The inverse spelling gets the element type from its Vec argument.
+        if let (Expr::Path(q, p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "Into" && method.name == "into" && method.args.is_empty()
+            && self.lookup("Into").is_none() && !self.prog.tdb.user.contains("Into")
+            && let [GArg::Ty(target)] = tr.args.as_slice()
+            && let Ok(target @ Ty::Struct(sid)) = self.parse_ty(target)
+            && has_hole(self.prog, target) && self.std_struct_name(sid) == "Vec"
+            && let Some(ty) = self.peek(x).filter(|&ty| !has_hole(self.prog, ty))
+            && hole_fits(self.prog, target, ty)
+            && q.as_deref().is_none_or(|q| self.parse_ty(q).is_ok_and(|source| hole_fits(self.prog, source, ty)))
+            && expected.is_none_or(|want| hole_fits(self.prog, want, ty))
+        {
+            return self.expr_with_fixed_type(x, ty);
         }
         // The reflexive std From impl, including `<T as From<T>>::from(x)` from an inherited bound.
         if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())

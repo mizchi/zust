@@ -705,9 +705,24 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         f
     };
     placed.extend(order.iter().copied());
+    let mut import_names = FxMap::default();
+    let mut import_wrappers = vec![];
+    if a.target.is_wasm() && let Some(backend) = a.cl {
+        let mut imports: Vec<_> = reach.iter().filter_map(|&id| {
+            let sig = prog.sigs.get(id as usize)?;
+            (sig.is_extern && crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol).then_some((id, sig))
+        }).collect();
+        imports.sort_unstable_by_key(|(id, _)| *id);
+        for (id, sig) in imports {
+            if let Some(wrapper) = wasm_c_wrapper(sig, backend, prog.opt, WasmCBoundary::Import(id))? {
+                import_names.insert(id, wrapper.0.clone());
+                import_wrappers.push(wrapper);
+            }
+        }
+    }
     let fname = |f: u32| -> String {
         let f = resolve(f);
-        sym_of(f).to_string()
+        import_names.get(&f).cloned().unwrap_or_else(|| sym_of(f).to_string())
     };
     // statics: those referenced from code (and those referenced from their initial values)
     let mut datas: Vec<DataDef> = vec![];
@@ -937,7 +952,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         if a.target.is_wasm() && (a.wasm_exports.contains(&uid) || ctx.lib.is_none() && global) {
             let export = match (s, a.cl) {
-                (Some(sig), Some(backend)) => wasm_c_export_wrapper(sig, sym_of(uid), backend, prog.opt)?,
+                (Some(sig), Some(backend)) => wasm_c_wrapper(sig, backend, prog.opt, WasmCBoundary::Export)?,
                 _ => None,
             };
             if let Some(wrapper) = export {
@@ -949,6 +964,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
     }
+    funcs.extend(import_wrappers);
     // The panic trap table (same format as driver.rs)
     // (an executable with dependency crates emits the table even if it does not use it: the dependency crates' .o refer to `_xT__exe`)
     if trap_table.is_some() || ctx.lib.is_some() || !ctx.deps.is_empty() {
@@ -1309,41 +1325,65 @@ fn wasm_used_statics(a: &Analysis) -> Vec<u32> {
 
 /// The C ABI exposes pointers and pointer-sized integers as i32 on memory32. The Wasm backend still uses
 /// i64 internally so it can check pointer arithmetic before narrowing an address for linear memory.
-fn wasm_c_export_wrapper(sig: &crate::program::FnSig, symbol: &str, backend: Backend, opt: bool) -> R<Option<WasmFn>> {
-    use crate::ir::{Recorder, Type};
+enum WasmCBoundary {
+    Import(u32),
+    Export,
+}
+
+fn wasm_c_wrapper(sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
+    use crate::ir::{IntCC, Recorder, Type};
 
     if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_agg() || sig.params.iter().any(|ty| ty.is_agg()) {
         return Ok(None);
     }
-    let memory32 = |ty| matches!(ty, Ty::Usize | Ty::Isize | Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_));
+    let pointer = |ty| matches!(ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_));
+    let memory32 = |ty| matches!(ty, Ty::Usize | Ty::Isize) || pointer(ty);
     if !memory32(sig.ret) && !sig.params.iter().any(|&ty| memory32(ty)) {
         return Ok(None);
     }
     let params: Vec<_> = sig.params.iter().filter_map(|&ty| acg::clif_ty(ty).map(|ir| (ty, ir))).collect();
-    let wire_params = params.iter().map(|&(ty, ir)| if memory32(ty) { Type::I32 } else { ir }).collect();
     let inner_returns: Vec<_> = acg::clif_ty(sig.ret).into_iter().collect();
     let wire_returns = if memory32(sig.ret) { vec![Type::I32] } else { inner_returns.clone() };
+    let import = matches!(boundary, WasmCBoundary::Import(_));
+    let wrapper_params = params.iter().map(|&(ty, ir)| if !import && memory32(ty) { Type::I32 } else { ir }).collect();
+    let (wrapper_returns, call_returns) = if import { (inner_returns, wire_returns) } else { (wire_returns, inner_returns) };
 
-    let mut builder = Recorder::new(wire_params, wire_returns);
+    let mut builder = Recorder::new(wrapper_params, wrapper_returns);
     let block = builder.create_block();
     builder.switch_to_block(block);
-    let callee = builder.import_function(symbol);
+    let callee = builder.import_function(&sig.symbol);
     let args: Vec<_> = builder.func_params().into_iter().zip(params).map(|(value, (ty, ir))| {
-        if ty == Ty::Isize {
-            builder.sextend(ir, value)
-        } else if memory32(ty) {
-            builder.uextend(ir, value)
-        } else {
+        if !memory32(ty) {
             value
+        } else if import {
+            if pointer(ty) {
+                let outside_memory32 = builder.icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
+                builder.trapnz(outside_memory32);
+            }
+            builder.ireduce(Type::I32, value)
+        } else if ty == Ty::Isize {
+            builder.sextend(ir, value)
+        } else {
+            builder.uextend(ir, value)
         }
     }).collect();
-    let mut result = builder.call(callee, &args, &inner_returns);
+    let mut result = builder.call(callee, &args, &call_returns);
     if memory32(sig.ret) {
-        result[0] = builder.ireduce(Type::I32, result[0]);
+        result[0] = if !import {
+            builder.ireduce(Type::I32, result[0])
+        } else if sig.ret == Ty::Isize {
+            builder.sextend(Type::I64, result[0])
+        } else {
+            builder.uextend(Type::I64, result[0])
+        };
     }
     builder.return_(&result);
     let (code, relocs, _) = crate::lower::lower(&builder, &[], opt, Some(backend))?;
-    Ok(Some((crate::ir::wasm_export_symbol(symbol), code, relocs, true)))
+    let (symbol, exported) = match boundary {
+        WasmCBoundary::Import(id) => (format!(".Lxwi{id}"), false),
+        WasmCBoundary::Export => (crate::ir::wasm_export_symbol(&sig.symbol), true),
+    };
+    Ok(Some((symbol, code, relocs, exported)))
 }
 
 fn wasm_static_sections(a: &Analysis) -> R<Vec<WasmSection>> {

@@ -1084,13 +1084,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         if ty.is_int()
             && let Some(x) = CONST_INSTANCES.with(|c| c.borrow().iter().find(|c| c.0 == e as *const Expr as usize).map(|c| c.1))
         {
-            put_int(v, off, ty.bits() / 8, x);
+            put_int(v, off, prog.size_align(ty).0, x);
             return Ok(());
         }
         if let Some((ci, id)) = const_path(prog, q.as_deref(), p) {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
-                put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
+                put_int(v, off, prog.size_align(ty).0, prog.const_int(id, 0)?);
                 return Ok(());
             }
             let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
@@ -1139,7 +1139,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 prog.eval_const_as(e, t)?
             };
             let x = if t == Ty::Bool { bool_from_bits(x) as i128 } else { x };
-            put_int(v, off, t.bits() / 8, x);
+            put_int(v, off, prog.size_align(t).0, x);
             Ok(())
         }
         Ty::Array(et, n) => {
@@ -1212,7 +1212,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             {
                 let (bytes, len) = parts?;
                 v.relocs.push((off, DRef::Anon(DataVal { bytes, align: 1, relocs: vec![] })));
-                put_int(v, off + 8, 8, len as i128);
+                let word = prog.pointer_size();
+                put_int(v, off + word, word, len as i128);
                 return Ok(());
             }
             // A borrow of a named reference can coerce back to that reference.
@@ -1272,13 +1273,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         v.relocs.push((off, data));
                         let function_item = matches!(concrete, Ty::Fn(_)) && matches!(x, Expr::Path(None, p)
                             if !ident(p).is_some_and(|n| prog.const_index.contains_key(n)) && fn_of(prog, x).is_some());
-                        v.relocs.push((off + 8, DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
+                        v.relocs.push((off + prog.pointer_size(), DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
                         return Ok(());
                     }
                     if let Some((ci, ty, addend)) = named {
                         v.relocs.push((off, DRef::Static(ci, addend)));
                         if let (Ty::Slice(_), Ty::Array(_, n)) = (t, ty) {
-                            put_int(v, off + 8, 8, n as i128);
+                            let word = prog.pointer_size();
+                            put_int(v, off + word, word, n as i128);
                         }
                         return Ok(());
                     }
@@ -1302,7 +1304,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             };
             v.relocs.push((off, target));
             if let Some(n) = len {
-                put_int(v, off + 8, 8, n as i128);
+                let word = prog.pointer_size();
+                put_int(v, off + word, word, n as i128);
             }
             Ok(())
         }

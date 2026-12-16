@@ -100,12 +100,10 @@ class WasmSurveyTests(unittest.TestCase):
         def probe(profile, work, jobs, tests):
             return survey.base(profile, kind="lib", status="builds", target=survey.WASM_TARGET), {}
 
-        # (no last run's results.json: run_probes orders by its timings, which each survey changes)
         with (TemporaryDirectory() as work, patch.object(survey, "probe", side_effect=probe) as run,
-              patch.object(survey, "RESULTS", str(Path(work) / "results.json")),
               contextlib.redirect_stdout(io.StringIO())):
             crates, _, _ = survey.run_probes(rows, work, 1, False)
-        self.assertEqual([call.args[0]["name"] for call in run.call_args_list], list(names[:2]))
+        self.assertCountEqual([call.args[0]["name"] for call in run.call_args_list], names[:2])
         for name in names[:2]:
             self.assertEqual((crates[name]["kind"], crates[name]["target"]), ("lib", survey.WASM_TARGET))
         self.assertEqual(crates["windows-sys"]["status"], "skipped")

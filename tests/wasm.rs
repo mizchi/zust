@@ -2,7 +2,7 @@
 //! with only the imports tests/wasm/run.mjs gives. Needs node (skipped without it) and rustc (the oracle).
 //!
 //! - `wasm_runs_like_rustc`: examples/*.rs and the runtime cases of tests/security (the std CVE cases among them)
-//!   build as modules and print what rustc's builds print, with the same exit codes (a panic is 101 in both).
+//!   match rustc's output and exit codes. Pointer-width-sensitive examples use rustc's wasm32-wasip1 target.
 //! - `wasm_module_shape`: a module imports only functions of `env`, and exports only `memory` and `main`.
 //! - `wasm_host_denies`: tests/wasm/deny/*.rs ask for what the host does not give (processes, files, the
 //!   environment) and get nothing: a module that imports fork / exec is not run, file access fails, no host file is
@@ -164,7 +164,18 @@ fn wasm_c_scalar_abi() {
     let output = Command::new("node").arg("-e").arg(
         "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
          const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
-         const instance = new WebAssembly.Instance(m, { env, host: { give: value => value + 1 } });
+         let hostCalls = 0;
+         const host = {
+             give: value => value + 1,
+             adjust(pointer, count, offset, wide) {
+                 hostCalls++;
+                 if (pointer >>> 0 !== 0x80000000 || count !== 7 || offset !== -2 || wide !== 0x100000017n) {
+                     throw new Error('wrong memory32 argument on host import');
+                 }
+                 return -42;
+             },
+         };
+         const instance = new WebAssembly.Instance(m, { env, host });
          for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
              if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
                  throw new Error(`wrong ABI for ${name}`);
@@ -173,6 +184,15 @@ fn wasm_c_scalar_abi() {
          if (instance.exports.memory32(19, -1, 0x80000000, 0x100000017n) !== 42
              || instance.exports.call_memory32_from_rust() !== 42) {
              throw new Error('wrong memory32 ABI at the module boundary or in the Rust call');
+         }
+         if (instance.exports.call_memory32_import(0x80000000n) !== 42 || hostCalls !== 1) {
+             throw new Error('wrong memory32 return on host import');
+         }
+         require('node:assert/strict').throws(
+             () => instance.exports.call_memory32_import(0x180000000n), WebAssembly.RuntimeError
+         );
+         if (hostCalls !== 1) {
+             throw new Error('out-of-range pointer reached the host');
          }"
     ).arg(module).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -213,12 +233,19 @@ fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     v
 }
 
-/// (program, edition flags for rustc, the runs' arguments, the cases where rustc may also panic)
+#[derive(Clone, Copy)]
+enum Reference {
+    Native,
+    Wasi,
+    Diagnostic(&'static str),
+}
+
 struct Prog {
     path: PathBuf,
     edition: Option<&'static str>,
     args: Vec<String>,
     safe: bool,
+    reference: Reference,
 }
 
 #[test]
@@ -226,13 +253,24 @@ fn wasm_runs_like_rustc() {
     if !ready() {
         return;
     }
+    let wasi = have_wasip1();
+    if !wasi {
+        eprintln!("wasm_runs_like_rustc: install wasm32-wasip1 to compare the pointer-width fixtures with rustc");
+    }
     let mut progs: Vec<Prog> = vec![];
     for p in files("examples", "") {
         // (no_std programs have no `main` of the usual kind: they are native only)
         if std::fs::read_to_string(&p).unwrap().contains("#![no_std]") {
             continue;
         }
-        progs.push(Prog { path: p, edition: None, args: vec![], safe: false });
+        let reference = match p.file_stem().and_then(|name| name.to_str()) {
+            Some("dst_review" | "dst_structs") if wasi => Reference::Wasi,
+            Some("dst_review" | "dst_structs") => continue,
+            Some("generic_args") => Reference::Diagnostic("attempt to shift left"),
+            Some("literal_inference") => Reference::Diagnostic("literal out of range for `isize`"),
+            _ => Reference::Native,
+        };
+        progs.push(Prog { path: p, edition: None, args: vec![], safe: false, reference });
     }
     // the runtime cases of the security tests (the CVE cases among them), except the TODOs (a `todo(valgrind)` one is
     // run: its failure is a leak, which nothing here sees)
@@ -247,7 +285,7 @@ fn wasm_runs_like_rustc() {
             continue;
         }
         let args = src.lines().find_map(|l| l.strip_prefix("//@ args:")).map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
-        progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe" });
+        progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe", reference: Reference::Native });
     }
     let dir = private_dir("wasm_cmp");
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -259,7 +297,7 @@ fn wasm_runs_like_rustc() {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(p) = progs.get(i) else { break };
-                    if let Err(e) = compare(p, &dir.0) {
+                    if let Err(e) = compare(p, &dir.0, wasi) {
                         bad.lock().unwrap().push(format!("{}: {e}", p.path.display()));
                     }
                 }
@@ -271,24 +309,48 @@ fn wasm_runs_like_rustc() {
     assert!(bad.is_empty(), "{} of {} differ from rustc:\n{}", bad.len(), progs.len(), bad.join("\n"));
 }
 
-fn compare(p: &Prog, dir: &Path) -> Result<(), String> {
+fn compare(p: &Prog, dir: &Path, wasi: bool) -> Result<(), String> {
     let name = p.path.file_stem().unwrap().to_string_lossy().into_owned();
     let rbin = dir.join(format!("{name}.rustc"));
+    let module = dir.join(format!("{name}.wasm"));
     let mut rc = Command::new("rustc");
     rc.arg("-Awarnings");
+    if !matches!(p.reference, Reference::Native) {
+        rc.args(["--target", "wasm32-wasip1"]);
+    }
     if let Some(e) = p.edition {
         rc.args(["--edition", e]);
+    }
+    if let Reference::Diagnostic(expected) = p.reference {
+        match build_wasm(&p.path, &module) {
+            Err(e) if e.contains(expected) => {}
+            Err(e) => return Err(format!("zustc: expected {expected:?}, got {e}")),
+            Ok(()) => return Err(format!("zustc: expected {expected:?}, compilation succeeded")),
+        }
+        if wasi {
+            let reference = rc.arg(&p.path).arg("-o").arg(&rbin).output().unwrap();
+            let errors = String::from_utf8_lossy(&reference.stderr);
+            if reference.status.success() || !errors.contains(expected) {
+                return Err(format!("rustc: expected {expected:?}, got {errors}"));
+            }
+        }
+        return Ok(());
     }
     let r = rc.arg(&p.path).arg("-o").arg(&rbin).output().unwrap();
     if !r.status.success() {
         return Err(format!("rustc: {}", String::from_utf8_lossy(&r.stderr)));
     }
-    let module = dir.join(format!("{name}.wasm"));
     build_wasm(&p.path, &module).map_err(|e| format!("zustc: {e}"))?;
     let runs: Vec<Vec<&str>> = if p.args.is_empty() { vec![vec![]] } else { p.args.iter().map(|a| vec![a.as_str()]).collect() };
     for a in runs {
         let want = run_limited({
-            let mut c = Command::new(&rbin);
+            let mut c = if matches!(p.reference, Reference::Wasi) {
+                let mut c = Command::new("node");
+                c.arg(WASI_RUNNER).arg(&rbin);
+                c
+            } else {
+                Command::new(&rbin)
+            };
             c.args(&a).current_dir(dir);
             c
         }, Duration::from_secs(60))

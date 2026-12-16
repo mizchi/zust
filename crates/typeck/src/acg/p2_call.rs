@@ -3642,7 +3642,7 @@ impl Cx<'_> {
                 let (v, mut vt) = self.read_no_move(recv)?;
                 let Some(mut v) = v else { return Ok((None, Ty::Never)) };
                 while let Ty::Ref(_, i) = vt {
-                    v = if i.is_fat() { v } else { self.b.ins().load(PTR, mf(), v, 0) };
+                    v = if i.is_fat() { v } else { self.load_pointer_word(v, 0) };
                     vt = *i;
                 }
                 return Ok((Some(v), Ty::Ref(method == "as_mut", inner)));
@@ -4714,7 +4714,7 @@ impl Cx<'_> {
                     }
                     Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
                         through_ref |= matches!(p.ty(), Ty::Ref(..));
-                        let ptr = self.b.ins().load(PTR, mf(), a, o);
+                        let ptr = self.load_pointer_word(a, o);
                         Place::Mem(ptr, 0, *i)
                     }
                     Place::Var(v, Ty::Ref(_, i) | Ty::Box(i)) => {
@@ -4727,7 +4727,7 @@ impl Cx<'_> {
                         // paths below pass))
                         let recv_ref = |this: &mut Self| match p_recv {
                             Place::Var(v, t @ Ty::Ref(..)) if !t.is_fat() => Some(this.b.use_var(v)),
-                            Place::Mem(a, o, t @ Ty::Ref(..)) if !t.is_fat() => Some(this.b.ins().load(PTR, mf(), a, o)),
+                            Place::Mem(a, o, t @ Ty::Ref(..)) if !t.is_fat() => Some(this.load_pointer_word(a, o)),
                             _ => None,
                         };
                         if let Some(f) = &ref_call {
@@ -5105,13 +5105,13 @@ impl Cx<'_> {
                     // The completed Deref chain has already produced the metadata.
                     let result = match (method, *target) {
                         ("as_ptr", Ty::Slice(element)) => {
-                            let data = self.b.ins().load(PTR, mf(), sequence, 0);
+                            let data = self.load_pointer_word(sequence, 0);
                             Some((self.slice_non_null_data(data, *element), Ty::Ptr(false, element)))
                         }
-                        ("as_ptr", Ty::Str) => Some((self.b.ins().load(PTR, mf(), sequence, 0), Ty::Ptr(false, intern(Ty::U8)))),
-                        ("len", _) => Some((self.b.ins().load(PTR, mf(), sequence, 8), Ty::Usize)),
+                        ("as_ptr", Ty::Str) => Some((self.load_pointer_word(sequence, 0), Ty::Ptr(false, intern(Ty::U8)))),
+                        ("len", _) => Some((self.load_fat_metadata(sequence, 0), Ty::Usize)),
                         ("is_empty", _) => {
-                            let len = self.b.ins().load(PTR, mf(), sequence, 8);
+                            let len = self.load_fat_metadata(sequence, 0);
                             Some((self.b.ins().icmp_imm_u(IntCC::Equal, len, 0), Ty::Bool))
                         }
                         _ => None,
@@ -8083,7 +8083,7 @@ impl Cx<'_> {
                 }
                 // (`&&str` の値は `&str` (fat) の置き場所のアドレスで、`&str` の表現と同じ: 読まない)
                 if !i.is_fat() {
-                    v = self.b.ins().load(PTR, mf(), v, 0);
+                    v = self.load_pointer_word(v, 0);
                 }
                 vt = *i;
             }
@@ -8215,7 +8215,7 @@ impl Cx<'_> {
                         let (v, mut vt) = self.expr(recv, Some(t))?;
                         let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
                         while let Ty::Box(Ty::Box(i)) = vt {
-                            let next = self.b.ins().load(PTR, mf(), v, 0);
+                            let next = self.load_pointer_word(v, 0);
                             self.free(v);
                             v = next;
                             vt = Ty::Box(i);
@@ -8239,12 +8239,12 @@ impl Cx<'_> {
                         let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
                         let mut vt = vt;
                         while let Ty::Ref(_, i) = vt {
-                            v = self.b.ins().load(PTR, mf(), v, 0);
+                            v = self.load_pointer_word(v, 0);
                             vt = *i;
                         }
                         // (the Box's value is the address of what it holds: one load per inner Box)
                         while let Ty::Box(Ty::Box(i)) = vt {
-                            v = self.b.ins().load(PTR, mf(), v, 0);
+                            v = self.load_pointer_word(v, 0);
                             vt = Ty::Box(i);
                         }
                         let recv_arg = match self.prog.sigs[id as usize].params.first() {
@@ -8292,7 +8292,7 @@ impl Cx<'_> {
                     recv_tree = Some(recv);
                 }
                 while let Ty::Ref(_, i @ Ty::Ref(..)) = vt {
-                    v = self.b.ins().load(PTR, mf(), v, 0);
+                    v = self.load_pointer_word(v, 0);
                     vt = *i;
                 }
                 rt = Some(vt);
@@ -8344,7 +8344,7 @@ impl Cx<'_> {
                 let mut n = 0;
                 let mut shared = true;
                 while let Ty::Ref(m, i @ Ty::Ref(..)) = vt {
-                    v = self.b.ins().load(PTR, mf(), v, 0);
+                    v = self.load_pointer_word(v, 0);
                     shared &= !m;
                     vt = *i;
                     n += 1;
@@ -11484,18 +11484,27 @@ impl Cx<'_> {
             return None;
         }
         let p = vals[0].0;
+        let storage_type = self.scalar_storage_type(t, ct);
         let v = match (op, vals.len()) {
-            ("load", 1) => self.b.ins().atomic_load(ct, p),
+            ("load", 1) => self.b.ins().atomic_load(storage_type, p),
             ("store", 2) => {
-                self.b.ins().atomic_store(vals[1].0, p);
+                let value = self.scalar_to_storage(t, vals[1].0);
+                self.b.ins().atomic_store(value, p);
                 return Some((None, Ty::Unit));
             }
-            ("xchg", 2) => self.b.ins().atomic_rmw(crate::ir::AtomicOp::Xchg, p, vals[1].0),
-            ("xadd", 2) => self.b.ins().atomic_rmw(crate::ir::AtomicOp::Add, p, vals[1].0),
-            ("cas", 3) => self.b.ins().atomic_cas(p, vals[1].0, vals[2].0),
+            ("xchg" | "xadd", 2) => {
+                let kind = if op == "xchg" { crate::ir::AtomicOp::Xchg } else { crate::ir::AtomicOp::Add };
+                let value = self.scalar_to_storage(t, vals[1].0);
+                self.b.ins().atomic_rmw(kind, p, value)
+            }
+            ("cas", 3) => {
+                let expected = self.scalar_to_storage(t, vals[1].0);
+                let replacement = self.scalar_to_storage(t, vals[2].0);
+                self.b.ins().atomic_cas(p, expected, replacement)
+            }
             _ => return None,
         };
-        Some((Some(v), t))
+        Some((Some(self.scalar_from_storage(t, ct, storage_type, v)), t))
     }
 
     fn check_collect_item(&self, result: Ty, item: Ty, span: Sp) -> R<()> {
@@ -13244,7 +13253,7 @@ impl Cx<'_> {
                     }
                 }
                 // fat な参照 (`&str` / `&[T]`) はメモリ上の 16 byte のアドレスが値なのでそのまま
-                v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
+                v = Some(if inner.is_fat() { val } else { self.load_pointer_word(val, 0) });
                 t = match inner {
                     Ty::Box(x) => Ty::Ref(m, x),
                     i => *i,
@@ -13447,7 +13456,7 @@ impl Cx<'_> {
             // (a reference only: `size_of_val(p)` of a raw pointer is E0308)
             if let Ty::Ref(_, t) = vals[0].1 {
                 if t.is_unsized() && tf_ok(*t, self) {
-                    let meta = self.b.ins().load(types::I64, mf(), vals[0].0, 8);
+                    let meta = self.load_fat_metadata(vals[0].0, 0);
                     let (size, align) = self.unsized_size_align(meta, *t);
                     let v = if self.prog.names[id as usize] == "__core_size_of_val" { size } else { align };
                     return Ok((Some(v), Ty::Usize));
@@ -13579,6 +13588,13 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
             self.check_transmute(from, sig.ret, span)?;
+            if self.prog.target.is_wasm()
+                && from.is_pointer_sized() && from != Ty::Isize && !from.is_fat()
+                && sig.ret.is_pointer_sized() && !sig.ret.is_int() && !sig.ret.is_fat()
+                && let Some(&(value, _, _)) = vals.first()
+            {
+                self.check_memory32_address(value);
+            }
             if !self.prog.const_transmute_lints.is_empty() && self.user_code
                 && (self.const_fn || self.const_initializer) && matches!(from, Ty::Ptr(..)) && sig.ret.is_int()
             {
@@ -13603,7 +13619,7 @@ impl Cx<'_> {
                     return Ok((Some(self.b.ins().iconst(types::I64, ea as i64)), Ty::Usize));
                 }
                 let fat = vals[0].0;
-                let n = self.b.ins().load(types::I64, mf(), fat, 8);
+                let n = self.load_fat_metadata(fat, 0);
                 let k = self.b.ins().iconst(types::I64, es as i64);
                 return Ok((Some(self.b.ins().imul(n, k)), Ty::Usize));
             }
@@ -13639,7 +13655,7 @@ impl Cx<'_> {
                         // (&&str は fat pointer の組を指すアドレス: それがそのまま &str の値)
                         (v, pt)
                     } else {
-                        (self.b.ins().load(PTR, mf(), v, 0), pt)
+                        (self.load_pointer_word(v, 0), pt)
                     }
                 }
                 // A reference and raw pointer to the same pointee have the same representation.
@@ -13973,8 +13989,8 @@ impl Cx<'_> {
                 continue;
             }
             if sig.extern_rust && pt.is_fat() {
-                args.push(self.b.ins().load(PTR, mf(), v, 0));
-                args.push(self.b.ins().load(PTR, mf(), v, 8));
+                args.push(self.load_pointer_word(v, 0));
+                args.push(self.load_fat_metadata(v, 0));
                 ngrn += 2;
                 continue;
             }
@@ -13983,7 +13999,7 @@ impl Cx<'_> {
             }
             if let Ty::Struct(id) = pt && self.prog.structs[id as usize].nullable_fn_pointer {
                 // This scalar can still go on the stack after the argument registers are full.
-                args.push(self.b.ins().load(PTR, mf(), v, 0));
+                args.push(self.load_pointer_word(v, 0));
                 ngrn += 1;
                 continue;
             }
@@ -14102,10 +14118,14 @@ impl Cx<'_> {
             Some(r) => (true, r),
             None => (false, d),
         };
-        if lit_fits(t, d, neg) {
+        if self.lit_fits(t, d, neg) {
             return Ok(());
         }
         err(SP, format!("literal out of range for `{}`", self.prog.tn(t)))
+    }
+
+    pub(crate) fn lit_fits(&self, t: Ty, digits: &str, neg: bool) -> bool {
+        lit_fits(self.prog.target_integer_type(t), digits, neg)
     }
 
     pub(crate) fn lit(&mut self, text: &str, expected: Option<Ty>) -> R<V> {
@@ -14168,6 +14188,7 @@ impl Cx<'_> {
                     .parse::<i128>()
                     .or_else(|_| i.base10_digits().parse::<u128>().map(|v| v as i128))
                     .map_err(|e| e.to_string())?;
+                let n = self.target_integer_literal(ty, n);
                 let v = self.int_const(ty, n);
                 Ok((Some(v), ty))
             }
@@ -16434,7 +16455,7 @@ impl Cx<'_> {
 }
 
 /// The literal of decimal digits (negated when neg) is in the integer type t's range
-pub(crate) fn lit_fits(t: Ty, digits: &str, neg: bool) -> bool {
+fn lit_fits(t: Ty, digits: &str, neg: bool) -> bool {
     // (the digits that fit any value of the width, as most literals do, need no parse: up to 2 for 8 bits ..)
     let (bits, short) = match t {
         Ty::I8 | Ty::U8 => (8, 2),
