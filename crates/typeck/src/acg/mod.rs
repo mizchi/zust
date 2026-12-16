@@ -4394,6 +4394,28 @@ impl Cx<'_> {
                 }
             }
         }
+        // (an `impl Trait` result's associated type bindings whose values name regions (`-> impl Iterator<Item =
+        // &'static u8>`): what the hidden type's impl gives there must be them (Rg::opaque_binds). Of a fn that is not
+        // generic, whose hidden type is known)
+        self.rg.opaque_binds.clear();
+        self.rg.opaque_eqs.clear();
+        self.rg.opaque_tree = None;
+        if self.user_code && self.rg.closure.is_none() && self.rg.inst_args.is_empty() && !sig.is_generic() && self.rg.async_body == 0 && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                for b in bs {
+                    let crate::parse::Bound::Trait(false, p) = b else { continue };
+                    let Some(seg) = p.segs.last() else { continue };
+                    for a in &seg.args {
+                        if let crate::parse::GArg::Bind(name, t) = a
+                            && !matches!(t, crate::parse::Ty::Impl(_))
+                            && (crate::regions::names_lt(t) || crate::regions::has_dyn_or_fn_ptr(t, 0))
+                        {
+                            self.rg.opaque_binds.push((seg.name.clone(), name.clone(), t.clone()));
+                        }
+                    }
+                }
+            }
+        }
         // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
         // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
         // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
@@ -4458,8 +4480,9 @@ impl Cx<'_> {
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
             // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
             // regions: rg_adt_bounds)
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
-                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate)
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && self.rg.opaque_binds.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
+                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate; nor one whose
+                // `impl Trait` result has bindings to check, rg_opaque_bindings, with the receiver's elided region)
                 && !(n == 1 && self.rg.async_body != 0) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
@@ -4553,6 +4576,9 @@ impl Cx<'_> {
                         _ => crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default(),
                     };
                     self.rg_opaque_obligations(sig.ret, sp);
+                }
+                if self.rg.on && !self.rg.opaque_binds.is_empty() {
+                    self.rg_opaque_bindings(sig.ret);
                 }
                 if self.rg.on && !self.prog.assoc_regions.is_empty() {
                     // (and a projection a parameter's type or the result's is requires what its impl's header declares
