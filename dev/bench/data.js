@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797410795520,
+  "lastUpdate": 1797410805771,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -322096,6 +322096,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 296.617,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e722bff7643404799a30d92ee80aea100be1e74d",
+          "message": "Run generated wasm-bindgen bindings in the crate support ratchet (#2110)\n\n* Use the memory32 stack ABI for wasm-bindgen modules\n\n* Marshal aggregates at the Wasm C ABI boundary\n\n* Keep the associated type owner in trait default methods\n\n* Protect generated wasm-bindgen bindings with a Node.js runtime test\n\n* Compare generated Wasm bindings with the rustc output\n\n* Record Rustc output for the default-method projection fixture\n\n* Keep Wasm ABI and default projection checks off common paths\n\n* Qualify only the default method projections used by its signature\n\n* Index associated type definitions for qualified lookup\n\n* Reuse qualified projection candidates and matching storage\n\n* Collect default projections directly from the signature\n\n* Keep Wasm aggregate result lowering off the native path",
+          "timestamp": "2026-12-16T17:32:25+09:00",
+          "tree_id": "710348d101a360e2e8eb6d60cd9f75c5de69ad34",
+          "url": "https://github.com/mizchi/zust/commit/e722bff7643404799a30d92ee80aea100be1e74d"
+        },
+        "date": 1797410804852,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.017,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.866,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.78,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 53.022,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.404,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.978,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 18.536,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 516.692,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 296.336,
             "unit": "MiB"
           }
         ]
