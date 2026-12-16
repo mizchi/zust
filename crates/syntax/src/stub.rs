@@ -744,8 +744,9 @@ pub fn items(src: &str) -> Vec<StubItem> {
             e += 1;
         }
         let e = e.min(n - 1);
-        // (the identifiers of the tokens from..=to, each once, and whether it is written as a path somewhere)
-        let collect = |from: usize, to: usize| {
+        // (the identifiers of the tokens from..=to but those of the ranges skip (in order), each once, and whether it is
+        //  written as a path somewhere)
+        let collect_but = |from: usize, to: usize, skip: &[(usize, usize)]| {
             let mut idents: Vec<String> = vec![];
             let mut path_idents: Vec<bool> = vec![];
             let mut dot_idents: Vec<bool> = vec![];
@@ -754,8 +755,14 @@ pub fn items(src: &str) -> Vec<StubItem> {
             // (the fn body the tokens are in, its `{` and its `}`: a body is the first `{` after a `fn` outside
             //  parentheses, brackets and angles, before a `;`)
             let (mut body_open, mut body_end) = (usize::MAX, 0usize);
+            let mut skip = skip.iter().copied().peekable();
             let mut q = from;
             while q <= to {
+                while skip.next_if(|&(_, b)| b < q).is_some() {}
+                if let Some(&(a, b)) = skip.peek() && a <= q {
+                    q = b + 1;
+                    continue;
+                }
                 if (body_open == usize::MAX || q > body_end) && id(q, b"fn") {
                     let mut x = q + 1;
                     let mut angles = 0u32;
@@ -809,6 +816,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
             }
             (idents, path_idents, dot_idents, sig_idents)
         };
+        let collect = |from: usize, to: usize| collect_but(from, to, &[]);
         let (mut idents, mut path_idents, mut dot_idents, mut sig_idents) = collect(k, e);
         let mut names: Vec<String> = vec![];
         let mut methods: Vec<String> = vec![];
@@ -1054,7 +1062,10 @@ pub fn items(src: &str) -> Vec<StubItem> {
             q += 1;
         }
         if names.is_empty() {
-            names = idents.clone();
+            names = match anonymous.then(|| anonymous_targets(s, &toks, &close, j, e)).flatten() {
+                Some(v) => v,
+                None => idents.iter().filter(|w| !matches!(w.as_str(), "where" | "impl" | "fn" | "let" | "for" | "self" | "Self" | "mut" | "pub" | "crate" | "const" | "struct" | "trait" | "unsafe" | "allow" | "doc" | "inline")).cloned().collect(),
+            };
         }
         let mut h = crate::key::KeyHasher::new();
         let start = doc_start(s, k.checked_sub(1).map_or(0, |prev| toks[prev].2), toks[k].1);
@@ -1069,6 +1080,18 @@ pub fn items(src: &str) -> Vec<StubItem> {
         if members.is_some() {
             (idents, path_idents, dot_idents, sig_idents) = collect(k, open.unwrap());
         }
+        // (a trait's provided fns, each an item of its own after it too: the trait's own idents are those of the rest.
+        //  A check reaches one by its name, read anywhere (reach_by_name); a build with the trait)
+        let members = match open {
+            Some(o) if members.is_none() && trait_members.is_some() && !anonymous && !is_impl && close[o] != usize::MAX && close[o] <= e => {
+                trait_provided(s, &toks, &close, o).filter(|m| !m.is_empty()).map(|m| {
+                    let ranges: Vec<(usize, usize)> = m.iter().map(|&(m0, me, _, _)| (m0, me)).collect();
+                    (idents, path_idents, dot_idents, sig_idents) = collect_but(k, e, &ranges);
+                    m.into_iter().map(|(m0, me, name, _)| (m0, me, name, is_pub)).collect()
+                })
+            }
+            _ => members,
+        };
         let parent = out.len();
         out.push(StubItem { names, hash: h.finish(), idents, start, end: toks[e].2, is_use, methods, open_trait, keys, gate, trait_members, is_impl, is_pub, path_idents, dot_idents, sig_idents, key_paths, parent: None });
         for (m0, me, name, vis) in members.into_iter().flatten() {
@@ -1084,6 +1107,177 @@ pub fn items(src: &str) -> Vec<StubItem> {
         k = e + 1;
     }
     out
+}
+
+/// The names of an anonymous const from token `from` to `to`, `const _: () = { .. }`: those of the types its impls are
+/// for, as a trait impl's keys are, not of the items it defines (which nothing outside it names), so that pin-project-lite's
+/// `const _: () = { struct Projection ..; impl<St> Unpin for Fold<St> where St: Stream {} }` is reached by `Fold`, not by
+/// each `Stream` or `where`. None where it holds no impl, or what is used unnamed (a static, an exported fn)
+fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: usize) -> Option<Vec<String>> {
+    let n = toks.len();
+    let to = to.min(n.checked_sub(1)?);
+    let t = |k: usize| -> &[u8] { if k < n { &s[toks[k].1..toks[k].2] } else { b"" } };
+    let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
+    let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
+    let lifetime = |x: usize| toks[x].1 > 0 && s[toks[x].1 - 1] == b'\'';
+    let prefix = |x: usize| t(x + 1) == b"::" || (t(x + 1) == b":" && t(x + 2) == b":");
+    let mut local: Vec<&[u8]> = vec![];
+    for q in from..=to {
+        // (not `'static`)
+        if toks[q].0 != 0 || lifetime(q) {
+            continue;
+        }
+        if matches!(t(q), b"static" | b"no_mangle" | b"export_name" | b"link_section" | b"used" | b"ctor" | b"dtor" | b"global_asm" | b"naked") {
+            return None;
+        }
+        if matches!(t(q), b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"fn" | b"mod") && q + 1 <= to && toks[q + 1].0 == 0 {
+            local.push(t(q + 1));
+        }
+    }
+    let mut names: Vec<String> = vec![];
+    let mut impls = 0;
+    let mut q = from;
+    while q <= to {
+        if !id(q, b"impl") {
+            q += 1;
+            continue;
+        }
+        impls += 1;
+        let mut r = q + 1;
+        let mut params: Vec<&[u8]> = vec![];
+        if sym(r, b'<') {
+            let mut d = 0i32;
+            while r <= to {
+                let first = |x: usize| x > 0 && (sym(x - 1, b'<') || sym(x - 1, b','));
+                if d == 1 && toks[r].0 == 0 && t(r) != b"const" && (first(r) || (id(r - 1, b"const") && first(r - 1))) {
+                    params.push(t(r));
+                }
+                if sym(r, b'<') {
+                    d += 1;
+                } else if sym(r, b'>') && !sym(r - 1, b'-') {
+                    d -= 1;
+                    if d == 0 {
+                        r += 1;
+                        break;
+                    }
+                }
+                r += 1;
+            }
+        }
+        let (mut tr_key, mut tr_args, mut self_keys): (Option<&[u8]>, Vec<&[u8]>, Vec<&[u8]>) = (None, vec![], vec![]);
+        let (mut depth, mut after) = (0i32, false);
+        while r <= to && !(depth == 0 && (sym(r, b'{') || sym(r, b';'))) && !id(r, b"where") {
+            if sym(r, b'{') && close[r] != usize::MAX {
+                r = close[r] + 1;
+                continue;
+            }
+            if id(r, b"for") && depth == 0 {
+                after = true;
+            } else if sym(r, b'<') || sym(r, b'(') || sym(r, b'[') {
+                depth += 1;
+            } else if (sym(r, b'>') && !sym(r - 1, b'-')) || sym(r, b')') || sym(r, b']') {
+                depth -= 1;
+            } else if toks[r].0 == 0 {
+                let w = t(r);
+                let std_ty = matches!(
+                    w,
+                    b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
+                );
+                let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
+                    || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
+                    || params.contains(&w) || lifetime(r) || prefix(r) || t(r + 1) == b"=" || (after && std_ty);
+                if !skip {
+                    if !after && depth == 0 {
+                        tr_key = Some(w);
+                    } else if !after {
+                        tr_args.push(w);
+                    } else {
+                        self_keys.push(w);
+                    }
+                }
+            }
+            r += 1;
+        }
+        // (an inherent impl's words are its type's, read before any `for`)
+        let keys: Vec<&[u8]> = match (after, tr_key) {
+            (false, Some(ty)) => std::iter::once(ty).chain(tr_args).collect(),
+            (false, None) => tr_args,
+            (true, _) if !self_keys.is_empty() => self_keys,
+            (true, tr) => tr.into_iter().chain(tr_args).collect(),
+        };
+        for w in keys {
+            if !local.contains(&w) && !names.iter().any(|x| x.as_bytes() == w) {
+                names.push(String::from_utf8_lossy(w).into_owned());
+            }
+        }
+        q = r.max(q + 1);
+    }
+    (impls > 0 && !names.is_empty()).then_some(names)
+}
+
+/// The provided fns of the trait whose body opens at token o (those with a body): each one's first and last token, its
+/// name, and false. None where a member is no fn, type or const (a macro call)
+fn trait_provided(s: &[u8], toks: &[Tok], close: &[usize], o: usize) -> Option<Vec<(usize, usize, String, bool)>> {
+    let n = toks.len();
+    let t = |k: usize| -> &[u8] { if k < n { &s[toks[k].1..toks[k].2] } else { b"" } };
+    let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
+    let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
+    let c = close[o];
+    let mut out = vec![];
+    let mut q = o + 1;
+    while q < c {
+        if sym(q, b';') {
+            q += 1;
+            continue;
+        }
+        let m0 = q;
+        let mut r = q;
+        while sym(r, b'#') && sym(r + 1, b'[') && close[r + 1] != usize::MAX && close[r + 1] < c {
+            r = close[r + 1] + 1;
+        }
+        // (`const fn`, `unsafe fn`, `async fn`, `extern "C" fn`, `default fn`)
+        let mut f = r;
+        while f < c && (id(f, b"const") || id(f, b"async") || id(f, b"unsafe") || id(f, b"extern") || id(f, b"default") || toks[f].0 == 2) && !id(f, b"fn") {
+            if id(f, b"const") && !(id(f + 1, b"fn") || id(f + 1, b"unsafe") || id(f + 1, b"async") || id(f + 1, b"extern")) {
+                break;
+            }
+            f += 1;
+        }
+        let is_fn = id(f, b"fn");
+        if !(is_fn || id(f, b"const") || id(f, b"type")) || f + 1 >= c || toks[f + 1].0 != 0 {
+            return None;
+        }
+        // (up to its `;`, or a fn's body's `}`: a type's bounds and a const's value may hold braces)
+        let mut x = f + 2;
+        let mut angles = 0u32;
+        let mut end = None;
+        while x < c {
+            if sym(x, b'<') {
+                angles += 1;
+            } else if sym(x, b'>') && !sym(x - 1, b'-') {
+                angles = angles.saturating_sub(1);
+            }
+            if sym(x, b';') {
+                end = Some((x, false));
+                break;
+            }
+            if (sym(x, b'(') || sym(x, b'[') || sym(x, b'{')) && close[x] != usize::MAX && close[x] < c {
+                if sym(x, b'{') && is_fn && angles == 0 {
+                    end = Some((close[x], true));
+                    break;
+                }
+                x = close[x] + 1;
+                continue;
+            }
+            x += 1;
+        }
+        let (me, body) = end?;
+        if body {
+            out.push((m0, me, String::from_utf8_lossy(t(f + 1)).into_owned(), false));
+        }
+        q = me + 1;
+    }
+    Some(out)
 }
 
 /// The members of the inherent impl whose body opens at token o: each one's first and last token, its name and whether
@@ -1588,8 +1782,28 @@ mod tests {
         let its = items(src);
         assert_eq!(its[0].methods, ["nn", "mm"]);
         let open: Vec<Option<&str>> = its.iter().map(|it| it.open_trait.as_deref()).collect();
-        assert_eq!(open, [None, Some("Nb"), Some("Tb"), Some("Nb"), None, None, None, None, None]);
+        assert_eq!(open, [None, None, Some("Nb"), Some("Tb"), Some("Nb"), None, None, None, None, None]);
         assert!(its[1..].iter().all(|it| it.methods.is_empty()));
+        // (its provided fn, an item of its own after it: not `mm`, which has no body)
+        assert_eq!((its[1].names.as_slice(), its[1].parent), (&["nn".to_string()][..], Some(0)));
+    }
+
+    /// An anonymous const is named by the types its impls are for, not by the items it defines nor by each word in it
+    #[test]
+    fn an_anonymous_const_is_named_by_its_impls_types() {
+        let src = "pub struct Fold<St> where St: Stream { s: St }
+#[allow(dead_code)] const _: () = { pub(crate) struct Projection<'__pin, St> where Fold<St>: '__pin { s: Pin<&'__pin mut St> } impl<St> Fold<St> where St: Stream { fn project(self) -> Projection<'static, St> { loop {} } } impl<'__pin, St> ::pin_project_lite::__private::Unpin for Fold<St> where St: Stream {} trait MustNotImplDrop {} impl<T: ?Sized + Drop> MustNotImplDrop for T {} impl<St> MustNotImplDrop for Fold<St> where St: Stream {} };
+const _: () = { extern crate serde as _serde; impl _serde::Serialize for Vec<Row> {} };
+const _: () = { #[used] static HOOK: fn() = f; impl Tr for X {} };
+const _: () = assert!(N > 1);
+";
+        let its = items(src);
+        let names: Vec<Vec<String>> = its.iter().map(|i| i.names.clone()).collect();
+        assert_eq!(names[1], ["Fold"]);
+        assert_eq!(names[2], ["Row"]);
+        // (a static is used unnamed: all its words; none of no impl but its words, no keyword)
+        assert!(names[3].iter().any(|w| w == "HOOK") && names[3].iter().any(|w| w == "used"), "{:?}", names[3]);
+        assert!(names[4].iter().any(|w| w == "N") && !names[4].iter().any(|w| w == "const"), "{:?}", names[4]);
     }
 
     #[test]
@@ -1621,7 +1835,7 @@ mod tests {
     fn const_generic_item_ends_at_its_body() {
         let src = "pub trait Check<const B: bool>: Sized {\n    fn check(self) {}\n}\nimpl Check<true> for S {}\npub struct W<T, const N: usize>([T; N]);\npub struct R<T>(pub T);\n";
         let names: Vec<String> = items(src).iter().map(|i| i.names.join("+")).collect();
-        assert_eq!(names, ["Check", "Check+S", "W", "R"]);
+        assert_eq!(names, ["Check", "check", "Check+S", "W", "R"]);
     }
 
     #[test]
@@ -1664,7 +1878,7 @@ pub fn next() {}
         assert_eq!(o.lines().count(), src.lines().count());
         let its = items(&o);
         let names: Vec<String> = its.iter().map(|i| i.names.join("+")).collect();
-        assert_eq!(names, ["a", "g", "h", "c", "o", "S", "S", "m", "W+T", "n", "Tr", "w", "z"]);
+        assert_eq!(names, ["a", "g", "h", "c", "o", "S", "S", "m", "W+T", "n", "Tr", "d", "w", "z"]);
         assert_eq!(
             norm(&o),
             norm("pub mod m { pub fn a(x: u32) -> u32 { loop {} } pub fn g<T: Copy>(x: T) -> T { x } pub fn h(x: impl Fn()) { x() } pub const fn c() -> u8 { 3 } pub fn o() -> impl Iterator<Item = u8> { 0..3 } struct S; impl S { fn m(&self) -> u8 { loop {} } } impl<T> W<T> { fn n(&self) { body() } } trait Tr { fn d(&self) -> u8 { 2 } } fn w<T>(t: T) where T: Copy { t; } mod inner { fn z() { loop {} } } }")

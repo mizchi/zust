@@ -2150,7 +2150,7 @@ impl Session {
 fn stub_items_key(cid: Key, text: &str) -> String {
     let mut h = KeyHasher::new();
     h.add(&cid);
-    h.add("stub items 2");
+    h.add("stub items 4");
     h.add(&crate::key::text_key(text.as_bytes()));
     key_hex(h.finish())
 }
@@ -2362,7 +2362,10 @@ impl ReachWords {
 /// that writes `Serialize`, nor by an item that writes `T` or `fmt`. ZUSTC_REACH_OR: by every name, as before
 /// (sig_only[p][k]: item k of the dependency at place p of deps has fns whose bodies are all left out (session/bodies.rs):
 /// its words in those bodies name nothing, StubItem::sig_idents)
-fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>], sig_only: Option<&[Vec<bool>]>) -> Vec<(usize, usize)> {
+/// (trait_fns: a trait's provided fns (StubItem::parent, of a trait) reached by their names, read anywhere once the
+/// trait is: a check's. Else with the trait, as a build compiles them: a trait object's vtable has a slot for each, in
+/// the crates that make one and those that call through it)
+fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>], sig_only: Option<&[Vec<bool>]>, trait_fns: bool) -> Vec<(usize, usize)> {
     if std::env::var_os("ZUSTC_REACH_OR").is_some() || deps.len() >= 127 {
         return reach_by_any_name(c, words, deps, dep_items);
     }
@@ -2455,11 +2458,18 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
     let mut by_member: FxMap<&str, Vec<(usize, usize, u128)>> = FxMap::default();
     // (an inherent impl's members (StubItem::parent) by their names, read anywhere: `x.len()` names its fn)
     let mut by_method: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
+    // (a trait's provided fns by their names, with trait_fns: read anywhere, an impl's `fn` that overrides one too)
+    let mut by_trait_fn: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
+    let of_trait = |p: usize, k: usize| items(p)[k].parent.is_some_and(|i| !items(p)[i].is_impl);
     for p in 0..n {
         for (k, it) in items(p).iter().enumerate() {
             if it.parent.is_some() {
                 if let Some(name) = it.names.first() {
-                    by_method.entry(name.as_str()).or_default().push((p, k));
+                    if !of_trait(p, k) {
+                        by_method.entry(name.as_str()).or_default().push((p, k));
+                    } else if trait_fns {
+                        by_trait_fn.entry(name.as_str()).or_default().push((p, k));
+                    }
                 }
                 continue;
             }
@@ -2602,6 +2612,13 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 hit.push((p, k));
             }
         }
+        for &(p, k) in by_trait_fn.get(w).map_or(&[][..], Vec::as_slice) {
+            let read = read_in.get(w).copied().unwrap_or(0);
+            let visible = read & if items(p)[k].is_pub { !0 } else { 1 << p } != 0;
+            if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
+                hit.push((p, k));
+            }
+        }
         if let Some(v) = pending.remove(w) {
             for (p, k) in v {
                 if seen_item.contains(&(p, k)) {
@@ -2662,13 +2679,20 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             if why.is_some() {
                 item_via.insert((p, k), (w, from));
             }
-            // (an impl's members whose names were read before it was reached)
+            // (an impl's members whose names were read before it was reached; a trait's provided fns so with trait_fns,
+            //  else each)
+            let trait_item = !items(p)[k].is_impl;
             for m in k + 1..items(p).len() {
                 let x = &items(p)[m];
                 if x.parent != Some(k) {
                     break;
                 }
-                let read = x.names.first().and_then(|name| read_call.get(name.as_str())).copied().unwrap_or(0);
+                if trait_item && !trait_fns {
+                    hit.push((p, m));
+                    continue;
+                }
+                let reads = if trait_item { &read_in } else { &read_call };
+                let read = x.names.first().and_then(|name| reads.get(name.as_str())).copied().unwrap_or(0);
                 if read & if x.is_pub { !0 } else { 1 << p } != 0 {
                     hit.push((p, m));
                 }
@@ -2808,10 +2832,11 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 /// key of its text). The reach keeps the words it was found from (ReachWords)
 /// (bodies: the crate's record of the dependency bodies its builds leave out (session/bodies.rs), as read: the reach
 /// reads only the signatures of the fns whose bodies it leaves out)
-fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>) -> String {
+fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 3");
+    h.add("reach by name 4");
+    h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);
         h.add(&item_keys[j]);
@@ -2820,6 +2845,12 @@ fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], i
         h.add(&crate::key::text_key(b));
     }
     key_hex(h.finish())
+}
+
+/// The file a crate's reach is kept in: a check's apart (reach_by_name's trait_fns), so that checks and builds keep each
+/// their own
+fn reach_file_name(name: &str, trait_fns: bool) -> String {
+    format!("{name}.{}", if trait_fns { "check-reach" } else { "reach" })
 }
 
 /// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
@@ -4830,6 +4861,8 @@ impl Session {
             let mut whole_items = vec![false; crates.len()];
             let mut item_keys: Vec<Option<String>> = vec![None; crates.len()];
             let verify_reach = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+            // (a check reaches a trait's provided fns by their names (reach_by_name): a build, with the trait)
+            let trait_fns = checking && std::env::var_os("ZUSTC_NO_TRAIT_FN_REACH").is_none();
             let mut keep: Vec<(usize, String)> = vec![];
             // (the stale crates' dependencies' interface keys and their items' ranges (what a kept reach reads), read
             // beside each other: megabytes of interfaces, hashed, and their items' files decoded)
@@ -4856,7 +4889,7 @@ impl Session {
                 let reaches: Vec<(usize, Vec<usize>)> = if no_cache { vec![] } else { stale.iter().map(|&(i, _)| (i, all_deps(i))).collect() };
                 let got: Vec<Vec<(usize, String, (Vec<crate::stub::StubItem>, bool))>> = std::thread::scope(|sc| {
                     let reads = (!reaches.is_empty()).then(|| sc.spawn(|| {
-                        reaches.iter().map(|(i, deps)| (*i, read_kept_reach(out_dir.join(format!("{}.reach", crates[*i].name).as_str()).as_path(), deps))).collect::<Vec<_>>()
+                        reaches.iter().map(|(i, deps)| (*i, read_kept_reach(out_dir.join(reach_file_name(&crates[*i].name, trait_fns).as_str()).as_path(), deps))).collect::<Vec<_>>()
                     }));
                     let hs: Vec<_> = parts.into_iter().map(|(_, js)| sc.spawn(move || {
                         js.into_iter().map(|j| {
@@ -4901,7 +4934,7 @@ impl Session {
                 }
                 // (the reach of the last build with the same own identifiers and interfaces: <name>.reach. With it the
                 // interfaces' items are read for their ranges only (pruning reads those), their names not)
-                let reach_file = out_dir.join(format!("{}.reach", crates[i].name).as_str());
+                let reach_file = out_dir.join(reach_file_name(&crates[i].name, trait_fns).as_str());
                 // (the record of the bodies the crate's builds leave out (session/bodies.rs): read by build_one, and by
                 // check_one for zago check. The reach reads only the signatures of the fns whose bodies it leaves out)
                 let body_path = out_dir.join(format!("{}.bodies", crates[i].name).as_str());
@@ -4914,7 +4947,7 @@ impl Session {
                     }
                     b
                 });
-                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref()));
+                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref(), trait_fns));
                 // (a kept reach found from words that cover own's is the reach; else one is found from its words and
                 // own's (from own's alone where it has many own has not: what was written and taken away))
                 let cur = ReachWords::of(&crates[i], own, &deps, crates);
@@ -4964,8 +4997,8 @@ impl Session {
                     let hashed = |r: Vec<(usize, usize)>| -> Vec<(usize, usize, Key)> {
                         r.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
                     };
-                    let full = hashed(reach_by_name(&crates[i], &words, &deps, crates, &dep_items, None));
-                    let part = sig.map(|sig| reach_by_name(&crates[i], &words, &deps, crates, &dep_items, Some(&sig)));
+                    let full = hashed(reach_by_name(&crates[i], &words, &deps, crates, &dep_items, None, trait_fns));
+                    let part = sig.map(|sig| reach_by_name(&crates[i], &words, &deps, crates, &dep_items, Some(&sig), trait_fns));
                     if verify_reach && let Some(part) = &part {
                         let full: FxSet<(usize, usize)> = full.iter().map(|&(j, k, _)| (j, k)).collect();
                         if part.iter().any(|x| !full.contains(x)) {
