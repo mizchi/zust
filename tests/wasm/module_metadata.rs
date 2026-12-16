@@ -24,6 +24,11 @@ unsafe extern "C" {
     fn beta() -> u32;
 }
 
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
 fn main() {
+    unsafe { __wasm_call_ctors() };
     assert_eq!(unsafe { alpha() + beta() }, 42);
 }

@@ -1789,13 +1789,18 @@ fn tt_text_with_editions(t: &TokenTree, out: &mut String, mut editions: Option<&
             out.push_str(&i.to_string());
             out.push(' ');
         }
-        TokenTree::Literal(l) => {
-            // (1 行にするので、文字列の中の改行はエスケープに直す)
-            let s = l.to_string();
-            if s.starts_with('r') && s.contains('\n') {
-                out.push_str(&format!("{:?}", s.trim_start_matches('r').trim_matches('#').trim_matches('"')));
+        TokenTree::Literal(literal) => {
+            let text = literal.to_string();
+            if text.contains('\n') {
+                // A macro expansion occupies one line. Decode continuations before
+                // re-escaping the literal so an escaped line break emits no byte.
+                if let Some(encoded) = crate::lit::single_line_literal(&text) {
+                    out.push_str(&encoded);
+                } else {
+                    out.push_str(&text.replace('\n', "\\n"));
+                }
             } else {
-                out.push_str(&s.replace('\n', "\\n"));
+                out.push_str(&text);
             }
             out.push(' ');
         }
@@ -7137,6 +7142,29 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
 
 #[cfg(test)]
 mod env_tests {
+    #[test]
+    fn rendered_literals_keep_line_continuations_and_raw_contents() {
+        for (source, expected) in [
+            (r#"b"\
+                \0asm\
+                \xff""#, r#"b"\0asm\xff""#),
+            (r##"br#"a
+b"#"##, r#"b"a\nb""#),
+            (r#"c"a\
+                b""#, r#"c"ab""#),
+        ] {
+            let original = source.parse::<proc_macro2::Literal>().unwrap();
+            let mut token_text = String::new();
+            super::tt_text(&proc_macro2::TokenTree::Literal(original), &mut token_text);
+            assert!(!token_text.contains('\n'), "{token_text:?}");
+            let rendered = |text| match crate::lit::lit(text) {
+                Some(crate::lit::Lit::ByteStr(bytes) | crate::lit::Lit::CStr(bytes)) => bytes,
+                other => panic!("unexpected literal {other:?}"),
+            };
+            assert_eq!(rendered(token_text.trim_end()), rendered(expected));
+        }
+    }
+
     /// LineIndex: columns in characters, an offset before the last one asked for on its line as well as one after it
     /// (its memo), and in bytes for an ASCII text
     #[test]

@@ -261,6 +261,142 @@ fn main() {
     assert_eq!(out, "47\n");
 }
 
+#[test]
+fn wasm_static_archive_resolves_calls_and_exports_forwarders() {
+    let sc = Scratch::new("wasm-archives");
+    let probe = sc.0.join("probe.o");
+    if !Command::new("clang").args(["--target=wasm32-unknown-unknown", "-x", "c", "-c", "/dev/null", "-o"])
+        .arg(probe).output().is_ok_and(|o| o.status.success())
+        || !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"archive-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[workspace]\n"),
+        ("src/lib.rs", r#"
+unsafe extern "C" {
+    fn bridge(value: u32) -> u32;
+    fn address_only(value: u32) -> u32;
+    fn unused(ptr: *const i32) -> i32;
+}
+#[used]
+static ARCHIVE_REF: unsafe extern "C" fn(u32) -> u32 = address_only;
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_length(value: usize) -> u32 { value as u32 + 1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn entry(value: u32) -> u32 { unsafe { bridge(value) } }
+pub unsafe fn dead_code(ptr: *const i32) -> i32 { unsafe { unused(ptr) } }
+"#),
+        ("bridge.c", r#"
+extern unsigned int inner(unsigned int);
+__attribute__((weak, export_name("exposed_bridge")))
+unsigned int bridge(unsigned int value) { return inner(value); }
+"#),
+        ("inner.c", "extern unsigned int rust_length(unsigned int);\nunsigned int inner(unsigned int value) { return rust_length(value); }\n"),
+        ("address_only.c", "__attribute__((export_name(\"used_bridge\"))) unsigned int address_only(unsigned int value) { return value * 2; }\n"),
+        ("unused.c", "int unused(int *ptr) { return *ptr; }\n"),
+        ("build.rs", r#"
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut ar = Command::new("ar");
+    ar.arg("crs").arg(dir.join("libhelpers.a"));
+    for source in ["bridge.c", "inner.c", "address_only.c", "unused.c"] {
+        let object = dir.join(format!("{source}.o"));
+        assert!(Command::new("clang").args(["--target=wasm32-unknown-unknown", "-O2", "-c", source, "-o"])
+            .arg(&object).status().unwrap().success());
+        ar.arg(object);
+        println!("cargo:rerun-if-changed={source}");
+    }
+    assert!(ar.status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=helpers");
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let args = ["build", "--release", "--offline", "--target", "wasm32-unknown-unknown", "--build-script-compiler", "rustc"];
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    let module = target.join("zust/wasm32-unknown-unknown/release/archive_client.wasm");
+    let run_module = |expected: &str| {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(r#"
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+if (WebAssembly.Module.imports(m).length) throw new Error('archive functions must be linked');
+const e = new WebAssembly.Instance(m).exports;
+const expected = Number(process.argv[2]);
+const got = [e.entry(41), e.exposed_bridge(41), e.used_bridge(21)];
+if (got[0] !== expected || got[1] !== expected || got[2] !== 42 || 'unused' in e) {
+    throw new Error(`archive results ${got}, expected ${expected},${expected},42. Exports ${Object.keys(e)}`);
+}
+"#).arg(&module).arg(expected));
+        assert!(ok, "{err}");
+    };
+    run_module("42");
+    sc.write(&[("inner.c", "extern unsigned int rust_length(unsigned int);\nunsigned int inner(unsigned int value) { return rust_length(value) + 5; }\n")]);
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    run_module("47");
+}
+
+#[test]
+fn wasm_component_runtime_keeps_explicit_host_imports() {
+    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let sc = Scratch::new("wasm-component-runtime");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"component-runtime\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[workspace]\n"),
+        ("src/lib.rs", r#"
+#[used]
+#[unsafe(link_section = "component-type:runtime-fixture")]
+static METADATA: [u8; 1] = [0];
+
+#[link(wasm_import_module = "host")]
+unsafe extern "C" {
+    #[link_name = "write"]
+    fn explicit_write() -> u32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn probe() -> u32 {
+    println!("stdout");
+    eprintln!("stderr");
+    unsafe { explicit_write() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn stop() {
+    std::process::abort();
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let (ok, _, err) = zago(&["build", "--offline", "--target", "wasm32-unknown-unknown"], &manifest, &target);
+    assert!(ok, "{err}");
+    let module = target.join("zust/wasm32-unknown-unknown/debug/component_runtime.wasm");
+    let (ok, _, err) = run(Command::new("node").arg("-e").arg(r#"
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+const imports = WebAssembly.Module.imports(m).map(({module, name}) => `${module}.${name}`);
+if (imports.join() !== 'host.write') throw new Error(`unexpected imports: ${imports}`);
+const e = new WebAssembly.Instance(m, {host: {write: () => 42}}).exports;
+if (e.probe() !== 42) throw new Error('explicit host import did not run');
+try { e.stop(); } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) process.exit(0);
+    throw error;
+}
+throw new Error('abort returned');
+"#).arg(module));
+    assert!(ok, "{err}");
+}
+
 /// The same programs built for wasm32 and run under the repository's sandbox host print what their native builds print:
 /// the build scripts run on the host, the crates are one module
 #[test]
