@@ -533,11 +533,19 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
         if why == "r2" {
             return Err(why);
         }
+        let log = std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some();
         let r = predict_in_literal(rec, made, src, spans_in);
-        if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        if log {
             eprintln!("prep: {why}, in a literal: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
         }
-        r.map_err(|_| why)
+        r.or_else(|_| {
+            let r = predict_doc_attrs(rec, made, src, spans_in);
+            if log {
+                eprintln!("prep: {why}, doc attributes: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
+            }
+            r
+        })
+        .map_err(|_| why)
     })
 }
 
@@ -682,35 +690,19 @@ fn predict_lines(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&Macr
         return Err("r5");
     }
     // (each mark moved as the line it names, when that is past the edit; none on the edited lines, nor one whose
-    // item's lines reach them; a mark that would get another number of digits is not predicted)
-    let tail = &made.text[body_end..];
-    let starts: Vec<usize> = crate::prep::hoist_mark_starts(tail).collect();
-    let mut new_tail = String::with_capacity(tail.len());
-    let mut at = 0;
-    for (k, &s) in starts.iter().enumerate() {
-        let num_at = s + HOIST_MARK.len();
-        let num_end = num_at + tail[num_at..].find("*/").ok_or("q13")?;
-        let n: usize = tail[num_at..num_end].parse().ok().ok_or("q14")?;
-        let start = n.checked_sub(1).ok_or("q15")?;
-        let end = starts.get(k + 1).copied().unwrap_or(tail.len());
-        // (the piece's lines: its first, and the newlines in it but the one before the next mark or the last one)
-        let lines = crate::lexer::count_newlines(tail[s..end].as_bytes()).saturating_sub(1);
-        let moved = if start >= past {
-            let m = (n as i64 + delta) as usize;
-            if digits(m) != digits(n) {
-                return Err("r6");
-            }
-            m
+    // item's lines reach them)
+    let (new_tail, resized) = moved_marks(&made.text[body_end..], |start, lines| {
+        if start >= past {
+            Ok(delta)
         } else if start + lines < first {
-            n
+            Ok(0)
         } else {
-            return Err("r7");
-        };
-        new_tail.push_str(&tail[at..num_at]);
-        new_tail.push_str(&moved.to_string());
-        at = num_end;
+            Err("r7")
+        }
+    })?;
+    if resized {
+        digits_moved(made.fix, made.spans, input_lines)?;
     }
-    new_tail.push_str(&tail[at..]);
     // (the column shifts: none on the edited lines, those past them moved)
     let mut fix = Vec::with_capacity(made.fix.len());
     for &(l, c, d) in made.fix {
@@ -773,6 +765,218 @@ fn predict_lines(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&Macr
     text.push_str(&made.text[..out_from]);
     text.push_str(new_text);
     text.push_str(&made.text[out_past..body_end]);
+    text.push_str(&new_tail);
+    Ok(Predicted { text, fix, spans, scope })
+}
+
+/// The hoisted items' part of a made text (after its body) with each mark's line moved by what `mv` gives for it
+/// (from the line its item starts on, 0-based, and the lines past that one its item reaches), or why the prediction
+/// is not made; and whether a mark got another number of digits (the offsets past it moved: see digits_moved)
+fn moved_marks(tail: &str, mv: impl Fn(usize, usize) -> Result<i64, &'static str>) -> Result<(String, bool), &'static str> {
+    let mut resized = false;
+    let starts: Vec<usize> = crate::prep::hoist_mark_starts(tail).collect();
+    let mut new_tail = String::with_capacity(tail.len());
+    let mut at = 0;
+    for (k, &s) in starts.iter().enumerate() {
+        let num_at = s + HOIST_MARK.len();
+        let num_end = num_at + tail[num_at..].find("*/").ok_or("q13")?;
+        let n: usize = tail[num_at..num_end].parse().ok().ok_or("q14")?;
+        let start = n.checked_sub(1).ok_or("q15")?;
+        let end = starts.get(k + 1).copied().unwrap_or(tail.len());
+        // (the piece's lines: its first, and the newlines in it but the one before the next mark or the last one)
+        let lines = crate::lexer::count_newlines(tail[s..end].as_bytes()).saturating_sub(1);
+        let m = (n as i64 + mv(start, lines)?) as usize;
+        resized |= digits(m) != digits(n);
+        new_tail.push_str(&tail[at..num_at]);
+        new_tail.push_str(&m.to_string());
+        at = num_end;
+    }
+    new_tail.push_str(&tail[at..]);
+    Ok((new_tail, resized))
+}
+
+/// Whether a prediction whose marks got other numbers of digits (moved_marks) can be made: the bytes past such a
+/// mark moved, which only spans and the hoisted items' column shifts read (none of them; body_lines: the made
+/// text's body's lines)
+fn digits_moved(fix: &[(u32, u32, i32)], spans: Option<&MacroSpans>, body_lines: usize) -> Result<(), &'static str> {
+    if spans.is_some() || fix.iter().any(|&(l, _, _)| l as usize > body_lines) { Err("r6") } else { Ok(()) }
+}
+
+const DOC_OPEN: &[u8] = b"# [doc = \"";
+
+/// The length of the doc attributes at `at` of `text`, one after another, as a derive's expansion writes them
+/// (`# [doc = ".." ] `, a literal with no escape); 0 when none is there
+fn doc_attrs_len(text: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while text[i..].starts_with(DOC_OPEN) {
+        let lit = i + DOC_OPEN.len();
+        let Some(close) = text[lit..].iter().position(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r')) else { break };
+        let end = lit + close;
+        if text[end] != b'"' || !text[end + 1..].starts_with(b" ] ") {
+            break;
+        }
+        i = end + 4;
+    }
+    i - at
+}
+
+fn chars(b: &[u8]) -> usize {
+    b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
+}
+
+/// The prediction for doc comments added to, changed in or taken from an item a derive's expansion writes (the
+/// long line of the item and its derives' output, then the blank lines its source had, a doc comment's line being
+/// one of them): the doc attributes at one place of the line are others, and the blank lines after it more or fewer.
+/// The record's text has the line as the input had it up to that place (no rename before it): the attributes are
+/// put there in it, and the blank lines in its lines; the marks, column shifts and spans past them moved
+fn predict_doc_attrs(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&MacroSpans>) -> Result<Predicted, &'static str> {
+    let (old, new) = (rec.input.as_bytes(), src.as_bytes());
+    let p = common_prefix(old, new);
+    if p == old.len().min(new.len()) {
+        return Err("d1");
+    }
+    let ls = old[..p].iter().rposition(|&c| c == b'\n').map_or(0, |at| at + 1);
+    // (where the attributes that differ begin: the last that opens on p's line before p or at it, in either text,
+    // when it reaches p; else p)
+    let covering = |t: &[u8]| {
+        let hi = (p + DOC_OPEN.len()).min(t.len());
+        memchr::memmem::rfind(&t[ls..hi], DOC_OPEN).map(|i| ls + i).filter(|&s| s + doc_attrs_len(t, s) >= p)
+    };
+    let q = covering(old).max(covering(new)).unwrap_or(p);
+    let (a, b) = (doc_attrs_len(old, q), doc_attrs_len(new, q));
+    if (a == 0 && b == 0) || old[q..q + a] == new[q..q + b] {
+        return Err("d2");
+    }
+    // (the rest alike but for newlines added at the start of a line or taken there)
+    let (ro, rn) = (&old[q + a..], &new[q + b..]);
+    let k = rn.len() as i64 - ro.len() as i64;
+    let p2 = common_prefix(ro, rn);
+    let n = k.unsigned_abs() as usize;
+    let (longer, shorter) = if k > 0 { (rn, ro) } else { (ro, rn) };
+    if k == 0 {
+        if p2 != ro.len() {
+            return Err("d3");
+        }
+    } else if p2 == 0 || shorter[p2 - 1] != b'\n' || !longer[p2..p2 + n].iter().all(|&c| c == b'\n') || longer[p2 + n..] != shorter[p2..] {
+        return Err("d3");
+    }
+    let first = crate::lexer::count_newlines(&old[..q]);
+    let r_old = q + a + p2;
+    let lr = first + crate::lexer::count_newlines(&old[q..r_old]);
+    // (the made line as the input's up to q, the attributes there, and the word after them)
+    let out = made.text.as_bytes();
+    let out_ls = line_offset(out, first).ok_or("d4")?;
+    let out_q = out_ls + (q - ls);
+    let word = {
+        let w = &old[q + a..];
+        &w[..w.iter().take(16).position(|&c| c == b' ' || c == b'\n').unwrap_or(w.len().min(16))]
+    };
+    if out.get(out_ls..out_q) != Some(&old[ls..q]) || out.get(out_q..out_q + a) != Some(&old[q..q + a]) || !out[out_q + a..].starts_with(word) {
+        return Err("d4");
+    }
+    let input_lines = crate::lexer::count_newlines(old) + 1;
+    let body_end = line_offset(out, input_lines).map_or(out.len(), |at| at - 1);
+    let out_r = if k == 0 { out_q + a } else { line_offset(out, lr).ok_or("d5")? };
+    if out_r < out_q + a || out_r > body_end || (k < 0 && !out.get(out_r..out_r + n).is_some_and(|x| x.iter().all(|&c| c == b'\n'))) {
+        return Err("d5");
+    }
+    // (the lines past the newlines' place moved by them; no item hoisted from the lines taken, nor one whose lines
+    // reach the doc attributes' line from before it or reach the newlines' place)
+    let (new_tail, resized) = moved_marks(&made.text[body_end..], |start, lines| {
+        if start >= lr {
+            if k < 0 && start < lr + n { Err("d6") } else { Ok(k) }
+        } else if (start < first && start + lines >= first) || start + lines >= lr {
+            Err("d6")
+        } else {
+            Ok(0)
+        }
+    })?;
+    if resized {
+        digits_moved(made.fix, made.spans, input_lines)?;
+    }
+    let qcol = chars(&old[ls..q]) as u32;
+    let (ca, cb) = (chars(&old[q..q + a]) as u32, chars(&new[q..q + b]) as u32);
+    let mut fix = Vec::with_capacity(made.fix.len());
+    for &(l, c, d) in made.fix {
+        let line = (l as usize).checked_sub(1).ok_or("q16")?;
+        if line == first {
+            if c <= qcol {
+                fix.push((l, c, d));
+            } else if c <= qcol + ca {
+                return Err("d7");
+            } else {
+                fix.push((l, c - ca + cb, d));
+            }
+        } else if line < lr {
+            fix.push((l, c, d));
+        } else if k < 0 && line < lr + n {
+            return Err("d7");
+        } else {
+            fix.push(((l as i64 + k) as u32, c, d));
+        }
+    }
+    // (the given spans, the record's with the same changes, and the made text's with them)
+    let r_new = r_old - a + b;
+    let out_r_new = out_r - a + b;
+    let spans = match (&rec.spans_in, spans_in, made.spans) {
+        (Some(was), Some(given), Some(out_spans)) => {
+            if !spans_recordable(Some(given)) {
+                return Err("d8");
+            }
+            let (at_q, at_r) = (given.at(q), given.at(r_new));
+            let edit = |s: &mut MacroSpans, q: usize, r: usize| {
+                s.replace(q, a, b, [(0, at_q)]);
+                if k > 0 {
+                    s.replace(r, 0, n, [(0, at_r)]);
+                } else if k < 0 {
+                    s.replace(r, n, 0, [(0, at_r)]);
+                }
+            };
+            let mut expect = was.clone();
+            edit(&mut expect, q, r_new);
+            if &expect != given {
+                return Err("d8");
+            }
+            let mut s = out_spans.clone();
+            edit(&mut s, out_q, out_r_new);
+            Some(s)
+        }
+        (None, None, None) => None,
+        _ => return Err("d8"),
+    };
+    // (the module scopes' source, as predict_lines has it, the edit being the text from q to past the newlines;
+    // its offsets moved past the attributes, then past the newlines)
+    let scope = match made.scope {
+        None => None,
+        Some(scope) => {
+            let (old_end, new_end) = (r_old + if k < 0 { n } else { 0 }, r_new + if k > 0 { n } else { 0 });
+            let was = &scope.source;
+            // (base: q's place in it)
+            let (source, base) = if was.len() >= old.len() - q && was.as_bytes().ends_with(&old[q..]) {
+                let base = was.len() - (old.len() - q);
+                (format!("{}{}", &was[..base], &src[q..]), base)
+            } else if was.as_bytes().starts_with(&old[..old_end]) {
+                (format!("{}{}", &src[..new_end], &was[old_end..]), q)
+            } else {
+                return Err("d9");
+            };
+            let mut offsets = scope.offsets.moved_past(base + a, b as isize - a as isize);
+            if k != 0 {
+                offsets = offsets.moved_past(base + (r_old - q - a) + b + if k < 0 { n } else { 0 }, k as isize);
+            }
+            Some(Box::new(ModuleScopeSource { source, offsets }))
+        }
+    };
+    let mut text = String::with_capacity(made.text.len() + b + n);
+    text.push_str(&made.text[..out_q]);
+    text.push_str(&src[q..q + b]);
+    text.push_str(&made.text[out_q + a..out_r]);
+    if k > 0 {
+        text.extend(std::iter::repeat_n('\n', n));
+        text.push_str(&made.text[out_r..body_end]);
+    } else {
+        text.push_str(&made.text[out_r + n..body_end]);
+    }
     text.push_str(&new_tail);
     Ok(Predicted { text, fix, spans, scope })
 }
