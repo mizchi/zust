@@ -1483,13 +1483,18 @@ impl Session {
     /// reads but leaves as they are. The build keeps in its own file only what it used, and a check's marks are not
     /// among them
     /// `all`: the earlier marks it did not use as well (a check that stopped at an error used few of them, and the
-    /// edit that fixes it wants them back). And those of a check that took fns from the last check's record (chk_took),
-    /// which looks up none of their entries: the next check of other declarations reads them
+    /// edit that fixes it wants them back). A check that took fns from the last check's record (chk_took) looks up none
+    /// of their entries, which the next check of other declarations reads: the marks are left as they are (the few fns
+    /// it checked are in the record it writes)
     fn save_check_cache(&mut self, path: &std::path::Path, all: bool) -> Result<usize, String> {
         if self.opts.no_cache {
             return Ok(0);
         }
-        if all || std::mem::take(&mut self.chk_took) {
+        if std::mem::take(&mut self.chk_took) && !all {
+            self.used.clear();
+            return Ok(0);
+        }
+        if all {
             for k in self.disk_check.keys() {
                 self.used.insert(k);
             }
