@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797432720571,
+  "lastUpdate": 1797432732436,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -435864,6 +435864,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.003,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1f8f75095c0ffc16bed23bb1b1f67abce68457a8",
+          "message": "Survey: write #2089 and #2090 as closed in issues.tsv (#2122)\n\nBoth are fixed on main 3929b22: the deref coercion of `&mut guard` and\n`None` for an `Into<Option<X>>` parameter (tracing's `parent: None`)\ngive rustc's results. The rows stay and name the fix, as the file's\nheader asks for a closed issue. #2088's row names what is left of it,\n`x.try_into()` on a capture.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T14:36:37Z",
+          "tree_id": "4e468cb479f08487c914a7c2fcda9513bcc4827c",
+          "url": "https://github.com/mizchi/zust/commit/1f8f75095c0ffc16bed23bb1b1f67abce68457a8"
+        },
+        "date": 1797432731310,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.645,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 89.655,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 86.957,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 68.421,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.068,
             "unit": "%"
           }
         ]
