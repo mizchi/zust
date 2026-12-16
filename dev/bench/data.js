@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797401580653,
+  "lastUpdate": 1797401590797,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -521757,6 +521757,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c26b7501981a02aa70a31df80099d4546a152acb"
         },
         "date": 1797391868616,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2209,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 128,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "23ebcc2a5d884fae66fe02fb54b853d5028762fa",
+          "message": "Use memory32 data layouts for Wasm guests (#2105)\n\n* Use memory32 signatures for qualified Wasm imports\n\n* Use memory32 storage for Wasm data layouts\n\n* Apply Wasm target widths to integer methods and constants\n\n* Check pointer-sized constants at the Wasm target width\n\n* Infer standard Vec conversions in generated Wasm guest bindings\n\n* Support exposed pointer addresses in Wit resources\n\n* Rotate Wasm pointer-sized integers at the target width\n\n* Align the Wasm guest probe notes with the survey\n\n* Check Wasm probe selection independently of scheduling order",
+          "timestamp": "2026-12-16T14:14:10+09:00",
+          "tree_id": "571ae9d1a90f5cb55c55532b17c83499448241ff",
+          "url": "https://github.com/mizchi/zust/commit/23ebcc2a5d884fae66fe02fb54b853d5028762fa"
+        },
+        "date": 1797401589491,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
