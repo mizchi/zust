@@ -3514,7 +3514,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
-    if sc.has("Box::") && box_fn_value(sc.src) {
+    if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
     if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
@@ -5571,7 +5571,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         });
         out.push_str(text);
         out.push('\n');
-        cur_line += text.bytes().filter(|&c| c == b'\n').count() + 1;
+        cur_line += crate::newlines::count(text.as_bytes()) + 1;
         if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
             open_impl = true;
         }
