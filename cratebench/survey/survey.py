@@ -60,6 +60,22 @@ ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR")
 TARGET = "x86_64-unknown-linux-gnu"
 WASM_TARGET = "wasm32-unknown-unknown"
 WASM_CONSUMERS = ("js-sys", "wasm-bindgen", "wit-bindgen")
+LINUX_CONSUMERS = {
+    "r-efi": 'pub fn guid_tail() -> u8 {\n'
+             '    let guid = r_efi::base::Guid::from_fields(0, 0, 0, 0, 0, &[10, 11, 12, 13, 14, 15]);\n'
+             '    guid.as_fields().5[5]\n}\n',
+    "wasm-bindgen-shared": 'pub fn export_name() -> String {\n'
+                           '    wasm_bindgen_shared::struct_function_export_name("Widget", "open")\n}\n',
+    "windows-link": 'windows_link::link!("c" "C" fn abs(value: i32) -> i32);\n'
+                    'pub fn absolute(value: i16) -> i32 {\n'
+                    '    let function: abs = abs;\n'
+                    '    unsafe { function(i32::from(value)) }\n}\n',
+    "windows-result": 'pub fn succeeded(code: i32) -> bool {\n'
+                      '    windows_result::HRESULT(code).is_ok()\n}\n',
+    "windows-strings": 'pub fn round_trip(input: &str) -> String {\n'
+                       '    let wide = windows_strings::HSTRING::from(input);\n'
+                       '    format!("{}", wide.display())\n}\n',
+}
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
 # Platform-specific crates are skipped unless the survey has a probe for their target.
@@ -210,7 +226,7 @@ def cmd_list(a):
     for c in top:
         name = c["name"]
         cat = known.get(name) or category_of(name, api(f"crates/{name}")["crate"].get("categories") or [])
-        kind = "other-platform" if OTHER_PLATFORM.match(name) else "lib"
+        kind = "other-platform" if name not in LINUX_CONSUMERS and OTHER_PLATFORM.match(name) else "lib"
         rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
                      kind, cat, ""])
     top_rows = {row[1]: row for row in rows}
@@ -426,7 +442,7 @@ def probe(r, work, jobs, tests):
     elif wasm:
         source.write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
     else:
-        source.write_text("")
+        source.write_text(LINUX_CONSUMERS.get(name, ""))
     shutil.copy(LOCK, d / "Cargo.lock")
     out = base(r, status=None, graph=0, lines=0, seconds=0)
     packages = {}
@@ -557,6 +573,8 @@ def base(r, **kw):
                blocked_by=[])
     if wasm_profile(r):
         out.update(kind="lib", target=WASM_TARGET)
+    elif r["name"] in LINUX_CONSUMERS:
+        out["target"] = TARGET
     return out | kw
 
 

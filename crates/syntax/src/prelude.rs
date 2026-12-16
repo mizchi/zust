@@ -2973,7 +2973,8 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
-    if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
+    let expects_vec = need.contains("Vec") || (need.contains("String") && need.contains("from_utf8"));
+    if need.contains(VEC_FROM) || expects_vec && (need.contains("into") || sc.has("From")) {
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
