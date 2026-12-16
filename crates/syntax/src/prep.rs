@@ -266,7 +266,7 @@ pub(crate) fn prep_to_flatten(
     };
     let scope_end = |text: &str| match module_scope_lines {
         Some(0) => 0,
-        Some(lines) => text.match_indices('\n').nth(lines - 1).map_or(text.len(), |(at, _)| at),
+        Some(lines) => memchr::memchr_iter(b'\n', text.as_bytes()).nth(lines - 1).unwrap_or(text.len()),
         None => text.len(),
     };
     let own = &s2[..scope_end(s2)];
@@ -372,7 +372,7 @@ pub(crate) fn prep_after_flattening(
             if multiple_layers {
                 // The incremental path joins chunks in input order. Keep children with the
                 // chunk they came from, including when several items start on the same line.
-                let mut newlines = body.match_indices('\n').map(|(i, _)| i);
+                let mut newlines = memchr::memchr_iter(b'\n', body.as_bytes());
                 let sep = newlines.nth(first_appended_line - 1).unwrap();
                 let mut start = sep;
                 let mut pieces = Vec::with_capacity(info.len());

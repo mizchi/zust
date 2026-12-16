@@ -5318,15 +5318,14 @@ impl Session {
                 Some(_) => out_dir.join(format!("{exe_name}.wasm").as_str()),
                 None => out_dir.join(exe_name),
             };
-            // (what this executable is linked from: the crates' names, fingerprints and objects' sizes and times, kept
+            // (what this executable is linked from: the linker, the crates' names and objects' sizes and times, kept
             //  next to it. An unchanged object is not enough when another bin crate wrote this executable last (`exe=`
-            //  moved between crates), and an object written again is linked again (a `--no-cache` build has no
-            //  fingerprints, also one that stopped before its links))
-            let mut stamp = String::new();
+            //  moved between crates), and an object written again is linked again (a `--no-cache` build, also one that
+            //  stopped before its links). Not the crates' fingerprints: an edit whose object came out the same, a doc
+            //  comment or a derive's expansion of it, links the same executable again)
+            let mut stamp = format!("linker {:?} {:?}\n", self.opts.linker, self.opts.target);
             for j in std::iter::once(i).chain(deps.iter().copied()) {
                 stamp.push_str(&crates[j].name);
-                stamp.push(' ');
-                stamp.push_str(&std::fs::read_to_string(out_dir.join(format!("{}.fp", crates[j].name).as_str())).unwrap_or_default());
                 if let Ok(m) = std::fs::metadata(out_dir.join(format!("{}.o", crates[j].name).as_str())) {
                     let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
                     stamp.push_str(&format!(" {} {t}", m.len()));
@@ -5338,7 +5337,9 @@ impl Session {
                 let _ = writeln!(stamp, "native {:?} {:?}", archive, file_stat(archive.as_path()));
             }
             let stamp_path = out_dir.join(format!("{exe_name}.linked").as_str());
-            if !changed[i] && !deps.iter().any(|&j| changed[j]) && exe.exists() && std::fs::read_to_string(stamp_path.as_path()).is_ok_and(|s| s == stamp) {
+            // (and the executable's size and time after the link: one replaced since is linked again)
+            let linked = |exe: &std::path::Path| format!("{stamp}exe {:?}\n", file_stat(exe));
+            if !changed[i] && !deps.iter().any(|&j| changed[j]) && exe.exists() && std::fs::read_to_string(stamp_path.as_path()).is_ok_and(|s| s == linked(exe.as_path())) {
                 continue;
             }
             // (no stamp while linking: a link that fails is tried again, also by a `--no-cache` build that leaves the
@@ -5363,7 +5364,7 @@ impl Session {
                     self.opts.link(&refs, exe.as_path())?;
                 }
             }
-            let _ = crate::fsw::write(stamp_path.as_path(), &stamp);
+            let _ = crate::fsw::write(stamp_path.as_path(), linked(exe.as_path()));
             rep.linked += 1;
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms  link {} objects", format!("link {}", c.name), (now_ns() - t1) as f64 / 1e6, objs.len());

@@ -155,6 +155,17 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut defs = vec![];
     let ar = arities(s, &toks, &mut defs);
+    // (the arity of each (type, name) as `ar.iter().find(..)` takes it, its first: a crate's text has thousands)
+    let first_ar: std::cell::OnceCell<crate::fxhash::FxMap<(&str, &str), usize>> = std::cell::OnceCell::new();
+    let first_of = |t: &str, n: &str| -> Option<usize> {
+        first_ar.get_or_init(|| {
+            let mut m = crate::fxhash::FxMap::default();
+            for a in &ar {
+                m.entry((a.0.as_str(), a.1.as_str())).or_insert(a.2);
+            }
+            m
+        }).get(&(t, n)).copied()
+    };
     // (the braces around token p open a struct literal: `Bar {`, `Self {`, `m::Bar {`, `E::V {` after what begins
     // an expression, outside an enum's body)
     let literal_brace = |p: usize, defs: &[(usize, usize)]| -> bool {
@@ -446,15 +457,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let n = match (ty, name) {
             ("" | "Option", "Some") | ("" | "Result", "Ok") | ("" | "Result", "Err") => Some(1),
             // Tuple structs only in call argument position (to tell them from type positions like `(u32, Wrapper)`)
-            ("", _) => ar
-                .iter()
-                .find(|a| a.0.is_empty() && a.1 == *name)
+            ("", _) => first_of("", name)
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
                 .filter(|_| call_argument
                     || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>')))
                     || field)
-                .map(|a| a.2)
                 // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
                 // and the name is a call's argument)
                 .or_else(|| {
@@ -477,7 +485,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                         && call_argument)
                     .then_some(1)
                 }),
-            (t, _) => ar.iter().find(|a| a.0 == t && a.1 == *name).map(|a| a.2).or_else(|| {
+            (t, _) => first_of(t, name).or_else(|| {
                 // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program declares no type of the
                 // name, an enum of unit variants too (`enum Bound { Included, Excluded }`, whose arities are none))
                 matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))

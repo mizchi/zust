@@ -164,6 +164,18 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let r = s.build_workspace(&crates, &out).unwrap();
     let rebuilt: Vec<&str> = r.crates.iter().filter(|(_, c)| c.fns_compiled + c.fns_hit > 0).map(|(n, _)| n.as_str()).collect();
     assert_eq!(rebuilt, ["util"], "body change only");
+    // A comment: the objects come out the same, and the executable linked from them is kept, but not one replaced
+    // since its link
+    let t0 = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, t0.replace("pub fn calls() -> u32 { unsafe { CALLS } }", "pub fn calls() -> u32 { unsafe { CALLS } } // the same")).unwrap();
+    let r = s.build_workspace(&crates, &out).unwrap();
+    assert_eq!((r.objects_written, r.linked), (0, 0), "a comment: {r:?}");
+    std::fs::write(out.join("app"), b"not the program").unwrap();
+    let r = s.build_workspace(&crates, &out).unwrap();
+    assert_eq!((r.objects_written, r.linked), (0, 1), "the executable replaced");
+    let (o, _, _) = run(&out.join("app"), &dir, 1);
+    assert!(o.starts_with("(9, -12)"), "{o}");
+    std::fs::write(&lib, t0).unwrap();
     // Changing the signature of a fn that geom uses recompiles geom too (the same behavior as the one built with rustc)
     let geom = dir.join("geom/src/lib.rs");
     let t = std::fs::read_to_string(&lib).unwrap().replace("pub fn helper(x: i64) -> i64 { let _ = 0u8; unsafe { CALLS += 2; } x * 3 }", "pub fn helper(x: i32) -> i64 { unsafe { CALLS += 2; } x as i64 * 3 }");

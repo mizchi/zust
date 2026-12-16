@@ -3948,16 +3948,23 @@ impl<'a> StableHoist<'a> {
         if self.parent.is_empty() {
             self.parent = vec![u32::MAX; self.toks.len()];
             let mut open: Vec<u32> = vec![];
-            for k in 0..self.toks.len() {
-                match self.sym(k) {
-                    b'{' => {
-                        self.parent[k] = open.last().copied().unwrap_or(u32::MAX);
-                        open.push(k as u32);
-                    }
-                    b'}' => {
-                        open.pop();
-                    }
-                    _ => {}
+            // (by the text's braces: the symbol token that starts at one, if a token does)
+            let mut k = 0;
+            for at in memchr::memchr2_iter(b'{', b'}', self.s) {
+                while k < self.toks.len() && self.toks[k].1 < at {
+                    k += 1;
+                }
+                if k == self.toks.len() {
+                    break;
+                }
+                if self.toks[k].1 != at || self.toks[k].0 != 1 {
+                    continue;
+                }
+                if self.s[at] == b'{' {
+                    self.parent[k] = open.last().copied().unwrap_or(u32::MAX);
+                    open.push(k as u32);
+                } else {
+                    open.pop();
                 }
             }
         }
@@ -7376,7 +7383,7 @@ fn trait_import_scopes(
         }
     };
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
-    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src.as_bytes()).collect();
     // (the line and the column in chars of a token; the tokens are asked for in order: the column of the last one
     // asked for on the same line is counted on from)
     let last = std::cell::Cell::new((usize::MAX, 0usize, 0u32));
@@ -7504,7 +7511,7 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
     };
     let text = |k: usize| toks.get(k).map_or(&b""[..], |&(_, lo, hi)| &s[lo..hi]);
     let is_sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
-    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src.as_bytes()).collect();
     let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
     let mut previous = (0u32, 0usize, 0u32);
     let mut position_of = |k: usize| {
@@ -11646,11 +11653,23 @@ fn format_string_arg(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
 fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut out = vec![false; toks.len()];
-    let mut k = 0;
-    while k + 2 < toks.len() {
-        let protected = if sym(k, b'#') && (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))) {
-            Some(if sym(k + 1, b'[') { k + 1 } else { k + 2 })
-        } else if toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
+    // (from the text's `#` and `!`, the tokens that begin an attribute or a macro's call, found by their places:
+    // the tokens before one are passed as they are, and those of a protected one's brackets skipped)
+    let (mut next, mut from) = (0usize, 0usize);
+    for at in memchr::memchr2_iter(b'#', b'!', s) {
+        let j = from + toks[from..].partition_point(|t| t.1 < at);
+        from = j;
+        if j >= toks.len() || toks[j].1 != at || toks[j].0 != 1 || toks[j].2 != at + 1 {
+            continue;
+        }
+        let hash = s[at] == b'#';
+        let Some(k) = (if hash { Some(j) } else { j.checked_sub(1) }) else { continue };
+        if k < next || k + 2 >= toks.len() {
+            continue;
+        }
+        let protected = if hash {
+            (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))).then(|| if sym(k + 1, b'[') { k + 1 } else { k + 2 })
+        } else if toks[k].0 == 0 && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
             out[k] = true;
             // stringify! quotes its token tree before value-name resolution.
             (&s[toks[k].1..toks[k].2] == b"stringify").then_some(k + 2)
@@ -11672,10 +11691,8 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
                 e += 1;
             }
             out[open..e.min(toks.len())].fill(true);
-            k = e + 1;
-            continue;
+            next = e + 1;
         }
-        k += 1;
     }
     out
 }
