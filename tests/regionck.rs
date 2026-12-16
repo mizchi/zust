@@ -17759,3 +17759,64 @@ fn part176_conversions_of_generic_impl_trait_results() {
         ("pub fn foo<T>(t: T) -> impl Into<[T; 1]> { [t] }\npub fn m() -> [u8; 1] { let a: [u8; 1] = foo(7).into(); let _b: [u8; 1] = foo(8).into(); a }\n", None, None),
     ]);
 }
+
+#[test]
+fn part177_one_type_of_values_with_diverging_values_and_their_own_bindings() {
+    // Part 171's check of values that must have one type (`async` blocks and `impl Trait` results at arrays, `vec!`,
+    // `match` arms, `if` / `else if` chains and arguments of one type parameter), with a value of type `!` first
+    // (`[panic!(), async {}, async {}]`: the next value gives the type) or as a branch (`else if c { return; }`), a
+    // branch's own `let`s and an arm's own pattern bindings in scope (`{ let a = b; a }` is `b`), `vec!` elements
+    // with `;` inside them, `same::<_>(..)`, and `Ok(..)` of a program's own `fn Ok` (not `Result`'s: no E0282)
+    part118_cases(&[
+        ("pub fn m() { let _v = [panic!(), async {}, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m() { let _v = vec![panic!(), async {}, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m(n: u8) { let _v = match n { 0 => panic!(), 1 => async {}, _ => async {} }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn same<T>(_: T, _: T, _: T) {}\npub fn m() { same(panic!(), async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m(flag: bool) { let a = async {}; let b = async {}; let _x = if flag { let a = b; a } else { b }; drop(a); }\n", None, None),
+        ("pub fn m(n: u8) { let a = async {}; let b = async {}; let _x = match n { 0 => { let a = b; a } _ => b }; drop(a); }\n", None, None),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(flag: bool, other: bool) { let _x = if flag { one() } else if other { return; } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("pub fn m() { let _v = vec![async { let _n = 1; }, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn same<T>(_: T, _: T) {}\npub fn m() { same::<_>(async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("#[allow(non_snake_case)]\npub fn Ok(_: ()) -> Result<(), u8> { Result::Ok(()) }\npub fn m() { let _c = || { let _: () = Err(1u8)?; Ok(()) }; }\n", None, None),
+        ("pub fn m() { let _v = vec![async {}; 1]; }\n", Some((1, "the trait bound `__AsyncFut<()>: Clone` is not satisfied (for `T`)")), Some((1, "the trait bound `__AsyncFut<()>: Clone` is not satisfied (for `T`)"))),
+        ("pub fn m(flag: bool) { let a = async {}; let b = async {}; let _x = if flag { a } else { b }; }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("pub fn m() { let _v = [todo!(), async {}, async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m() { let _v = [async {}, panic!(), async {}]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m() { let _v = [1, panic!(), 2]; }\n", None, None),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m() { let _v = [unreachable!(), one(), two()]; }\n", Some((3, "mismatched types: expected `impl Copy`, found `impl Copy`")), Some((3, "mismatched types: expected `impl Copy`, found `impl Copy`"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m() { let _v = [unreachable!(), one(), one()]; }\n", None, None),
+        ("pub fn m(n: u8) { let _v = match n { 0 => { return; } 1 => async {}, _ => async {} }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m(n: u8) { let _v = match n { 0 => unimplemented!(), _ => async {} }; }\n", None, None),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(n: u8) { let _v = match n { 0 => panic!(), 1 => one(), _ => two() }; }\n", Some((3, "`match` arms have incompatible types")), Some((3, "`match` arms have incompatible types"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(n: u8) { let _v = match n { 0 => panic!(), 1 => one(), _ => one() }; }\n", None, None),
+        ("pub fn m() { let a = async {}; let b = async {}; let _x = match Some(b) { Some(a) => a, None => async {} }; drop(a); }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m() { let a = async {}; let b = async {}; let _x = match Some(1) { Some(_) => a, None => b }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m(flag: bool) { let a = async {}; let b = async {}; let _x = if flag { let a = b; a } else { a }; }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("pub fn m(flag: bool) { let a = async {}; let b = async {}; let _x = if flag { let c = a; c } else { b }; }\n", Some((1, "`if` and `else` have incompatible types")), Some((1, "`if` and `else` have incompatible types"))),
+        ("pub fn m() { let a = async {}; let b = async {}; let _v = [{ let a = b; a }, b]; drop(a); }\n", Some((1, "use of moved value: `b` (moved at 1:70)")), Some((1, "use of moved value: `b` (moved at 1:70)"))),
+        ("pub fn m() { let a = async {}; let b = async {}; let _v = [{ let a = b; a }, a]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(flag: bool, other: bool) { let _x = if flag { one() } else if other { panic!() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(flag: bool, other: bool) { let _x = if flag { one() } else if other { return; } else { one() }; }\n", None, None),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(flag: bool, other: bool) { let _x = if flag { return; } else if other { one() } else { two() }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(flag: bool, other: bool) { let _x = if flag { one() } else if other { two() } else { return; }; }\n", Some((3, "`if` and `else` have incompatible types")), Some((3, "`if` and `else` have incompatible types"))),
+        ("pub fn same<T>(_: T, _: T, _: T) {}\npub fn m() { same(todo!(), async {}, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn same<T>(_: T, _: T, _: T) {}\npub fn m() { let a = async {}; same(panic!(), a, async {}); }\n", Some((2, "mismatched types: expected `async` block, found a different `async` block")), Some((2, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn same<T>(_: T, _: T) {}\npub fn m() { same(panic!(), one()); }\n", None, None),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn same<T>(_: T, _: T) {}\npub fn m() { same::<_>(one(), two()); }\n", Some((4, "mismatched types: expected `impl Copy`, found `impl Copy`")), Some((4, "mismatched types: expected `impl Copy`, found `impl Copy`"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn same<T>(_: T, _: T) {}\npub fn m() { same::<_>(one(), one()); }\n", None, None),
+        ("pub fn same<T>(_: T, _: T) {}\npub fn m() { same::<u8>(1, 2); }\n", None, None),
+        ("pub fn m() { let _v = vec![async { let _n = 1; }, async { let _k = 2; }]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m() { let _v = vec![{ let _n = 1; 1 }, 2]; }\n", None, None),
+        ("pub fn m() { let _v = vec![(); 2]; let _w = vec![\";\", \"a\"]; }\n", None, None),
+        ("pub fn m() { let _v = vec![async { \";\" }, async { \"b\" }]; }\n", Some((1, "mismatched types: expected `async` block, found a different `async` block")), Some((1, "mismatched types: expected `async` block, found a different `async` block"))),
+        ("pub fn m() { let _c = || { let _: () = Err(1u8)?; Ok(()) }; }\n", Some((1, "type annotations needed")), Some((1, "type annotations needed"))),
+        ("mod n {\n    #[allow(non_snake_case)]\n    pub fn Ok(_: ()) -> Result<(), u8> { Result::Ok(()) }\n}\nuse n::Ok;\npub fn m() { let _c = || { let _: () = Err(1u8)?; Ok(()) }; }\n", None, None),
+        ("pub fn m() { let _c = || { let _: () = Err(1u8)?; Result::Ok(()) }; let _ = Ok::<u8, u8>(1); }\n", Some((1, "type annotations needed")), Some((1, "type annotations needed"))),
+        ("pub fn m() { let a = async {}; let b = async {}; let _x = match Some(b) { Some(a) => a, None => panic!() }; drop(a); }\n", None, None),
+        ("pub fn m() { let a = async {}; let b = async {}; let _x = match Some(b) { Some(c) => c, None => a }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m(n: u8) { let a = async {}; let b = async {}; let _x = match n { 0 => a, k => { let _ = k; b } }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m(n: u8) { let a = async {}; let _x = match n { 0 => a, a => { let _ = a; async {} } }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        ("pub fn m() { let a = async {}; let b = async {}; let _x = match (b, 1) { (a, _) => a, }; drop(a); }\n", None, None),
+        ("pub fn m(o: Option<u8>) { let a = async {}; let _x = match o { None => a, Some(a) => { let _ = a; async {} } }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+    ]);
+}
