@@ -86,6 +86,10 @@ For `js-sys`, `wasm-bindgen`, and `wit-bindgen`, the survey builds a small consu
 `wasm32-unknown-unknown` and includes that target in the report. The `wit-bindgen` probe also runs the Wasm guest
 with Node.js.
 
+The Linux probes exercise `r-efi` GUID fields, `wasm-bindgen-shared` export names, and the
+`windows-link` Unix macro expansion on `x86_64-unknown-linux-gnu`. The same target checks
+`windows-result` HRESULT predicates and `windows-strings` Unicode conversion.
+
 The probe's target directory is deleted after it; `check.log` and `build.log` stay in the probe's directory.
 
 ## Statuses
