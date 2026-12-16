@@ -3016,8 +3016,13 @@ impl Cx<'_> {
             };
             if !op.is_empty() && self.peek(recv).is_some_and(|t| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)) {
                 // (each of the argument's references taken off: `x.eq(&&&2)` deref-coerces it to `&u8`)
-                let mut rhs = margs[0].clone();
-                for _ in 0..self.arg_ref_depth(&margs[0]).max(1) {
+                let depth = self.arg_ref_depth(&margs[0]).max(1);
+                // Pass the comparison type to a shared temporary such as `&value.into()`.
+                let (mut rhs, depth) = match strip_paren(&margs[0]) {
+                    Expr::Ref(false, value) if !is_place_expr(value) => (paren((**value).clone()), depth - 1),
+                    _ => (margs[0].clone(), depth),
+                };
+                for _ in 0..depth {
                     rhs = Expr::Unary("*".into(), Box::new(paren(rhs)), crate::parse::Span::default());
                 }
                 let b = Expr::Binary(op.into(), Box::new(paren((**recv).clone())), Box::new(rhs), msp);
@@ -3753,7 +3758,7 @@ impl Cx<'_> {
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
-                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Char | Ty::Struct(_) | Ty::Array(..)) => Some(t),
+                (Some(t), _) if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Struct(_) | Ty::Array(..)) => Some(t),
                 (_, Some(r)) => self.conversion_bound_target(recv, r, "Into").or(target),
                 _ => target,
             };
@@ -3836,12 +3841,13 @@ impl Cx<'_> {
                             return self.call_fn(id, None, &args, None, Some(t), SP);
                         }
                     }
-                    Some(t) if t.is_int() || t.is_float() || t == Ty::Char && rt == Some(Ty::U8) => {
+                    Some(t) if t.is_int() || t.is_float() || t == Ty::Char && rt == Some(Ty::U8)
+                        || t == Ty::Bool && !self.prog.prim_from_is_std("bool") => {
                         // (a value of a type of the program's, `impl From<J> for f64`: that `from`; a number's is the
                         // widening cast)
                         let num = self.peek(recv).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char));
                         let tn = self.prog.tn(t);
-                        let e = if !num && self.trait_candidate(&format!("{tn}::from"), "From").is_some() {
+                        let e = if t == Ty::Bool || !num && self.trait_candidate(&format!("{tn}::from"), "From").is_some() {
                             let mut fp = path_of(&tn);
                             fp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
                             Expr::Call(Box::new(Expr::Path(None, fp)), vec![recv.clone()])
