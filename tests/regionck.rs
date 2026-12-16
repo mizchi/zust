@@ -18667,3 +18667,63 @@ fn part187_scalar_hidden_types_against_asref_and_asmut_with_the_programs_impls()
         ("pub fn f() -> impl AsRef<u8> { 1u8 }\n", Some((1, "the trait bound `u8: AsRef<u8>` is not satisfied")), Some((1, "the trait bound `u8: AsRef<u8>` is not satisfied"))),
     ]);
 }
+
+#[test]
+fn part188_impl_trait_results_capture_every_lifetime_in_edition_2024_and_in_traits() {
+    // An `impl Trait` result of a trait's method or of its impl's captures every lifetime in scope in every edition,
+    // and any other's does in edition 2024: its hidden type's region is one of them (or 'static), and a region that
+    // is the intersection of two (`pick(a, b)` of `&'a u8` and `&'b u8`) is none (E0700). A `use<..>` list names the
+    // lifetimes it may be. Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f<'a>(&'a self) -> impl Tr; }\npub struct S(u8);\nimpl M for S { fn f<'a>(&'a self) -> impl Tr { &self.0 } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f(&self) -> impl Tr; }\npub struct S(u8);\nimpl M for S { fn f(&self) -> impl Tr { &self.0 } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f(&self, b: &u8) -> impl Tr; }\npub struct S(u8);\nimpl M for S { fn f(&self, b: &u8) -> impl Tr { b } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn g(&self) -> &u8; fn f(&self) -> impl Tr { self.g() } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct W<'x>(&'x u8);\npub trait M { fn f(&self) -> impl Tr; }\nimpl<'x> M for W<'x> { fn f(&self) -> impl Tr { self.0 } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f<'a>(&'a self, v: &'a [u8]) -> impl Iterator<Item = &'a u8>; }\npub struct S;\nimpl M for S { fn f<'a>(&'a self, v: &'a [u8]) -> impl Iterator<Item = &'a u8> { v.iter() } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f<'a, 'b>(&'a self, b: &'b u8) -> impl Tr; }\npub struct S(u8);\nimpl M for S { fn f<'a, 'b>(&'a self, b: &'b u8) -> impl Tr { pick(&self.0, b) } }\n", Some((6, "captures lifetime that does not appear in bounds")), Some((6, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f(&self, b: &u8) -> impl Tr; }\npub struct S(u8);\nimpl M for S { fn f(&self, b: &u8) -> impl Tr { pick(&self.0, b) } }\n", Some((6, "captures lifetime that does not appear in bounds")), Some((6, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub trait M { fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr where 'a: 'b; }\npub struct S;\nimpl M for S { fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr where 'a: 'b { pick(a, b) } }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f(a: &u8) -> impl Tr { a }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a>(a: &'a u8, b: &'a u8) -> impl Tr { pick(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, _b: &'b u8) -> impl Tr { a }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b: 'a>(a: &'a u8, b: &'b u8) -> impl Tr { pick(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f(a: &u8, b: &u8) -> impl Tr { pick(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr { pick(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(c: bool, a: &'a u8, b: &'b u8) -> impl Tr { if c { a } else { b } }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a>(c: bool, a: &'a u8, b: &'a u8) -> impl Tr { if c { a } else { b } }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr {\n    let r = pick(a, b);\n    r\n}\n", Some((6, "captures lifetime that does not appear in bounds")), Some((6, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f(a: &u8) -> impl Tr { static X: u8 = 1; let _ = a; &X }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr + 'a { pick(a, b) }\n", Some((4, "lifetime may not live long enough")), Some((4, "lifetime may not live long enough"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr + use<'a, 'b> { pick(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b: 'a>(a: &'a u8, b: &'b u8) -> impl Tr + use<'a, 'b> { pick(a, b) }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, _b: &'b u8) -> impl Tr + use<'a> { a }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(_a: &'a u8, b: &'b u8) -> impl Tr + use<'a> { b }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr + use<'a, 'b> { let _ = b; a }\n", None, None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct S(u8);\nimpl S { pub fn f(&self, _b: &u8) -> impl Tr { &self.0 } }\n", Some((5, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct S(u8);\nimpl S { pub fn f(&self, b: &u8) -> impl Tr { pick(&self.0, b) } }\n", Some((5, "captures lifetime that does not appear in bounds")), Some((5, "captures lifetime that does not appear in bounds"))),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct W<'x>(&'x u8);\nimpl<'x> W<'x> { pub fn f(&self, b: &'x u8) -> impl Tr { pick(self.0, b) } }\n", Some((5, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct W<'x>(&'x u8);\nimpl<'x> W<'x> { pub fn f<'b>(&self, b: &'b u8) -> impl Tr { pick(self.0, b) } }\n", Some((5, "captures lifetime that does not appear in bounds")), Some((5, "captures lifetime that does not appear in bounds"))),
+        ("pub struct P<'x>(pub &'x u8, pub &'x u8);\npub trait Tr {}\nimpl Tr for P<'_> {}\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr { P(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), Some((4, "captures lifetime that does not appear in bounds"))),
+        ("pub struct P<'x, 'y>(pub &'x u8, pub &'y u8);\npub trait Tr {}\nimpl Tr for P<'_, '_> {}\npub fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Tr { P(a, b) }\n", Some((4, "captures lifetime that does not appear in bounds")), None),
+        ("pub fn f<'a>(v: &'a [u8], w: &'a [u8]) -> impl Iterator<Item = &'a u8> { v.iter().chain(w.iter()) }\n", None, None),
+        ("pub fn f(v: &[u8]) -> impl Iterator<Item = u8> { v.iter().copied() }\n", Some((1, "captures lifetime that does not appear in bounds")), None),
+        ("pub fn f(v: &mut Vec<u8>) -> impl Iterator<Item = &u8> { v.iter() }\n", None, None),
+        ("pub fn f<'a, 'b>(v: &'a [u8], w: &'b [u8]) -> impl Iterator<Item = (&'a u8, &'b u8)> { v.iter().zip(w.iter()) }\n", None, None),
+        ("pub fn f(a: &u8) -> impl Fn() -> u8 + '_ { move || *a }\n", None, None),
+        ("pub fn f(s: &str) -> impl std::fmt::Display + '_ { s }\n", None, None),
+        ("pub fn f(s: &str, t: &str) -> impl std::fmt::Display { if s.len() > 1 { s } else { t } }\n", Some((1, "captures lifetime that does not appear in bounds")), Some((1, "captures lifetime that does not appear in bounds"))),
+        ("pub fn f(s: &str, t: &str) -> impl std::fmt::Display { let _ = t; s }\n", Some((1, "captures lifetime that does not appear in bounds")), None),
+        ("pub fn f(s: &String) -> impl std::fmt::Debug { s.as_str() }\n", Some((1, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct S(u8);\nimpl S { pub fn f(&self, b: &u8) -> impl Tr { b } }\n", Some((5, "captures lifetime that does not appear in bounds")), None),
+        ("pub trait Tr {}\nimpl<'a> Tr for &'a u8 {}\npub fn pick<'c>(a: &'c u8, _b: &'c u8) -> &'c u8 { a }\npub struct S(u8);\nimpl S { pub fn f(&mut self, b: &u8) -> impl Tr { let _ = &self.0; b } }\n", Some((5, "captures lifetime that does not appear in bounds")), None),
+        ("pub struct S(Vec<u8>);\nimpl S { pub fn f(&self, w: &[u8]) -> impl Iterator<Item = &u8> { w.iter() } }\n", Some((2, "lifetime may not live long enough")), Some((2, "lifetime may not live long enough"))),
+        ("pub struct S(Vec<u8>);\nimpl S { pub fn f(&self, w: &[u8]) -> impl Iterator<Item = u8> { w.iter().copied() } }\n", Some((2, "captures lifetime that does not appear in bounds")), None),
+        ("pub struct S(Vec<u8>);\nimpl S { pub fn f(&self, _w: &[u8]) -> impl Iterator<Item = u8> + '_ { self.0.iter().copied() } }\n", None, None),
+        ("pub struct S(Vec<u8>);\nimpl S { pub fn f<'w>(&self, w: &'w [u8]) -> impl Iterator<Item = u8> + 'w { w.iter().copied() } }\n", None, None),
+        ("pub trait M { fn f(&self, w: &[u8]) -> impl Iterator<Item = u8>; }\npub struct S;\nimpl M for S { fn f(&self, w: &[u8]) -> impl Iterator<Item = u8> { w.iter().copied() } }\n", None, None),
+        ("pub trait M { fn f(&self) -> impl Iterator<Item = u8>; }\npub struct S(Vec<u8>);\nimpl M for S { fn f(&self) -> impl Iterator<Item = u8> { self.0.iter().copied() } }\n", None, None),
+        ("pub trait M { fn f(&self) -> impl std::fmt::Debug; }\npub struct S(String);\nimpl M for S { fn f(&self) -> impl std::fmt::Debug { &self.0 } }\n", None, None),
+        ("pub trait M { fn f(&self) -> impl std::fmt::Debug + 'static; }\npub struct S(String);\nimpl M for S { fn f(&self) -> impl std::fmt::Debug + 'static { &self.0 } }\n", Some((3, "lifetime may not live long enough")), Some((3, "lifetime may not live long enough"))),
+    ]);
+}

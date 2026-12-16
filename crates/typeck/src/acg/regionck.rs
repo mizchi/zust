@@ -58,8 +58,12 @@ pub struct Rg {
     pub opaque_lt: Option<String>,
     pub opaque_lt_r: Option<u32>,
     /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
-    /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
+    /// hidden type must be one of them or 'static (rustc's member constraints, E0700). Those a `use<..>` list names;
+    /// "*" for every lifetime in scope (edition 2024, a trait's method or its impl's)
     pub member_lts: Option<Vec<String>>,
+    /// With member_lts, bounds that name no lifetime, written or elided (`-> impl Tr`): the hidden type's regions are
+    /// none the signature's elision gives, of `&self` (`fn f(&self, b: &u8) -> impl Tr { b }`)
+    pub member_unwritten: bool,
     /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
     /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
     /// lifetime (rg_opaque_obligations)
@@ -2850,20 +2854,22 @@ impl RgSt {
                     radj[b as usize].push((a, sp));
                 }
             }
-            // (the universal regions (and 'static) first met from r along g, with the edge that meets each)
+            // (the universal regions (and 'static) first met from r along g, with the edge from r on the way to each:
+            // the value returned, `pick(a, b)`, as rustc's hidden type's span)
             let first_univ = |r: u32, g: &[Vec<(u32, Sp)>]| -> Vec<(usize, Sp)> {
                 let mut seen = vec![false; n];
                 seen[r as usize] = true;
-                let (mut st, mut out) = (vec![r], vec![]);
-                while let Some(x) = st.pop() {
+                let (mut st, mut out) = (vec![(r, None)], vec![]);
+                while let Some((x, from)) = st.pop() {
                     for &(y, sp) in &g[x as usize] {
                         if seen[y as usize] {
                             continue;
                         }
                         seen[y as usize] = true;
+                        let from = from.unwrap_or(sp);
                         match ix(y) {
-                            Some(j) => out.push((j, sp)),
-                            None => st.push(y),
+                            Some(j) => out.push((j, from)),
+                            None => st.push((y, Some(from))),
                         }
                     }
                 }
@@ -3123,7 +3129,7 @@ impl Cx<'_> {
             (r, _) => r,
         };
         rg.implied_partial = trees.iter().any(|t| t.is_none()) || ret.is_none();
-        rg.ret = ret.filter(|_| !bad);
+        rg.ret = ret.filter(|_| !bad && !(rg.member_unwritten && rg.member_lts.is_some()));
         // (an `impl Trait` result with no region among the parameters: its hidden type's regions are 'static)
         // (or one written `+ 'static`: `fn f<T>(x: T) -> impl Any + 'static`, its hidden type T must be 'static (E0310))
         // (not a closure, nor what holds one: its tree is of the variables it captures, not of the places it uses (RFC
@@ -3236,7 +3242,13 @@ impl Cx<'_> {
             // each to be one of those lifetimes or 'static (`impl Trait<'y>` of a `Cell<&'x u32>`: 'x must be 'y,
             // impl-trait/region-escape-via-bound.rs). Not of a closure, whose tree is of its captures)
             if let Some(names) = rg.member_lts.take().filter(|_| rg.ret.is_none() && !holds_closure(prog, ret_t, 0)) {
-                let choices: Option<Vec<u32>> = names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                // ("*": every lifetime in scope, edition 2024's capture of them all: the universal regions so far, those
+                // of the fn's lifetimes and of the elided ones of its parameters)
+                let choices: Option<Vec<u32>> = if names.len() == 1 && names[0] == "*" {
+                    Some(rg.univ.iter().filter(|u| u.1.starts_with('\'')).map(|u| u.0).collect())
+                } else {
+                    names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect()
+                };
                 if let Some(mut choices) = choices {
                     if let Some(tr) = rg.fresh(prog, ret_t).filter(|t| !t.is_empty()) {
                         choices.push(STATIC);
