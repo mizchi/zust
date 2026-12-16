@@ -5562,6 +5562,15 @@ impl Session {
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
         }
+        // (a check's: its codegen only checks, making no machine code (ZUSTC_CHECK_CODEGEN=1: it makes it too), and an
+        // editor's records the types it finds (record_types). Set here, as its bodies are checked beside the full
+        // preparation (check_bodies), of this analysis as it is)
+        if self.checking {
+            a.inl.check_only = std::env::var_os("ZUSTC_CHECK_CODEGEN").is_none();
+            if self.record_types {
+                a.inl.record = Some(Mutex::new(FxMap::default()));
+            }
+        }
         // (this analysis's summaries for the next, by key. The last ones it did not take are dropped)
         if let Some(mut k) = keep {
             k.clear();
@@ -17433,6 +17442,13 @@ fn syn_sendable(t: &crate::types::TySyn) -> bool {
 type Checked = R<(Vec<u32>, Option<Vec<u8>>)>;
 
 impl Session {
+    /// How many forked children check_many shares n fns between (1: checked here)
+    fn check_jobs(&self, a: &Analysis, n: usize, check_only: bool) -> usize {
+        let per_job = std::env::var("ZUSTC_CHECK_FORK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1);
+        // (not when recording types: a child's records would stay in it)
+        if check_only && a.inl.record.is_none() { self.opts.jobs.min(n / per_job).max(1) } else { 1 }
+    }
+
     /// Checks ids, in forked children when there are many (#101): child k checks ids[i] with i % jobs == k and sends
     /// back each one's Blob (encoded by name, as a parallel build's children do) or its error. The parent reads them
     /// back in the order of ids, which requests again the instances each one requested, so what follows (the
@@ -17455,9 +17471,7 @@ impl Session {
             }
             Ok((req, Some(e)))
         };
-        let per_job = std::env::var("ZUSTC_CHECK_FORK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1);
-        // (not when recording types: a child's records would stay in it)
-        let jobs = if check_only && a.inl.record.is_none() { self.opts.jobs.min(ids.len() / per_job).max(1) } else { 1 };
+        let jobs = self.check_jobs(a, ids.len(), check_only);
         if cfg!(target_arch = "wasm32") || jobs <= 1 || !single_threaded() {
             return ids.iter().map(|&id| one(id)).collect();
         }
@@ -21321,7 +21335,9 @@ impl Session {
         // (a check that stops before the fns, at a parse error: no table, not the last text's)
         self.type_table.clear();
         self.checking = true;
-        let r = self.analyze(src);
+        // (the bodies checked beside the full preparation that verifies a predicted one (analyze_then), as a build's
+        // codegen is: of the analysis done again too, then without the last check's record, which the first took)
+        let (r, bodies) = self.analyze_then(src, |s, a| s.check_bodies(a, src));
         self.checking = false;
         let mut a = match r {
             Ok(a) => a,
@@ -21340,14 +21356,109 @@ impl Session {
                 return vec![d];
             }
         };
+        let CheckedBodies { mut errs, memo, n_memo, rec_missed } = bodies.unwrap_or_default();
+        if let Some(memo) = memo {
+            self.chk = Some(memo);
+        }
+        if let Some(p) = &chk_path {
+            match &self.chk {
+                Some(m) => {
+                    let _ = crate::fsw::write(p.as_path(), m.to_bytes(self.chk_file_key()));
+                }
+                None => {
+                    let _ = std::fs::remove_file(p.as_path());
+                }
+            }
+        }
+        if let Some(sink) = a.inl.record.take() {
+            let hash = |name: &str| rec_token(&a, name);
+            let rec = &mut self.rec;
+            for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
+                let h = hash(&b);
+                rec.dirty.insert(root.clone());
+                if let Some(old) = rec.types.insert(b, (root, h, v)) {
+                    rec.dirty.insert(old.0);
+                }
+            }
+            // (one checked that records nothing (a prelude fn's instance, a generic fn's concrete one): it has
+            // none, and the next check takes it from the record as before)
+            for b in rec_missed {
+                let h = hash(&b);
+                rec.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
+            }
+            // (the records of bodies that are no longer in the source (a closure taken out), or not as they were checked
+            // (an edit undone: its item's check may come from the cache, recording nothing): out)
+            let dirty = &mut rec.dirty;
+            rec.types.retain(|b, e| {
+                let keep = e.1.is_some() && e.1 == hash(b);
+                if !keep {
+                    dirty.insert(e.0.clone());
+                }
+                keep
+            });
+            self.type_table = rec.table(&a);
+        }
+        self.chk_took = n_memo > 0;
+        collect_const_errors(&a, src, &mut errs);
+        merge_const_call_errors(&a, src, &mut errs);
+        self.const_lines.clear();
+        if errs.is_empty() {
+            errs.extend(a.late_err.clone());
+        }
+        let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
+        let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
+        // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
+        // at the argument, as rustc)
+        for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
+            if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
+                if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
+                    x.line = l;
+                    x.col = c;
+                }
+            }
+        }
+        // (an item moved out of a fn body (`fn main() { fn helper() { .. } }`) is past the source's last line: its borrow
+        // and region checks' errors are at the lines it was moved from, and the type errors that hold wherever it is
+        // (hoisted_check_err_holds). Not its other errors: typeck does not know all such an item may name where it was
+        // (`Self` of the impl around it), so they are left out as before)
+        // (and a place its message names that placement left past them (`(at 17:62)` of a token placement could not
+        // find), at the line it was moved from, its error placed or not)
+        let holds = |m: &str| acg::borrow_check_error(m) || hoisted_check_err_holds(m);
+        let past = |x: &Diagnostic| holds(&x.msg) && (x.line > user_lines || msg_places_past(&x.msg, user_lines));
+        if d.iter().any(past) {
+            if let Some(moved) = self.moved_lines(src) {
+                for x in &mut d {
+                    if past(x) {
+                        if x.line <= user_lines {
+                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
+                        } else if let Some(l) = moved_line(&moved, user_lines, x.line) {
+                            x.line = l;
+                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
+                        }
+                    }
+                }
+            }
+        }
+        d.retain(|d| d.line <= user_lines);
+        // (a std collection named with no `use` of it: looked for beside another error, or when one may be)
+        if !d.is_empty() || collection_unimported_hint(src, &a.prog) {
+            if let Some(u) = undeclared_std_collection(src) {
+                d.push(Diagnostic::parse(&u));
+            }
+        }
+        d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
+        d.dedup();
+        drop_aside(a);
+        d
+    }
+
+    /// check's part beside the full preparation (analyze_then): the fns' bodies checked, from the last check's record
+    /// where their items are as they were, else from the cache, else here or in forked children (check_many)
+    fn check_bodies(&mut self, a: &Analysis, src: &str) -> CheckedBodies {
         // 検査だけ: コード生成 (acg) で型を検査し、機械語は作らない (ZUSTC_CHECK_CODEGEN=1 で機械語まで作る)。
         // 検査済みの印は、要求したインスタンスへの再配置だけを持つ空の Blob を、ビルドとは別のキーで覚える
         // (ビルドの Blob があればそれも検査済みとして使う)
-        let check_only = std::env::var_os("ZUSTC_CHECK_CODEGEN").is_none();
-        a.inl.check_only = check_only;
-        if self.record_types {
-            a.inl.record = Some(Mutex::new(FxMap::default()));
-        }
+        let check_only = a.inl.check_only;
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
         let (mut n_keys, mut n_hit, mut n_checked, mut n_memo) = (0, 0, 0, 0);
         let insts = Mutex::new(Insts::new(&a.prog));
@@ -21474,6 +21585,12 @@ impl Session {
                 // (the wave's misses: checked here or, when there are many, in forked children (check_many); their
                 // results are taken in the wave's order either way, so the diagnostics do not depend on -j)
                 let ids: Vec<u32> = todo.iter().map(|t| t.0).collect();
+                // (fns split across forked children: the preparation that verifies a predicted one, beside which this
+                // runs, is waited for first, as a fork needs a process of one thread; and a prediction that missed
+                // stops this here, to be done again of the analysis done again)
+                if self.check_jobs(a, ids.len(), check_only) > 1 && !self.settle_speculation() {
+                    return CheckedBodies::default();
+                }
                 let res = self.check_many(&a, &insts, &ids, check_only);
                 for ((id, name, body, k, kc), r) in todo.drain(..).zip(res) {
                     n_checked += 1;
@@ -21603,101 +21720,19 @@ impl Session {
                 break;
             }
         }
-        if keep && !unnamed {
-            self.chk = Some(memo);
-        }
-        if let Some(p) = &chk_path {
-            match &self.chk {
-                Some(m) => {
-                    let _ = crate::fsw::write(p.as_path(), m.to_bytes(self.chk_file_key()));
-                }
-                None => {
-                    let _ = std::fs::remove_file(p.as_path());
-                }
-            }
-        }
-        if let Some(sink) = a.inl.record.take() {
-            let hash = |name: &str| rec_token(&a, name);
-            let rec = &mut self.rec;
-            for (b, (root, v)) in sink.into_inner().unwrap_or_default() {
-                let h = hash(&b);
-                rec.dirty.insert(root.clone());
-                if let Some(old) = rec.types.insert(b, (root, h, v)) {
-                    rec.dirty.insert(old.0);
-                }
-            }
-            // (one checked that records nothing (a prelude fn's instance, a generic fn's concrete one): it has
-            // none, and the next check takes it from the record as before)
-            for b in rec_missed {
-                let h = hash(&b);
-                rec.types.entry(b).or_insert_with(|| (String::new(), h, vec![]));
-            }
-            // (the records of bodies that are no longer in the source (a closure taken out), or not as they were checked
-            // (an edit undone: its item's check may come from the cache, recording nothing): out)
-            let dirty = &mut rec.dirty;
-            rec.types.retain(|b, e| {
-                let keep = e.1.is_some() && e.1 == hash(b);
-                if !keep {
-                    dirty.insert(e.0.clone());
-                }
-                keep
-            });
-            self.type_table = rec.table(&a);
-        }
-        self.chk_took = n_memo > 0;
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
-        collect_const_errors(&a, src, &mut errs);
-        merge_const_call_errors(&a, src, &mut errs);
-        self.const_lines.clear();
-        if errs.is_empty() {
-            errs.extend(a.late_err.clone());
-        }
-        let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
-        let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
-        // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
-        // at the argument, as rustc)
-        for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
-            if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
-                if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
-                    x.line = l;
-                    x.col = c;
-                }
-            }
-        }
-        // (an item moved out of a fn body (`fn main() { fn helper() { .. } }`) is past the source's last line: its borrow
-        // and region checks' errors are at the lines it was moved from, and the type errors that hold wherever it is
-        // (hoisted_check_err_holds). Not its other errors: typeck does not know all such an item may name where it was
-        // (`Self` of the impl around it), so they are left out as before)
-        // (and a place its message names that placement left past them (`(at 17:62)` of a token placement could not
-        // find), at the line it was moved from, its error placed or not)
-        let holds = |m: &str| acg::borrow_check_error(m) || hoisted_check_err_holds(m);
-        let past = |x: &Diagnostic| holds(&x.msg) && (x.line > user_lines || msg_places_past(&x.msg, user_lines));
-        if d.iter().any(past) {
-            if let Some(moved) = self.moved_lines(src) {
-                for x in &mut d {
-                    if past(x) {
-                        if x.line <= user_lines {
-                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
-                        } else if let Some(l) = moved_line(&moved, user_lines, x.line) {
-                            x.line = l;
-                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
-                        }
-                    }
-                }
-            }
-        }
-        d.retain(|d| d.line <= user_lines);
-        // (a std collection named with no `use` of it: looked for beside another error, or when one may be)
-        if !d.is_empty() || collection_unimported_hint(src, &a.prog) {
-            if let Some(u) = undeclared_std_collection(src) {
-                d.push(Diagnostic::parse(&u));
-            }
-        }
-        d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
-        d.dedup();
-        drop_aside(a);
-        d
+        CheckedBodies { errs, memo: (keep && !unnamed).then_some(memo), n_memo, rec_missed }
     }
+}
+
+/// What check_bodies found: the errors, the record to keep (none: the next check checks everything again), how many fns
+/// it took from the last one, and the bodies checked for want of a record of their types (Session::record_types)
+#[derive(Default)]
+struct CheckedBodies {
+    errs: Vec<String>,
+    memo: Option<ChkMemo>,
+    n_memo: usize,
+    rec_missed: Vec<String>,
 }
 
 /// Check concrete constant initializers even if no function refers to them. An associated
