@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797385326923,
+  "lastUpdate": 1797385335428,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -320044,6 +320044,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 306.805,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7e4716f20c2acc58db10a895fee3589c5ef7d25",
+          "message": "Build js-sys for Wasm and protect it in the crate ratchet (#2101)\n\n* Resolve primitive Self::try_from calls across crate boundaries\n\n* Reuse source brace matches when checking nested items\n\n* Infer tuple argument types from closed function pointer bounds\n\n* Propagate closed function pointer bindings through chained calls\n\n* Infer and call closures through callable trait-object bounds\n\n* Resolve associated items on callable trait objects\n\n* Keep callable associated constants for each signature\n\n* Pass unit by value to blanket trait methods\n\n* Select inherited method arguments from where-Self bounds\n\n* Resolve paths through public standard crate reexports\n\n* Infer conversion targets for generic enum payloads\n\n* Infer generic Clone function items from callback arguments\n\n* Protect the Wasm js-sys consumer in the crate ratchet",
+          "timestamp": "2026-12-16T10:29:21+09:00",
+          "tree_id": "b553b44437ff73b9803f7d537f54ecc4139181a0",
+          "url": "https://github.com/mizchi/zust/commit/f7e4716f20c2acc58db10a895fee3589c5ef7d25"
+        },
+        "date": 1797385334567,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.171,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.728,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.385,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 43.195,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 23.71,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.347,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 39.858,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 506.959,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 285.367,
             "unit": "MiB"
           }
         ]
