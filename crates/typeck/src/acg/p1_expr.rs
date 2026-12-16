@@ -6448,6 +6448,7 @@ impl Cx<'_> {
         sig.is_main = false;
         sig.is_extern = false;
         sig.extern_rust = false;
+        sig.foreign_abi = matches!(callee, Indirect::Ptr(_, true));
         sig.variadic = false;
         let data = match callee {
             Indirect::Vtable { object, receiver_by_address, .. } => {
@@ -6561,7 +6562,7 @@ impl Cx<'_> {
         if matches!(callee, Indirect::Ptr(_, true)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
             return self.c_call(CCall::Pointer(fp), &sig, cv, sret, span);
         }
-        let sr = self.b.import_signature(clif_sig(&sig));
+        let sr = self.b.import_signature(clif_sig(self.prog, &sig));
         let previous = if let Indirect::Vtable { caller: Some(pos), .. } = callee {
             if self.custom_panic_caller_helper().is_some() {
                 let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
@@ -6583,7 +6584,7 @@ impl Cx<'_> {
         } else {
             self.b.ins().call_indirect(sr, fp, &cv)
         };
-        self.fat_result(call, &sig, &cv);
+        self.abi_result(call, &sig, &cv);
         if ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());

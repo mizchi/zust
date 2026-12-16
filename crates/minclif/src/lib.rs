@@ -40,6 +40,7 @@ pub type FSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx
 
 /// Value types
 pub use zust_ir::{AtomicOp, Block, FloatCC, FuncRef, IntCC, Lane, Op, Reloc, Shape, StackSlot, Type, VBits, VOp, Value, Variable};
+pub use zust_ir::wasm_import_name;
 
 /// Assembling one fn's machine code (FunctionBuilder uses it twice: analysis (track), and the real run using the allocation)
 pub struct Emitter {

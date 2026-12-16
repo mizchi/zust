@@ -141,6 +141,51 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+#[test]
+fn wasm_c_single_scalar_aggregate_results() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_c_scalar_result");
+    let module = dir.0.join("scalar-result.wasm");
+    build_wasm(Path::new("tests/wasm/c_scalar_result.rs"), &module).unwrap();
+    let output = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         const instance = new WebAssembly.Instance(m, { env, host: { give: value => value + 1 } });
+         for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
+             if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
+                 throw new Error(`wrong ABI for ${name}`);
+             }
+         }"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn wasm_preserves_custom_sections_and_import_modules() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_module_metadata");
+    let src = Path::new("tests/wasm/module_metadata.rs");
+    let module = dir.0.join("metadata.wasm");
+    build_wasm(src, &module).unwrap();
+
+    let (imports, _, _) = interface(&std::fs::read(&module).unwrap());
+    let named: Vec<_> = imports.into_iter().filter(|(_, name, _)| name == "same").collect();
+    assert_eq!(named, vec![("alpha".into(), "same".into(), 0), ("beta".into(), "same".into(), 0)]);
+
+    let output = Command::new("node").arg("-e").arg(
+        "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const sections = WebAssembly.Module.customSections(module, 'fixture_metadata');
+         if (sections.length !== 1) throw new Error('expected one combined custom section');
+         process.stdout.write(new Uint8Array(sections[0]));"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"sectionfallback");
+}
+
 fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
@@ -367,6 +412,43 @@ fn wasm_workspace_runs_like_native() {
         assert_eq!(String::from_utf8_lossy(&wasm.stdout), String::from_utf8_lossy(&native.stdout), "args {n}");
         assert_eq!(wasm.status.code(), native.status.code(), "args {n}: {}", String::from_utf8_lossy(&wasm.stderr));
     }
+}
+
+#[test]
+fn wasm_workspace_keeps_explicit_exports_and_removes_unreachable_imports() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_export_roots");
+    std::fs::write(dir.0.join("library.rs"), r#"
+unsafe extern "C" { fn unused_import() -> u32; }
+pub fn unused() -> u32 { unsafe { unused_import() } }
+fn value() -> u32 { 42 }
+static CALLBACK: fn() -> u32 = value;
+pub fn from_rust() -> u32 { CALLBACK() }
+#[unsafe(export_name = "linked_shim")]
+pub extern "C" fn from_host() -> u32 { from_rust() }
+"#).unwrap();
+    std::fs::write(dir.0.join("main.rs"), "fn main() { let _ = library::from_rust(); }").unwrap();
+    let workspace = dir.0.join("workspace.txt");
+    std::fs::write(&workspace, "lib library library.rs\nbin app main.rs library\n").unwrap();
+    let out = dir.0.join("out");
+    let built = Command::new(env!("CARGO_BIN_EXE_zustc")).arg("build").arg(&workspace)
+        .args(["--target", "wasm32-unknown-unknown", "-o"]).arg(&out).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let module = out.join("app.wasm");
+    let (imports, exports, _) = interface(&std::fs::read(&module).unwrap());
+    assert!(!imports.iter().any(|(_, name, _)| name == "unused_import"), "{imports:?}");
+    let mut names: Vec<_> = exports.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["linked_shim", "main", "memory"]);
+    let run = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         const instance = new WebAssembly.Instance(m, { env });
+         if (instance.exports.linked_shim() !== 42) throw new Error('wrong linked result');"
+    ).arg(module).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
 #[test]

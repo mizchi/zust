@@ -931,6 +931,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         if let Expr::Const(block) = e && let Ok(tail) = inline_const_block(prog, block, Vec::new()) {
             return write(prog, &tail, ty, v, off, depth + 1);
         }
+    }
+    if matches!(ty, Ty::Array(..) | Ty::Struct(_)) {
         if let Expr::Match(scrutinee, arms) = e
             && let Some(result) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1)
         {
@@ -1172,7 +1174,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     Ok(())
                 }
                 // (`*b"..."`: a byte string literal as an array value)
-                Expr::Unary(op, x, _) if op == "*" => write(prog, x, ty, v, off, depth + 1),
+                Expr::Unary(op, x, _) if op == "*" => {
+                    let value = match strip_parens(x) {
+                        Expr::Ref(false, value) => value.as_ref(),
+                        _ => x.as_ref(),
+                    };
+                    write(prog, value, ty, v, off, depth + 1)
+                }
                 Expr::Paren(x) => write(prog, x, ty, v, off, depth + 1),
                 // (a block that fills an array by `let`s, loops and assignments, then names it:
                 // miniz_oxide's `static REVERSED_BITS_LOOKUP: [u16; 512] = { let mut table = [0; 512]; .. table }`)
@@ -1902,12 +1910,44 @@ fn const_byte_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
     })())
 }
 
+fn const_byte_first_chunk(prog: &Program, expression: &Expr, depth: u32) -> Option<(Ty, Expr)> {
+    use crate::parse::{GArg, Ty as PTy};
+    use crate::types::intern;
+    let Expr::MethodCall(receiver, method, generics, args, span) = strip_parens(expression) else { return None };
+    if method != "first_chunk" || !args.is_empty() {
+        return None;
+    }
+    let (kind, bytes) = const_string_bytes(prog, receiver, depth + 1)?;
+    if kind == ConstStringKind::Str {
+        return None;
+    }
+    let length = match generics.as_slice() {
+        [GArg::Const(value)] => prog.eval_const(value, depth + 1).ok()?,
+        [GArg::Ty(PTy::Path(None, path))] => prog.eval_const(&Expr::Path(None, path.clone()), depth + 1).ok()?,
+        _ => return None,
+    };
+    let length = u32::try_from(length).ok()?;
+    let &option = prog.struct_index.get("Option")?;
+    let array = Ty::Array(intern(Ty::U8), length);
+    let ty = Ty::Struct(prog.instantiate(option, vec![Ty::Ref(false, intern(array))]).ok()?);
+    let constructor = match bytes.get(..length as usize) {
+        Some(chunk) => {
+            let values = chunk.iter().map(|&byte| crate::program::typed_lit(i128::from(byte), Some(It::U8), span.start)).collect();
+            let some = crate::parse::parse_expr("Some").ok()?;
+            Expr::Call(Box::new(some), vec![Expr::Ref(false, Box::new(Expr::Array(values)))])
+        }
+        None => crate::parse::parse_expr("None").ok()?,
+    };
+    Some((ty, constructor))
+}
+
 /// Select a simple enum arm while evaluating all of the scrutinee's fields.
 fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
     if let Some(result) = const_byte_match(prog, scrutinee, arms, depth) {
         return Some(result);
     }
-    let ty @ Ty::Struct(sid) = prog.const_ty_of(scrutinee).or_else(|| {
+    let chunk = const_byte_first_chunk(prog, scrutinee, depth + 1);
+    let ty @ Ty::Struct(sid) = chunk.as_ref().map(|(ty, _)| *ty).or_else(|| prog.const_ty_of(scrutinee)).or_else(|| {
         let path = match scrutinee {
             Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
@@ -1945,7 +1985,10 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
         return None;
     }
     Some((|| {
-        let value = const_enum_value(prog, scrutinee, Some(ty), depth + 1)?;
+        let value = match chunk {
+            Some((_, value)) => value,
+            None => const_enum_value(prog, scrutinee, Some(ty), depth + 1)?,
+        };
         eval_at(prog, &value, ty, depth + 1)?;
         for arm in arms {
             let Some(bindings) = const_enum_bindings(prog, &arm.pat, &value, sid, depth + 1)? else { continue };
@@ -1984,6 +2027,11 @@ fn const_enum_bindings(prog: &Program, pattern: &crate::parse::Pat, value: &Expr
     }
     let (path, patterns) = match pattern {
         Pat::Wild => return Ok(Some(Vec::new())),
+        Pat::Ident(false, false, name, None) if let Some(index) = prog.structs[sid as usize].variants.iter()
+            .position(|variant| variant.name == *name && variant.fields.is_empty()) =>
+        {
+            return Ok((index == selected).then(Vec::new));
+        }
         Pat::Path(path) => (path, &[][..]),
         Pat::TupleStruct(path, patterns) => (path, patterns.as_slice()),
         _ => return Err("unsupported constant enum pattern".into()),

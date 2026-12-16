@@ -110,6 +110,8 @@ pub struct Analysis {
     backend_id: u8,
     /// The target the object is written for (its machine and relocation types)
     pub target: crate::target::Target,
+    /// Function IDs exported from the final Wasm module, before library linkage is applied.
+    wasm_exports: FxSet<u32>,
     /// prelude の先頭の行 (結合したソースの行)
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
@@ -3612,6 +3614,17 @@ impl Session {
         prog.edition = self.edition();
         // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
         prog.target = self.opts.target;
+        if prog.target.is_wasm() && src.contains("wasm_import_module") {
+            for (item, summary) in items.iter().zip(&sums).filter(|(_, summary)| summary.fns.first().is_some_and(|(_, sig)| sig.is_extern)) {
+                let Some(module) = wasm_link_module(&src[item.start..item.end]) else { continue };
+                for (name, _) in &summary.fns {
+                    if let Some(&id) = prog.index.get(name) && prog.sigs[id as usize].is_extern {
+                        let sig = &mut prog.sigs[id as usize];
+                        sig.symbol = crate::ir::wasm_import_symbol(&module, &sig.symbol);
+                    }
+                }
+            }
+        }
         if prog.target.is_aarch64() {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
@@ -4858,6 +4871,11 @@ impl Session {
                 return Err(e);
             }
         }
+        let wasm_exports = if self.opts.target.is_wasm() && self.ctx.lib.is_some() {
+            prog.sigs.iter().enumerate().filter_map(|(id, sig)| sig.export.then_some(id as u32)).collect()
+        } else {
+            FxSet::default()
+        };
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {
@@ -4953,7 +4971,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -18211,6 +18229,25 @@ fn leading_attrs(t: &str) -> &str {
     }
     &t[..i]
 
+}
+
+fn wasm_link_module(item: &str) -> Option<String> {
+    let attrs = leading_attrs(item);
+    let bytes = attrs.as_bytes();
+    let mut cursor = 0;
+    while let Some((open, false)) = attribute_open(bytes, cursor) {
+        let close = attr_close(bytes, open)?;
+        cursor = skip_space(bytes, close + 1);
+        let attr = crate::cfg::blank_comments(&attrs[open + 1..close]);
+        let Some(arguments) = attr.trim().strip_prefix("link").and_then(|tail| tail.trim_start().strip_prefix('('))
+            .and_then(|tail| tail.strip_suffix(')')) else { continue };
+        for argument in crate::cfg::attr_entries(arguments) {
+            if let Some((name, value)) = argument.split_once('=') && name.trim() == "wasm_import_module" {
+                return crate::macro_text::literal_string(value);
+            }
+        }
+    }
+    None
 }
 
 /// The lint attributes of an item's text that name the lint n of the `unused` group (`unused_variables`; or `unused`,

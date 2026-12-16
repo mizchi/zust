@@ -1584,6 +1584,54 @@ fn wasm32_runs_like_native() {
 }
 
 #[test]
+fn wasm_cdylib_links_the_library_and_its_dependencies() {
+    let project = Scratch::new("wasm-cdylib");
+    project.write(&[
+        ("Cargo.toml", r#"
+[package]
+name = "wasm-plugin"
+version = "0.0.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+helper = { path = "helper" }
+[workspace]
+"#),
+        ("src/lib.rs", r#"
+#[no_mangle]
+pub extern "C" fn answer(input: u32) -> u32 {
+    Some(helper::next(input)).filter(|value| *value != 0).unwrap()
+}
+"#),
+        ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
+        ("helper/src/lib.rs", "pub fn next(input: u32) -> u32 { input.wrapping_add(1) }"),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let output = target.join("zust/wasm32-unknown-unknown/debug/wasm_plugin.wasm");
+    let build = || {
+        let (ok, _, err) = zago(&["build", "--locked", "--offline", "--target", "wasm32-unknown-unknown"], &manifest, &target);
+        assert!(ok, "zago build: {err}");
+        assert!(output.is_file(), "missing Wasm module at {}", output.display());
+    };
+    build();
+    std::fs::remove_file(&output).unwrap();
+    build();
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(
+            "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+             const env = Object.fromEntries(WebAssembly.Module.imports(module).map(({name}) => [name, () => { throw new Error(name) }]));
+             const instance = new WebAssembly.Instance(module, { env });
+             if (instance.exports.answer(41) !== 42 || 'main' in instance.exports) throw new Error('incorrect library exports');"
+        ).arg(output));
+        assert!(ok, "Wasm cdylib: {err}");
+    }
+}
+
+#[test]
 fn wasm_bindgen_library_checks_and_builds() {
     let manifest = fixture("wasm-bindgen/Cargo.toml");
     let target = Scratch::new("wasm-bindgen-library");

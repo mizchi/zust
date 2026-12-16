@@ -455,11 +455,42 @@ pub fn is_sret(s: &FnSig) -> bool {
     s.ret.is_agg() && !s.is_main
 }
 
-/// The machine call passes the result's place as a hidden first parameter. A fat pointer is not: it is returned in
-/// its two words, as it is passed (acg holds a fat pointer as the address of its (data, length or vtable) pair; calls
-/// and function entries convert: [`Cx::abi_args`], [`Cx::entry_params`])
-pub fn abi_sret(s: &FnSig) -> bool {
-    is_sret(s) && !s.ret.is_fat()
+/// Whether the machine call takes the result's place as a hidden parameter.
+fn abi_sret(s: &FnSig, wasm_scalar: Option<Type>) -> bool {
+    is_sret(s) && !s.ret.is_fat() && wasm_scalar.is_none()
+}
+
+/// Wasm's C ABI returns a record with exactly one scalar leaf like the scalar itself.
+fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
+    if !sig.foreign_abi || sig.is_main || !prog.target.is_wasm() || !sig.ret.is_agg()
+        || sig.params.iter().any(|ty| ty.is_agg())
+    {
+        return None;
+    }
+    fn scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Type> {
+        if depth == 0 {
+            return None;
+        }
+        match ty {
+            Ty::Struct(id) => {
+                let record = &prog.structs[id as usize];
+                let base = &prog.structs[prog.base_of(id) as usize];
+                if record.is_enum || record.symbolic || !base.laid || prog.unions.contains(&base.name) {
+                    return None;
+                }
+                let mut fields = record.fields.iter().filter(|field| prog.size_align(field.1).0 != 0);
+                let &(_, field, offset) = fields.next()?;
+                if offset != 0 || fields.next().is_some() || prog.size_align(field).0 != record.size {
+                    return None;
+                }
+                scalar(prog, field, depth - 1)
+            }
+            Ty::Array(element, 1) => scalar(prog, *element, depth - 1),
+            Ty::Bool | Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64 => clif_ty(ty),
+            _ => None,
+        }
+    }
+    scalar(prog, sig.ret, 24)
 }
 
 /// sig passes or returns a fat pointer (its machine form differs from acg's)
@@ -467,10 +498,11 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
     (s.ret.is_fat() && !s.is_main) || s.params.iter().any(|p| p.is_fat())
 }
 
-pub fn clif_sig(s: &FnSig) -> Signature {
+pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let mut sig = Signature::default();
     let ret_fat = !s.is_main && s.ret.is_fat();
-    if !s.is_main && s.ret.is_agg() && !ret_fat {
+    let wasm_scalar = wasm_c_result(prog, s);
+    if abi_sret(s, wasm_scalar) {
         sig.params.push(AbiParam::new(PTR));
     }
     for &p in &s.params {
@@ -480,18 +512,18 @@ pub fn clif_sig(s: &FnSig) -> Signature {
             sig.params.push(AbiParam::new(t));
         }
     }
-    sig.returns = abi_rets(s, ret_fat);
+    sig.returns = abi_rets(s, ret_fat, wasm_scalar);
     sig
 }
 
 /// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
-fn abi_rets(s: &FnSig, ret_fat: bool) -> Vec<AbiParam> {
+fn abi_rets(s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Vec<AbiParam> {
     if s.is_main {
         vec![AbiParam::new(types::I32)]
     } else if ret_fat {
         vec![AbiParam::new(PTR), AbiParam::new(PTR)]
     } else if s.ret.is_agg() {
-        vec![]
+        wasm_scalar.map(AbiParam::new).into_iter().collect()
     } else {
         clif_ty(s.ret).map(AbiParam::new).into_iter().collect()
     }
@@ -792,6 +824,7 @@ impl<'p> Cx<'p> {
             custom_panic_caller: None,
             self_sid: None,
             sret: None,
+            wasm_scalar_return: None,
             fresh: Default::default(),
             env_rigid: false,
             const_depth: 0,
@@ -1151,7 +1184,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     if rec_types {
         rec_begin();
     }
-    let mut cx = Cx::new(prog, insts, inl, &clif_sig(&sig), margs);
+    let mut cx = Cx::new(prog, insts, inl, &clif_sig(prog, &sig), margs);
+    cx.wasm_scalar_return = wasm_c_result(prog, &sig);
     cx.bk.on = bk_level > 0;
     cx.bk.level = bk_level;
     cx.bk.origin = origin;
@@ -2141,6 +2175,7 @@ pub struct Cx<'p> {
     custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
+    wasm_scalar_return: Option<Type>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
     /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
@@ -3557,13 +3592,13 @@ impl Cx<'_> {
 
     /// The machine arguments of a call by sig whose arguments in acg's form are cv (the result's place first when
     /// is_sret, then one value per parameter that has one): a fat pointer's pair is loaded into its two words, and
-    /// the place of a fat result is left out (the call returns the pair: [`Cx::fat_result`])
+    /// a register-returned result's place is left out and filled by [`Cx::abi_result`].
     pub(crate) fn abi_args(&mut self, sig: &FnSig, cv: &[Value]) -> Vec<Value> {
         let mut cv = cv.iter().copied();
         let mut out = Vec::with_capacity(cv.len() + 2);
         if is_sret(sig) {
             let dst = cv.next().expect("internal: the result's place is missing");
-            if abi_sret(sig) {
+            if abi_sret(sig, wasm_c_result(self.prog, sig)) {
                 out.push(dst);
             }
         }
@@ -3585,23 +3620,26 @@ impl Cx<'_> {
         out
     }
 
-    /// After a call by sig with acg's arguments cv: a fat result's two words are stored at its place (cv's first)
-    pub(crate) fn fat_result(&mut self, call: Inst, sig: &FnSig, cv: &[Value]) {
+    /// Store a register-returned aggregate in the caller's result place.
+    pub(crate) fn abi_result(&mut self, call: Inst, sig: &FnSig, cv: &[Value]) {
         if sig.ret.is_fat() && !sig.is_main {
             let r = self.b.inst_results(call).to_vec();
             self.b.ins().store(mf(), r[0], cv[0], 0);
             self.b.ins().store(mf(), r[1], cv[0], 8);
+        } else if wasm_c_result(self.prog, sig).is_some() {
+            let value = self.b.inst_results(call)[0];
+            self.b.ins().store(mf(), value, cv[0], 0);
         }
     }
 
     /// A direct call of f by sig, with its arguments in acg's form (see [`Cx::abi_args`])
     pub(crate) fn call_abi(&mut self, f: FuncRef, sig: &FnSig, cv: &[Value]) -> Inst {
-        if !has_fat(sig) {
+        if !has_fat(sig) && wasm_c_result(self.prog, sig).is_none() {
             return self.b.ins().call(f, cv);
         }
         let args = self.abi_args(sig, cv);
         let call = self.b.ins().call(f, &args);
-        self.fat_result(call, sig, cv);
+        self.abi_result(call, sig, cv);
         call
     }
 
@@ -3609,13 +3647,14 @@ impl Cx<'_> {
     /// slot of the frame and given as its address, and a fat result gets a place of its own (the first, as for
     /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
     pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
-        if !has_fat(sig) {
+        let wasm_scalar = wasm_c_result(self.prog, sig);
+        if !has_fat(sig) && wasm_scalar.is_none() {
             return self.b.func_params();
         }
         let mut ps = self.b.func_params().into_iter();
         let mut out = Vec::with_capacity(sig.params.len() + 1);
         if is_sret(sig) {
-            out.push(if abi_sret(sig) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
+            out.push(if abi_sret(sig, wasm_scalar) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
         }
         for &p in &sig.params {
             if p.is_fat() {
@@ -4551,6 +4590,11 @@ impl Cx<'_> {
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
         } else if let Some(dst) = self.sret {
+            if let Some(scalar) = self.wasm_scalar_return {
+                let value = self.b.ins().load(scalar, mf(), v.unwrap_or(dst), 0);
+                self.b.ins().return_(&[value]);
+                return;
+            }
             if self.ret.is_fat() {
                 // (a fat pointer is returned in its two words: read where it is)
                 self.return_place(v.unwrap_or(dst), self.ret);
@@ -6896,7 +6940,7 @@ impl Cx<'_> {
         if let Some(&f) = self.frefs.get(&id) {
             return f;
         }
-        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat()).iter().map(|p| p.value_type).collect();
+        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat(), wasm_c_result(self.prog, sig)).iter().map(|p| p.value_type).collect();
         // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
         let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
         let f = self.b.import_function(&name, rets);
