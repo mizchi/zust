@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797401560355,
+  "lastUpdate": 1797401570498,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -320956,6 +320956,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 257.164,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "23ebcc2a5d884fae66fe02fb54b853d5028762fa",
+          "message": "Use memory32 data layouts for Wasm guests (#2105)\n\n* Use memory32 signatures for qualified Wasm imports\n\n* Use memory32 storage for Wasm data layouts\n\n* Apply Wasm target widths to integer methods and constants\n\n* Check pointer-sized constants at the Wasm target width\n\n* Infer standard Vec conversions in generated Wasm guest bindings\n\n* Support exposed pointer addresses in Wit resources\n\n* Rotate Wasm pointer-sized integers at the target width\n\n* Align the Wasm guest probe notes with the survey\n\n* Check Wasm probe selection independently of scheduling order",
+          "timestamp": "2026-12-16T14:14:10+09:00",
+          "tree_id": "571ae9d1a90f5cb55c55532b17c83499448241ff",
+          "url": "https://github.com/mizchi/zust/commit/23ebcc2a5d884fae66fe02fb54b853d5028762fa"
+        },
+        "date": 1797401569074,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.45,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.806,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.257,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 47.905,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.959,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.332,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 18.69,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 612.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 295.641,
             "unit": "MiB"
           }
         ]
