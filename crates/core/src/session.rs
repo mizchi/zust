@@ -1377,8 +1377,15 @@ struct Prefetch {
     sums: Option<std::thread::JoinHandle<SummaryPrefetch>>,
 }
 
-/// sum_prefetch's result
-type SummaryPrefetch = (Vec<Key>, FxMap<Key, (Summary, Option<u64>)>);
+/// sum_prefetch's result: the keys the last analysis read, in its items' order, and each one's summary decoded from
+/// the cache (a default one where none decodes: `got`), with the fingerprint of its bytes for a fn's
+#[derive(Default)]
+struct SummaryPrefetch {
+    keys: Vec<Key>,
+    sums: Vec<Summary>,
+    fps: Vec<Option<u64>>,
+    got: Vec<bool>,
+}
 
 #[derive(Default)]
 struct ProgKeep {
@@ -1808,8 +1815,14 @@ impl Session {
                 });
                 Some((sm, fp))
             });
-            let map = keys.iter().zip(got).filter_map(|(&k, g)| Some((k, g?))).collect();
-            (keys, map)
+            let mut pre = SummaryPrefetch { sums: Vec::with_capacity(keys.len()), fps: Vec::with_capacity(keys.len()), got: Vec::with_capacity(keys.len()), keys };
+            for g in got {
+                pre.got.push(g.is_some());
+                let (sm, fp) = g.unwrap_or_default();
+                pre.sums.push(sm);
+                pre.fps.push(fp);
+            }
+            pre
         })
     }
 
@@ -2089,7 +2102,6 @@ impl Session {
             let _ = std::fs::write(p, &src);
         }
         let cid = self.cid;
-        let mut sums: Vec<Summary> = std::iter::repeat_with(Summary::default).take(items.len()).collect();
         let mut n_parsed = 0;
         // (the last analysis's summaries (keep_for_edits; not without the cache, which would not give them), and each
         // item's key, to keep this one's for the next. One parsed now is kept as it is: its bytes decode to the same
@@ -2136,9 +2148,28 @@ impl Session {
             h.add(&modern_captures);
             (h, other)
         };
-        // (the prefetched summaries (sum_prefetch), and each key read, in order, for the next analysis's)
-        let (pre_keys, mut pre) = self.sum_prefetch.take().and_then(|h| h.join().ok()).unwrap_or_default();
-        let mut read_keys: Vec<Key> = if self.sum_keys_path.is_some() { Vec::with_capacity(items.len()) } else { vec![] };
+        // (each item's key, in the items' order: the keys the next analysis's prefetch reads)
+        let item_keys: Vec<Key> = items.iter().enumerate().map(|(i, it)| {
+            let mut h = other_seed.as_ref()
+                .filter(|_| (item_edition(i) >= 2021) != modern_captures)
+                .unwrap_or(&seed)
+                .clone();
+            h.add(&it.hash);
+            h.finish()
+        }).collect();
+        // (the prefetched summaries (sum_prefetch). Of as many items as these, the last analysis's in their order: the
+        // summaries are these items' where an item's key is the one at its place, taken as they are; else each by its
+        // key)
+        let mut pre = self.sum_prefetch.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        let aligned = pre.keys.len() == items.len() && pre.sums.len() == items.len();
+        let mut sums: Vec<Summary> = if aligned {
+            std::mem::take(&mut pre.sums)
+        } else {
+            std::iter::repeat_with(Summary::default).take(items.len()).collect()
+        };
+        let mut pre_at: FxMap<Key, usize> = if aligned { FxMap::default() } else {
+            pre.keys.iter().enumerate().filter(|&(j, _)| pre.got[j]).map(|(j, &k)| (k, j)).collect()
+        };
         for pass in 0..2 {
             // (キャッシュにないもの: (番号, キー))
             let mut miss: Vec<(usize, Key)> = vec![];
@@ -2149,15 +2180,7 @@ impl Session {
                 if header != (pass == 0) {
                     continue;
                 }
-                let mut h = other_seed.as_ref()
-                    .filter(|_| (item_edition(i) >= 2021) != modern_captures)
-                    .unwrap_or(&seed)
-                    .clone();
-                h.add(&it.hash);
-                let k = h.finish();
-                if self.sum_keys_path.is_some() {
-                    read_keys.push(k);
-                }
+                let k = item_keys[i];
                 if let Some(keep) = &mut keep {
                     sum_keys[i] = k;
                     // (what the cache's bytes for k decode to, from the last analysis; still a use of k for the cache)
@@ -2167,12 +2190,17 @@ impl Session {
                         continue;
                     }
                 }
-                if let Some((sm, fp)) = pre.remove(&k) {
+                let at = if aligned { (pre.keys[i] == k && pre.got[i]).then_some(i) } else { pre_at.remove(&k) };
+                if let Some(j) = at {
                     self.used.insert(k);
+                    let fp = pre.fps[j];
                     if fp.is_some() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) {
                         bytes_fp[i] = fp;
                     }
-                    sums[i] = sm;
+                    // (aligned: the summary is in its place already)
+                    if !aligned {
+                        sums[i] = std::mem::take(&mut pre.sums[j]);
+                    }
                     continue;
                 }
                 if let Some(d) = self.get(k) {
@@ -2305,11 +2333,11 @@ impl Session {
         // (the keys read, for the next analysis's prefetch, when they are not those it had; the summaries it did not take
         // freed beside what follows)
         if let Some(p) = self.sum_keys_path.clone()
-            && read_keys != pre_keys
+            && item_keys != pre.keys
         {
-            self.write_aside(p, move || read_keys.iter().flat_map(|k| k.to_le_bytes()).collect());
+            self.write_aside(p, move || item_keys.iter().flat_map(|k| k.to_le_bytes()).collect());
         }
-        if !pre.is_empty() {
+        if !pre.keys.is_empty() {
             drop_aside(pre);
         }
         if !item_editions.is_empty() {
