@@ -2379,6 +2379,9 @@ impl Cx<'_> {
                     (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {
                         self.prog.instantiate(self.prog.base_of(sid), vec![output]).ok().map(Ty::Struct)
                     }
+                    (None, _) => self.texts.await_operand_hints.as_deref()
+                        .and_then(|hints| hints.get(&(e as *const Expr as usize)).copied())
+                        .or(expected),
                     _ => expected,
                 };
                 let (value, ty) = self.expr(future, want)?;
