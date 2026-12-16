@@ -156,6 +156,11 @@ impl St<'_> {
         l
     }
     fn tok(&mut self, st: usize, en: usize, kind: u8) {
+        self.tok_text(st, en, kind, &[]);
+    }
+
+    /// tok, the token's text in the hash `text` (when not empty) for what the source writes
+    fn tok_text(&mut self, st: usize, en: usize, kind: u8, text: &[u8]) {
         if self.cur.is_none() {
             let ln = self.line_at(st);
             self.cur = Some((st, ln, vec![]));
@@ -190,9 +195,9 @@ impl St<'_> {
         let joint = op && self.prev_punct && !self.prev_ws;
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
         self.buf.push(kind << 1 | joint as u8);
-        self.buf
-            .extend_from_slice(&((en - st) as u32).to_le_bytes());
-        self.buf.extend_from_slice(&self.s[st..en]);
+        let text = if text.is_empty() { &self.s[st..en] } else { text };
+        self.buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(text);
         self.prev_punct = op;
         if kind == 2 {
             item.2.push((st as u32, en as u32));
@@ -372,7 +377,11 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         // (looked for only where one can start: most tokens start with another byte)
         if let Some(end) = string_lit_at(s, i) {
             i = end;
-            tok!(start, i, 1u8);
+            if doc_attr_text(s, start, end) {
+                st.tok_text(start, end, 1u8, b"\"\"");
+            } else {
+                tok!(start, i, 1u8);
+            }
             continue;
         }
         if is_ident_start(c) {
@@ -823,6 +832,41 @@ pub fn unterminated_literal(s: &[u8]) -> Option<String> {
 /// string_lit, looked for only at the bytes a string, byte or C string literal starts with (`"`, `b`, `r`, `c`): the
 /// others are most tokens, and string_lit is not inlined
 #[inline(always)]
+/// Whether the string literal s[start..end] is a doc attribute's text (`#[doc = ".."]`, `#![doc = ".."]`, as a
+/// derive's expansion writes a doc comment): not in an item's hash, as a doc comment's text is not (comments are not)
+fn doc_attr_text(s: &[u8], start: usize, end: usize) -> bool {
+    let back = |mut i: usize| {
+        while i > 0 && s[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    let i = back(start);
+    if i == 0 || s[i - 1] != b'=' || (i > 1 && matches!(s[i - 2], b'=' | b'!' | b'<' | b'>')) {
+        return false;
+    }
+    let i = back(i - 1);
+    if i < 3 || &s[i - 3..i] != b"doc" || (i > 3 && is_ident_cont(s[i - 4])) {
+        return false;
+    }
+    let i = back(i - 3);
+    if i == 0 || s[i - 1] != b'[' {
+        return false;
+    }
+    let mut i = back(i - 1);
+    if i > 0 && s[i - 1] == b'!' {
+        i = back(i - 1);
+    }
+    if i == 0 || s[i - 1] != b'#' {
+        return false;
+    }
+    let mut j = end;
+    while j < s.len() && s[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    s.get(j) == Some(&b']')
+}
+
 fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
     if matches!(s.get(i), Some(b'"' | b'b' | b'r' | b'c')) { string_lit(s, i) } else { None }
 }
@@ -2243,6 +2287,20 @@ mod aliased {
         let a = hashes("fn f(x: u32) -> u32 { x + 1 }\nfn g() {}");
         let b = hashes("// hi\nfn f(x: u32)->u32{\n  /* c */ x+1\n}\n\nfn g() { }");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn doc_attribute_text_does_not_change_hash() {
+        // (a derive's expansion writes the doc comments of its input as attributes: their text is not in the hash, as
+        // a doc comment's is not; whether there is one is)
+        let a = hashes("# [doc = \" one\" ] pub struct S { # [doc = \"x\"] pub a: u8 }\n#![doc = r\"m\"]\nfn f() {}");
+        let b = hashes("#[doc=\" two, longer\"] pub struct S { #[doc = \"y\" ] pub a: u8 }\n#![doc = r\"n\"]\nfn f() {}");
+        assert_eq!(a, b);
+        assert_ne!(hashes("#[doc = \"a\"] struct S;"), hashes("struct S;"));
+        assert_ne!(hashes("#[deprecated = \"a\"] struct S;"), hashes("#[deprecated = \"b\"] struct S;"));
+        assert_ne!(hashes("const D: &str = \"a\"; fn doc() {}"), hashes("const D: &str = \"b\"; fn doc() {}"));
+        assert_ne!(hashes("fn f() { let doc = \"a\"; }"), hashes("fn f() { let doc = \"b\"; }"));
+        assert_ne!(hashes("fn f() { m![doc = \"a\"]; }"), hashes("fn f() { m![doc = \"b\"]; }"));
     }
 
     #[test]

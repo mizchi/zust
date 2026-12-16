@@ -517,6 +517,7 @@ pub(crate) fn predict_renamed(rec: &PrepRecord, raw: &str) -> Option<(String, Ve
 }
 
 /// What a preparation made of a record's input: all of it (PrepRecord's own), or its first passes' (Mid)
+#[derive(Clone, Copy)]
 struct Made<'a> {
     text: &'a str,
     fix: &'a [(u32, u32, i32)],
@@ -528,6 +529,119 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
     if rec.key != key || rec.spans_in.is_some() != spans_in.is_some() {
         return Err("r1");
     }
+    predict_lines(rec, made, src, spans_in).or_else(|why| {
+        if why == "r2" {
+            return Err(why);
+        }
+        let r = predict_in_literal(rec, made, src, spans_in);
+        if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+            eprintln!("prep: {why}, in a literal: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
+        }
+        r.map_err(|_| why)
+    })
+}
+
+/// Where the string literal that `line`'s end is in opens (its quote), when it is in one: the strings, chars and
+/// lifetimes of one line read as a lexer reads them; None in a comment or past a raw string
+fn literal_open(line: &[u8]) -> Option<usize> {
+    let mut open = None;
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        if open.is_some() {
+            match c {
+                b'\\' => i += 2,
+                b'"' => {
+                    open = None;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match c {
+            b'"' => {
+                open = Some(i);
+                i += 1;
+            }
+            b'/' if matches!(line.get(i + 1), Some(b'/' | b'*')) => return None,
+            b'r' if matches!(line.get(i + 1), Some(b'"')) || (line.get(i + 1) == Some(&b'#') && matches!(line.get(i + 2), Some(b'"' | b'#'))) => {
+                return None;
+            }
+            b'\'' => {
+                // (a char: an escape and what is up to its closing quote, or one char and its closing quote; else a
+                // lifetime or a label)
+                if line.get(i + 1) == Some(&b'\\') {
+                    i += 3 + memchr::memchr(b'\'', line.get(i + 3..)?)? + 1;
+                } else {
+                    let k = match line.get(i + 1) {
+                        Some(&b) if b < 0x80 => 1,
+                        Some(&b) if b >= 0xf0 => 4,
+                        Some(&b) if b >= 0xe0 => 3,
+                        Some(_) => 2,
+                        None => 1,
+                    };
+                    i += if line.get(i + 1 + k) == Some(&b'\'') { k + 2 } else { 1 };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    open
+}
+
+/// The prediction for an edit in one string literal (a doc attribute's text, a message) that keeps its length: the
+/// literal as it was, written once in the input and once in what was made of it, is there as it is now (no line,
+/// column shift or span moved). For the edits of the long lines a derive's expansion is
+fn predict_in_literal(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&MacroSpans>) -> Result<Predicted, &'static str> {
+    let (old, new) = (rec.input.as_bytes(), src.as_bytes());
+    if old.len() != new.len() {
+        return Err("l1");
+    }
+    let p = common_prefix(old, new);
+    let end = old.len() - common_suffix(&old[p..], &new[p..]);
+    let bad = |b: &[u8]| b.iter().any(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r' | b'{' | b'}'));
+    if end == p || end - p > 4096 || bad(&old[p..end]) || bad(&new[p..end]) {
+        return Err("l2");
+    }
+    let line = old[..p].iter().rposition(|&c| c == b'\n').map_or(0, |at| at + 1);
+    let open = line + literal_open(&old[line..p]).ok_or("l3")?;
+    let mut close = end;
+    loop {
+        match old.get(close) {
+            Some(b'\\') => close += 2,
+            Some(b'"') => break,
+            Some(b'\n') | None => return Err("l4"),
+            Some(_) => close += 1,
+        }
+    }
+    let (was, now) = (&rec.input[open..=close], &src[open..=close]);
+    let once = |text: &str| -> Result<Option<usize>, &'static str> {
+        let mut at = memchr::memmem::find_iter(text.as_bytes(), was.as_bytes());
+        let first = at.next();
+        if at.next().is_some() { Err("l5") } else { Ok(first) }
+    };
+    once(&rec.input)?;
+    if rec.spans_in.as_ref() != spans_in {
+        return Err("l6");
+    }
+    // (not found in what was made: a macro's expansion read it (`println!`'s, `concat!`'s), not predicted)
+    let swap = |text: &str| -> Result<String, &'static str> {
+        let at = once(text)?.ok_or("l7")?;
+        let mut out = text.to_string();
+        out.replace_range(at..at + was.len(), now);
+        Ok(out)
+    };
+    let text = swap(made.text)?;
+    let scope = match made.scope {
+        None => None,
+        Some(sc) => Some(Box::new(ModuleScopeSource { source: swap(&sc.source)?, offsets: sc.offsets.clone() })),
+    };
+    Ok(Predicted { text, fix: made.fix.to_vec(), spans: made.spans.cloned(), scope })
+}
+
+/// The prediction for an edit of whole lines that are plain (plain_lines), as the record's text has them
+fn predict_lines(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&MacroSpans>) -> Result<Predicted, &'static str> {
     let (old, new) = (rec.input.as_bytes(), src.as_bytes());
     // (the changed lines: old[from..old_end] are new[from..new_end], whole lines, with a line after them in both)
     let same_prefix = common_prefix(old, new);
