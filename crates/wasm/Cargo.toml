@@ -5,5 +5,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "zustc's wasm32-unknown-unknown backend: the recorded instructions as wasm function bodies, and the module writer"
 
+[features]
+static-archives = ["dep:object", "dep:wasmparser"]
+
 [dependencies]
 minclif = { path = "../minclif" }
+object = { version = "0.41", default-features = false, features = ["archive", "read_core"], optional = true }
+wasmparser = { version = "0.262", default-features = false, features = ["validate"], optional = true }

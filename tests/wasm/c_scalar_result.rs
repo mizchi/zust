@@ -44,4 +44,18 @@ pub extern "C" fn via_pointer(value: u32) -> u32 {
     apply(export, value)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn memory32(size: usize, offset: isize, pointer: *const u8, wide: u64) -> usize {
+    if offset == -1 && pointer as usize == 0x80000000 && wide > u32::MAX as u64 {
+        size + wide as usize
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn call_memory32_from_rust() -> u32 {
+    memory32(19, -1, 0x80000000usize as *const u8, 0x1_0000_0017) as u32
+}
+
 fn main() {}

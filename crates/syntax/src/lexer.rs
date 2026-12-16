@@ -1678,6 +1678,27 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
         assert!(out.contains("fn catch_unwind__h0()") && out.contains("catch_unwind__h0();"), "{out}");
     }
 
+    #[test]
+    fn foreign_declarations_bind_in_the_enclosing_block() {
+        let src = r#"
+mod dependency {
+    mod runtime {
+        pub fn allocate() {}
+        pub fn link() {
+            unsafe extern "C" { fn allocate(); }
+            #[used]
+            static ALLOCATE: unsafe extern "C" fn() = allocate;
+        }
+    }
+}
+"#;
+        let flat = flatten_modules_in(src, &["dependency".to_owned()]).unwrap();
+        let out = hoist_nested_items(&flat).unwrap();
+        assert!(out.contains("fn dependency__runtime__allocate()"), "{out}");
+        assert!(out.contains("extern \"C\" { fn allocate(); }"), "{out}");
+        assert!(out.contains("fn() = allocate;"), "{out}");
+    }
+
     /// The names the hoisting gave `name` in a text, in the order of their first use
     fn hoisted_names_of(out: &str, name: &str) -> Vec<String> {
         let pre = format!("{name}__h");
@@ -7823,6 +7844,17 @@ fn rename_module_collisions_pass(
         start > 0 && (is_sym(start - 1, b'<') || is_sym(start - 1, b','))
     };
     // A block's own item takes precedence over a standard glob in its namespace.
+    let declaration_block = |at: usize| {
+        let block = block_of[at];
+        if block != usize::MAX && (block > 0 && is_id(block - 1, b"extern")
+            || block > 1 && toks[block - 1].0 == 2 && is_id(block - 2, b"extern"))
+        {
+            // An extern declaration binds its name outside the extern braces.
+            block_of[block]
+        } else {
+            block
+        }
+    };
     let mut local_atomic_types = Vec::new();
     if uses_atomic {
         for at in 1..toks.len() {
@@ -7836,14 +7868,9 @@ fn rename_module_collisions_pass(
             if !matches!(tok(kw), b"fn" | b"const" | b"static" | b"mod" | b"struct" | b"type" | b"enum" | b"trait" | b"union") { continue; }
             if tok(kw) == b"const" && const_generic(kw) { continue; }
             let ns = if is_id(kw, b"mod") { NS_TYPE } else { item_ns(kw, at) };
-            let mut block = block_of[at];
-            if block != usize::MAX && is_assoc_body(&toks, s, block) { continue; }
-            // A foreign declaration binds its name outside the extern braces.
-            if block > 0 && block != usize::MAX && (is_id(block - 1, b"extern")
-                || block > 1 && toks[block - 1].0 == 2 && is_id(block - 2, b"extern"))
-            {
-                block = block_of[block];
-            }
+            let enclosing = block_of[at];
+            if enclosing != usize::MAX && is_assoc_body(&toks, s, enclosing) { continue; }
+            let block = declaration_block(at);
             if ns & imported_ns != 0 { named_atomic_imports.insert((block, tok(at).to_vec())); }
             let sc = scope_of(at);
             if let Some(&end) = close_at.get(&block) && (sc == usize::MAX || mods[sc].1 != block) {
@@ -8879,7 +8906,7 @@ fn rename_module_collisions_pass(
                     && item_ns(k, name) & NS_VALUE != 0;
                 if ty || value {
                     let sc = scope_of(k);
-                    let block = block_of[k];
+                    let block = declaration_block(k);
                     if block != module_brace(sc) && let Some(&end) = close_at.get(&block) {
                         if ty { block_types.entry(tok(name)).or_default().push((block, end, sc)); }
                         if value { block_values.entry(tok(name)).or_default().push((block, end, sc)); }

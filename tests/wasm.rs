@@ -129,6 +129,18 @@ fn wasm_process_abort_terminates_without_running_drops() {
 }
 
 #[test]
+fn wasm_overaligned_allocations_use_the_module_heap() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_aligned_alloc");
+    let module = dir.0.join("aligned-alloc.wasm");
+    build_wasm(Path::new("tests/wasm/aligned_alloc.rs"), &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("aligned allocation probe timed out");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
     if !ready() {
         return;
@@ -142,7 +154,7 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
 }
 
 #[test]
-fn wasm_c_single_scalar_aggregate_results() {
+fn wasm_c_scalar_abi() {
     if !ready() {
         return;
     }
@@ -157,6 +169,10 @@ fn wasm_c_single_scalar_aggregate_results() {
              if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
                  throw new Error(`wrong ABI for ${name}`);
              }
+         }
+         if (instance.exports.memory32(19, -1, 0x80000000, 0x100000017n) !== 42
+             || instance.exports.call_memory32_from_rust() !== 42) {
+             throw new Error('wrong memory32 ABI at the module boundary or in the Rust call');
          }"
     ).arg(module).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -173,6 +189,7 @@ fn wasm_preserves_custom_sections_and_import_modules() {
     build_wasm(src, &module).unwrap();
 
     let (imports, _, _) = interface(&std::fs::read(&module).unwrap());
+    assert!(imports.iter().all(|(_, name, _)| name != "__wasm_call_ctors"));
     let named: Vec<_> = imports.into_iter().filter(|(_, name, _)| name == "same").collect();
     assert_eq!(named, vec![("alpha".into(), "same".into(), 0), ("beta".into(), "same".into(), 0)]);
 

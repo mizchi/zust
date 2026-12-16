@@ -40,8 +40,9 @@ and requires the PR branch to be up to date before merging. The ratchet also run
 consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
 punctuated tokens in Syn and repetition over map values in Quote. It uses the survey versions
 and requires zustc to compile the three proc-macro workers. A Wasm consumer separately checks
-and builds the catalog's default `js-sys` profile and its `wasm-bindgen` dependency for
-`wasm32-unknown-unknown`. That probe uses rustc for host procedural macros.
+and builds the catalog's default `js-sys` and `wit-bindgen` profiles for
+`wasm32-unknown-unknown`. Both probes use rustc for host procedural macros. Node also runs
+the guest's exported allocator and UTF-8 string input through its Wasm interface.
 
 The full survey on main fails its **Crate support on main** check on regressions. Its results are
 available as a workflow artifact. Successful surveys publish the current results and add every newly

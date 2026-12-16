@@ -16,6 +16,28 @@ pub fn wasm_import_name(symbol: &str) -> (&str, &str) {
     qualified.unwrap_or(("env", symbol))
 }
 
+const WASM_EXPORT_PREFIX: &str = "\0export:";
+
+/// The private linker symbol of an export wrapper. In-module calls keep using the original symbol.
+pub fn wasm_export_symbol(name: &str) -> String {
+    format!("{WASM_EXPORT_PREFIX}{name}")
+}
+
+pub fn wasm_export_name(symbol: &str) -> Option<&str> {
+    symbol.strip_prefix(WASM_EXPORT_PREFIX)
+}
+
+pub const WASM_STD_WRITE: &str = "\0runtime:write";
+pub const WASM_STD_PUTCHAR: &str = "\0runtime:putchar";
+pub const WASM_STD_FLUSH: &str = "\0runtime:fflush";
+pub const WASM_STD_EXIT: &str = "\0runtime:exit";
+pub const WASM_STD_ABORT: &str = "\0runtime:abort";
+
+/// The conventional host symbol for a call from the compiler's standard library.
+pub fn wasm_runtime_host_name(symbol: &str) -> Option<&str> {
+    symbol.strip_prefix("\0runtime:")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Type {
     I8,
