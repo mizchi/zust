@@ -17,8 +17,8 @@ constants of type `\*mut \(\)` are not supported	(253)	a fn pointer cast to `*mu
 core::arch::x86_64 intrinsics zustc supports|cannot find value `(_mm\w*|__cpuid\w*)`	(666)	x86_64 intrinsics zustc lacks
 no method (named )?`to_mut` (on type|on|found for) `(&str|\w*Cow[^\x60]*)`	(1430)	prelude: Cow::to_mut for strings and slices
 src/impls/slice_ref\.rs:\d+:\d+: cannot assign to `buf`, as it is not declared as mutable \(E0594\)	(1426)	indexed writes through captured mutable slices
-moving a captured value out of a closure is not supported	2088	a captured value moved out of a closure without `move` (`x.into()`, `x.try_into()`)
-type annotations needed for `Option<\.\.>`	2090	`None` for a parameter bounded by `Into<Option<X>>` (tracing's `parent: None`)
+moving a captured value out of a closure is not supported	2088	a captured value moved out of a closure without `move` by `x.try_into()`
+type annotations needed for `Option<\.\.>`	(2090)	`None` for a parameter bounded by `Into<Option<X>>` (tracing's `parent: None`)
 no method (named )?`borrow_mut` (on type|on|found for) `(?!RefCell<)|no method named `poll_next` found for `tokio_util__codec__framed_impl__FramedImpl<	2087	std's `BorrowMut` impls (`T`, `Vec<T>`, `String`, …), which tokio-util's `FramedRead` needs
 no method (named )?`[^`]*` (on type|on|found for) `	(256)	methods zustc does not find (std methods the prelude lacks; lookup)
 expected (an? [a-z ]+|`[^`]*`) \(found	(257)	parser: syntax zustc does not parse
@@ -27,7 +27,7 @@ src/params\.rs:\d+:\d+: lifetime may not live long enough \(`'ps` must outlive `
 src/integer\.rs:\d+:\d+: mismatched types: expected `N`, found `i32`	(1432)	ordering of a type parameter uses the RHS from its bound
 mismatched types: expected `&(mut )?(\[[\w#]+\]|T|str)`, found `&(mut )?\w+__[^`]+`	(301)	deref coercion through a program's own `Deref` impl
 mismatched types: expected `T0`, found `regex_syntax__(ast__Ast|ast__ClassSet|hir__Hir)`|found `&\[Box<[^`]*>\]`|found `&Box<\[	(302)	a generic's `&Box<T>` argument not deref-coerced to the `&T` the expected type fixes
-mismatched types: expected `&mut [^`]*<_>[^`]*`, found `&mut (MutexGuard|RefMut|RwLockWriteGuard)<	2089	`&mut guard` not deref-coerced to a `&mut` parameter with an inference variable
+mismatched types: expected `&mut [^`]*<_>[^`]*`, found `&mut (MutexGuard|RefMut|RwLockWriteGuard)<	(2089)	`&mut guard` not deref-coerced to a `&mut` parameter with an inference variable
 mismatched types: expected `String`, found `Cow`|mismatched types: expected `percent_encoding__PercentEncode`|mismatched types: expected `__CowStr`|mismatched types: expected `&str`, found `(C|__impl\d+)`	(303)	`Cow<str>` / `Cow<[u8]>`: `From` impls into them, `from_utf8_lossy`
 mismatched types: expected `&T0`, found `String`|mismatched types: expected `&str`, found `[^`]*\{closure#\d+\}[^`]*`|mismatched types: expected `usize`, found `Range<usize>`|mismatched types: expected `Saturating<\w+>`, found `i32`|mismatched types: expected `&T0`, found `&(\[u8\]|str)`	(304)	prelude: std signatures narrower than std's (`Command::new`, `splitn`, `get`, `Saturating`, `HashMap::get`)
 mismatched types: expected `&T0`, found `&usize`|mismatched types: expected `Option<i32>`, found `Option<usize>`	(305)	literals in `assert_eq!` / `debug_assert!` not typed by their use
