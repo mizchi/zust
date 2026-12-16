@@ -5839,6 +5839,7 @@ run-pass	methods/method-recursive-blanket-impl.rs
 compile-fail	methods/method-resolvable-path-in-pattern.rs
 compile-fail	methods/method-self-arg-1.rs
 compile-fail	methods/method-self-arg-2.rs
+run-pass	methods/method-self-arg-trait.rs
 run-pass	methods/method-self-arg.rs
 compile-fail	methods/method-suggestion-trait-with-extra-generics-no-ice.rs
 run-pass	methods/method-two-trait-defer-resolution-2.rs
@@ -5881,6 +5882,7 @@ run-pass	mir/issue-29227.rs
 build-pass	mir/issue-75419-validation-impl-trait.rs
 run-pass	mir/issue-76803-branches-not-same.rs
 run-pass	mir/issue-77359-simplify-arm-identity.rs
+build-pass	mir/issue-80949.rs
 compile-fail	mir/issue-83499-input-output-iteration-ice.rs
 run-pass	mir/issue-89485.rs
 check-pass	mir/issue-91745.rs
@@ -8258,6 +8260,7 @@ compile-fail	rfcs/rfc-1623-static/rfc1623-3.rs
 run-pass	rfcs/rfc-1623-static/rfc1623.rs
 run-pass	rfcs/rfc-1789-as-cell/from-mut.rs
 compile-fail	rfcs/rfc-1937-termination-trait/issue-103052-1.rs
+compile-fail	rfcs/rfc-1937-termination-trait/issue-103052-2.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-box-dyn-error-ok.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-empty.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-result-box-error_ok.rs
@@ -8497,6 +8500,7 @@ compile-fail	self/self-ctor.rs
 run-pass	self/self-impl-2.rs
 compile-fail	self/self-impl.rs
 check-pass	self/self-in-method-body-resolves.rs
+run-pass	self/self-in-mut-slot-default-method.rs
 run-pass	self/self-in-mut-slot-immediate-value.rs
 compile-fail	self/self-infer.rs
 run-pass	self/self-re-assign.rs
@@ -9567,6 +9571,7 @@ build-pass	traits/issue-103563.rs
 build-pass	traits/issue-104322.rs
 compile-fail	traits/issue-105231.rs
 compile-fail	traits/issue-106072.rs
+compile-fail	traits/issue-117794.rs
 run-pass	traits/issue-15155.rs
 compile-fail	traits/issue-18400.rs
 run-pass	traits/issue-18412.rs

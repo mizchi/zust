@@ -8989,6 +8989,13 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
             n.to_string()
         };
         let tn = crate::traits::display_ty(prog, t);
+        // (std's Termination, of a type of the program's that no impl of it names: std's own impls are for `()`, `!`,
+        // `Infallible`, `ExitCode` and `Result` (rfcs/rfc-1937-termination-trait/issue-103052-2.rs))
+        if !user && n == "Termination" && !src.contains("Termination for")
+            && matches!(t, Ty::Struct(s) if prog.struct_item.get(s as usize).is_some_and(|&i| i < prog.prelude_from))
+        {
+            return Some(format!("{at}{} (E0277)", crate::traits::not_held(&tn, "Termination")));
+        }
         // (std's `Iterator<Item = X>` of a hidden type whose items are another type, `-> impl Iterator<Item = &mut str>`
         // of `self.0.iter_mut()` on a `Box<[u8]>` (iterators/rpit-method-chain-no-ice.rs))
         if !user
@@ -9034,10 +9041,33 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
         Some(format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
     };
     let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0);
+    // (a generic fn's, or a trait's default method's (`fn f(&self) -> impl Foo { 1u8 }`): the hidden type its body
+    // gives with the type parameters as they are written. One that names none of them is the hidden type of every
+    // instance, so its bounds are asked of it as of a non-generic fn's (rustc's E0277 at the signature). One that
+    // names them is left to the instances)
+    let generic_hidden = |id: u32| -> Option<Ty> {
+        let body = prog.opaque_generic.get(&id)?;
+        let written @ crate::parse::Ty::Impl(_) = body.3.as_ref()? else { return None };
+        let sig = &prog.sigs[id as usize];
+        let args: Vec<Ty> = (0..sig.generics.len()).map(|k| Ty::Param(k as u8)).collect();
+        let env = TyEnv {
+            self_sid: sig.impl_of,
+            params: sig.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
+            self_ty: if sig.trait_of.is_some() { args.first().copied() } else { sig.self_ty },
+        };
+        crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, sig, &env, None, id).filter(|&t| ground(t))
+    };
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
-        let t = sig.ret;
-        if sig.is_generic() || !ground(t) {
+        let t = if sig.is_generic() {
+            match generic_hidden(id) {
+                Some(t) => t,
+                None => continue,
+            }
+        } else {
+            sig.ret
+        };
+        if !ground(t) {
             continue;
         }
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len()) else { continue };
@@ -24538,7 +24568,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             _ => "",
         };
         let wheres = body.contains("where") || header.contains("where");
+        g.opaque_fallback = true;
         let r = g.request(p, id as u32, args);
+        g.opaque_fallback = false;
         if let Ok(iid) = r {
             if skipped {
                 g.record_only.insert(iid);
