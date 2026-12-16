@@ -167,6 +167,16 @@ fn wasm_c_scalar_abi() {
          let hostCalls = 0;
          const host = {
              give: value => value + 1,
+             bump_wrapped: value => {
+                 if (value !== 41) throw new Error('wrong scalar record on host import');
+                 return value + 1;
+             },
+             make_pair(result, value) {
+                 if (value !== 42) throw new Error('wrong argument after hidden result pointer');
+                 const pair = new DataView(instance.exports.memory.buffer, result, 8);
+                 pair.setUint32(0, value, true);
+                 pair.setUint32(4, 1, true);
+             },
              adjust(pointer, count, offset, wide) {
                  hostCalls++;
                  if (pointer >>> 0 !== 0x80000000 || count !== 7 || offset !== -2 || wide !== 0x100000017n) {
@@ -176,6 +186,14 @@ fn wasm_c_scalar_abi() {
              },
          };
          const instance = new WebAssembly.Instance(m, { env, host });
+         const { bump_nested, call_aggregate_imports, pair_address, export_pair, sum_pair } = instance.exports;
+         if (bump_nested.length !== 1 || bump_nested(41) !== 42 || call_aggregate_imports() !== 43) {
+             throw new Error('wrong ABI for a scalar record argument or result');
+         }
+         const address = pair_address();
+         if (export_pair.length !== 2 || sum_pair.length !== 1) throw new Error('wrong pair ABI');
+         export_pair(address, 41);
+         if (sum_pair(address) !== 83) throw new Error('wrong indirect pair argument or result');
          for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
              if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
                  throw new Error(`wrong ABI for ${name}`);

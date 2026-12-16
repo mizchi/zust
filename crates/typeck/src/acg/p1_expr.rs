@@ -7190,10 +7190,26 @@ impl Cx<'_> {
         let ps: Vec<Ty> = ds.params[1..].iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
         let ret = self.prog.partial_subst(ds.ret, &sol);
         // (`Self::Out` of `dyn Tr<Out = u32>`: the type bound in the dyn type, also inside another, `Option<Self::Item>`)
-        fn bound_in(p: &crate::program::Program, object: &str, binds: &[(String, Ty)], t: Ty, depth: u32) -> Ty {
-            let inner = |ty| bound_in(p, object, binds, ty, depth + 1);
+        fn bound_in(p: &crate::program::Program, object: &str, binds: &[(String, Ty)], owner: (Option<&str>, &[Ty]), t: Ty, depth: u32) -> Ty {
+            let inner = |ty| bound_in(p, object, binds, owner, ty, depth + 1);
             match t {
-                Ty::Assoc(a) if a.base == Ty::Param(0) => binds.iter().find(|b| b.0 == a.name).map(|b| b.1).unwrap_or(t),
+                Ty::Assoc(a) => {
+                    let name = if a.base == Ty::Param(0) {
+                        let (name, trait_name) = crate::ast_types::split_trait_assoc(&a.name);
+                        (trait_name.is_none() || trait_name == owner.0).then_some(name)
+                    } else if let Some((trait_name, name)) = a.name.strip_prefix(crate::ast_types::TARGS_PREFIX).and_then(|n| n.split_once('#'))
+                        && Some(trait_name) == owner.0
+                        && let Ty::Struct(id) = a.base
+                        && p.is_tuple(id)
+                        && let Some((&Ty::Param(0), args)) = p.structs[id as usize].args.split_first()
+                        && args == owner.1
+                    {
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    name.and_then(|name| binds.iter().find(|b| b.0 == name)).map_or(t, |b| b.1)
+                }
                 _ if depth > 8 || binds.is_empty() => t,
                 Ty::Ref(m, i) => Ty::Ref(m, intern(inner(*i))),
                 Ty::Ptr(m, i) => Ty::Ptr(m, intern(inner(*i))),
@@ -7243,7 +7259,8 @@ impl Cx<'_> {
                     && (a.joint == b.joint || a.text == ">" && left.get(i + 1).is_some_and(|next| next.text == ">"))
             })
         }
-        let bound = |t: Ty| bound_in(self.prog, tr_full, &binds, t, 0);
+        let owner = (ds.trait_of.as_deref(), targs.as_slice());
+        let bound = |t: Ty| bound_in(self.prog, tr_full, &binds, owner, t, 0);
         let ps: Vec<Ty> = ps.into_iter().map(bound).collect();
         let ret = bound(ret);
         if ps.iter().chain([&ret]).any(|&t| self.prog.has_param(t)) {

@@ -1111,6 +1111,8 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Associated definitions in insertion order, indexed once their names are complete.
+    assocs_by_name: FxMap<String, Vec<u32>>,
     /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
     /// the solver reads those of a call only then (Solver::int_lit_by_preds)
     pub ref_preds: std::sync::OnceLock<bool>,
@@ -1885,6 +1887,20 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
         }
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(|ty| has_bound_projection(ty, names)),
         _ => false,
+    }
+}
+
+fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, names: &FxSet<String>, found: &mut Vec<&'a String>) {
+    let mut collect = |ty| collect_self_projections(ty, self_ty, names, found);
+    match ty {
+        TySyn::Assoc(base, name) if &**base == self_ty => {
+            if names.contains(name) && !found.contains(&name) {
+                found.push(name);
+            }
+        }
+        TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => collect(inner),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().for_each(collect),
+        _ => {}
     }
 }
 
@@ -3913,6 +3929,7 @@ impl Program {
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            assocs_by_name: FxMap::default(),
             ref_preds: std::sync::OnceLock::new(),
             self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
@@ -5337,6 +5354,13 @@ impl Program {
                 p.assoc_items.push(ii as u32);
             }
         }
+        for (id, assoc) in p.assocs.iter().enumerate() {
+            if let Some(definitions) = p.assocs_by_name.get_mut(assoc.name.as_str()) {
+                definitions.push(id as u32);
+            } else {
+                p.assocs_by_name.insert(assoc.name.clone(), vec![id as u32]);
+            }
+        }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
         // Associated type projections can identify an impl's owner only once
         // the associated definitions are available.
@@ -5645,6 +5669,34 @@ impl Program {
                         }
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
+                }
+                // A default body's signature must keep its associated types with their
+                // declaring trait when instantiating the body for an implementor.
+                if let crate::lexer::ItemKind::TraitMember(header) = it.kind
+                    && ss.has_body && !bound_projection_names.is_empty()
+                    && let Some(trait_name) = &ss.trait_of
+                {
+                    let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
+                    let mut names = vec![];
+                    for ty in ss.params.iter().chain([&ss.ret]) {
+                        collect_self_projections(ty, self_ty, &bound_projection_names, &mut names);
+                    }
+                    let mut args = None;
+                    for name in names {
+                        if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            continue;
+                        }
+                        let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
+                            .filter(|(param, _)| !param.starts_with('#'))
+                            .map(|(param, _)| TySyn::Named(param.clone())).collect::<Vec<_>>());
+                        let projection = if args.is_empty() {
+                            TySyn::Assoc(Box::new(trait_self.clone()), format!("{}{trait_name}:{name}", crate::ast_types::TRAIT_ASSOC))
+                        } else {
+                            let parts = std::iter::once(trait_self.clone()).chain(args.iter().cloned()).collect();
+                            TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{trait_name}#{name}", crate::ast_types::TARGS_PREFIX))
+                        };
+                        own.push((name.clone(), vec![], projection));
+                    }
                 }
                 // Preserve Self::Output of a positional Index supertrait.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
@@ -19239,6 +19291,14 @@ impl Program {
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
+    fn assoc_defs_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a AssocDef> + Clone {
+        let without_index = if self.assocs_by_name.is_empty() { self.assocs.as_slice() } else { &[] };
+        let indices = self.assocs_by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+        without_index.iter().filter(move |def| def.name == name).chain(
+            indices.iter().map(|&id| &self.assocs[id as usize]),
+        )
+    }
+
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
         if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
             match t {
@@ -19250,21 +19310,36 @@ impl Program {
                 _ => {}
             }
         }
-        let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
-        if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
-            return None;
+        let solve = |a: &AssocDef| {
+            if a.ngat != 0 { return None; }
+            let mut solution = vec![None; a.ngen];
+            self.match_ty(a.self_ty, t, &mut solution).then_some(solution)
+        };
+        let mut candidates = self.assoc_defs_named(name);
+        if name != "Owned" {
+            if candidates.size_hint().1.is_some_and(|count| count < 2) {
+                return None;
+            }
+            let mut scratch = Vec::new();
+            let mut matches = candidates.clone().filter(|a| {
+                if a.ngat != 0 { return false; }
+                if a.ngen == 0 { return self.match_ty(a.self_ty, t, &mut []); }
+                scratch.clear();
+                scratch.resize(a.ngen, None);
+                self.match_ty(a.self_ty, t, &mut scratch)
+            });
+            matches.nth(1)?;
         }
-        let of_tr = |a: &&AssocDef| a.trait_name == tr && fits(a);
+        let of_tr = |a: &AssocDef| (a.trait_name == tr).then(|| solve(a)).flatten();
         let concrete = |a: &&AssocDef| !matches!(a.self_ty, Ty::Param(_));
-        let a = self
-            .assocs
-            .iter()
+        let (a, mut sol) = candidates.clone()
             .filter(concrete)
-            .find(|a| of_tr(a) && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]))
-            .or_else(|| self.assocs.iter().filter(|a| !concrete(a)).find(of_tr))
-            .or_else(|| self.assocs.iter().find(of_tr))?;
-        let mut sol = vec![None; a.ngen];
-        self.match_ty(a.self_ty, t, &mut sol);
+            .find_map(|a| {
+                let sol = of_tr(a)?;
+                self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]).then_some((a, sol))
+            })
+            .or_else(|| candidates.clone().filter(|a| !concrete(a)).find_map(|a| of_tr(a).map(|sol| (a, sol))))
+            .or_else(|| candidates.find_map(|a| of_tr(a).map(|sol| (a, sol))))?;
         // (the parameters the self type leaves open, from their parameters' Fn / Future bounds, as assoc_of0)
         if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
             self.solve_param_fn_bounds(a, &mut sol);
@@ -19291,17 +19366,9 @@ impl Program {
 
     /// How many traits' impls give an associated type of the name
     pub fn assoc_traits_of(&self, name: &str) -> usize {
-        let mut trs: Vec<&str> = vec![];
-        for a in self.assocs.iter().filter(|a| a.name == name) {
-            let t = a.trait_name.as_str();
-            if !trs.contains(&t) {
-                trs.push(t);
-                if trs.len() > 1 {
-                    break;
-                }
-            }
-        }
-        trs.len()
+        let mut definitions = self.assoc_defs_named(name);
+        let Some(first) = definitions.next() else { return 0 };
+        if definitions.any(|assoc| assoc.trait_name != first.trait_name) { 2 } else { 1 }
     }
 
     /// assoc_of; with std_impls false, not std's impls the prelude does not write out (`<i32 as Local>::Output`)
@@ -19425,7 +19492,7 @@ impl Program {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty(a.self_ty, t, &mut sol) && sol.iter().any(|x| x.is_none())
                 };
-                if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr && a.ngat == 0 && open(a)) {
+                if self.assoc_defs_named(name).any(|a| a.trait_name == tr && a.ngat == 0 && open(a)) {
                     return None;
                 }
             }
