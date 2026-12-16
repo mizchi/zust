@@ -13,6 +13,10 @@ impl Reactor {
     }
 }
 
+fn run<R>(callback: impl FnOnce() -> R) -> R {
+    callback()
+}
+
 fn main() {
     let mut reactor = Reactor(Some(Problem("primary".to_string())));
     for expected in ["primary", "fallback"] {
@@ -21,4 +25,7 @@ fn main() {
             Err(Problem(message)) => assert_eq!(message, expected),
         }
     }
+    let items = vec![1u8, 2, 3];
+    let array: [u8; 3] = run(|| items.try_into().unwrap());
+    assert_eq!(array, [1, 2, 3]);
 }

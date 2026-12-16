@@ -18410,6 +18410,9 @@ impl Program {
     /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
     /// derefs to (`s.trim()`) is none of these: false
     pub fn method_takes_self(&self, t: Ty, name: &str) -> bool {
+        let vec_try_into = name == "try_into" && !self.tdb.user.contains("TryInto")
+            && matches!(t, Ty::Struct(id) if self.is_prelude_ty(t)
+                && self.structs[self.base_of(id) as usize].name == "Vec");
         // (a Box's value is the receiver where the method is the value's: `b.run()` moves out of the box; a `Copy`
         // value is copied out of it, and the box stays where it is)
         if matches!(t, Ty::Box(i) if self.implements(*i, "Copy")) {
@@ -18432,8 +18435,9 @@ impl Program {
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).map_or_else(
-            // The standard From-to-Into conversion is lowered directly and has no method instance to find.
-            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t) || self.placeholder_method_takes_self(sid, name),
+            // These standard conversions may have been lowered without creating a method instance.
+            || vec_try_into || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t)
+                || self.placeholder_method_takes_self(sid, name),
             |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
         )
     }
