@@ -39,10 +39,9 @@ also fails it. The `main` ruleset requires the **Crate support ratchet** check f
 and requires the PR branch to be up to date before merging. The ratchet also runs a
 consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
 punctuated tokens in Syn and repetition over map values in Quote. It uses the survey versions
-and requires zustc to compile the three proc-macro workers. A Wasm consumer separately checks
-and builds the catalog's default `js-sys` and `wit-bindgen` profiles for
-`wasm32-unknown-unknown`. Both probes use rustc for host procedural macros. Node also runs
-the guest's exported allocator. It checks UTF-8 strings in both directions across a host import,
+and requires zustc to compile the three proc-macro workers. The catalog's default `js-sys`, `wasm-bindgen`,
+and `wit-bindgen` probes build for `wasm32-unknown-unknown` and use rustc for host procedural
+macros. Node runs the guest's exported allocator. It checks UTF-8 strings in both directions across a host import,
 a list of 32-bit integers, a tuple containing a number and a string, and the lifetime of an
 exported resource.
 
