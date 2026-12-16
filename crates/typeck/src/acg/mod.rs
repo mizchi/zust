@@ -487,10 +487,19 @@ pub fn wasm_c_scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Ty> {
     }
 }
 
+#[inline(always)]
 fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
-    if !sig.foreign_abi || sig.is_main || !prog.target.is_wasm() || !sig.ret.is_agg()
-        || sig.params.iter().any(|ty| ty.is_agg())
-    {
+    if prog.target.is_wasm() && sig.foreign_abi && !sig.is_main && sig.ret.is_agg() {
+        wasm_c_aggregate_result(prog, sig)
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wasm_c_aggregate_result(prog: &Program, sig: &FnSig) -> Option<Type> {
+    if sig.params.iter().any(|ty| ty.is_agg()) {
         return None;
     }
     // Pointer-sized leaves occupy four bytes in memory. The boundary wrapper
