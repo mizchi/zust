@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797432709240,
+  "lastUpdate": 1797432720571,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -323692,6 +323692,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 296.668,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1f8f75095c0ffc16bed23bb1b1f67abce68457a8",
+          "message": "Survey: write #2089 and #2090 as closed in issues.tsv (#2122)\n\nBoth are fixed on main 3929b22: the deref coercion of `&mut guard` and\n`None` for an `Into<Option<X>>` parameter (tracing's `parent: None`)\ngive rustc's results. The rows stay and name the fix, as the file's\nheader asks for a closed issue. #2088's row names what is left of it,\n`x.try_into()` on a capture.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T14:36:37Z",
+          "tree_id": "4e468cb479f08487c914a7c2fcda9513bcc4827c",
+          "url": "https://github.com/mizchi/zust/commit/1f8f75095c0ffc16bed23bb1b1f67abce68457a8"
+        },
+        "date": 1797432719395,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.251,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.014,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.244,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 20.933,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 11.867,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.779,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 12.766,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 540.064,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 299.531,
             "unit": "MiB"
           }
         ]
