@@ -2186,7 +2186,7 @@ impl Session {
 fn stub_items_key(cid: Key, text: &str) -> String {
     let mut h = KeyHasher::new();
     h.add(&cid);
-    h.add("stub items 4");
+    h.add("stub items 5");
     h.add(&crate::key::text_key(text.as_bytes()));
     key_hex(h.finish())
 }

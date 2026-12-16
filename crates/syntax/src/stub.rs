@@ -647,6 +647,28 @@ fn hex_key(s: &[u8]) -> Option<crate::key::Key> {
     }
 }
 
+/// std's types by name, which an impl is for without being one of the crate's (`impl Tr for Vec<Foo>`: keyed by Foo)
+const STD_TYS: [&[u8]; 14] = [b"Vec", b"String", b"Option", b"Result", b"Box", b"HashMap", b"HashSet", b"BTreeMap", b"BTreeSet", b"VecDeque", b"Rc", b"Arc", b"Cell", b"RefCell"];
+
+/// The types of STD_TYS that the text defines itself, as bits: hashbrown's `pub struct HashSet`, whose impls
+/// (`impl FromIterator<T> for HashSet<T, S, A>`) are for its own type, keyed by its name as any of its types' are
+fn own_std_tys(s: &[u8], toks: &[Tok]) -> u16 {
+    let mut m = 0u16;
+    for q in 0..toks.len().saturating_sub(1) {
+        if toks[q].0 == 0 && toks[q + 1].0 == 0 && matches!(&s[toks[q].1..toks[q].2], b"struct" | b"enum" | b"union")
+            && let Some(i) = STD_TYS.iter().position(|w| *w == &s[toks[q + 1].1..toks[q + 1].2])
+        {
+            m |= 1 << i;
+        }
+    }
+    m
+}
+
+/// w is a type of STD_TYS, std's, not one the text defines (own_std_tys)
+fn std_ty(w: &[u8], own_std: u16) -> bool {
+    STD_TYS.iter().position(|x| *x == w).is_some_and(|i| own_std & 1 << i == 0)
+}
+
 pub fn items(src: &str) -> Vec<StubItem> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
@@ -661,6 +683,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
     };
     let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
+    let own_std = own_std_tys(s, &toks);
     let mut out: Vec<StubItem> = vec![];
     let mut k = 0;
     while k < n {
@@ -976,10 +999,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                         after_for = true;
                     } else if toks[r].0 == 0 {
                         let x = t(r);
-                        let std_ty = matches!(
-                            x,
-                            b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
-                        );
+                        let std_ty = std_ty(x, own_std);
                         let skip = crate::types::Ty::prim(&String::from_utf8_lossy(x)).is_some()
                             || matches!(x, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false")
                             || (after_for && std_ty);
@@ -1020,10 +1040,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                         depth -= 1;
                     } else if toks[x].0 == 0 {
                         let w = t(x);
-                        let std_ty = matches!(
-                            w,
-                            b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
-                        );
+                        let std_ty = std_ty(w, own_std);
                         let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
                             || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
                             || params.contains(&w) || lifetime(x) || prefix(x) || t(x + 1) == b"=" || (after && std_ty);
@@ -1062,7 +1079,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
             q += 1;
         }
         if names.is_empty() {
-            names = match anonymous.then(|| anonymous_targets(s, &toks, &close, j, e)).flatten() {
+            names = match anonymous.then(|| anonymous_targets(s, &toks, &close, j, e, own_std)).flatten() {
                 Some(v) => v,
                 None => idents.iter().filter(|w| !matches!(w.as_str(), "where" | "impl" | "fn" | "let" | "for" | "self" | "Self" | "mut" | "pub" | "crate" | "const" | "struct" | "trait" | "unsafe" | "allow" | "doc" | "inline")).cloned().collect(),
             };
@@ -1113,7 +1130,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
 /// for, as a trait impl's keys are, not of the items it defines (which nothing outside it names), so that pin-project-lite's
 /// `const _: () = { struct Projection ..; impl<St> Unpin for Fold<St> where St: Stream {} }` is reached by `Fold`, not by
 /// each `Stream` or `where`. None where it holds no impl, or what is used unnamed (a static, an exported fn)
-fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: usize) -> Option<Vec<String>> {
+fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: usize, own_std: u16) -> Option<Vec<String>> {
     let n = toks.len();
     let to = to.min(n.checked_sub(1)?);
     let t = |k: usize| -> &[u8] { if k < n { &s[toks[k].1..toks[k].2] } else { b"" } };
@@ -1179,10 +1196,7 @@ fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: u
                 depth -= 1;
             } else if toks[r].0 == 0 {
                 let w = t(r);
-                let std_ty = matches!(
-                    w,
-                    b"Vec" | b"String" | b"Option" | b"Result" | b"Box" | b"HashMap" | b"HashSet" | b"BTreeMap" | b"BTreeSet" | b"VecDeque" | b"Rc" | b"Arc" | b"Cell" | b"RefCell"
-                );
+                let std_ty = std_ty(w, own_std);
                 let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
                     || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
                     || params.contains(&w) || lifetime(r) || prefix(r) || t(r + 1) == b"=" || (after && std_ty);
@@ -1931,6 +1945,19 @@ pub fn next() {}
         assert!(back.iter().zip(&its).all(|(a, b)| a.keys == b.keys && a.gate == b.gate && a.trait_members == b.trait_members
             && a.is_impl == b.is_impl && a.is_pub == b.is_pub && a.path_idents == b.path_idents && a.dot_idents == b.dot_idents && a.names == b.names));
         assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).map(|v| v.len()), Some(its.len()));
+    }
+
+    /// An impl for a std type by name, `impl Tr for Vec<Foo>`, is keyed by the crate's types in it, not by `Vec`; but
+    /// one for a type of the name the crate defines, hashbrown's `pub struct HashSet`, by that type, as any of its own
+    /// (else `(0..10).collect::<HashSet<i32>>()` would not reach hashbrown's `impl FromIterator<T> for HashSet<T, S, A>`)
+    #[test]
+    fn impls_for_a_crates_own_type_of_a_std_name_are_keyed_by_it() {
+        let std_vec = items("impl<T> Tr for Vec<Foo<T>> {}\nimpl<K> FromIterator<K> for HashSet<K> {}\n");
+        assert_eq!((std_vec[0].keys.as_deref(), std_vec[0].gate.as_deref()), (Some(&["Foo".to_string()][..]), Some("Tr")));
+        assert_eq!((std_vec[1].keys.as_deref(), std_vec[1].gate.as_deref()), (Some(&["FromIterator".to_string()][..]), None));
+        let own = items("pub struct HashSet<T, S, A> { map: (T, S, A) }\nimpl<T, S, A> FromIterator<T> for HashSet<T, S, A> {}\n");
+        assert_eq!((own[1].keys.as_deref(), own[1].gate.as_deref()), (Some(&["HashSet".to_string()][..]), Some("FromIterator")));
+        assert_eq!(own[1].open_trait, None);
     }
 
     /// An inherent impl's fns and consts are items of their own after it (StubItem::parent), the impl's identifiers
