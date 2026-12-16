@@ -58,13 +58,14 @@ DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 TARGET = "x86_64-unknown-linux-gnu"
-WASM_CONSUMERS = ("js-sys", "wit-bindgen")
+WASM_TARGET = "wasm32-unknown-unknown"
+WASM_CONSUMERS = ("js-sys", "wasm-bindgen", "wit-bindgen")
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
-# (crates for another platform: built on Linux they are empty or fail as rustc's build would; listed, not probed)
+# Platform-specific crates are skipped unless the survey has a probe for their target.
 OTHER_PLATFORM = re.compile(r"^(windows|winapi|core-foundation|security-framework|r-efi|wasi|wasip|redox_|wasm-bindgen|js-sys|"
                             r"web-sys|wit-bindgen|objc|android|ndk|hermit-abi|libredox|cocoa|io-kit)")
-STATUSES = ["builds", "build-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
+STATUSES = ["builds", "build-fail", "runtime-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
 
 
 def panic_of(code, err):
@@ -241,6 +242,10 @@ def dir_of(r):
     return re.sub(r"[^A-Za-z0-9_-]+", "-", r["id"]).strip("-")
 
 
+def wasm_profile(row):
+    return row["name"] in WASM_CONSUMERS and not row["features"]
+
+
 def probe_dependency(r):
     fs = [f for f in r["features"].split(",") if f]
     dep = f'"={r["version"]}"'
@@ -262,7 +267,7 @@ def cmd_lock(a):
     ws = os.path.join(work, "lock")
     shutil.rmtree(ws, ignore_errors=True)
     rows = [r for r in read_list() if r["kind"] != "other-platform"
-            or (r["name"] in WASM_CONSUMERS and not r["features"])]
+            or wasm_profile(r)]
     members = []
     for r in rows:
         d = os.path.join(ws, dir_of(r))
@@ -406,27 +411,46 @@ def run_tests(r, src_dir, work, jobs):
 
 def probe(r, work, jobs, tests):
     t0 = time.time()
-    d = os.path.join(work, "probes", dir_of(r))
+    wasm = wasm_profile(r)
+    name = r["name"]
+    d = Path(work) / "probes" / (f"wasm32-{name}" if wasm else dir_of(r))
     shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    open(os.path.join(d, "Cargo.toml"), "w").write(probe_manifest(r))
-    open(os.path.join(d, "lib.rs"), "w").write("")
-    shutil.copy(LOCK, os.path.join(d, "Cargo.lock"))
+    d.mkdir(parents=True)
+    (d / "Cargo.toml").write_text(probe_manifest(r, cdylib=wasm and name != "js-sys"))
+    source = d / "lib.rs"
+    if wasm and name == "wit-bindgen":
+        shutil.copy(Path(HERE) / "wit_bindgen_guest.rs", source)
+    elif wasm and name == "wasm-bindgen":
+        source.write_text('use wasm_bindgen::prelude::*;\n#[wasm_bindgen]\n'
+                          'pub fn increment(value: u32) -> u32 { value + 1 }\n')
+    elif wasm:
+        source.write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
+    else:
+        source.write_text("")
+    shutil.copy(LOCK, d / "Cargo.lock")
     out = base(r, status=None, graph=0, lines=0, seconds=0)
     packages = {}
     try:
-        probe_in(r, d, work, jobs, tests, out, packages)
+        probe_in(r, d, work, min(2, jobs) if wasm else jobs, tests and not wasm, out, packages)
+        if wasm and name == "wit-bindgen" and out["status"] == "builds":
+            module = d / "target" / "zust" / WASM_TARGET / "debug" / "probe_wit_bindgen.wasm"
+            code, _, err, _ = sh(["node", str(Path(HERE) / "wit_bindgen_guest.mjs"), str(module)], cwd=d)
+            (d / "run.log").write_text(err)
+            if code != 0:
+                first = next((line for line in err.splitlines() if "Error" in line), err.strip())
+                out.update(status="timeout" if code is None else "runtime-fail",
+                           first_error=first[:300])
     finally:
         # (what zago compiled is not kept; the logs are)
-        shutil.rmtree(os.path.join(d, "target"), ignore_errors=True)
+        shutil.rmtree(d / "target", ignore_errors=True)
         out["seconds"] = round(time.time() - t0, 1)
     return out, packages
-
 
 def probe_in(r, d, work, jobs, tests, out, packages):
     name = r["name"]
     # (cargo drops what this probe does not use from the shared lock, and keeps the versions)
-    code, meta, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=d)
+    target = out.get("target", TARGET)
+    code, meta, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", target], cwd=d)
     if code != 0:
         out.update(status="fetch-fail", first_error=(err.strip().splitlines() or [""])[-1][:300])
         return
@@ -447,7 +471,10 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         packages[key(p)] = dict(name=p["name"], version=p["version"], errors=None, unchecked=None,
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
-    code, _, err, _ = sh([ZAGO, "check", "-j", str(jobs)], cwd=d, env=env)
+    flags = ["-j", str(jobs)]
+    if target == WASM_TARGET:
+        flags += ["--offline", "--locked", "--target", target, "--proc-macro-compiler", "rustc"]
+    code, _, err, _ = sh([ZAGO, "check", *flags], cwd=d, env=env)
     (Path(d) / "check.log").write_text(err)
     if code is None:
         out.update(status="timeout", first_error="zago check: " + err)
@@ -484,7 +511,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
             first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
         out.update(status="graph-fail", first_error=first[:300])
     else:
-        code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
+        code, _, err, _ = sh([ZAGO, "build", *flags], cwd=d, env=env)
         (Path(d) / "build.log").write_text(err)
         if code == 0:
             out["status"] = "builds"
@@ -525,17 +552,22 @@ def merge_package(packages, k, v):
 
 def base(r, **kw):
     """a crate's row of results.json, before or without its probe"""
-    return dict(id=r["id"], name=r["name"], version=r["version"], rank=r["rank"], downloads=r["downloads"], kind=r["kind"],
-                category=r["category"], features=r["features"], status="skipped", errors=0, first_error="",
-                blocked_by=[]) | kw
+    out = dict(id=r["id"], name=r["name"], version=r["version"], rank=r["rank"], downloads=r["downloads"], kind=r["kind"],
+               category=r["category"], features=r["features"], status="skipped", errors=0, first_error="",
+               blocked_by=[])
+    if wasm_profile(r):
+        out.update(kind="lib", target=WASM_TARGET)
+    return out | kw
 
 
 def run_probes(rows, work, parallel, tests):
     crates, packages = {}, {}
-    todo = [r for r in rows if r["kind"] != "other-platform"]
+    todo = []
     for r in rows:
-        if r["kind"] == "other-platform":
+        if r["kind"] == "other-platform" and not wasm_profile(r):
             crates[r["id"]] = base(r)
+        else:
+            todo.append(r)
     jobs = max(1, (os.cpu_count() or 2) // parallel)
     t0 = time.time()
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
@@ -595,39 +627,14 @@ def verify_proc_macro_consumers(rows, work):
 
 
 def verify_wasm_consumer(rows, work, name):
-    """Check and build a pinned default Wasm profile through a consumer."""
-    profile = next((row for row in rows if row["name"] == name and not row["features"]), None)
-    if profile is None:
-        sys.exit(f"Protected wasm32 {name} profile missing from crates.tsv")
-    target = "wasm32-unknown-unknown"
-    package = Path(work) / "probes" / f"wasm32-{name}"
-    component = name == "wit-bindgen"
-    shutil.rmtree(package, ignore_errors=True)
-    package.mkdir(parents=True)
-    (package / "Cargo.toml").write_text(probe_manifest(profile, cdylib=component))
-    if component:
-        shutil.copy(Path(HERE) / "wit_bindgen_guest.rs", package / "lib.rs")
-    else:
-        (package / "lib.rs").write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
-    shutil.copy(LOCK, package / "Cargo.lock")
-    env = {"CARGO_TARGET_DIR": str(package / "target")}
-    commands = [("resolve", ["cargo", "metadata", "--format-version", "1", "--filter-platform", target])]
-    commands.extend((phase, [ZAGO, phase, "--offline", "--locked", "--target", target,
-                             "--proc-macro-compiler", "rustc", "-j", "2"]) for phase in ("check", "build"))
-    if component:
-        module = package / "target" / "zust" / target / "debug" / "probe_wit_bindgen.wasm"
-        commands.append(("run", ["node", str(Path(HERE) / "wit_bindgen_guest.mjs"), str(module)]))
-    try:
-        for phase, command in commands:
-            code, _, err, _ = sh(command, cwd=package, env=env)
-            (package / f"{phase}.log").write_text(err)
-            if code != 0:
-                sys.exit(f"Wasm {name} {phase} failed (exit {code}):\n{err}")
-    finally:
-        shutil.rmtree(package / "target", ignore_errors=True)
-    verified = "checked, built and run" if component else "checked and built"
-    print(f"Wasm consumer: {name} {profile['version']} {verified} for {target}.")
-
+    """Require the default Wasm profile until the survey adds it to the baseline."""
+    row = next((row for row in rows if row["name"] == name and wasm_profile(row)), None)
+    if row is None:
+        sys.exit(f"Protected {WASM_TARGET} {name} profile missing from crates.tsv")
+    result, _ = probe(row, work, 2, False)
+    if result["status"] != "builds":
+        sys.exit(f"Wasm {name} {result['status']}: {result['first_error']}")
+    print(f"Wasm consumer: {name} {row['version']} builds for {WASM_TARGET}.")
 
 def cmd_verify(a):
     required = ratchet.read(PASSING)
@@ -652,7 +659,8 @@ def cmd_verify(a):
         raise SystemExit(1)
     verify_proc_macro_consumers(catalog, work)
     for name in WASM_CONSUMERS:
-        verify_wasm_consumer(catalog, work, name)
+        if name not in required:
+            verify_wasm_consumer(catalog, work, name)
 
 
 def cmd_run(a):
@@ -926,13 +934,14 @@ def write_report(res, history):
          f"downloads and {len(allc) - res.get('top', len(allc))} more ([crates.tsv](cratebench/survey/crates.tsv), "
          f"[extra.tsv](cratebench/survey/extra.tsv): tokio with all its features, embassy, embedded crates), each one "
          f"as the only dependency of a probe library with its default features (or the ones named), built by zago for "
-         f"x86_64 Linux. Measured {res['date']} on `{res['commit']}` "
+         f"x86_64 Linux or the Wasm target shown in the table. Measured {res['date']} on `{res['commit']}` "
          f"in {res['seconds'] // 60} min. The same data, with its history: the "
          f"[dashboard](https://mizchi.github.io/zust/crates/). How it is made: [cratebench/survey/](cratebench/survey/README.md).", "",
          "## Summary", "",
          "| status | crates | share of their downloads | meaning |", "|---|---:|---:|---|"]
     meaning = {"builds": "zago builds it and every dependency",
                "build-fail": "the check finds nothing, the build fails (code generation, linking)",
+               "runtime-fail": "the Wasm consumer builds but fails its execution check",
                "blocked": "its own code checks (or is not read), a dependency's does not",
                "errors": "zustc reports errors in its own code",
                "panic": "zago or zustc panicked (exit 101) with no error reported: a compiler bug, its message is the error",
@@ -1034,6 +1043,8 @@ def write_report(res, history):
         o += ["", f"### {label}", "", "| # | crate | status | own errors | blocked by | first error |", "|---:|---|---|---:|---|---|"]
         for c in cs:
             st = c["status"]
+            if c.get("target"):
+                st += f" ({c['target']})"
             if c.get("tests"):
                 st += f" (tests: {c['tests']})"
             bb = ", ".join(c.get("blocked_by", [])[:3]) + (" …" if len(c.get("blocked_by", [])) > 3 else "")
