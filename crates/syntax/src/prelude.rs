@@ -3691,8 +3691,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["as_str", "as_mut_str"]);
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
-    // to_string_lossy: acg calls it on `s.as_str()` (#256))
-    if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str")) {
+    // to_string_lossy: acg calls it on `s.as_str()` (#256). And an impl for a reference to str, `impl Foo for &str`
+    // under a blanket `impl<T: Foo> Bar for T`: `s.bar()` is `(&*s).bar()`)
+    if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str") || sc.has(" str {")) {
         need.insert("as_str");
     }
     // A collect into String uses push_str when the elements are &str / String

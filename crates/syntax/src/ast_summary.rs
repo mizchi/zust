@@ -1196,7 +1196,8 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         // (not the prelude's own `__exr_` helpers, written against this compiler rather than rustc)
         if sig.recv_ty.is_none() && !sig.name.starts_with("__") {
             if let Some(r) = &sig.ret {
-                if lifetime_positions(r).0 > 0 {
+                // (or an `impl Trait + '_` result: its `'_` elides as a reference's would, `fn f(x: u8) -> impl Sized + '_`)
+                if lifetime_positions(r).0 > 0 || anon_bound(r) {
                     // (the distinct input lifetimes: `x: &'a u8, y: &'a u8` has one)
                     let ps: Vec<PTy> = sig.params.iter().map(|(_, t)| t.clone()).collect();
                     let inputs = input_lifetimes(&ps).0;
@@ -1645,6 +1646,11 @@ fn elided_pos(t: &PTy) -> Option<crate::parse::Pos> {
         }),
         _ => None,
     }
+}
+
+/// t is an `impl Trait + '_` (a result whose `'_` elides as a reference's would: E0106 where nothing is to elide to)
+fn anon_bound(t: &PTy) -> bool {
+    matches!(t, PTy::Impl(bs) if bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'_")))
 }
 
 /// A trait object in t is bounded by `'_`
@@ -5746,7 +5752,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
     if fs.recv_ty.is_none() && !fs.name.starts_with("__") {
-        if let Some(r) = fs.ret.as_ref().filter(|r| lifetime_positions(r).0 > 0) {
+        // (or an `impl Trait + '_` result, anon_bound)
+        if let Some(r) = fs.ret.as_ref().filter(|r| lifetime_positions(r).0 > 0 || anon_bound(r)) {
             // (the distinct input lifetimes: `x: &'a u8, y: &'a u8` has one; a parameter whose type may hold
             // lifetimes not written leaves none known to be missing)
             let ps: Vec<PTy> = fs.params.iter().map(|(_, t)| t.clone()).collect();

@@ -2591,11 +2591,15 @@ impl Cx<'_> {
             // (nor a blanket impl's method whose bounds do not hold of the struct: `self.data.len()` of a `Cow<[u8]>`
             // beside object's `impl<T: Read + Seek> ReadCacheOps for T`, where rustc's probe goes on to the slice)
             let prog = self.prog;
+            // (a method that takes `self` by value applies also at the autoref steps, where Self is `&S` or `&mut S`:
+            // `v.bar()` with only `impl Foo for &V`)
             let default_applies = |id: u32| {
                 prog.blanket_method(method) != Some(id) || {
                     let sig = &prog.sigs[id as usize];
+                    let st = Ty::Struct(sid);
+                    let selves: &[Ty] = if matches!(sig.params.first(), Some(Ty::Ref(..))) { &[st] } else { &[st, Ty::Ref(false, intern(st)), Ty::Ref(true, intern(st))] };
                     sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).and_then(|tr| prog.blanket_bounds.get(tr))
-                        .is_none_or(|bs| blanket_impls_hold(prog, Ty::Struct(sid), bs, &mut vec![], &mut vec![]))
+                        .is_none_or(|bs| selves.iter().any(|&t| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![])))
                 }
             };
             let referenced_sequence = |cx: &Self| {
@@ -3639,19 +3643,26 @@ impl Cx<'_> {
             // (a struct by value that the impl's bounds do not hold of, where they hold of a reference to it: `s.bar()`
             // of `impl<T: Foo> Bar for T` with only `impl Foo for &S`. rustc's probe passes over Self = S, whose where
             // clauses fail, to the autoref step's `&S`, then `&mut S` (traits/impl-trait-chain-14229.rs). And through
-            // Boxes and references, step by step of the derefs, each by value, then `&`, then `&mut`: `(&*b).bar()` of
-            // a `Box<S>`, `(*r).bar()` of a `&&S` (a copy of the `&S`), `(&**r).bar()` of a `&Box<S>`. Not a type
-            // parameter's placeholder, whose bounds may give the impl)
+            // Boxes, references and Deref impls, step by step of the derefs, each by value, then `&`, then `&mut`:
+            // `(&*b).bar()` of a `Box<S>`, `(*r).bar()` of a `&&S` (a copy of the `&S`), `(&**r).bar()` of a `&Box<S>`.
+            // Not a type parameter's placeholder, whose bounds may give the impl)
             let mut steps: Vec<Ty> = Vec::new();
             let mut cur = pt;
             while let Some(t) = cur.filter(|_| steps.len() < 6) {
                 steps.push(t);
                 cur = match t {
                     Ty::Ref(_, i) | Ty::Box(i) => Some(*i),
+                    // (and a struct's Deref impl, `Rc<S>`'s and a Vec's too, to the struct, slice or str it reaches:
+                    // `(&*w).bar()` of a `W: Deref<Target = S>`, `(&*v).bar()` of a `Vec<u8>` with `impl Foo for &[u8]`)
+                    Ty::Struct(sid) if !self.prog.is_placeholder(sid) => self.deref_target(sid)
+                        .filter(|&d| matches!(d, Ty::Struct(ds) if !self.prog.is_placeholder(ds)) || matches!(d, Ty::Slice(_) | Ty::Str)),
                     _ => None,
                 };
             }
-            let found = (by_value && !own && bounds.is_some() && steps.last().is_some_and(|&t| matches!(t, Ty::Struct(sid) if !self.prog.is_placeholder(sid))))
+            // (the last step a struct, or a slice or str no inherent method of the name is of)
+            let found = (by_value && !own && bounds.is_some()
+                && steps.last().is_some_and(|&t| matches!(t, Ty::Struct(sid) if !self.prog.is_placeholder(sid))
+                    || steps.len() > 1 && matches!(t, Ty::Slice(_) | Ty::Str) && !Program::std_inherent(t, method)))
                 .then(|| steps.iter().enumerate().find_map(|(k, &t)| (0..3).find(|&a| holds([t, Ty::Ref(false, intern(t)), Ty::Ref(true, intern(t))][a])).map(|a| (k, a))))
                 .flatten();
             let last = steps.last().copied();
@@ -3667,13 +3678,13 @@ impl Cx<'_> {
                 }))
             });
             if let Some((k, a)) = found
-                && let Some(Ty::Struct(sid)) = last
+                && let Some(last) = last
                 // (the first step belongs to the paths above but for a struct's autoref and a Box by value, moved into
                 // the call; past it, by value only a shared reference, which is copied out: a struct is moved out of
                 // what holds it (E0507, below))
-                && (k > 0 || a > 0 && steps.len() == 1 || a == 0 && matches!(steps[0], Ty::Box(_)))
+                && (k > 0 || a > 0 && matches!(steps[0], Ty::Struct(_)) || a == 0 && matches!(steps[0], Ty::Box(_)))
                 && (a > 0 || k == 0 || matches!(steps[k], Ty::Ref(false, _)))
-                && (k == 0 || self.prog.self_method(sid, method).is_none())
+                && (k == 0 || !matches!(last, Ty::Struct(sid) if self.prog.self_method(sid, method).is_some()))
             {
                 let sp = crate::parse::Span { start: expr_start(recv), at: expr_start(recv) };
                 let mut place = Expr::clone(recv);
