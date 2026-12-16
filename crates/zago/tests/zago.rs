@@ -178,6 +178,54 @@ fn main() {
 }
 
 #[test]
+fn tokio_framed_flush_uses_the_write_frame_borrow_impl() {
+    let project = Scratch::new("tokio-framed-flush");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-framed-flush"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["io-util"] }
+tokio-util = { version = "=0.7.20", features = ["codec"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::Sink;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio_util::codec::{Framed, LinesCodec};
+
+type LineSink = Framed<DuplexStream, LinesCodec>;
+
+fn main() {
+    let (stream, mut peer) = tokio::io::duplex(32);
+    let mut lines = Framed::new(stream, LinesCodec::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let ready = <LineSink as Sink<String>>::poll_ready(Pin::new(&mut lines), &mut cx);
+    assert!(matches!(ready, Poll::Ready(Ok(()))));
+    <LineSink as Sink<String>>::start_send(Pin::new(&mut lines), String::from("ab")).unwrap();
+    let flushed = <LineSink as Sink<String>>::poll_flush(Pin::new(&mut lines), &mut cx);
+    assert!(matches!(flushed, Poll::Ready(Ok(()))));
+    let mut bytes = [0; 3];
+    futures::executor::block_on(peer.read_exact(&mut bytes)).unwrap();
+    assert_eq!(&bytes, b"ab\n");
+    println!("{bytes:?}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "[97, 98, 10]\n");
+}
+
+#[test]
 fn path_workspace() {
     let m = fixture("path-ws/Cargo.toml");
     let t = tdir("path-ws");
