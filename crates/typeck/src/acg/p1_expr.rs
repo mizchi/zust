@@ -5380,8 +5380,12 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
-                        if refs && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
-                            matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_short_shared_receiver(call, lt)
+                        if (refs || mutable && matches!(lt, Ty::Struct(_)))
+                            && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
+                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
+                                || self.bk_static_method_receiver(call),
+                            crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                            _ => false,
                         }) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
@@ -5432,6 +5436,7 @@ impl Cx<'_> {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                                crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
                             }
                         }) {
                             self.bk.confined.insert(ln, sid);
