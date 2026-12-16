@@ -2911,8 +2911,10 @@ impl Insts {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
-                        if n == "From" && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args) {
-                            return Some(format!("From<{}>", prog.tn(input)));
+                        if (n == "From" || n == "Extend" && tr.contains("::"))
+                            && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args)
+                        {
+                            return Some(format!("{n}<{}>", prog.tn(input)));
                         }
                         // Substitute array lengths as consts before displaying the bound's argument.
                         if n == "From" && tr.contains(';')
@@ -18523,7 +18525,14 @@ impl Program {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
                 relaxed_bound(b)
                     || self.implements(*a, b)
-                    || inst().and_then(|(gn, args)| crate::traits::instantiate_bound(self, b, &gn, &args)).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
+                    || inst().and_then(|(gn, args)| {
+                        if b.strip_prefix("Extend").is_some_and(|tail| tail.trim_start().starts_with('<') && tail.contains("::"))
+                            && let Some(input) = self.projection_bound_input(sg, b, &gn, &args)
+                        {
+                            return Some(format!("Extend<{}>", self.tn(input)));
+                        }
+                        crate::traits::instantiate_bound(self, b, &gn, &args)
+                    }).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
             }),
             _ => true,
         })

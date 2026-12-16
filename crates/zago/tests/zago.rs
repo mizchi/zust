@@ -3187,3 +3187,50 @@ fn an_edit_of_a_reference_impls_header_in_a_library_reaches_its_callers() {
         assert!(!ok && err.contains(&want), "{err}");
     }
 }
+
+#[test]
+fn futures_join_all_and_stream_collect_use_their_selected_item_types() {
+    let project = Scratch::new("futures-join-all-collect");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-join-all-collect"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::future::join_all;
+use futures::stream::{self, StreamExt};
+
+async fn request(id: u32) -> Result<String, String> {
+    if id % 5 == 0 {
+        Err(format!("request {id} failed"))
+    } else {
+        Ok(format!("response {id}"))
+    }
+}
+
+fn tally(count: u32) -> (usize, usize) {
+    let results = block_on(join_all((1..=count).map(request)));
+    let ok = results.iter().filter(|result| result.is_ok()).count();
+    (ok, results.len() - ok)
+}
+
+fn main() {
+    println!("{:?} {:?}", tally(10), tally(40));
+    let values: Vec<String> = block_on(stream::iter(vec!["a".to_string(), "b".to_string()]).collect());
+    println!("{values:?}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n");
+}
