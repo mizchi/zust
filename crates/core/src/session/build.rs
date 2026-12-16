@@ -3725,7 +3725,7 @@ impl Session {
                     }
                     retain_wasm_exports(&mut parts.funcs, &mut parts.datas);
                     let w = self.opts.component_module_writer.filter(|_| parts.sections.iter().any(|(name, _)| {
-                        name == "component-type" || name.starts_with("component-type:")
+                        name == "component-type" || name.starts_with("component-type:") || name == "__wasm_bindgen_unstable"
                     })).unwrap_or(w);
                     let mut m = w(&parts.funcs, &parts.datas)?;
                     append_wasm_sections(&mut m, parts.sections);
