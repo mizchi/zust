@@ -4,14 +4,29 @@ import { readFileSync } from "node:fs";
 const encode = new TextEncoder();
 const text = encode.encode("héllö");
 const transformed = encode.encode("héllö!");
+const counters = "survey:guest/counters";
+const resourceModule = `[export]${counters}`;
+const counterHandle = 1;
+let representation;
 const module = new WebAssembly.Module(readFileSync(process.argv[2]));
 const imports = WebAssembly.Module.imports(module);
 imports.sort((left, right) => left.name.localeCompare(right.name));
 assert.deepEqual(imports, [
+    { module: resourceModule, name: "[resource-drop]counter", kind: "function" },
+    { module: resourceModule, name: "[resource-new]counter", kind: "function" },
     { module: "$root", name: "measure", kind: "function" },
     { module: "$root", name: "transform", kind: "function" },
 ]);
 const instance = new WebAssembly.Instance(module, {
+    [resourceModule]: {
+        "[resource-new]counter"(pointer) {
+            assert.equal(representation, undefined);
+            assert.ok(pointer > 0);
+            representation = pointer;
+            return counterHandle;
+        },
+        "[resource-drop]counter": dropCounter,
+    },
     $root: {
         measure(pointer, length) {
             assert.equal(typeof pointer, "number");
@@ -75,3 +90,18 @@ const tuple = guest.fields(7, writeText(), text.length);
 assert.equal(new DataView(guest.memory.buffer, tuple, 4).getUint32(0, true), 7);
 assertString(tuple + 4, text);
 guest.cabi_post_fields(tuple);
+
+function dropCounter(handle) {
+    assert.equal(handle, counterHandle);
+    assert.notEqual(representation, undefined);
+    guest[`${counters}#[dtor]counter`](representation);
+    representation = undefined;
+}
+
+assert.equal(guest[`${counters}#drops`](), 0);
+const handle = guest[`${counters}#[constructor]counter`](34);
+assert.equal(handle, counterHandle);
+assert.equal(guest[`${counters}#[method]counter.add`](representation, 5), 39);
+assert.equal(guest[`${counters}#[method]counter.add`](representation, 3), 42);
+dropCounter(handle);
+assert.equal(guest[`${counters}#drops`](), 1);

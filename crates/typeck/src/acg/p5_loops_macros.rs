@@ -3807,9 +3807,10 @@ impl Cx<'_> {
         {
             return self.raw_value_layout(p, cargs).map(Some);
         }
-        // (`ptr::without_provenance(n)` / `_mut`: the address n as a pointer; `ptr::dangling()` / `_mut`: the pointee's
-        // alignment, as std's. Of `ptr` (or imported); the pointee from the turbofish or the use)
-        let provenance = matches!(name.as_str(), "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")
+        // Pointer construction uses the given address or the pointee's alignment.
+        let from_address = matches!(name.as_str(),
+            "without_provenance" | "without_provenance_mut" | "with_exposed_provenance" | "with_exposed_provenance_mut");
+        let provenance = (from_address || matches!(name.as_str(), "dangling" | "dangling_mut"))
             && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "ptr");
         if !provenance && !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_is_copy" | "__exr_int_kind" | "zeroed") {
             return Ok(None);
@@ -3911,20 +3912,18 @@ impl Cx<'_> {
                         _ => Ty::U8,
                     },
                 };
-                let v = match name.as_str() {
-                    "without_provenance" | "without_provenance_mut" => {
-                        if cargs.len() != 1 {
-                            return err(SP, format!("`{name}` takes 1 argument"));
-                        }
-                        let (a, at) = self.expr(&cargs[0], Some(Ty::Usize))?;
-                        self.same(SP, at, Ty::Usize)?;
-                        a.unwrap()
+                let v = if from_address {
+                    if cargs.len() != 1 {
+                        return err(SP, format!("`{name}` takes 1 argument"));
                     }
-                    "dangling" | "dangling_mut" => {
-                        let (_, al) = self.prog.size_align(elem);
-                        self.b.ins().iconst(PTR, al.max(1) as i64)
-                    }
-                    _ => self.b.ins().iconst(PTR, 0),
+                    let (a, at) = self.expr(&cargs[0], Some(Ty::Usize))?;
+                    self.same(SP, at, Ty::Usize)?;
+                    a.unwrap()
+                } else if provenance {
+                    let (_, al) = self.prog.size_align(elem);
+                    self.b.ins().iconst(PTR, al.max(1) as i64)
+                } else {
+                    self.b.ins().iconst(PTR, 0)
                 };
                 (Some(v), Ty::Ptr(name.ends_with("_mut"), intern(elem)))
             }
