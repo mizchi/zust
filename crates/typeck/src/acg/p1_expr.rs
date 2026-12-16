@@ -5717,9 +5717,7 @@ impl Cx<'_> {
     /// Test default method obligations before using a method as evidence of a mutable capture.
     fn capture_method_takes_mut_self(&self, sid: u32, method: &str) -> bool {
         let prog = self.prog;
-        let id = prog.self_method_of(sid, method).or_else(|| {
-            prog.self_default_method_matching(sid, method, |id| prog.blanket_applies(id, Ty::Struct(sid)))
-        });
+        let id = prog.self_method_of(sid, method).or_else(|| prog.applicable_self_default_method(sid, method));
         id.is_some_and(|id| {
             let sig = &prog.sigs[id as usize];
             sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))

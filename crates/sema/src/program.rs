@@ -1908,6 +1908,13 @@ fn default_object_region_codes(codes: &[u8]) -> bool {
     codes.contains(&R_DYN_DEFAULT) && codes.iter().all(|&c| matches!(c, R_ELIDED_ADT | R_DYN_DEFAULT))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultMethodBounds {
+    Defer,
+    ProbeDeref,
+    Require,
+}
+
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
 pub type AssocRegions = (Vec<u8>, Vec<u8>, Vec<(u8, u8)>, Vec<u8>);
 
@@ -11570,33 +11577,40 @@ impl Program {
 
     /// During inference, an inapplicable blanket method leaves the deref target available.
     pub(crate) fn infer_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        self.self_default_method_inner(sid, name, |_| true, true)
+        self.self_default_method_inner(sid, name, |_| true, DefaultMethodBounds::ProbeDeref)
+    }
+
+    /// A default method that can be used as evidence about the receiver.
+    pub fn applicable_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.self_default_method_inner(sid, name, |_| true, DefaultMethodBounds::Require)
     }
 
     /// Select a default or blanket method whose obligations can hold at the receiver.
     pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
-        self.self_default_method_inner(sid, name, allowed, false)
+        self.self_default_method_inner(sid, name, allowed, DefaultMethodBounds::Defer)
     }
 
-    fn self_default_method_inner(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
-        self.default_method_inner(sid, name, true, &mut allowed).or_else(|| {
+    fn self_default_method_inner(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, bounds: DefaultMethodBounds) -> Option<u32> {
+        let receiver = Ty::Struct(sid);
+        let require = bounds == DefaultMethodBounds::Require;
+        let applies = |id: u32| self.blanket_applies(id, receiver);
+        self.default_method_inner(sid, name, true, |id| allowed(id) && (!require || applies(id))).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
-            let receiver = Ty::Struct(sid);
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
-            let deref_after_failure = || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
+            let require_blanket = || require
+                || bounds == DefaultMethodBounds::ProbeDeref && !self.has_param(receiver) && self.method(sid, "deref").is_some();
             let Some(group) = self.blanket_all.get(name) else {
-                return (allowed(preferred) && (!(placeholder || deref_after_failure()) || self.blanket_applies(preferred, receiver)))
+                return (allowed(preferred) && (!(placeholder || require_blanket()) || applies(preferred)))
                     .then_some(preferred);
             };
-            let applies = |id: u32| self.blanket_applies(id, receiver);
             let preferred_allowed = allowed(preferred);
             if preferred_allowed && applies(preferred) {
                 return Some(preferred);
             }
             let mut applicable = group.iter().copied().filter(|&id| id != preferred && allowed(id) && applies(id));
-            let fallback = || (preferred_allowed && !deref_after_failure()).then_some(preferred);
+            let fallback = || (preferred_allowed && !require_blanket()).then_some(preferred);
             match (applicable.next(), applicable.next()) {
                 (Some(id), None) => Some(id),
                 (Some(first), Some(second)) if self.has_scoped_blanket_method(name) => {
