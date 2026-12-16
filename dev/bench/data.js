@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797389701642,
+  "lastUpdate": 1797389711770,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -320500,6 +320500,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 305.93,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f29057613af295f67ff73e7e2cc329a0b50b7525",
+          "message": "Build and test wit-bindgen Wasm guests (#2103)\n\n* Link Wasm guest archives and freestanding runtimes\n\n* Protect a wit-bindgen guest in the crate support ratchet",
+          "timestamp": "2026-12-16T11:40:17+09:00",
+          "tree_id": "d4397c8d151738e264611fe70b9bc1160a002db0",
+          "url": "https://github.com/mizchi/zust/commit/f29057613af295f67ff73e7e2cc329a0b50b7525"
+        },
+        "date": 1797389710501,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.185,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.778,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.838,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 121.21,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.107,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.971,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.808,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 618.526,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 312.348,
             "unit": "MiB"
           }
         ]
