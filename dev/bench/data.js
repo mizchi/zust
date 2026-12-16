@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797432732436,
+  "lastUpdate": 1797432742547,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -526209,6 +526209,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3771aa7a28a8951497844a38b08721993f132371"
         },
         "date": 1797429716171,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2209,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.27,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1691,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6566,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1f8f75095c0ffc16bed23bb1b1f67abce68457a8",
+          "message": "Survey: write #2089 and #2090 as closed in issues.tsv (#2122)\n\nBoth are fixed on main 3929b22: the deref coercion of `&mut guard` and\n`None` for an `Into<Option<X>>` parameter (tracing's `parent: None`)\ngive rustc's results. The rows stay and name the fix, as the file's\nheader asks for a closed issue. #2088's row names what is left of it,\n`x.try_into()` on a capture.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T14:36:37Z",
+          "tree_id": "4e468cb479f08487c914a7c2fcda9513bcc4827c",
+          "url": "https://github.com/mizchi/zust/commit/1f8f75095c0ffc16bed23bb1b1f67abce68457a8"
+        },
+        "date": 1797432741404,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
