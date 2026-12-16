@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797380744096,
+  "lastUpdate": 1797380758056,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -519531,6 +519531,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/10bbbf2e76c61a98af1827878ecc9b9a1fbb4542"
         },
         "date": 1797377930607,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2205,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.07,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 127,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6553,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93f2452bacc294b06031800ac222ae8b4322b30c",
+          "message": "Link and run wasm-bindgen cdylibs with zago (#2100)\n\n* Preserve custom sections and named imports in Wasm modules\n\n* Link Wasm modules from explicit exports and reachable definitions\n\n* Return single-scalar Wasm C aggregates in a register\n\n* Build selected Wasm cdylib targets as linked modules",
+          "timestamp": "2026-12-16T09:07:31+09:00",
+          "tree_id": "a91d500964176edf261982b4cc11f3e29af7ec39",
+          "url": "https://github.com/mizchi/zust/commit/93f2452bacc294b06031800ac222ae8b4322b30c"
+        },
+        "date": 1797380756672,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
