@@ -107,6 +107,15 @@ pub struct Solver<'p> {
     pub defer: u32,
     /// Opaque calls whose results may become known after checking deferred closure arguments.
     pub(crate) pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
+    /// The last call of a generic fn with an `impl Trait` result that has bounds (the fn, its type arguments'
+    /// variables): what `foo(42).into()` of a `foo<T>(t: T) -> impl Into<[T; 1]>` gives, `[T; 1]` with them
+    pub(crate) last_opaque_call: Option<(u32, Vec<Option<u32>>)>,
+    /// The fn of a `foo(7).into()` receiver being inferred: its integer literal arguments wait for the conversion's
+    /// expected type (`let a: [u8; 1] = foo(7).into()`) rather than become i32 at the call
+    pub(crate) conversion_callee: Option<u32>,
+    /// Such calls: the callee's expression, the fn, the result's variable, the type arguments' variables
+    /// (finish_waiting_opaque)
+    pub(crate) waiting_opaque: Option<Box<Vec<(usize, u32, u32, Vec<Option<u32>>)>>>,
     /// A type parameter's Fn bound whose value is no callable yet: the value's variable, and the variables of the
     /// bound's parameters and result (finish_fn_bound_waits)
     pub(crate) fn_bound_waits: Vec<(u32, Vec<u32>, u32)>,
@@ -198,6 +207,9 @@ impl<'p> Solver<'p> {
             rver: 0,
             defer: 0,
             pending_opaque: vec![],
+            last_opaque_call: None,
+            conversion_callee: None,
+            waiting_opaque: None,
             fn_bound_waits: vec![],
             deferred_opaque: None,
             written: 0,
@@ -2849,13 +2861,22 @@ impl<'p> Solver<'p> {
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
-                if ret == Ty::Param(crate::program::HOLE) && let Some(ty) = self.opaque_call_return(id, &pv) {
+                if ret == Ty::Param(crate::program::HOLE)
+                    && (self.conversion_callee != Some(id) || self.defer == 0 || !self.opaque_waits_for_literals(id, &pv))
+                    && let Some(ty) = self.opaque_call_return(id, &pv)
+                {
+                    if prog.opaque_return_bounds.contains_key(&id) {
+                        self.last_opaque_call = Some((id, pv.clone()));
+                    }
                     self.late_bounds(id, pv);
                     return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
                 if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
                     self.queue_opaque_call(id, r, &mut pv);
+                }
+                if ret == Ty::Param(crate::program::HOLE) && prog.opaque_return_bounds.contains_key(&id) {
+                    self.last_opaque_call = Some((id, pv.clone()));
                 }
                 if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
                     self.bound_hints.push((id, pv.clone()));
@@ -2865,6 +2886,25 @@ impl<'p> Solver<'p> {
             }
             None => self.var(),
         }
+    }
+
+    /// Whether the call of generic fn id, a `.into()` / `.as_ref()` receiver (conversion_callee), waits for its
+    /// arguments' literals: its `impl Trait` result's one bound is `Into<X>` / `AsRef<X>`, and an argument is a literal
+    /// of no type yet. rustc types it by what the conversion's X is expected to be (`let a: [u8; 1] = foo(7).into()`
+    /// of a `foo<T>(t: T) -> impl Into<[T; 1]>`), not as an i32 (waiting_opaque, finished at the end of the body)
+    pub(crate) fn opaque_waits_for_literals(&mut self, id: u32, args: &[Option<u32>]) -> bool {
+        let prog = self.prog;
+        let Some(bounds) = prog.opaque_return_bounds.get(&id) else { return false };
+        let mut bounds = bounds.iter()
+            .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe"));
+        let (Some(bound), None) = (bounds.next(), bounds.next()) else { return false };
+        if !crate::ast_summary::bound_args(bound).is_some_and(|(name, arguments)| matches!(name.as_str(), "Into" | "AsRef") && arguments.len() == 1) {
+            return false;
+        }
+        args.iter().flatten().any(|&var| {
+            let root = self.find(var) as usize;
+            self.shape[root].is_none() && (self.int_lit[root] || self.float_lit[root])
+        })
     }
 
     pub(crate) fn queue_opaque_call(&mut self, id: u32, result: u32, arguments: &mut [Option<u32>]) {
