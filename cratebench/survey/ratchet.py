@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-HEADER = "# Crate profiles that have built on x86_64 Linux. Maintained by the crate survey.\n"
+HEADER = "# Crate profiles that have built on their surveyed targets. Maintained by the crate survey.\n"
 
 
 def profile(row):
