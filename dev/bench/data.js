@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797401570498,
+  "lastUpdate": 1797401580653,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -432180,6 +432180,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 89.713,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "23ebcc2a5d884fae66fe02fb54b853d5028762fa",
+          "message": "Use memory32 data layouts for Wasm guests (#2105)\n\n* Use memory32 signatures for qualified Wasm imports\n\n* Use memory32 storage for Wasm data layouts\n\n* Apply Wasm target widths to integer methods and constants\n\n* Check pointer-sized constants at the Wasm target width\n\n* Infer standard Vec conversions in generated Wasm guest bindings\n\n* Support exposed pointer addresses in Wit resources\n\n* Rotate Wasm pointer-sized integers at the target width\n\n* Align the Wasm guest probe notes with the survey\n\n* Check Wasm probe selection independently of scheduling order",
+          "timestamp": "2026-12-16T14:14:10+09:00",
+          "tree_id": "571ae9d1a90f5cb55c55532b17c83499448241ff",
+          "url": "https://github.com/mizchi/zust/commit/23ebcc2a5d884fae66fe02fb54b853d5028762fa"
+        },
+        "date": 1797401579369,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.889,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.762,
             "unit": "%"
           }
         ]
