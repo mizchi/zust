@@ -13,7 +13,7 @@ use crate::program::{CloFact, CloRg, Insts, Program};
 
 pub use crate::key::{Key, KeyHasher};
 
-const MAGIC: &[u8; 8] = b"CRCD0007";
+const MAGIC: &[u8; 8] = b"CRCD0008";
 
 unsafe extern "C" {
     #[link_name = "rename"]
@@ -373,7 +373,10 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
     put_uv(out, b.clo_facts.len() as u64);
     for f in &b.clo_facts {
         put_bytes(out, prog.names[f.body as usize].as_bytes());
-        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3);
+        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3 | (f.want.is_some() as u8) << 4);
+        if let Some(w) = f.want {
+            out.push((w == "FnMut") as u8 | (f.made as u8) << 1);
+        }
         if let Some(rg) = &f.rg {
             put_uv(out, rg.codes.len() as u64);
             for c in &rg.codes {
@@ -411,6 +414,8 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
 fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
     let body = *prog.index.get(get_name(r)?)?;
     let fl = r.u8()?;
+    let w = if fl & 16 != 0 { r.u8()? } else { 0 };
+    let want = (fl & 16 != 0).then_some(if w & 1 == 0 { "Fn" } else { "FnMut" });
     let rg = if fl & 2 != 0 {
         let mut rg = CloRg::default();
         for _ in 0..r.uv()? {
@@ -443,7 +448,7 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             param_bounds.push((r.u8()?, r.u8()?));
         }
     }
-    Some(CloFact { body, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds })
+    Some(CloFact { body, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
 }
 
 /// The inverse of encode_blob. Callee instances are requested again from insts

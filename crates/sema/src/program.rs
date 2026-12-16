@@ -2313,7 +2313,10 @@ pub struct Insts {
     /// names: the closure another closure returns (`B` of `F: Fn() -> B, B: Fn() -> U`). The body that makes it
     /// checks it as that kind (acg's closure_value), as rustc deduces its kind from the bound
     pub kind_want: FxMap<u32, &'static str>,
-    /// The closures' bodies kind_free, fnonce_clo or closure_rg was given a fact for, in order: what a function's lowering told
+    /// Those of kind_want made inside a closure that was made before the call (`let f = || move || { n += 1; };` of
+    /// `both(f, f)`): to rustc its kind is its body's, which must be the bound's (E0525 at the closure)
+    pub kind_made: FxSet<u32>,
+    /// The closures' bodies kind_free, fnonce_clo, closure_rg or kind_want was given a fact for, in order: what a function's lowering told
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
     pub fx_log: Vec<u32>,
@@ -2332,7 +2335,7 @@ pub struct Insts {
     pub opaque_unknown: FxSet<u32>,
 }
 
-/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg)
+/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg, Insts::kind_want)
 #[derive(Clone, Debug)]
 pub struct CloFact {
     pub body: u32,
@@ -2340,6 +2343,10 @@ pub struct CloFact {
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
     pub param_bounds: Vec<(u8, u8)>,
+    /// Insts::kind_want: `Fn` or `FnMut`
+    pub want: Option<&'static str>,
+    /// Insts::kind_made
+    pub made: bool,
 }
 
 /// Insts::closure_rg (codes: see typeck's regionck)
@@ -2540,6 +2547,7 @@ impl Insts {
             kind_free: FxSet::default(),
             fnonce_clo: FxSet::default(),
             kind_want: FxMap::default(),
+            kind_made: FxSet::default(),
             fx_log: vec![],
             opaque_hidden: FxMap::default(),
             opaque_fallback: false,
@@ -3056,6 +3064,19 @@ impl Insts {
         out
     }
 
+    /// Closure cid is a call's type parameter with a `Fn` / `FnMut` bound (kind_want): the stronger of two bounds that
+    /// name it (`G: Fn()` and `H: FnMut()` of `both(f, f)`), whatever their order; made: kind_made. Logged in fx_log
+    pub fn want_kind(&mut self, cid: u32, want: &'static str, made: bool) {
+        let k = self.kind_want.entry(cid).or_insert(want);
+        if want == "Fn" {
+            *k = "Fn";
+        }
+        if made {
+            self.kind_made.insert(cid);
+        }
+        self.fx_log.push(cid);
+    }
+
     /// A closure's body's facts
     pub fn facts_of(&self, b: u32) -> Vec<CloFact> {
         vec![CloFact {
@@ -3064,6 +3085,8 @@ impl Insts {
             once: self.fnonce_clo.contains(&b),
             rg: self.closure_rg.get(&b).cloned(),
             param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
+            want: self.kind_want.get(&b).copied(),
+            made: self.kind_made.contains(&b),
         }]
     }
 
@@ -3075,6 +3098,9 @@ impl Insts {
             }
             if f.once {
                 self.fnonce_clo.insert(f.body);
+            }
+            if let Some(w) = f.want {
+                self.want_kind(f.body, w, f.made);
             }
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());

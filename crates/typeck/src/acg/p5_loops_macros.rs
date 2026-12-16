@@ -2319,7 +2319,7 @@ impl Cx<'_> {
                     // macro, not at the message built below, whose positions are its own text's)
                     for x in [a, b] {
                         if let Some(l) = self.peek(x).and_then(|t| self.debug_lacking(t, false, 0)) {
-                            return Err(self.at(self.mstart, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(l))));
+                            return Err(self.at(self.mstart, self.debug_lacking_error(l)));
                         }
                     }
                     let op = if name.ends_with("_eq") { "==" } else { "!=" };

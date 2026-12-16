@@ -322,6 +322,38 @@ impl Cx<'_> {
         }
     }
 
+    /// The type parameter's placeholder in t that surely lacks the trait `{}` / `{:?}` needs, by its bounds alone
+    /// (TraitDb::placeholder_lacks, in a fn whose type parameters' bounds are their whole environment, env_rigid): t
+    /// itself, behind references and boxes, and for `{:?}` an array's or slice's elements and a tuple's fields. That
+    /// holds of every instance, so the placeholder instance reports it, as rustc does at the generic body
+    /// (`println!("{:?}", t)` of `t: T`, E0277)
+    pub(crate) fn fmt_placeholder_lacking(&self, t: Ty, debug: bool, depth: u32) -> Option<Ty> {
+        if depth > 8 || !self.env_rigid || !self.user_code {
+            return None;
+        }
+        match t {
+            Ty::Ref(_, i) | Ty::Box(i) => self.fmt_placeholder_lacking(*i, debug, depth + 1),
+            Ty::Array(e, _) | Ty::Slice(e) if debug => self.fmt_placeholder_lacking(*e, true, depth + 1),
+            Ty::Struct(sid) if self.prog.is_placeholder(sid) => {
+                (!self.prog.tdb.user_assoc_placeholder(self.prog, t)
+                    && self.prog.tdb.placeholder_lacks(self.prog, t, if debug { "Debug" } else { "Display" })).then_some(t)
+            }
+            Ty::Struct(sid) if debug && self.prog.is_tuple(sid) => {
+                self.prog.structs[sid as usize].args.iter().find_map(|&a| self.fmt_placeholder_lacking(a, true, depth + 1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The error of x lacking Debug (debug_lacking's): of a type parameter's placeholder, kept by the placeholder
+    /// instance's check (RIGID_FMT_BOUND)
+    pub(crate) fn debug_lacking_error(&self, x: Ty) -> String {
+        if self.prog.is_placeholder_ty(x) {
+            return format!("`{}` doesn't implement `Debug` {}", crate::traits::display_ty(self.prog, x), super::RIGID_FMT_BOUND);
+        }
+        format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(x))
+    }
+
     /// A bound of a trait of the program's on a parameter of the program's Debug impl for t's type (through
     /// references) that t's argument surely lacks, by the trait solver, with the bound: `&Chars: Trait` of
     /// `FlatMap(&Chars)` with `impl<T: Trait> Debug for FlatMap<T>` and only `impl Trait for Chars`
@@ -390,24 +422,32 @@ impl Cx<'_> {
             Ty::Struct(sid) => {
                 let p = self.prog;
                 let sd = &p.structs[sid as usize];
+                // (a type parameter's, inside a tuple or an `Option<T>`: by its bounds alone, fmt_placeholder_lacking)
                 if sd.placeholder.is_some() {
-                    return None;
+                    return self.fmt_placeholder_lacking(t, true, depth).is_some().then_some(t);
                 }
                 let b = p.base_of(sid);
                 let user = p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from);
                 if sd.args.is_empty() {
                     return (!outer && user && !p.is_tuple(b) && !p.impls.contains(&(b, "Debug".to_string()))).then_some(t);
                 }
-                let follows = p.is_tuple(b)
-                    || if user {
-                        p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Debug"))
-                    } else {
-                        matches!(crate::prelude::unrenamed(&p.structs[b as usize].name), "Option" | "Vec" | "Result")
-                    };
-                if !follows {
-                    return None;
-                }
-                sd.args.iter().find_map(|&a| self.debug_lacking(a, false, depth + 1))
+                // (the arguments whose Debug its Debug needs: a tuple's and a derived one's all; std's containers' their
+                // elements' (`impl<T: Debug> Debug for Rc<T>`), a map's keys' and values' and a set's elements', not its
+                // hasher's)
+                let follows = if p.is_tuple(b) || user && p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Debug")) {
+                    sd.args.len()
+                } else if user {
+                    0
+                } else {
+                    match crate::prelude::unrenamed(&p.structs[b as usize].name) {
+                        "Option" | "Vec" | "Result" | "Rc" | "Arc" | "RefCell" | "Mutex" | "Reverse" | "Wrapping" | "VecDeque" | "LinkedList"
+                        | "BinaryHeap" | "BTreeMap" | "BTreeSet" => sd.args.len(),
+                        "HashMap" => 2,
+                        "HashSet" => 1,
+                        _ => 0,
+                    }
+                };
+                sd.args.iter().take(follows).find_map(|&a| self.debug_lacking(a, false, depth + 1))
             }
             _ => None,
         }
@@ -744,6 +784,12 @@ impl Cx<'_> {
                         let tn = if self.prog.traits.contains_key(&shadowed) { shadowed } else { tr.to_string() };
                         let h = format!("__exr_fmt_{}", tr.to_ascii_lowercase());
                         if !self.prog.index.contains_key(&h) || !self.prog.implements(pt, &tn) {
+                            // (a type parameter's that surely lacks it, by its bounds alone: whatever the parameter is)
+                            if self.env_rigid && self.user_code && self.prog.is_placeholder_ty(pt) && !self.prog.tdb.user_assoc_placeholder(self.prog, pt)
+                                && self.prog.tdb.placeholder_lacks_fmt(self.prog, pt, tr)
+                            {
+                                return err(asp, format!("the trait bound `{}: {tr}` is not satisfied {}", crate::traits::display_ty(self.prog, pt), super::RIGID_FMT_BOUND));
+                            }
                             return err(asp, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(pt)));
                         }
                         Some(h)
@@ -751,21 +797,19 @@ impl Cx<'_> {
                         None
                     };
                     if radix_tr.is_none() && !ptr_debug && !ptr_fmt && !self.fmt_ok(t, *debug) {
-                        return err(
-                            asp,
-                            format!(
-                                "`{}` doesn't implement `{}`",
-                                self.prog.tn(t),
-                                if *debug { "Debug" } else { "Display" }
-                            ),
-                        );
+                        let tr = if *debug { "Debug" } else { "Display" };
+                        // (a type parameter's that surely lacks it: whatever the parameter is)
+                        if let Some(x) = self.fmt_placeholder_lacking(t, *debug, 0) {
+                            return err(asp, format!("`{}` doesn't implement `{tr}` {}", crate::traits::display_ty(self.prog, x), super::RIGID_FMT_BOUND));
+                        }
+                        return err(asp, format!("`{}` doesn't implement `{tr}`", self.prog.tn(t)));
                     }
                     if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some((a, b)) = self.debug_impl_unmet(t) {
                         return Err(self.at(asp, format!("the trait bound `{}: {b}` is not satisfied (E0277)", self.prog.tn(a))));
                     }
                     // (`{:?}` of `S(X)` with `#[derive(Debug)] struct S<T>`: the derive's `T: Debug`, which X has not)
                     if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some(x) = self.debug_lacking(t, true, 0) {
-                        return err(asp, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(x)));
+                        return err(asp, self.debug_lacking_error(x));
                     }
                     if *spec != cur || spec.width_arg.is_some() || spec.prec_arg.is_some() {
                         let c = |this: &mut Self, ty: Type, x: i64| this.b.ins().iconst(ty, x);
