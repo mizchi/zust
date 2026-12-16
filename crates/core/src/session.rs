@@ -9300,11 +9300,16 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
         // of `1` "can't compare `{integer}` with `String`")
         // (std has no `AsRef` / `AsMut` of a scalar, but the program may: `impl AsRef<Local> for u8` of its own type
         // `Local`, or a blanket `impl<T> AsRef<Local> for T`; those the solver judges. One for the hidden type, or for
-        // any type of its kind where the value is an untyped literal)
+        // any type of its kind where the value is an untyped literal. And for the bound's argument, when it is one
+        // zustc reads: `impl AsRef<Local> for u8` is no `AsRef<str>`)
+        let want_arg = crate::ast_summary::bound_args(b)
+            .and_then(|(_, args)| args.first().and_then(|a| prog.resolve_g(a, &[]).ok()));
         let own_impl = matches!(n, "AsRef" | "AsMut")
-            && prog.impl_targs.get(n).is_some_and(|v| v.iter().any(|&(s, _, _)| {
-                s == t || matches!(s, Ty::Param(_))
-                    || matches!(lit.get(), TailNumber::Untyped(_)) && (s.is_int() && t.is_int() || s.is_float() && t.is_float())
+            && prog.impl_targs.get(n).is_some_and(|v| v.iter().any(|(s, targs, _)| {
+                let s = *s;
+                (s == t || matches!(s, Ty::Param(_))
+                    || matches!(lit.get(), TailNumber::Untyped(_)) && (s.is_int() && t.is_int() || s.is_float() && t.is_float()))
+                    && (want_arg.is_none() || targs.first().is_none_or(|&a| Some(a) == want_arg || prog.has_param(a)))
             }));
         if !user
             && !own_impl
