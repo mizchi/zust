@@ -3107,6 +3107,10 @@ impl Session {
         let declared_mods = std::cell::OnceCell::new();
         let extern_lints = std::cell::OnceCell::new();
         for (i, it) in items[..user_src].iter().enumerate() {
+            // (the crate's own items: its dependencies' builds checked their attributes and ABIs)
+            if ext_items.get(i) == Some(&true) {
+                continue;
+            }
             let head = src.get(it.start..it.end).unwrap_or("");
             // (and an extern block's items: `extern "C" { #[unsafe(ffi_const)] fn f(); }`)
             let ext_body = extern_block_body(head.as_bytes(), 0);
@@ -3608,7 +3612,7 @@ impl Session {
                     }
                 }
             }
-            if let Some(e) = first_mismatched_lifetime_syntax(&src, &items[..user_src], &adts, marked_mls) {
+            if let Some(e) = first_mismatched_lifetime_syntax(&src, &items[..user_src], &adts, marked_mls, &ext_items) {
                 return Err(e);
             }
         }
@@ -3935,7 +3939,7 @@ impl Session {
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
         if !prog.tdb.user.is_empty() {
-            check_required_trait_members(&src, &items[..user_src], &sums[..user_src])?;
+            check_required_trait_members(&src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
         if let Some(e) = fn_ref_cast_const(&prog, src0) {
@@ -4504,7 +4508,7 @@ impl Session {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
-            if let Some(e) = opaque_argument_wf_error(&prog, &sums, &src, &items, user) {
+            if let Some(e) = opaque_argument_wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
         }
@@ -4534,7 +4538,7 @@ impl Session {
         if let Some(e) = proj_elision_error(&sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
-        if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user) {
+        if let Some(e) = gat_binding_lt_error(&sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         if let Some(e) = false_global_bound_error(&prog, &sums, &src, &items, user, &ext_items) {
@@ -5437,12 +5441,12 @@ impl Session {
             }
         }
         // (and a std marker trait's, which takes none: `T: Copy<U>`)
-        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user], &sums[..user]) {
+        if let Some(e) = first_marker_bound_arity_error(&src, src0, &items[..user], &sums[..user], &ext_items) {
             return Err(e);
         }
         // (a derive whose field has not the trait: `#[derive(Hash)] struct S { x: Error }`)
         if !prog.derived.is_empty() {
-            if let Some(e) = derive_field_error(&prog, &src, &items[..user], &sums[..user]) {
+            if let Some(e) = derive_field_error(&prog, &src, &items[..user], &sums[..user], &ext_items) {
                 return Err(e);
             }
         }
@@ -8288,8 +8292,9 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
 /// E0107 at a bound of a std marker trait, which takes no arguments, written with some: `T: Copy<U>`, `trait Trait:
 /// Copy<dyn Send>`, `T: ?Sized<i32>`, lifetimes first (`T: Copy<'a, U>`: "takes 0 lifetime arguments";
 /// typeck-builtin-bound-type-parameters). Only where the source writes one right before a `<`, and not when the
-/// program declares or imports a name of it
-fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+/// program declares or imports a name of it. ext: the dependencies' items (ext_items): their names are read, their
+/// bounds not checked (their own builds did)
+fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     const MARKERS: [(&str, &str); 5] = [("Copy", "Copy<"), ("Send", "Send<"), ("Sync", "Sync<"), ("Sized", "Sized<"), ("Unpin", "Unpin<")];
     let own = &src[..items.last().map_or(0, |it| it.end)];
     // (a name of the program's: `trait Send<T>`, `struct Copy`, `as Unpin`, `use m::Sync;`, `use m::{Sync, ..}`)
@@ -8305,7 +8310,8 @@ fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums
         })
     };
     // (the markers the items write right before a `<`, from their summaries: Summary::marker_args)
-    let written = sums.iter().fold(0u8, |m, sm| m | sm.marker_args);
+    let own_item = |k: usize| ext.get(k) != Some(&true);
+    let written = sums.iter().enumerate().filter(|&(k, _)| own_item(k)).fold(0u8, |m, (_, sm)| m | sm.marker_args);
     if written == 0 {
         return None;
     }
@@ -8314,7 +8320,7 @@ fn first_marker_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], sums
         return None;
     }
     let plural = |n: usize, what: &str| format!("{n} {what} argument{}", if n == 1 { "" } else { "s" });
-    for (it, sm) in items.iter().zip(sums).filter(|(_, sm)| sm.marker_args != 0) {
+    for (_, (it, sm)) in items.iter().zip(sums).enumerate().filter(|&(k, (_, sm))| sm.marker_args != 0 && own_item(k)) {
         // (a fn's signature, the rest of any other item)
         let text = &src[it.start..it.end];
         let in_fn = !sm.fns.is_empty() && sm.structs.is_empty() && sm.enums.is_empty() && sm.unions.is_empty();
@@ -15279,10 +15285,14 @@ fn lt_syntaxes(t: &crate::parse::Ty, adts: &crate::fxhash::FxMap<&str, usize>, o
 /// mismatched_lifetime_syntaxes: the first fn whose output writes a lifetime of its inputs another way than they do:
 /// named in the inputs and elided or hidden in the output, or elided in one and hidden in the other (`&u8` to `S`).
 /// The output's elided lifetimes are the receiver's, else the inputs' only one. `line:1: msg` at the output's line
-/// (marked: only the items with a `#[deny(mismatched_lifetime_syntaxes)]` of their own)
-fn first_mismatched_lifetime_syntax(src: &str, items: &[SrcItem], adts: &crate::fxhash::FxMap<&str, usize>, marked: bool) -> Option<String> {
+/// (marked: only the items with a `#[deny(mismatched_lifetime_syntaxes)]` of their own. ext: the dependencies' items
+/// (ext_items), whose lints their own builds read)
+fn first_mismatched_lifetime_syntax(src: &str, items: &[SrcItem], adts: &crate::fxhash::FxMap<&str, usize>, marked: bool, ext: &[bool]) -> Option<String> {
     use crate::parse::{ItemKind, Ty as PTy};
-    for it in items {
+    for (i, it) in items.iter().enumerate() {
+        if ext.get(i) == Some(&true) {
+            continue;
+        }
         let text = src.get(it.start..it.end).unwrap_or("");
         if !text.contains("fn ") || !text.contains("->") || text.contains("#[cfg") {
             continue;
@@ -15745,8 +15755,10 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
 
 /// Check required members against each impl block, including impls for
 /// primitives, references, and different instantiations of a generic trait.
+/// ext: the dependencies' items (ext_items): their traits' members are read, their impls not checked (their own builds
+/// did)
 #[cold]
-fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary]) -> R<()> {
+fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> R<()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Member<'a> {
         Method(&'a str),
@@ -15809,7 +15821,7 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary]) 
     let mut supplied = FxMap::<u32, Vec<Member<'_>>>::default();
     for (item, summary) in items.iter().zip(sums) {
         let ItemKind::ImplMember(owner) = item.kind else { continue };
-        if declaration(&sums[owner as usize]).is_none() {
+        if ext.get(owner as usize) == Some(&true) || declaration(&sums[owner as usize]).is_none() {
             continue;
         }
         let member = if !summary.fns.is_empty() {
@@ -15827,7 +15839,7 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary]) 
     }
 
     for (i, (item, summary)) in items.iter().zip(sums).enumerate() {
-        if item.kind != ItemKind::ImplHeader {
+        if item.kind != ItemKind::ImplHeader || ext.get(i) == Some(&true) {
             continue;
         }
         let Some((name, required)) = declaration(summary) else { continue };
@@ -26329,8 +26341,9 @@ fn global_pred_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
 /// neither the item's generics nor a `for<..>` binder declares: the parser leaves the binding's arguments out
 /// (generic-associated-types/gat-in-trait-path-undeclared-lifetime.rs). Of free fns, structs, enums and type aliases
 /// only (a method's impl may declare it), and only where the item writes a binder (`for<`), as the summaries check
-/// the others
-fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// the others. ext: the dependencies' items (ext_items): their types are read, their items not checked (their own builds
+/// did)
+fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     let user_items = &items[..user.min(items.len())];
     // (only a program that declares a type of lifetime parameters by `type Name<'..`, a generic associated type's
     // or an alias's: the items that begin with `type`)
@@ -26343,6 +26356,9 @@ fn gat_binding_lt_error(sums: &[Summary], src: &str, items: &[SrcItem], user: us
         return None;
     }
     for (ii, it) in user_items.iter().enumerate() {
+        if ext.get(ii) == Some(&true) {
+            continue;
+        }
         let text = src.get(it.start..it.end).unwrap_or("");
         if !text.contains("for<") || !text.contains("<'") || text.contains("#[cfg") {
             continue;
@@ -28555,7 +28571,9 @@ fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize>
 /// Sync, Unpin) leaks from a body's hidden type: it is asked only of a trait method without a body. Only std's traits
 /// that bound_implies judges and the program's traits with no blanket impl are asked; the walk goes through paths'
 /// arguments, references, pointers, slices, arrays, tuples and an `impl`'s bounds' arguments
-fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their types and traits are read, their fns not checked (their own builds
+/// did)
+fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
     use crate::parse::{GArg, Ty as PTy};
     let user = user.min(sums.len()).min(items.len());
     // (the bounded structs and enums of the program's by name: None for a name two of them have)
@@ -28606,7 +28624,7 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
         }
     }
     for (ii, item) in items.iter().enumerate().take(user) {
-        if sums[ii].fns.is_empty() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_) | ItemKind::ImplMember(_)) {
+        if sums[ii].fns.is_empty() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_) | ItemKind::ImplMember(_)) || ext.get(ii) == Some(&true) {
             continue;
         }
         let Some(raw) = src.get(item.start..item.end) else { continue };
@@ -29215,7 +29233,8 @@ fn is_std_range(name: &str) -> bool {
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
 /// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
 /// Follow built-in containers whose implementation requires the trait of their contents.
-fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary]) -> Option<String> {
+/// ext: the dependencies' items (ext_items): their impls are read, their derives not checked (their own builds did)
+fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     fn float_in(p: &Program, t: Ty, depth: u32) -> Option<&'static str> {
         match t {
             Ty::F32 => Some("f32"),
@@ -29280,7 +29299,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
     ds.sort_by_key(|&(sid, _)| prog.struct_item.get(sid as usize).copied().unwrap_or(u32::MAX));
     for (sid, derives) in ds {
         let Some(&ii) = prog.struct_item.get(sid as usize) else { continue };
-        let Some(it) = items.get(ii as usize) else { continue };
+        let Some(it) = items.get(ii as usize).filter(|_| ext.get(ii as usize) != Some(&true)) else { continue };
         let sd = &prog.structs[sid as usize];
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
         // These derives copy packed fields before borrowing them. Eq and Default do not read the fields.
