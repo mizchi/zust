@@ -9544,6 +9544,7 @@ run-pass	traits/impl-inherent-prefer-over-trait.rs
 compile-fail	traits/impl-method-mismatch.rs
 run-pass	traits/impl-object-overlap-issue-23853.rs
 compile-fail	traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs
+run-pass	traits/impl-trait-chain-14229.rs
 check-pass	traits/impl_trait_as_trait_return_position.rs
 compile-fail	traits/incoherent-impl-ambiguity.rs
 compile-fail	traits/inductive-overflow/lifetime.rs
