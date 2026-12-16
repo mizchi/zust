@@ -753,7 +753,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             deps,
             aliases,
             features: r.nodes[&n].features.iter().cloned().collect(),
-            exe: None,
+            exe: (target.triple == "wasm32-unknown-unknown" && o.bins.is_empty()
+                && selected.contains(&n.0) && lib.crate_types.iter().any(|kind| kind == "cdylib"))
+                .then(|| lib.name.clone()),
             cfgs,
             env,
             native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),

@@ -3534,9 +3534,14 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
     // (and the consts and statics, which stay too)
     let mut values: Vec<&[u8]> = vec![];
     let mut scoped_traits = false;
+    let mut has_linker_data = false;
     let mut d = 0i32;
     let mut j = k + 1;
     while j < toks.len() {
+        if d == 0 && is_sym(j, b'[') && is_sym(j - 1, b'#') && j + 4 < toks.len() {
+            has_linker_data |= tok(j + 1) == b"link_section"
+                || tok(j + 1) == b"unsafe" && is_sym(j + 2, b'(') && tok(j + 3) == b"link_section";
+        }
         if is_sym(j, b'{') || is_sym(j, b'(') || is_sym(j, b'[') {
             d += 1;
         } else if is_sym(j, b'}') || is_sym(j, b')') || is_sym(j, b']') {
@@ -3580,6 +3585,9 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
     }
     if j >= toks.len() || s[toks[k].1..toks[j].1].contains(&b'\n') {
         return None;
+    }
+    if has_linker_data && !scoped_traits {
+        return Some(AnonBody::HoistTogether);
     }
     if names.is_empty() && values.is_empty() {
         return Some(AnonBody::KeepTypes(names));

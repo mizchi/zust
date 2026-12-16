@@ -13873,7 +13873,9 @@ impl Cx<'_> {
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                let classes = if imported_c && let Some(tag) = self.c_enum_tag(sig.ret) {
+                let classes = if let Some(scalar) = wasm_c_result(self.prog, sig) {
+                    Some(vec![scalar])
+                } else if imported_c && let Some(tag) = self.c_enum_tag(sig.ret) {
                     Some(vec![tag])
                 } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
