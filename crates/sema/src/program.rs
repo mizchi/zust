@@ -1111,6 +1111,8 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Associated definitions in insertion order, indexed once their names are complete.
+    assocs_by_name: FxMap<String, Vec<u32>>,
     /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
     /// the solver reads those of a call only then (Solver::int_lit_by_preds)
     pub ref_preds: std::sync::OnceLock<bool>,
@@ -3912,6 +3914,7 @@ impl Program {
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            assocs_by_name: FxMap::default(),
             ref_preds: std::sync::OnceLock::new(),
             self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
@@ -5334,6 +5337,13 @@ impl Program {
                 p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
+            }
+        }
+        for (id, assoc) in p.assocs.iter().enumerate() {
+            if let Some(definitions) = p.assocs_by_name.get_mut(assoc.name.as_str()) {
+                definitions.push(id as u32);
+            } else {
+                p.assocs_by_name.insert(assoc.name.clone(), vec![id as u32]);
             }
         }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
@@ -19268,6 +19278,13 @@ impl Program {
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
+    fn assoc_defs_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a AssocDef> {
+        let without_index = if self.assocs_by_name.is_empty() { self.assocs.as_slice() } else { &[] };
+        without_index.iter().filter(move |def| def.name == name).chain(
+            self.assocs_by_name.get(name).into_iter().flatten().map(|&id| &self.assocs[id as usize]),
+        )
+    }
+
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
         if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
             match t {
@@ -19279,21 +19296,24 @@ impl Program {
                 _ => {}
             }
         }
-        let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
-        if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
+        let solve = |a: &AssocDef| {
+            if a.ngat != 0 { return None; }
+            let mut solution = vec![None; a.ngen];
+            self.match_ty(a.self_ty, t, &mut solution).then_some(solution)
+        };
+        if name != "Owned" && self.assoc_defs_named(name).filter(|a| solve(a).is_some()).nth(1).is_none() {
             return None;
         }
-        let of_tr = |a: &&AssocDef| a.trait_name == tr && fits(a);
+        let of_tr = |a: &AssocDef| (a.trait_name == tr).then(|| solve(a)).flatten();
         let concrete = |a: &&AssocDef| !matches!(a.self_ty, Ty::Param(_));
-        let a = self
-            .assocs
-            .iter()
+        let (a, mut sol) = self.assoc_defs_named(name)
             .filter(concrete)
-            .find(|a| of_tr(a) && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]))
-            .or_else(|| self.assocs.iter().filter(|a| !concrete(a)).find(of_tr))
-            .or_else(|| self.assocs.iter().find(of_tr))?;
-        let mut sol = vec![None; a.ngen];
-        self.match_ty(a.self_ty, t, &mut sol);
+            .find_map(|a| {
+                let sol = of_tr(a)?;
+                self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]).then_some((a, sol))
+            })
+            .or_else(|| self.assoc_defs_named(name).filter(|a| !concrete(a)).find_map(|a| of_tr(a).map(|sol| (a, sol))))
+            .or_else(|| self.assoc_defs_named(name).find_map(|a| of_tr(a).map(|sol| (a, sol))))?;
         // (the parameters the self type leaves open, from their parameters' Fn / Future bounds, as assoc_of0)
         if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
             self.solve_param_fn_bounds(a, &mut sol);
@@ -19321,7 +19341,7 @@ impl Program {
     /// How many traits' impls give an associated type of the name
     pub fn assoc_traits_of(&self, name: &str) -> usize {
         let mut trs: Vec<&str> = vec![];
-        for a in self.assocs.iter().filter(|a| a.name == name) {
+        for a in self.assoc_defs_named(name) {
             let t = a.trait_name.as_str();
             if !trs.contains(&t) {
                 trs.push(t);
@@ -19454,7 +19474,7 @@ impl Program {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty(a.self_ty, t, &mut sol) && sol.iter().any(|x| x.is_none())
                 };
-                if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr && a.ngat == 0 && open(a)) {
+                if self.assoc_defs_named(name).any(|a| a.trait_name == tr && a.ngat == 0 && open(a)) {
                     return None;
                 }
             }
