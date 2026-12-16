@@ -6645,36 +6645,15 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             if i1 == i0 {
                 return None;
             }
-            // (by its tokens, which leaves out its comments: the expansion is put on one line, where a `// ..`
-            // comment would take the rest of it (regex-automata's THREAD_ID, whose block has some))
-            // (std's LocalKey<Cell<T>> / LocalKey<RefCell<T>> helpers, on the slot once `with` has filled it)
-            let tt = ty.trim();
-            let slot = format!("{{ self.with(|_| ()); unsafe {{ (*__exr_tls_slot::<{ty}>(&{name}__tk)).as_ref().unwrap() }} }}");
-            // (null: the thread's value is being dropped, or was (std's AccessError). An initializer that made the value
-            // itself first (it called `with` again) is outlived by its own: that one replaces it, and the other is
-            // dropped after, seeing the new value, as std's)
-            let extra = if let Some(inner) = tt.strip_prefix("Cell<").and_then(|r| r.strip_suffix('>')) {
-                format!(
-                    "{vis} fn set(&'static self, v: {inner}) {{ {slot}.set(v) }} \
-                     {vis} fn get(&'static self) -> {inner} {{ {slot}.get() }} \
-                     {vis} fn take(&'static self) -> {inner} {{ {slot}.take() }} \
-                     {vis} fn replace(&'static self, v: {inner}) -> {inner} {{ {slot}.replace(v) }} "
-                )
-            } else if let Some(inner) = tt.strip_prefix("RefCell<").and_then(|r| r.strip_suffix('>')) {
-                format!(
-                    "{vis} fn set(&'static self, v: {inner}) {{ *{slot}.borrow_mut() = v; }} \
-                     {vis} fn take(&'static self) -> {inner} {{ {slot}.take() }} \
-                     {vis} fn replace(&'static self, v: {inner}) -> {inner} {{ {slot}.replace(v) }} \
-                     {vis} fn with_borrow<R, F: FnOnce(&{inner}) -> R>(&'static self, f: F) -> R {{ f(&*{slot}.borrow()) }} \
-                     {vis} fn with_borrow_mut<R, F: FnOnce(&mut {inner}) -> R>(&'static self, f: F) -> R {{ f(&mut *{slot}.borrow_mut()) }} "
-                )
-            } else {
-                String::new()
-            };
+            // Replay the initializer without comments so the expansion stays on one line.
             expanded.push_str(&format!(
-                "#[allow(non_camel_case_types)] {vis} struct {name}__Key; static {name}__tk: __TlsKey = __TlsKey::new(); \
-                 {vis} static {name}: {name}__Key = {name}__Key; impl {name}__Key {{ {vis} fn with<R, F: FnOnce(&{ty}) -> R>(&'static self, f: F) -> R \
-                 {{ let s = __exr_tls_slot::<{ty}>(&{name}__tk); if s.is_null() {{ __exr_tls_destroyed() }} unsafe {{ if (*s).is_none() {{ let v = "
+                "static {name}__tk: __TlsKey = __TlsKey::new(); \
+                 {vis} static {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
+                 #[allow(non_snake_case)] fn {name}__get(init: Option<&mut Option<{ty}>>) -> *const {ty} \
+                 {{ let s = __exr_tls_slot::<{ty}>(&{name}__tk); if s.is_null() {{ return ::std::ptr::null(); }} \
+                 unsafe {{ if (*s).is_none() {{ \
+                 let init = match init {{ Some(slot) => slot.take(), None => None }}; \
+                 let v = match init {{ Some(value) => value, None => {{ "
             ));
             for token in i0..i1 {
                 if token > i0 && toks[token - 1].2 != toks[token].1 {
@@ -6690,8 +6669,8 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
                 origins.push((expanded.len(), spans.at(toks[k].1)));
             }
             expanded.push_str(&format!(
-                "; let old = core::mem::replace(&mut *s, Some(v)); __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} f((*s).as_ref().unwrap()) }} }} \
-                 {vis} fn try_with<R, F: FnOnce(&{ty}) -> R>(&'static self, f: F) -> Result<R, __TlsAccessError> {{ if __exr_tls_slot::<{ty}>(&{name}__tk).is_null() {{ return Err(__exr_access_error()); }} Ok(self.with(f)) }} {extra}}} "
+                " }} }}; let old = core::mem::replace(&mut *s, Some(v)); \
+                 __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} (*s).as_ref().unwrap() as *const {ty} }} }} "
             ));
             j = i1 + 1;
         }

@@ -9993,6 +9993,7 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
+                    "LocalKey" | "__p_LocalKey" if ours => return true,
                     "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
