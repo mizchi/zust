@@ -253,6 +253,26 @@ fn main() {
 }
 
 #[test]
+fn enum_field_keeps_its_generic_into_bound() {
+    let source = r#"
+struct Code(u32);
+impl From<&str> for Code { fn from(value: &str) -> Code { Code(value.len() as u32) } }
+trait Abi { fn encode(self) -> u32; }
+impl Abi for &str { fn encode(self) -> u32 { self.len() as u32 } }
+impl Abi for Code { fn encode(self) -> u32 { self.0 } }
+fn lower<E: Into<Code>>(value: Result<(), E>) -> u32 {
+    match value {
+        Ok(()) => 0,
+        Err(error) => { let converted = error.into(); converted.encode() }
+    }
+}
+fn main() { assert_eq!(lower(Err(Code(42))), 42); }
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
