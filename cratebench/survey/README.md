@@ -24,7 +24,7 @@ python3 cratebench/survey/survey.py verify              # CI ratchet for known b
 | `Cargo.lock` | one lock for every probe (the probes resolved as one workspace); each probe takes the versions it uses | `survey.py lock [--fresh]` |
 | `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
 | `history.tsv` | one row per survey on main | `run --history` (CI) |
-| `passing.txt` | the crate profiles that must check and build on Linux | the main-branch survey |
+| `passing.txt` | the crate profiles that must pass on their survey target | the main-branch survey |
 
 `list` and `lock` change what is measured, so run them on purpose and commit what they write: a new list or new
 versions move the numbers as much as zustc does.
@@ -52,7 +52,7 @@ that they only modify generated files.
 
 ## What a probe is
 
-For a crate `x` of version `v` with features `f`, `run` writes `<work>/probes/x/` (by default
+For a Linux crate `x` of version `v` with features `f`, `run` writes `<work>/probes/x/` (by default
 `$TMPDIR/zust-crate-survey`):
 
 ```toml
@@ -81,6 +81,10 @@ x86_64 Linux:
 4. With `--tests`, for the crates that build: the package's own tests (lib, bins, `tests/`; not doc tests), copied
    from the crates.io package to `<work>/tests/x/`, under `cargo test` and `zago test`, compared test by test.
 
+For `js-sys`, `wasm-bindgen`, and `wit-bindgen`, the survey builds a small consumer for
+`wasm32-unknown-unknown` and includes that target in the report. The `wit-bindgen` probe also runs the Wasm guest
+with Node.js.
+
 The probe's target directory is deleted after it; `check.log` and `build.log` stay in the probe's directory.
 
 ## Statuses
@@ -94,12 +98,12 @@ The first that applies:
 | errors | zustc reports errors in the crate's own code |
 | blocked | the crate's own code checks, or is not read, and a dependency's does not |
 | build-fail | the check finds nothing; the build fails (code generation, linking) |
+| runtime-fail | the build succeeds and the probe fails its runtime check |
 | builds | zago builds the crate and every dependency |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
-Proc-macro crates are not probed on their own: zago builds and runs them for the crates that use them, which test
-them. Crates for another target (windows-*, core-foundation, …) are listed and not probed on x86_64 Linux. Neither
-kind is counted.
+zago builds and runs proc macros through the crates that use them. The support count includes crates with a probe
+for Linux or Wasm.
 
 ## Categories
 

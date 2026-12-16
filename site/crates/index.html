@@ -70,7 +70,8 @@
     <h1>The crates zustc does not build yet</h1>
     <p class="lede" id="lede">Loading the data…</p>
     <p class="note">The top crates of crates.io by recent downloads, and a few more (tokio with all its features, embassy),
-      each one the only dependency of a probe library with its default features, built by zago for x86_64 Linux.
+      each one the only dependency of a probe with its default features. zago builds each probe for x86_64 Linux
+      or the Wasm target shown in the table.
       Measured <span id="asof">—</span>. The same tables are in
       <a href="https://github.com/mizchi/zust/blob/main/CRATES_SUPPORT.md">CRATES_SUPPORT.md</a>.</p>
   </section>
@@ -150,11 +151,10 @@
         crates.tsv, a probe package in a temporary directory, with the crate pinned with <code>=</code> and the versions of
         cratebench/survey/Cargo.lock. cargo fetches the sources from crates.io; nothing is vendored.</li>
       <li><code>zago check</code> gives each crate of the probe's graph its errors; when there are none,
-        <code>zago build</code> compiles and links the crate and its dependencies. A status is the first that applies: zago
-        cannot plan the graph, the crate's own code has errors, a dependency's code has errors, the build fails, it builds.</li>
+        <code>zago build</code> compiles and links the crate and its dependencies. The status shows the first failed step
+        or a successful build. Probes with a runtime check also have to pass that check.</li>
       <li>The proc-macro crates of the list are not probed on their own: zago builds and runs them for the crates that
-        use them, which test them. A crate for another target (windows-*, core-foundation, …) is not probed on x86_64
-        Linux. Neither kind is counted.</li>
+        use them. The survey counts a crate when it has a probe for Linux or Wasm.</li>
       <li>CI runs the survey after each push to main that changes the compiler and commits the results; this page is
         rebuilt from them.</li>
     </ul>
@@ -166,7 +166,7 @@
 <script>
 (() => {
   const STATUS = [
-    ['builds', 'builds', '--good'], ['build-fail', 'build fails', '--s3'], ['blocked', 'blocked by a dependency', '--s2'],
+    ['builds', 'builds', '--good'], ['build-fail', 'build fails', '--s3'], ['runtime-fail', 'runtime check fails', '--s3'], ['blocked', 'blocked by a dependency', '--s2'],
     ['errors', 'errors in its own code', '--bad'], ['panic', 'zago panicked', '--s5'], ['graph-fail', 'graph not planned', '--s4'],
     ['timeout', 'timeout', '--muted'], ['fetch-fail', 'not fetched', '--line'], ['survey-error', 'survey error', '--s6'],
   ];
@@ -188,6 +188,7 @@
     const m = STATUS.find((x) => x[0] === s);
     return el('span', {className: 'st'}, el('i', {style: `background:var(${m ? m[2] : '--muted'})`}), m ? m[1] : s);
   };
+  const targetLabel = (c) => c.target ? ` · ${c.target}` : '';
   const tip = (() => {
     let t = null;
     return {
@@ -252,7 +253,7 @@
       return el('tr', {},
         el('td', {}, c.rank),
         el('td', {className: 'l mono'}, `${c.id} ${c.version}`),
-        el('td', {className: 'l'}, stTag(c.status)),
+        el('td', {className: 'l'}, stTag(c.status), targetLabel(c)),
         el('td', {}, c.errors || ''),
         el('td', {className: 'short', title: (c.blocked_by || []).join(', ')},
           (c.blocked_by || []).slice(0, 3).map((p) => p.split(' ')[0]).join(', ') + ((c.blocked_by || []).length > 3 ? ', …' : '')),
@@ -343,7 +344,7 @@
       el('td', {}, c.rank),
       el('td', {className: 'l mono'}, `${c.id} ${c.version}`),
       el('td', {className: 'short'}, ((R.categories || {})[c.category] || c.category || 'other').replace(/-/g, ' ')),
-      el('td', {className: 'l'}, stTag(c.status), c.tests ? ` · tests: ${c.tests}` : ''),
+      el('td', {className: 'l'}, stTag(c.status), targetLabel(c), c.tests ? ` · tests: ${c.tests}` : ''),
       el('td', {}, c.errors || ''), el('td', {}, c.graph ? fmt(c.graph) : ''), el('td', {}, c.lines ? fmt(c.lines) : ''),
       el('td', {className: 'err', title: c.first_error || ''}, clip(c.first_error, 160)))));
   }
