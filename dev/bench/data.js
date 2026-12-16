@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797380717404,
+  "lastUpdate": 1797380728416,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -319588,6 +319588,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 307.133,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93f2452bacc294b06031800ac222ae8b4322b30c",
+          "message": "Link and run wasm-bindgen cdylibs with zago (#2100)\n\n* Preserve custom sections and named imports in Wasm modules\n\n* Link Wasm modules from explicit exports and reachable definitions\n\n* Return single-scalar Wasm C aggregates in a register\n\n* Build selected Wasm cdylib targets as linked modules",
+          "timestamp": "2026-12-16T09:07:31+09:00",
+          "tree_id": "a91d500964176edf261982b4cc11f3e29af7ec39",
+          "url": "https://github.com/mizchi/zust/commit/93f2452bacc294b06031800ac222ae8b4322b30c"
+        },
+        "date": 1797380727149,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.198,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.899,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 43.116,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.502,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.243,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.885,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 652.434,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 306.797,
             "unit": "MiB"
           }
         ]
