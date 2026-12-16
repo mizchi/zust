@@ -14402,7 +14402,7 @@ struct __RcHead {
 
 // (the value's offset in its box: past the two counts, at its alignment)
 fn __rc_off(align: usize) -> usize {
-    (16 + align - 1) / align * align
+    (core::mem::size_of::<__RcHead>() + align - 1) / align * align
 }
 
 // 参照カウント (単一スレッド)。弱参照は __RcWeak (std::rc::Weak)
@@ -14459,7 +14459,7 @@ impl<T: ?Sized> Rc<T> {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
         let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn clone(&self) -> Rc<T> {
         unsafe {
@@ -14745,7 +14745,7 @@ impl<T: ?Sized> Arc<T> {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
         let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     fn __strong(&self) -> *mut usize {
         unsafe { &mut (*self.__bx()).strong as *mut usize }
@@ -14837,7 +14837,7 @@ impl<T: ?Sized> __RcWeak<T> {
         // (the box's start by the value's alignment, a trait object's from its vtable: read of the pointer, not of
         // the value, which may be gone)
         let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn upgrade(&self) -> Option<Rc<T>> {
         if self.__none() {
@@ -14937,7 +14937,7 @@ impl<T: ?Sized> __ArcWeak<T> {
     }
     fn __bx(&self) -> *mut __RcHead {
         let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     // (one more strong count unless it is 0: never from 0, where the value is being or has been dropped)
     pub fn upgrade(&self) -> Option<Arc<T>> {

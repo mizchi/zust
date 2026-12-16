@@ -366,10 +366,10 @@ impl Cx<'_> {
         if !ty.is_fat() {
             return self.b.ins().icmp(order, left, right);
         }
-        let left_addr = self.b.ins().load(PTR, mf(), left, 0);
-        let right_addr = self.b.ins().load(PTR, mf(), right, 0);
-        let left_metadata = self.b.ins().load(PTR, mf(), left, 8);
-        let right_metadata = self.b.ins().load(PTR, mf(), right, 8);
+        let left_addr = self.load_pointer_word(left, 0);
+        let right_addr = self.load_pointer_word(right, 0);
+        let left_metadata = self.load_fat_metadata(left, 0);
+        let right_metadata = self.load_fat_metadata(right, 0);
         let address_less = self.b.ins().icmp(IntCC::UnsignedLessThan, left_addr, right_addr);
         let address_equal = self.b.ins().icmp(IntCC::Equal, left_addr, right_addr);
         let metadata_order = self.b.ins().icmp(order, left_metadata, right_metadata);
@@ -983,8 +983,8 @@ impl Cx<'_> {
         if let (Ty::Ref(_, a), Ty::Ref(_, c)) = (lt, rt) {
             if a == c && (a.is_int() || a.is_float() || matches!(a, Ty::Char | Ty::Bool)) && !is_shift {
                 let ct = clif_ty(*a).unwrap();
-                l = self.b.ins().load(ct, mf(), l, 0);
-                r = self.b.ins().load(ct, mf(), r, 0);
+                l = self.load_scalar(*a, ct, l, 0);
+                r = self.load_scalar(*a, ct, r, 0);
                 lt = *a;
                 rt = *a;
             }
@@ -1036,7 +1036,7 @@ impl Cx<'_> {
                 if let Ty::Ref(_, i) = lt {
                     // (a `&String` value is the String's place itself. `&&T` reads one level. `&&str` is represented as `&str`)
                     if matches!(i, Ty::Ref(..)) && !i.is_fat() {
-                        l = self.b.ins().load(PTR, mf(), l, 0);
+                        l = self.load_pointer_word(l, 0);
                     }
                     lt = *i;
                 }
@@ -1044,7 +1044,7 @@ impl Cx<'_> {
                 if let Ty::Ref(_, i) = rt {
                     // (a `&String` value is the String's place itself. `&&T` reads one level. `&&str` is represented as `&str`)
                     if matches!(i, Ty::Ref(..)) && !i.is_fat() {
-                        r = self.b.ins().load(PTR, mf(), r, 0);
+                        r = self.load_pointer_word(r, 0);
                     }
                     rt = *i;
                 }
@@ -1088,8 +1088,8 @@ impl Cx<'_> {
             }
             let v = match op {
                 "==" | "!=" => {
-                    let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
-                    let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
+                    let (pa, pb) = (self.load_pointer_word(l, 0), self.load_pointer_word(r, 0));
+                    let (ma, mb) = (self.load_fat_metadata(l, 0), self.load_fat_metadata(r, 0));
                     let cc = if op == "==" { IntCC::Equal } else { IntCC::NotEqual };
                     let d = self.b.ins().icmp(cc, pa, pb);
                     let m = self.b.ins().icmp(cc, ma, mb);
@@ -1235,8 +1235,8 @@ impl Cx<'_> {
                     break;
                 }
                 if !i.is_agg() {
-                    l = self.b.ins().load(PTR, mf(), l, 0);
-                    r = self.b.ins().load(PTR, mf(), r, 0);
+                    l = self.load_pointer_word(l, 0);
+                    r = self.load_pointer_word(r, 0);
                 }
                 t = *i;
             }
@@ -1256,8 +1256,8 @@ impl Cx<'_> {
             if base != lt && !base.is_agg() && !base.is_fat() && (base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Fn(_) | Ty::Ptr(..))) {
                 while let Ty::Ref(_, i) = lt {
                     let ct = if matches!(i, Ty::Ref(..)) { PTR } else { clif_ty(*i).unwrap() };
-                    l = self.b.ins().load(ct, mf(), l, 0);
-                    r = self.b.ins().load(ct, mf(), r, 0);
+                    l = self.load_scalar(*i, ct, l, 0);
+                    r = self.load_scalar(*i, ct, r, 0);
                     lt = *i;
                 }
                 rt = lt;
@@ -1654,8 +1654,8 @@ impl Cx<'_> {
             Ty::Unit => Ok(one(self)),
             // (a fat raw pointer: its data word and its metadata word)
             t if t.is_fat() && matches!(t, Ty::Ptr(..)) => {
-                let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
-                let (ma, mb) = (self.b.ins().load(PTR, mf(), a, 8), self.b.ins().load(PTR, mf(), b, 8));
+                let (pa, pb) = (self.load_pointer_word(a, 0), self.load_pointer_word(b, 0));
+                let (ma, mb) = (self.load_fat_metadata(a, 0), self.load_fat_metadata(b, 0));
                 let d = self.b.ins().icmp(IntCC::Equal, pa, pb);
                 let m = self.b.ins().icmp(IntCC::Equal, ma, mb);
                 Ok(self.b.ins().band(d, m))
@@ -1671,10 +1671,10 @@ impl Cx<'_> {
                     _ => Ty::U8,
                 };
                 let (es, _) = self.prog.size_align(e);
-                let pa = self.b.ins().load(PTR, mf(), a, 0);
-                let la = self.b.ins().load(types::I64, mf(), a, 8);
-                let pb = self.b.ins().load(PTR, mf(), b, 0);
-                let lb = self.b.ins().load(types::I64, mf(), b, 8);
+                let pa = self.load_pointer_word(a, 0);
+                let la = self.load_fat_metadata(a, 0);
+                let pb = self.load_pointer_word(b, 0);
+                let lb = self.load_fat_metadata(b, 0);
                 let done = self.b.create_block();
                 let res = self.b.append_block_param(done, types::I8);
                 let head = self.b.create_block();
@@ -1695,7 +1695,7 @@ impl Cx<'_> {
                 let xa = self.b.ins().iadd(pa, off);
                 let xb = self.b.ins().iadd(pb, off);
                 let (x, y) = match clif_ty(e) {
-                    Some(ct) if !e.is_agg() => (self.b.ins().load(ct, mf(), xa, 0), self.b.ins().load(ct, mf(), xb, 0)),
+                    Some(ct) if !e.is_agg() => (self.load_scalar(e, ct, xa, 0), self.load_scalar(e, ct, xb, 0)),
                     _ => (xa, xb),
                 };
                 let eq = self.agg_or_scalar_eq(x, y, e, span)?;
@@ -1715,7 +1715,7 @@ impl Cx<'_> {
             // References and Boxes compare by the pointee's value
             Ty::Ref(_, inner) | Ty::Box(inner) if !t.is_fat() => {
                 let (x, y) = match clif_ty(*inner) {
-                    Some(ct) if !inner.is_agg() => (self.b.ins().load(ct, mf(), a, 0), self.b.ins().load(ct, mf(), b, 0)),
+                    Some(ct) if !inner.is_agg() => (self.load_scalar(*inner, ct, a, 0), self.load_scalar(*inner, ct, b, 0)),
                     _ => (a, b),
                 };
                 self.agg_or_scalar_eq(x, y, *inner, span)
@@ -1738,7 +1738,7 @@ impl Cx<'_> {
                 if r.is_fat() {
                     self.eq_at(a, b, r, span)
                 } else {
-                    let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
+                    let (pa, pb) = (self.load_pointer_word(a, 0), self.load_pointer_word(b, 0));
                     self.eq_at(pa, pb, r, span)
                 }
             }
@@ -1855,7 +1855,7 @@ impl Cx<'_> {
     /// The values of type t at a + off / b + off (addresses for an aggregate)
     pub(crate) fn load_field(&mut self, a: Value, b: Value, t: Ty, off: u32) -> (Value, Value) {
         match clif_ty(t) {
-            Some(ct) if !t.is_agg() => (self.b.ins().load(ct, mf(), a, off as i32), self.b.ins().load(ct, mf(), b, off as i32)),
+            Some(ct) if !t.is_agg() => (self.load_scalar(t, ct, a, off as i32), self.load_scalar(t, ct, b, off as i32)),
             _ => (self.addr_plus(a, off as i32), self.addr_plus(b, off as i32)),
         }
     }
@@ -2667,10 +2667,10 @@ impl Cx<'_> {
 
     /// Builds a (pointer, length) pair in a temporary and returns its address
     pub(crate) fn make_fat_v(&mut self, ptr: Value, len: Value) -> Value {
-        let ss = self.b.create_stack_slot(16, 1 << 3);
+        let word_size = self.prog.pointer_size();
+        let ss = self.b.create_stack_slot(word_size * 2, word_size);
         let a = self.b.ins().stack_addr(PTR, ss, 0);
-        self.b.ins().store(mf(), ptr, a, 0);
-        self.b.ins().store(mf(), len, a, 8);
+        self.store_fat_parts(a, ptr, len);
         a
     }
 
@@ -3013,24 +3013,24 @@ impl Cx<'_> {
                 }
                 // (`&[T]` / `Box<[T]>` in memory, or a slice place: the (pointer, length) pair)
                 Place::Mem(a, o, Ty::Ref(_, Ty::Slice(t)) | Ty::Box(Ty::Slice(t))) => {
-                    let base = self.b.ins().load(PTR, mf(), a, o);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + 8);
+                    let base = self.load_pointer_word(a, o);
+                    let len = self.load_fat_metadata(a, o);
                     return Ok((base, len, **t));
                 }
                 Place::Mem(a, o, Ty::Slice(t)) => {
-                    let base = self.b.ins().load(PTR, mf(), a, o);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + 8);
+                    let base = self.load_pointer_word(a, o);
+                    let len = self.load_fat_metadata(a, o);
                     return Ok((base, len, *t));
                 }
                 // Vec<T>: the (ptr, len) fields
                 Place::Mem(a, o, Ty::Struct(sid)) if self.vec_fields(sid).is_some() => {
                     let (po, lo, t) = self.vec_fields(sid).unwrap();
-                    let base = self.b.ins().load(PTR, mf(), a, o + po as i32);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + lo as i32);
+                    let base = self.load_pointer_word(a, o + po as i32);
+                    let len = self.load_pointer_word(a, o + lo as i32);
                     return Ok((base, len, t));
                 }
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
-                    let ptr = self.b.ins().load(PTR, mf(), a, o);
+                    let ptr = self.load_pointer_word(a, o);
                     Place::Mem(ptr, 0, *i)
                 }
                 Place::Var(v, Ty::Ref(_, i) | Ty::Box(i)) => {
@@ -3125,8 +3125,8 @@ impl Cx<'_> {
             if m && ty != sref {
                 return Err(self.at(expr_start(base), MUT_THROUGH_SHARED.to_string()));
             }
-            let ptr = self.b.ins().load(PTR, mf(), fat, 0);
-            let len = self.b.ins().load(types::I64, mf(), fat, 8);
+            let ptr = self.load_pointer_word(fat, 0);
+            let len = self.load_fat_metadata(fat, 0);
             let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
             let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
             self.panic_unless(c1);

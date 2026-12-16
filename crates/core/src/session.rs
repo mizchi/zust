@@ -3194,14 +3194,14 @@ impl Session {
         let ext_items: Vec<bool> = items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect();
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
+        let prog_fp = self.prog_keep.as_ref().map(|_| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
         };
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
+            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, self.opts.target)
                 .map_err(|e| {
                     // Layout can encounter a generic Self before the const-argument checks.
                     if e.contains("cannot find constant `Self::")
@@ -3619,8 +3619,6 @@ impl Session {
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
-        // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
-        prog.target = self.opts.target;
         if prog.target.is_wasm() {
             // Foreign signatures have no body item, so use the configured prelude's declarations.
             for (name, _) in sums[user..].iter().flat_map(|summary| &summary.fns).filter(|(_, sig)| sig.is_extern) {
@@ -12809,7 +12807,7 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
 /// or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -12819,6 +12817,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&deny_bare);
     h.add(&allow_overflowing_literals);
     h.add(&ext_items);
+    h.add(&target.id());
     let mut first: FxMap<usize, u32> = FxMap::default();
     for (i, it) in items.iter().enumerate() {
         let (k, of) = match it.kind {

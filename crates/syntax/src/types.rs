@@ -124,6 +124,10 @@ impl Ty {
             _ => false,
         }
     }
+    /// A pointer or pointer-sized integer, including the address word of a wide pointer.
+    pub fn is_pointer_sized(self) -> bool {
+        matches!(self, Ty::Usize | Ty::Isize | Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_))
+    }
     /// A type without a size known statically: `[T]`, `str`, `dyn Tr`, a struct with such a tail (what a pointer to
     /// is a pair)
     #[inline]

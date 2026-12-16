@@ -60,8 +60,8 @@ impl Cx<'_> {
         let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
         let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
         let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
-        let p = self.b.ins().load(PTR, mf(), v, 0);
-        let len = self.b.ins().load(types::I64, mf(), v, 8);
+        let p = self.load_pointer_word(v, 0);
+        let len = self.load_fat_metadata(v, 0);
         let out = self.temp(Ty::Struct(rs));
         let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
         let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -91,8 +91,8 @@ impl Cx<'_> {
         let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
         let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
         let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
-        let p = self.b.ins().load(PTR, mf(), v, po as i32);
-        let len = self.b.ins().load(types::I64, mf(), v, lo as i32);
+        let p = self.load_pointer_word(v, po as i32);
+        let len = self.load_pointer_word(v, lo as i32);
         let out = self.temp(Ty::Struct(rs));
         let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
         let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -102,7 +102,7 @@ impl Cx<'_> {
         let dst = self.addr_plus(out, ok_off as i32);
         self.copy(dst, p, Ty::Array(intern(et), n));
         let z = self.b.ins().iconst(types::I64, 0);
-        self.b.ins().store(mf(), z, v, lo as i32);
+        self.store_scalar(Ty::Usize, z, v, lo as i32);
         self.drop_in_place(v, vt);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(no);
@@ -1047,7 +1047,7 @@ impl Cx<'_> {
                 break;
             }
             if !i.is_fat() {
-                fat = self.b.ins().load(PTR, mf(), fat, 0);
+                fat = self.load_pointer_word(fat, 0);
             }
             t = *i;
         }
@@ -1059,7 +1059,7 @@ impl Cx<'_> {
                 a => self.range_of_value(a).map(|r| &*self.keep_expr(r)),
             };
             if let Some(rg) = rg {
-                let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                let len = self.load_fat_metadata(fat, 0);
                 let (lo, hi) = self.range_bounds(rg, len)?;
                 // (`..=usize::MAX`: its end + 1 wraps to 0; out of bounds, None, as an empty range from 1 gives)
                 let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
@@ -1074,9 +1074,9 @@ impl Cx<'_> {
             }
         }
         Ok(Some(match crate::prelude::str_method_name(mc_name) {
-            "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
+            "len" => (Some(self.load_fat_metadata(fat, 0)), Ty::Usize),
             "is_empty" => {
-                let l = self.b.ins().load(types::I64, mf(), fat, 8);
+                let l = self.load_fat_metadata(fat, 0);
                 (Some(self.b.ins().icmp_imm_u(IntCC::Equal, l, 0)), Ty::Bool)
             }
             "make_ascii_uppercase" | "make_ascii_lowercase" if mc_args.is_empty() && mc_tf.is_empty() => {
@@ -1090,7 +1090,7 @@ impl Cx<'_> {
                 (Some(fat), Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8)))))
             }
             "as_ptr" => (
-                Some(self.b.ins().load(PTR, mf(), fat, 0)),
+                Some(self.load_pointer_word(fat, 0)),
                 Ty::Ptr(false, intern(Ty::U8)),
             ),
             "starts_with" | "ends_with"
@@ -1327,7 +1327,7 @@ impl Cx<'_> {
         while let Ty::Ref(_, inner) = ty {
             ty = *inner;
             if !ty.is_fat() {
-                value = self.b.ins().load(PTR, mf(), value, 0);
+                value = self.load_pointer_word(value, 0);
             }
         }
         Ok(Some(value))
@@ -1379,7 +1379,7 @@ impl Cx<'_> {
                 return Ok(Some((Some(value), referent)));
             }
             // Only the data pointer determines nullness of a pointer to a DST.
-            let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
+            let address = if pt.is_fat() { self.load_pointer_word(value, 0) } else { value };
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
             return self.option_if(value, referent, null).map(Some);
         }
@@ -1395,8 +1395,8 @@ impl Cx<'_> {
             }
             let Some(pointer) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
             let (address, metadata) = if pt.is_fat() {
-                let data = self.b.ins().load(PTR, mf(), pointer, 0);
-                let metadata = self.b.ins().load(PTR, mf(), pointer, 8);
+                let data = self.load_pointer_word(pointer, 0);
+                let metadata = self.load_fat_metadata(pointer, 0);
                 (data, Some(metadata))
             } else {
                 (pointer, None)
@@ -1561,7 +1561,7 @@ impl Cx<'_> {
                     return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(to)));
                 }
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
-                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                 (Some(address), Ty::Ptr(m, intern(to)))
             }
             // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
@@ -1616,7 +1616,7 @@ impl Cx<'_> {
             // (`p.len()` / `p.is_empty()` of a `*const [T]` / `*mut [T]`: the length its fat pointer carries, as std's
             // since 1.79 (zerocopy's `pointer_to_metadata`))
             "len" | "is_empty" if args.is_empty() && matches!(elem, Ty::Slice(_)) && pt.is_fat() => {
-                let n = self.b.ins().load(PTR, mf(), p, 8);
+                let n = self.load_fat_metadata(p, 0);
                 if name == "len" {
                     (Some(n), Ty::Usize)
                 } else {
@@ -1625,7 +1625,7 @@ impl Cx<'_> {
             }
             // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
             "addr" if args.is_empty() => {
-                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                 (Some(address), Ty::Usize)
             }
             "with_addr" | "map_addr" => {
@@ -1636,11 +1636,11 @@ impl Cx<'_> {
                     return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
                 };
                 // A wide pointer keeps its original metadata when its data address changes.
-                let metadata = pt.is_fat().then(|| self.b.ins().load(PTR, mf(), p, 8));
+                let metadata = pt.is_fat().then(|| self.load_fat_metadata(p, 0));
                 let (address, ty) = if name == "with_addr" {
                     self.expr(arg, Some(Ty::Usize))?
                 } else {
-                    let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                    let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                     let Some(&id) = self.prog.index.get("__exr_ptr_map_addr") else {
                         return err(span.at, "pointer address mapping helper is missing");
                     };

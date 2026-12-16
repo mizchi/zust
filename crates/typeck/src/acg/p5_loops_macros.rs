@@ -1176,12 +1176,12 @@ impl Cx<'_> {
             };
             let ptr_off = off + ptr_off as i32;
             let len_off = off + len_off as i32;
-            let ptr = self.b.ins().load(PTR, mf(), base, ptr_off);
-            let len = self.b.ins().load(types::I64, mf(), base, len_off);
+            let ptr = self.load_pointer_word(base, ptr_off);
+            let len = self.load_pointer_word(base, len_off);
             // Transfer the allocation and elements to the loop. The emptied Vec's drop is a no-op.
             let zero = self.b.ins().iconst(PTR, 0);
-            self.b.ins().store(mf(), zero, base, ptr_off);
-            self.b.ins().store(mf(), zero, base, len_off);
+            self.store_scalar(Ty::Usize, zero, base, ptr_off);
+            self.store_scalar(Ty::Usize, zero, base, len_off);
             (ptr, len, elem)
         } else {
             self.indexable(if sub { e } else { base_e })?
@@ -1227,7 +1227,7 @@ impl Cx<'_> {
                 if let (Some((_, lo, _)), true) = (vec, is_place_expr(base_e)) {
                     if let Place::Mem(a, o, _) = self.place(base_e)? {
                         let z = self.b.ins().iconst(types::I64, 0);
-                        self.b.ins().store(mf(), z, a, o + lo as i32);
+                        self.store_scalar(Ty::Usize, z, a, o + lo as i32);
                     }
                 } else if self.needs_drop(elem) {
                     self.mark_moved(base_e);
@@ -1712,8 +1712,8 @@ impl Cx<'_> {
                 let at = self.elem_addr(pb, iv, pe);
                 let dummy = self.temp(pe);
                 let addr = self.b.ins().select(ok, at, dummy);
-                let rb = self.b.ins().load(PTR, mf(), addr, po as i32);
-                let rl = self.b.ins().load(types::I64, mf(), addr, lo as i32);
+                let rb = self.load_pointer_word(addr, po as i32);
+                let rl = self.load_pointer_word(addr, lo as i32);
                 self.hoisted.push((key.clone(), rb, rl, ee, Some((ok, pl, iv))));
                 done.insert(key);
             }
@@ -1935,12 +1935,12 @@ impl Cx<'_> {
             if let (Some(xv), Ty::Struct(vsid)) = (xv, vt) {
                 if let Some((po, lo, _)) = self.vec_fields(vsid) {
                     let (es, _) = self.prog.size_align(xt);
-                    let p = self.b.ins().load(PTR, mf(), v, po as i32);
+                    let p = self.load_pointer_word(v, po as i32);
                     // (1-byte elements (`vec![true; n]` / `vec![0u8; n]`) use memset)
                     if es == 1 && clif_ty(xt) == Some(types::I8) && self.prog.index.contains_key("__exr_memset") {
                         let c = self.b.ins().uextend(types::I32, xv);
                         self.call_named("__exr_memset", vec![], &[(p, Ty::Ptr(true, intern(Ty::U8))), (c, Ty::I32), (nv, Ty::Usize)], span)?;
-                        self.b.ins().store(mf(), nv, v, lo as i32);
+                        self.store_scalar(Ty::Usize, nv, v, lo as i32);
                         return Ok((Some(v), vt));
                     }
                     let i = self.b.declare_var(types::I64);
@@ -1964,7 +1964,7 @@ impl Cx<'_> {
                     self.b.def_var(i, next);
                     self.b.ins().jump(head, &[]);
                     self.b.switch_to_block(done);
-                    self.b.ins().store(mf(), nv, v, lo as i32);
+                    self.store_scalar(Ty::Usize, nv, v, lo as i32);
                     return Ok((Some(v), vt));
                 }
             }
@@ -2934,7 +2934,7 @@ impl Cx<'_> {
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
         if sd.nullable_fn_pointer {
-            let pointer = self.b.ins().load(PTR, mf(), addr, offset);
+            let pointer = self.load_pointer_word(addr, offset);
             return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
         }
         self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
@@ -2948,7 +2948,7 @@ impl Cx<'_> {
             if discr != 0 {
                 return;
             }
-            PTR
+            self.scalar_storage_type(Ty::Usize, PTR)
         } else {
             clif_ty(sd.tag).unwrap()
         };
@@ -3962,7 +3962,7 @@ impl Cx<'_> {
         }
         let size = last.name == "size_of_val_raw";
         let value = if pointee.is_unsized() {
-            let metadata = self.b.ins().load(types::I64, mf(), ptr, 8);
+            let metadata = self.load_fat_metadata(ptr, 0);
             let (s, a) = self.unsized_size_align(metadata, pointee);
             if size { s } else { a }
         } else {

@@ -1088,7 +1088,7 @@ impl Cx<'_> {
                 Place::Var(v, Ty::Ref(m, i)) if i.is_dst_struct() => (self.b.use_var(v), m, *i),
                 Place::Mem(a, o, Ty::Ref(m, i)) if i.is_dst_struct() => (self.addr_plus(a, o), m, *i),
                 Place::Var(v, Ty::Ref(m, i)) => (self.b.use_var(v), m, *i),
-                Place::Mem(a, o, Ty::Ref(m, i)) => (self.b.ins().load(PTR, mf(), a, o), m, *i),
+                Place::Mem(a, o, Ty::Ref(m, i)) => (self.load_pointer_word(a, o), m, *i),
                 _ => return (p, mode),
             };
             mode = match mode {
@@ -1103,11 +1103,11 @@ impl Cx<'_> {
     /// field is at the data address + off; the tail is a pair of its own (its address, the same length or vtable).
     /// A tail that is (or ends in) `dyn Tr` is placed by the concrete type's alignment, which the vtable holds
     pub(crate) fn dst_field(&mut self, a: Value, o: i32, sid: u32, fty: Ty, off: u32) -> Place {
-        let data = self.b.ins().load(PTR, mf(), a, o);
+        let data = self.load_pointer_word(a, o);
         if !fty.is_unsized() {
             return Place::Mem(data, off as i32, fty);
         }
-        let meta = self.b.ins().load(types::I64, mf(), a, o + 8);
+        let meta = self.load_fat_metadata(a, o);
         let p = self.dst_tail_addr(data, meta, sid, fty, off);
         Place::Mem(self.make_fat_v(p, meta), 0, fty)
     }
@@ -2105,7 +2105,7 @@ impl Cx<'_> {
             // (a `&[T]` / `&str` / `&Foo<[T]>` in memory is the (pointer, length) pair itself: the place of the
             // unsized value is that pair)
             Place::Mem(a, o, Ty::Ref(m, i)) if i.is_unsized() => (Place::Mem(a, o, *i), m),
-            Place::Mem(a, o, Ty::Ref(m, i)) => (Place::Mem(self.b.ins().load(PTR, mf(), a, o), 0, *i), m),
+            Place::Mem(a, o, Ty::Ref(m, i)) => (Place::Mem(self.load_pointer_word(a, o), 0, *i), m),
             p => (p, false),
         }
     }
@@ -3037,8 +3037,8 @@ impl Cx<'_> {
     /// `&Vec<T>` (アドレス a) → `&[T]`、`&String` → `&str` の fat pointer
     pub(crate) fn deref_to_slice(&mut self, a: Value, sid: u32, m: bool) -> Option<(Value, Ty)> {
         if let Some((po, lo, e)) = self.vec_fields(sid) {
-            let p = self.b.ins().load(PTR, mf(), a, po as i32);
-            let n = self.b.ins().load(types::I64, mf(), a, lo as i32);
+            let p = self.load_pointer_word(a, po as i32);
+            let n = self.load_pointer_word(a, lo as i32);
             return Some((self.make_fat_v(p, n), Ty::Ref(m, intern(Ty::Slice(intern(e))))));
         }
         let sd = &self.prog.structs[sid as usize];
@@ -4621,12 +4621,12 @@ impl Cx<'_> {
         match t {
             Ty::Box(Ty::Dyn(tr)) => {
                 // 中身の型は vtable の drop 欄が知っている。data が 0 ならムーブ済み
-                let data = self.b.ins().load(PTR, mf(), p, 0);
+                let data = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(data, live, &[], out, &[]);
                 self.b.switch_to_block(live);
-                let vt = self.b.ins().load(PTR, mf(), p, 8);
+                let vt = self.load_fat_metadata(p, 0);
                 let idx = self.vtable_drop_index(tr);
                 let dfn = self.b.ins().load(PTR, mf(), vt, 8 * idx as i32);
                 let call = self.b.create_block();
@@ -4645,13 +4645,13 @@ impl Cx<'_> {
             }
             Ty::Box(Ty::Slice(e)) => {
                 // (pointer, length): each element, then the allocation. A null pointer is moved out
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 if self.needs_drop(**e) {
-                    let n = self.b.ins().load(types::I64, mf(), p, 8);
+                    let n = self.load_fat_metadata(p, 0);
                     let (size, _) = self.prog.size_align(**e);
                     let i = self.b.declare_var(types::I64);
                     let z = self.b.ins().iconst(types::I64, 0);
@@ -4679,19 +4679,19 @@ impl Cx<'_> {
             }
             // (a box of a struct with an unsized tail: (pointer, length or vtable), as `Box<[T]>` / `Box<dyn Tr>`)
             Ty::Box(inner) if inner.is_dst_struct() => {
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
-                let meta = self.b.ins().load(types::I64, mf(), p, 8);
+                let meta = self.load_fat_metadata(p, 0);
                 self.drop_dst_struct(ptr, meta, *inner)?;
                 self.free(ptr);
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }
             Ty::Box(inner) => {
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
@@ -4727,19 +4727,19 @@ impl Cx<'_> {
             // (`drop_in_place::<dyn Tr>(p)` / `::<[T]>(p)`, an Rc's or Arc's value: p is the address of the (data,
             // metadata) pair; the value is dropped where it is, its memory is not freed)
             Ty::Dyn(tr) => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let vt = self.b.ins().load(PTR, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let vt = self.load_fat_metadata(p, 0);
                 self.vtable_drop_call(vt, tr.as_str(), data);
             }
             Ty::Slice(e) => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let n = self.b.ins().load(types::I64, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let n = self.load_fat_metadata(p, 0);
                 self.drop_elems(data, n, *e);
             }
             // (`drop_in_place::<Wrap<[T]>>(p)`: p is the address of the (data, metadata) pair)
             Ty::Struct(_) if t.is_dst_struct() => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let meta = self.b.ins().load(types::I64, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let meta = self.load_fat_metadata(p, 0);
                 self.drop_dst_struct(data, meta, t)?;
             }
             Ty::Struct(sid) => {

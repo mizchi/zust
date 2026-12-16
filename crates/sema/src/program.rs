@@ -3791,13 +3791,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
-        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[], crate::target::Target::default())
     }
 
     /// Dependency signatures are checked during compilation of their owning crate.
-    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items, target);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -3806,7 +3806,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -3931,7 +3931,7 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
-            target: crate::target::Target::default(),
+            target,
             item_editions,
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
@@ -22400,6 +22400,10 @@ impl Program {
         }
     }
 
+    pub fn pointer_size(&self) -> u32 {
+        if self.target.is_wasm() { 4 } else { 8 }
+    }
+
     pub fn size_align(&self, t: Ty) -> (u32, u32) {
         match t {
             Ty::Struct(id) => {
@@ -22411,7 +22415,8 @@ impl Program {
                 let (s, a) = self.size_align(*e);
                 (s.wrapping_mul(n), a)
             }
-            t if t.is_fat() => (16, 8),
+            t if t.is_fat() => (2 * self.pointer_size(), self.pointer_size()),
+            t if t.is_pointer_sized() => (self.pointer_size(), self.pointer_size()),
             // (an unsized tail has size 0 and the element's alignment: the tail of `S<[T]>` sits where `S<[T; N]>`'s does)
             Ty::Slice(e) => (0, self.size_align(*e).1),
             Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) => (0, 1),

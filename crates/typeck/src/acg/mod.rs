@@ -3608,8 +3608,8 @@ impl Cx<'_> {
             }
             let Some(v) = cv.next() else { break };
             if p.is_fat() {
-                let d = self.b.ins().load(PTR, mf(), v, 0);
-                let m = self.b.ins().load(PTR, mf(), v, 8);
+                let d = self.load_pointer_word(v, 0);
+                let m = self.load_fat_metadata(v, 0);
                 out.extend([d, m]);
             } else {
                 out.push(v);
@@ -3624,8 +3624,7 @@ impl Cx<'_> {
     pub(crate) fn abi_result(&mut self, call: Inst, sig: &FnSig, cv: &[Value]) {
         if sig.ret.is_fat() && !sig.is_main {
             let r = self.b.inst_results(call).to_vec();
-            self.b.ins().store(mf(), r[0], cv[0], 0);
-            self.b.ins().store(mf(), r[1], cv[0], 8);
+            self.store_fat_parts(cv[0], r[0], r[1]);
         } else if wasm_c_result(self.prog, sig).is_some() {
             let value = self.b.inst_results(call)[0];
             self.b.ins().store(mf(), value, cv[0], 0);
@@ -3660,8 +3659,7 @@ impl Cx<'_> {
             if p.is_fat() {
                 let (Some(d), Some(m)) = (ps.next(), ps.next()) else { break };
                 let a = self.temp(p);
-                self.b.ins().store(mf(), d, a, 0);
-                self.b.ins().store(mf(), m, a, 8);
+                self.store_fat_parts(a, d, m);
                 out.push(a);
             } else if p.is_agg() || clif_ty(p).is_some() {
                 let Some(v) = ps.next() else { break };
@@ -3675,8 +3673,8 @@ impl Cx<'_> {
     /// a fat pointer's two words, else nothing (the value is already in the caller's place)
     pub(crate) fn return_place(&mut self, v: Value, ret: Ty) {
         if ret.is_fat() {
-            let d = self.b.ins().load(PTR, mf(), v, 0);
-            let m = self.b.ins().load(PTR, mf(), v, 8);
+            let d = self.load_pointer_word(v, 0);
+            let m = self.load_fat_metadata(v, 0);
             self.b.ins().return_(&[d, m]);
         } else {
             self.b.ins().return_(&[]);
@@ -3708,7 +3706,8 @@ impl Cx<'_> {
         }
         if !t.is_agg() && !t.is_fat() {
             if let Some(ct) = clif_ty(t) {
-                let v = self.b.ins().load(ct, mf(), src, soff as i32);
+                let storage_type = self.scalar_storage_type(t, ct);
+                let v = self.b.ins().load(storage_type, mf(), src, soff as i32);
                 self.b.ins().store(mf(), v, dst, doff as i32);
             }
             return;
@@ -3735,8 +3734,12 @@ impl Cx<'_> {
     pub fn loc_value(&mut self, l: Loc) -> Option<Value> {
         match l {
             Loc::Var(v) => Some(self.b.use_var(v)),
+            Loc::Slot(ss) if self.prog.target.is_wasm() => {
+                let addr = self.b.ins().stack_addr(PTR, ss, 0);
+                Some(self.load_pointer_word(addr, 0))
+            }
             Loc::Slot(ss) => Some(self.b.ins().stack_load(PTR, ss, 0)),
-            Loc::Ptr(a) => Some(self.b.ins().load(PTR, mf(), a, 0)),
+            Loc::Ptr(a) => Some(self.load_pointer_word(a, 0)),
             Loc::Zst(_) | Loc::ForTail(_) => None,
         }
     }
@@ -3749,13 +3752,75 @@ impl Cx<'_> {
         }
     }
 
+    fn stores_word_narrowly(&self, ty: Ty) -> bool {
+        self.prog.target.is_wasm() && ty.is_pointer_sized() && !ty.is_fat()
+    }
+
+    fn scalar_storage_type(&self, ty: Ty, register_type: Type) -> Type {
+        if self.stores_word_narrowly(ty) { types::I32 } else { register_type }
+    }
+
+    fn load_scalar(&mut self, ty: Ty, register_type: Type, address: Value, offset: i32) -> Value {
+        let storage_type = self.scalar_storage_type(ty, register_type);
+        let value = self.b.ins().load(storage_type, mf(), address, offset);
+        self.scalar_from_storage(ty, register_type, storage_type, value)
+    }
+
+    fn scalar_from_storage(&mut self, ty: Ty, register_type: Type, storage_type: Type, value: Value) -> Value {
+        if storage_type == register_type {
+            value
+        } else if ty == Ty::Isize {
+            self.b.ins().sextend(register_type, value)
+        } else {
+            self.b.ins().uextend(register_type, value)
+        }
+    }
+
+    fn scalar_to_storage(&mut self, ty: Ty, value: Value) -> Value {
+        if self.stores_word_narrowly(ty) {
+            if !matches!(ty, Ty::Isize | Ty::Usize) {
+                self.check_memory32_address(value);
+            }
+            self.b.ins().ireduce(types::I32, value)
+        } else {
+            value
+        }
+    }
+
+    fn store_scalar(&mut self, ty: Ty, value: Value, address: Value, offset: i32) {
+        let value = self.scalar_to_storage(ty, value);
+        self.b.ins().store(mf(), value, address, offset);
+    }
+
+    fn check_memory32_address(&mut self, value: Value) {
+        let outside_memory32 = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
+        self.b.ins().trapnz(outside_memory32, TrapCode::unwrap_user(0));
+    }
+
+    fn load_pointer_word(&mut self, place: Value, offset: i32) -> Value {
+        self.load_scalar(Ty::Usize, PTR, place, offset)
+    }
+
+    fn load_fat_metadata(&mut self, place: Value, offset: i32) -> Value {
+        self.load_pointer_word(place, offset + self.prog.pointer_size() as i32)
+    }
+
+    fn store_fat_parts(&mut self, place: Value, data: Value, metadata: Value) {
+        if self.prog.target.is_wasm() {
+            self.check_memory32_address(data);
+            self.check_memory32_address(metadata);
+        }
+        self.store_scalar(Ty::Usize, data, place, 0);
+        self.store_scalar(Ty::Usize, metadata, place, self.prog.pointer_size() as i32);
+    }
+
     pub fn read(&mut self, p: Place) -> V {
         match p {
             Place::Var(v, t) => (Some(self.b.use_var(v)), t),
             Place::Zst(t) => (None, t),
             Place::Mem(a, o, t) if t.is_agg() => (Some(self.addr_plus(a, o)), t),
             Place::Mem(a, o, t) => match clif_ty(t) {
-                Some(ct) => (Some(self.b.ins().load(ct, mf(), a, o)), t),
+                Some(ct) => (Some(self.load_scalar(t, ct, a, o)), t),
                 None => (None, t),
             },
         }
@@ -3770,9 +3835,7 @@ impl Cx<'_> {
                 let dst = self.addr_plus(a, o);
                 self.copy(dst, v, t);
             }
-            Place::Mem(a, o, _) => {
-                self.b.ins().store(mf(), v, a, o);
-            }
+            Place::Mem(a, o, t) => self.store_scalar(t, v, a, o),
         }
     }
 
@@ -3802,7 +3865,12 @@ impl Cx<'_> {
                 Some(_) if self.addr_taken.contains(&name) => {
                     let ss = self.slot(ty);
                     if let Some(v) = v {
-                        self.b.ins().stack_store(v, ss, 0);
+                        if self.stores_word_narrowly(ty) {
+                            let address = self.b.ins().stack_addr(PTR, ss, 0);
+                            self.store_scalar(ty, v, address, 0);
+                        } else {
+                            self.b.ins().stack_store(v, ss, 0);
+                        }
                     }
                     Loc::Slot(ss)
                 }
@@ -4427,7 +4495,7 @@ impl Cx<'_> {
                 // `FnOnce` parameters))
                 let shared = !by_ref && offs.contains(&off);
                 let a = if by_ref {
-                    self.b.ins().load(PTR, mf(), env, off as i32)
+                    self.load_pointer_word(env, off as i32)
                 } else if shared {
                     self.b.ins().iadd_imm_s(env, off as i64)
                 } else {
@@ -4717,7 +4785,7 @@ impl Cx<'_> {
                 break;
             }
             // (`&&str` の値は `&str` (fat) の置き場所のアドレスで、`&str` の表現と同じ: 読まない)
-            v = Some(if inner.is_fat() { val } else { self.b.ins().load(PTR, mf(), val, 0) });
+            v = Some(if inner.is_fat() { val } else { self.load_pointer_word(val, 0) });
             t = *inner;
         }
         (v, t)
