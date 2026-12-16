@@ -16,5 +16,5 @@ where
 }
 
 fn main() {
-    println!("{}", Decode(|| core::char::decode_utf16([65u16, 0xd800, 66])));
+    println!("{}", Decode(|| core::char::decode_utf16(vec![65u16, 0xd800, 66])));
 }
