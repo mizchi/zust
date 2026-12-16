@@ -1693,6 +1693,10 @@ pub struct Program {
     pub assocs: Vec<AssocDef>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
+    /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
+    /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
+    /// their placeholders implement (assoc_placeholder_closed)
+    pub assoc_where_unread: FxSet<String>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
@@ -4213,6 +4217,7 @@ impl Program {
             track_caller: Default::default(),
             assocs: vec![],
             assoc_bounds: Default::default(),
+            assoc_where_unread: Default::default(),
             opaque_generic: Default::default(),
             opaque_binds: Default::default(),
             opaque_return_bounds: Default::default(),
@@ -4360,6 +4365,10 @@ impl Program {
                 }
                 // (a header's where clause on its parameter's associated type: its members' (Owner::preds))
                 if bs.first().is_some_and(|b| b == "#hdr") {
+                    continue;
+                }
+                if bs.first().is_some_and(|b| b == "#gatwhere") {
+                    p.assoc_where_unread.insert(n.clone());
                     continue;
                 }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());
@@ -17181,7 +17190,9 @@ impl Program {
     /// supertrait of their traits bind one (`trait Sub: Tr<Out = u8>`, bound_supers_bind).
     pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
         let Some((base, bound, name)) = self.assoc_placeholder_of(s) else { return false };
-        self.projection_closed(base, &name, Some(&bound))
+        // (nor where a trait's where clause on it is not read, `for<'a> Self::Gat<'a>: Debug` of `type Gat<'a>`: by
+        // its name, whichever trait declares it)
+        !self.assoc_where_unread.contains(&name) && self.projection_closed(base, &name, Some(&bound))
     }
 
     /// assoc_placeholder_closed, where the owning fn may be any method too: of an impl, for a type parameter of its own
@@ -17446,6 +17457,15 @@ impl Program {
     /// What a placeholder's associated type is of: (the placeholder, the bound whose trait declares it, its name)
     pub fn assoc_placeholder_of(&self, s: u32) -> Option<(u32, String, String)> {
         self.structs.assoc_placeholders.lock().unwrap().1.get(&s).cloned()
+    }
+
+    /// The closed placeholder (assoc_placeholder_closed) of a projection by the name an error shows it with,
+    /// `<T# as X>::Z#`
+    #[cold]
+    pub fn closed_assoc_placeholder_named(&self, name: &str) -> Option<u32> {
+        let found: Vec<u32> = self.structs.assoc_placeholders.lock().unwrap().1.keys().copied()
+            .filter(|&s| self.structs[s as usize].name == name).collect();
+        found.into_iter().find(|&s| self.assoc_placeholder_closed(s))
     }
 
     /// Whether the program has placeholders for type parameters (zustc check's last round) at all

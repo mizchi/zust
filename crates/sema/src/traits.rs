@@ -1711,13 +1711,21 @@ impl TraitDb {
     /// so this holds whatever the parameter is
     /// An associated type's placeholder of a trait of the program's: the trait's where clauses on it, `for<'a>
     /// Self::Gat<'a>: Debug`, are not read into its bounds (associated-types/imply-relevant-nested-item-bounds-for-gat.rs),
-    /// so what they lack is not known (placeholder_lacks_own's rule)
+    /// so what they lack is not known (placeholder_lacks_own's rule). Not a closed one (assoc_placeholder_closed): one
+    /// that no such where clause names (Program::assoc_where_unread), whose trait's where clauses on it are its bounds,
+    /// with the owning fn's, and nothing else gives it a trait
     pub fn user_assoc_placeholder(&self, p: &Program, t: Ty) -> bool {
-        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))))
+        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))) && !p.assoc_placeholder_closed(sid))
     }
 
     pub fn placeholder_lacks(&self, p: &Program, t: Ty, tr: &str) -> bool {
         STD_EXACT.contains(&tr) && self.placeholder_lacks_std(p, t, tr)
+    }
+
+    /// placeholder_lacks of one of std's operator traits, `Neg`, `Not`, `Index` and `Deref`: no trait placeholder_lacks
+    /// knows has one among its supertraits, and a bound that is one is a std trait it does not judge
+    pub fn placeholder_lacks_op(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        matches!(tr, "Neg" | "Not" | "Index" | "Deref") && self.placeholder_lacks_std(p, t, tr)
     }
 
     /// placeholder_lacks of a formatting trait too (`LowerHex` for `{:x}`, `Pointer` for `{:p}`): no std trait has one

@@ -222,6 +222,8 @@ impl Cx<'_> {
             "-" if t.is_float() => Ok((Some(self.b.ins().fneg(v)), t)),
             "!" if t == Ty::Bool => Ok((Some(self.b.ins().bxor_imm_u(v, 1)), t)),
             "!" if t.is_int() => Ok((Some(self.b.ins().bnot(v)), t)),
+            // (a placeholder's, with the operator, which the placeholder instance's check reports if no bound gives it)
+            _ if self.prog.is_placeholder_ty(t) => err(SP, format!("cannot apply unary operator `{op}` to type `{}`", self.prog.tn(t))),
             _ => err(SP, format!("unsupported unary operator for `{}`", self.prog.tn(t))),
         }
     }
@@ -320,9 +322,11 @@ impl Cx<'_> {
             }
             Ty::Struct(sid) => {
                 if self.prog.is_placeholder(sid) {
+                    // (a type parameter's, or a closed projection's, `T::Z` that no bound or where clause gives a value
+                    // or a trait: its bounds are all it has)
                     return self.env_rigid && !self.prog.user_traits.contains(tr)
                         && !self.prog.fn_preds.contains_key(&self.root)
-                        && self.prog.placeholder_owner(sid).is_some()
+                        && (self.prog.placeholder_owner(sid).is_some() || self.prog.assoc_placeholder_closed(sid))
                         && self.prog.tdb.placeholder_lacks(self.prog, t, tr);
                 }
                 let b = self.prog.base_of(sid);
