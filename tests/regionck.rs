@@ -17948,3 +17948,54 @@ fn part179_hidden_types_of_impl_trait_plus_a_lifetime_outlive_it() {
         ("pub struct S;\nimpl S {\n    pub fn f<T>(&self, t: T) -> impl Sized + '_ {\n        (t, self)\n    }\n}\n", Some((4, "the parameter type `T` may not live long enough (it must outlive `'_`)")), Some((4, "the parameter type `T` may not live long enough (it must outlive `'_`)"))),
     ]);
 }
+
+#[test]
+fn part180_impl_trait_outputs_of_async_fns() {
+    // An `async fn`'s `impl Trait` output: its body's result is the hidden type, of regions of its own. Before
+    // edition 2024 (for a fn that is not generic), each is one of the lifetimes the bounds name or 'static (E0700:
+    // `async fn f(x: &u8) -> impl Sized { x }`, async-await/multiple-lifetimes/ret-impl-trait-one.rs,
+    // self/arbitrary_self_types_pin_lifetime_impl_trait-async.rs), and a `+ 'a` bound's region is outlived by each
+    // (lifetime may not live long enough, E0309 of a type parameter), in every edition. Reported at the fn's body,
+    // as rustc does
+    part118_cases(&[
+        ("pub async fn f(x: &u8) -> impl Sized {\n    x\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    *x\n}\n", None, None),
+        ("pub async fn f(x: &'static u8) -> impl Sized {\n    x\n}\n", None, None),
+        ("pub async fn f(_x: &u8) -> impl Sized {\n    \"s\"\n}\n", None, None),
+        ("pub trait Trait<'a> {}\nimpl<T> Trait<'_> for T {}\npub async fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Trait<'a> {\n    (a, b)\n}\n", Some((3, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub trait Trait<'a> {}\nimpl<T> Trait<'_> for T {}\npub async fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Trait<'a>\nwhere\n    'b: 'a,\n{\n    (a, b)\n}\n", None, None),
+        ("pub trait Trait<'a> {}\nimpl<T> Trait<'_> for T {}\npub async fn f<'a, 'b>(a: &'a u8, b: &'b u8) -> impl Trait<'a> + 'b {\n    (a, b)\n}\n", Some((3, "lifetime may not live long enough (`'a` must outlive `'b`)")), Some((3, "lifetime may not live long enough (`'a` must outlive `'b`)"))),
+        ("pub async fn f<'a, T>(x: T, r: &'a u8) -> impl Sized + 'a {\n    (x, r)\n}\n", Some((1, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((1, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub async fn f<'a, T: 'a>(x: T, r: &'a u8) -> impl Sized + 'a {\n    (x, r)\n}\n", None, None),
+        ("pub async fn f<'a>(x: &'a u8) -> impl Sized + 'a {\n    x\n}\n", None, None),
+        ("pub async fn f<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Sized + 'a {\n    let _ = x;\n    y\n}\n", Some((1, "lifetime may not live long enough (`'b` must outlive `'a`)")), Some((1, "lifetime may not live long enough (`'b` must outlive `'a`)"))),
+        ("use std::pin::Pin;\npub struct Foo;\nimpl Foo {\n    pub async fn f(self: Pin<&Self>) -> impl Clone {\n        self\n    }\n}\n", Some((4, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub struct Foo;\nimpl Foo {\n    pub async fn f(&self) -> impl Sized + '_ {\n        self\n    }\n}\n", None, None),
+        ("pub async fn f(x: &u8) -> impl Sized + 'static {\n    x\n}\n", Some((1, "lifetime may not live long enough (`'_` must outlive `'static`)")), Some((1, "lifetime may not live long enough (`'_` must outlive `'static`)"))),
+        ("pub async fn f(x: &u8) -> impl std::fmt::Debug {\n    let y = *x;\n    y\n}\n", None, None),
+        ("pub async fn f(v: &Vec<u8>) -> impl Iterator<Item = u8> {\n    v.clone().into_iter()\n}\n", None, None),
+        ("pub async fn f(v: &[u8]) -> impl Iterator<Item = &u8> {\n    v.iter()\n}\n", None, None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    Box::new(*x)\n}\n", None, None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    [x]\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    Some(x)\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    if *x > 0 { x } else { &0 }\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f<'a>(x: &'a u8) -> impl Sized + 'a {\n    (x, 1)\n}\n", None, None),
+        ("pub async fn f<'a, 'b>(x: &'a u8, y: &'b u8) -> impl Sized + 'a\nwhere\n    'b: 'a,\n{\n    let _ = x;\n    y\n}\n", None, None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    let r = x;\n    r\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    if *x == 0 {\n        return x;\n    }\n    x\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    x.to_string()\n}\n", None, None),
+        ("pub struct Foo;\nimpl Foo {\n    pub async fn g(&self) -> impl Sized {\n        self\n    }\n}\n", Some((3, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub struct Foo;\nimpl Foo {\n    pub async fn g(&self) -> impl Sized {\n        1\n    }\n}\n", None, None),
+        ("pub trait Trait<'a> {}\nimpl<T> Trait<'_> for T {}\npub async fn f<'a>(x: &'a u8) -> impl Trait<'a> {\n    x\n}\n", None, None),
+        ("pub async fn f<'a, T>(x: T) -> impl Sized + 'a {\n    x\n}\n", Some((1, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((1, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub async fn f<T: 'static>(x: T) -> impl Sized + 'static {\n    x\n}\n", None, None),
+        ("pub async fn f<'a>(x: &'a u8) -> &'a u8 {\n    x\n}\n", None, None),
+        ("pub async fn f(x: &u8) -> impl Sized {\n    let _ = x;\n    0u8\n}\n", None, None),
+        ("pub async fn f(x: &mut Vec<u8>) -> impl Sized {\n    x.push(1);\n    x.len()\n}\n", None, None),
+        ("pub async fn f(x: &str) -> impl std::fmt::Display {\n    x.to_owned()\n}\n", None, None),
+        ("pub async fn f(x: &str) -> impl std::fmt::Display {\n    x\n}\n", Some((1, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub async fn f<'a>(x: &'a str) -> impl std::fmt::Display + 'a {\n    x\n}\n", None, None),
+        ("pub async fn f(x: &u8, y: &u8) -> impl Sized {\n    let _ = y;\n    (*x, 2)\n}\n", None, None),
+        ("pub async fn f(x: std::rc::Rc<u8>) -> impl Sized {\n    x\n}\n", None, None),
+    ]);
+}

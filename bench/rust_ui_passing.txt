@@ -683,6 +683,7 @@ check-pass	async-await/multiple-lifetimes/member-constraints-min-choice-issue-63
 run-pass	async-await/multiple-lifetimes/named.rs
 run-pass	async-await/multiple-lifetimes/partial-relation.rs
 run-pass	async-await/multiple-lifetimes/ret-impl-trait-fg.rs
+compile-fail	async-await/multiple-lifetimes/ret-impl-trait-one.rs
 compile-fail	async-await/multiple-lifetimes/ret-ref.rs
 run-pass	async-await/multiple-lifetimes/variance.rs
 compile-fail	async-await/mutually-recursive-async-impl-trait-type.rs
@@ -8438,6 +8439,7 @@ compile-fail	self/arbitrary_self_type_mut_difference.rs
 compile-fail	self/arbitrary_self_types_needing_mut_pin.rs
 check-pass	self/arbitrary_self_types_pin_lifetime-async.rs
 check-pass	self/arbitrary_self_types_pin_lifetime.rs
+compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch.rs

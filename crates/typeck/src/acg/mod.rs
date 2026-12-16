@@ -4386,17 +4386,44 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr + Cap<'b>`
+        // with `trait Tr<'r>` elides Tr's, which rustc takes from the signature)
+        let prog = self.prog;
+        let lt_trait = |n: &str| {
+            let of = |cs: &[crate::traits::Clause]| cs.iter().any(|c| c.head.as_ref().is_some_and(|h| !h.trait_lts.is_empty()));
+            prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
+        };
+        let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
         if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.user_code && self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                let prog = self.prog;
-                // (a struct or an enum with lifetimes, or a trait whose impls give it lifetime arguments: `impl Tr +
-                // Cap<'b>` with `trait Tr<'r>` elides Tr's, which rustc takes from the signature)
-                let lt_trait = |n: &str| {
-                    let of = |cs: &[crate::traits::Clause]| cs.iter().any(|c| c.head.as_ref().is_some_and(|h| !h.trait_lts.is_empty()));
-                    prog.tdb.clauses.get(n).is_some_and(|cs| of(cs)) || prog.tdb.clauses.iter().any(|(t, cs)| t.rsplit("::").next() == Some(n) && of(cs))
-                };
-                let elides = |n: &str| prog.struct_index.get(n).is_some_and(|&s| prog.adt_regions.get(&s).is_some_and(|r| !r.lts.is_empty())) || lt_trait(n);
                 self.rg.member_lts = crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty());
+            }
+        }
+        // (an `async fn`'s `impl Trait` output: what its body's closure's result, the hidden type, must be of the fn's
+        // regions (Rg::async_opaque, CloRg::opaque): before edition 2024, for a fn that is not generic, each of its
+        // regions one of the lifetimes the bounds name or 'static; with a `+ 'a` bound, each outlives 'a)
+        self.rg.async_opaque = None;
+        self.rg.opaque_at = None;
+        if self.rg.on && self.rg.closure.is_none() && self.rg.async_body != 0 && self.user_code && self.prog.opaque.contains(&self.rg.base) {
+            // (the output as written, `__AsyncFut<impl Trait>` (async_fut_ty))
+            let written = match &f.sig.ret {
+                Some(crate::parse::Ty::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "__AsyncFut" => match p.segs[0].args.as_slice() {
+                    [crate::parse::GArg::Ty(t)] => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(crate::parse::Ty::Impl(bs)) = written {
+                let outlives = bs.iter().find_map(|b| match b {
+                    crate::parse::Bound::Lifetime(l) if l != "'_" => Some(l.clone()),
+                    _ => None,
+                });
+                let members = (self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && outlives.as_deref() != Some("'static"))
+                    .then(|| crate::regions::opaque_captures(bs, &elides))
+                    .flatten();
+                if members.is_some() || outlives.is_some() {
+                    self.rg.async_opaque = Some((members, outlives));
+                }
             }
         }
         if self.rg.on && sig.regions.is_none() && self.rg.closure.is_none() && !self.rg.force && !self.rg.static_opaque {
