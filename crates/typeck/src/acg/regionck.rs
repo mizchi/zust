@@ -51,6 +51,12 @@ pub struct Rg {
     pub force: bool,
     /// The result is `impl Trait + 'static`: its hidden type's regions are 'static whatever the parameters are
     pub static_opaque: bool,
+    /// The result is `impl Trait + 'a` of a lifetime other than 'static (`+ '_` too): its hidden type outlives 'a, so
+    /// each region of a value returned must (rustc's E0309 / E0311 of a type parameter in it, `fn f<'a, T>(x: T, r:
+    /// &'a u8) -> impl Sized + 'a { (x, r) }`, suggestions/lifetimes/issue-105544.rs). The lifetime as written, and
+    /// its region (rg_begin: the elision's for `'_`)
+    pub opaque_lt: Option<String>,
+    pub opaque_lt_r: Option<u32>,
     /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
     /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
     pub member_lts: Option<Vec<String>>,
@@ -3217,6 +3223,15 @@ impl Cx<'_> {
                     }
                 }
             }
+            // (an `impl Trait + 'a` result (Rg::opaque_lt): 'a's region, each region of the result's tree outlives at
+            // each value returned (rg_ret_at). A result with no tree (a generic fn's hidden type, which the signature's
+            // codes do not describe) is given a fresh one. Not one that holds a closure, whose tree is of its captures)
+            if let Some(l) = rg.opaque_lt.clone().filter(|_| prog.opaque.contains(&rg.base) && !holds_closure(prog, ret_t, 0)) {
+                rg.opaque_lt_r = if l == "'_" { self_r.or(one) } else { rg.lt_names.iter().position(|x| *x == l).and_then(|p| lts.get(p).copied()) };
+                if rg.opaque_lt_r.is_some() && rg.ret.as_ref().is_none_or(|t| t.is_empty()) {
+                    rg.ret = rg.fresh(prog, ret_t).filter(|t| !t.is_empty());
+                }
+            }
         }
         self.rg = rg;
         // (the parameters' types are well formed: a struct of the program's that bounds its parameter by a trait
@@ -5451,6 +5466,11 @@ impl Cx<'_> {
         let e0 = self.rg.edges.len();
         self.rg_constrain_dyn_local(e, t, sp);
         self.rg.flow(prog, et, t, &tr, &rt, sp);
+        if let Some(a) = self.rg.opaque_lt_r {
+            for &r in &rt {
+                self.rg.edge(r, a, sp);
+            }
+        }
         let e1 = self.rg.edges.len();
         if e1 > e0 {
             self.rg.ret_edges.push((e0, e1));

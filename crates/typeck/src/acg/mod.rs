@@ -4326,6 +4326,18 @@ impl Cx<'_> {
                 }
                 _ => false,
             };
+        // (an `impl Trait + 'a` result of a lifetime other than 'static: its hidden type outlives 'a (Rg::opaque_lt).
+        // Not an `async fn`'s, whose result is its body's future)
+        self.rg.opaque_lt = None;
+        self.rg.opaque_lt_r = None;
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                self.rg.opaque_lt = bs.iter().find_map(|b| match b {
+                    crate::parse::Bound::Lifetime(l) if l != "'static" => Some(l.clone()),
+                    _ => None,
+                });
+            }
+        }
         // (before edition 2024, an `impl Trait` result whose bounds name lifetimes: what its hidden type may capture,
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))

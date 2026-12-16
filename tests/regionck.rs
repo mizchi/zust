@@ -17902,3 +17902,49 @@ fn part178_errors_of_bodies_whose_hidden_type_is_not_found() {
         ("pub trait T {\n    fn a(&self) -> impl Sized {\n        unknown_fn()\n    }\n}\n", Some((3, "cannot find value `unknown_fn`")), Some((3, "cannot find value `unknown_fn`"))),
     ]);
 }
+
+#[test]
+fn part179_hidden_types_of_impl_trait_plus_a_lifetime_outlive_it() {
+    // An `impl Trait + 'a` result (or `+ '_`) of a lifetime other than 'static: its hidden type outlives 'a, so a type
+    // parameter in it that nothing bounds by 'a is E0309 (E0311 for `'_`): `fn f<'a, T>(x: T, r: &'a u8) -> impl Sized
+    // + 'a { (x, r) }` (suggestions/lifetimes/issue-105544.rs). Accepted where a bound or the parameters' types
+    // (`&'a [T]`, `&self` of `S<T>`) give `T: 'a`. A hidden type that holds a closure is left out (its tree is of
+    // its captures)
+    part118_cases(&[
+        ("pub struct S<T>(Vec<T>);\nimpl<T> S<T> {\n    pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {\n        self.0.iter()\n    }\n}\n", None, None),
+        ("pub fn f<'a, T>(v: &'a [T]) -> impl Iterator<Item = &'a T> + 'a {\n    v.iter()\n}\n", None, None),
+        ("pub fn f<'a, T>(x: &'a T) -> impl Sized + 'a {\n    x\n}\n", None, None),
+        ("pub fn f<'a, T: 'a>(x: T, r: &'a u8) -> impl Sized + 'a {\n    (x, r)\n}\n", None, None),
+        ("pub fn f<'a, T>(x: T, r: &'a u8) -> impl Sized + 'a where T: 'a {\n    (x, r)\n}\n", None, None),
+        ("pub fn f<'a>(x: &'a mut &'a u8) -> impl Sized + 'a {\n    x\n}\n", None, None),
+        ("pub fn f<'a, 'b: 'a>(x: &'a mut &'b u8) -> impl Sized + 'a {\n    x\n}\n", Some((2, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub fn f<'a, 'b>(x: &'a mut &'b u8) -> impl Sized + 'a {\n    x\n}\n", Some((2, "hidden type for `impl Trait` captures lifetime that does not appear in bounds")), None),
+        ("pub fn f<'a, T: Copy + 'a>(x: &'a T) -> impl Fn() -> T + 'a {\n    move || *x\n}\n", None, None),
+        ("pub fn f<T: 'static>(x: T, r: &u8) -> impl Sized + '_ {\n    (x, r)\n}\n", None, None),
+        ("pub fn f<'a, T>(x: &'a Vec<T>) -> impl Iterator<Item = usize> + 'a {\n    x.iter().map(|_| 1)\n}\n", None, None),
+        ("pub fn f<'a, T: std::fmt::Debug>(x: &'a T) -> impl std::fmt::Debug + 'a {\n    x\n}\n", None, None),
+        ("pub struct W<'a, T>(&'a T);\npub fn f<'a, T>(x: &'a T) -> impl Sized + 'a {\n    W(x)\n}\n", None, None),
+        ("pub fn f<'a>(s: &'a str) -> impl Iterator<Item = char> + 'a {\n    s.chars()\n}\n", None, None),
+        ("pub fn f<'a, T: Clone + 'a>(v: &'a [T]) -> impl Iterator<Item = T> + 'a {\n    v.iter().cloned()\n}\n", None, None),
+        ("pub fn f<'a, T>(v: &'a [T]) -> impl Iterator<Item = T> + 'a where T: Clone {\n    v.iter().cloned()\n}\n", None, None),
+        ("pub trait Tr {\n    fn items(&self) -> impl Iterator<Item = u8> + '_ {\n        std::iter::empty()\n    }\n}\n", None, None),
+        ("pub struct S { v: Vec<u8> }\nimpl S {\n    pub fn iter(&self) -> impl Iterator<Item = &u8> + '_ {\n        self.v.iter()\n    }\n}\n", None, None),
+        ("pub fn f<'a, T>(x: Box<T>, r: &'a u8) -> impl Sized + 'a where T: 'a {\n    (x, r)\n}\n", None, None),
+        ("pub fn f<'a, T>(x: &'a T, n: u8) -> impl Sized + 'a {\n    (x, n)\n}\n", None, None),
+        ("pub fn f<'a, I: Iterator + 'a>(i: I) -> impl Iterator<Item = I::Item> + 'a {\n    i\n}\n", None, None),
+        ("pub fn f<'a, I>(i: I, _r: &'a ()) -> impl Iterator<Item = I::Item> + 'a where I: Iterator + 'a {\n    i\n}\n", None, None),
+        ("pub struct S<T>(T);\nimpl<T> S<T> {\n    pub fn f(&self, n: u8) -> impl Sized + '_ {\n        (n, &self.0)\n    }\n}\n", None, None),
+        ("pub struct S<T>(Vec<T>);\nimpl<T: Clone> S<T> {\n    pub fn f(&self) -> impl Iterator<Item = T> + '_ {\n        self.0.iter().cloned()\n    }\n}\n", None, None),
+        ("pub fn f<'a, T: 'a + Clone>(x: &'a [T]) -> impl Fn(usize) -> T + 'a {\n    move |i| x[i].clone()\n}\n", None, None),
+        ("pub fn f<'a, T>(x: &'a mut Vec<T>) -> impl Iterator<Item = &'a mut T> + 'a {\n    x.iter_mut()\n}\n", None, None),
+        ("pub fn bar<T: Sized>(d: T, p: &mut ()) -> impl Sized + '_ {\n    (d, p)\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'_`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'_`)"))),
+        ("pub fn bar1<'b, T: Sized>(d: T, p: &'b mut ()) -> impl Sized + '_ {\n    (d, p)\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'b`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'b`)"))),
+        ("pub fn foo(d: impl Sized, p: &mut ()) -> impl Sized + '_ {\n    (d, p)\n}\n", Some((2, "the parameter type `impl Sized` may not live long enough (it must outlive `'_`)")), Some((2, "the parameter type `impl Sized` may not live long enough (it must outlive `'_`)"))),
+        ("pub fn f<'a, T>(x: T, r: &'a u8) -> impl Sized + 'a {\n    (x, r)\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub fn f<'a, T>(x: T, _r: &'a u8) -> impl Sized + 'a {\n    x\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub fn f<'a, T>(x: Vec<T>, _r: &'a u8) -> impl Sized + 'a {\n    x\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub fn f<'a, 'b, T: 'b>(x: T, _r: &'a u8, _s: &'b u8) -> impl Sized + 'a {\n    x\n}\n", Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)")), Some((2, "the parameter type `T` may not live long enough (it must outlive `'a`)"))),
+        ("pub fn foo2<'a>(d: impl Sized + 'a, p: &mut ()) -> impl Sized + '_ {\n    (d, p)\n}\n", Some((2, "the parameter type `impl Sized` may not live long enough (it must outlive `'_`)")), Some((2, "the parameter type `impl Sized` may not live long enough (it must outlive `'_`)"))),
+        ("pub struct S;\nimpl S {\n    pub fn f<T>(&self, t: T) -> impl Sized + '_ {\n        (t, self)\n    }\n}\n", Some((4, "the parameter type `T` may not live long enough (it must outlive `'_`)")), Some((4, "the parameter type `T` may not live long enough (it must outlive `'_`)"))),
+    ]);
+}
