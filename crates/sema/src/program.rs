@@ -2344,6 +2344,8 @@ pub struct ClosureDef {
     pub fake_reads: Vec<String>,
     /// ClosureSyn::param_caps
     pub param_caps: Vec<u64>,
+    /// ClosureSyn::ignored_inputs
+    pub ignored_inputs: u64,
 }
 
 impl ClosureDef {
@@ -6268,6 +6270,7 @@ impl Program {
                         fake_reads: c.fake_reads.clone(),
                         mutated: c.mutated.clone(),
                         param_caps: c.param_caps.clone(),
+                        ignored_inputs: c.ignored_inputs,
                     },
                 );
                 p.closure_by.insert((first, k as u32), fid);

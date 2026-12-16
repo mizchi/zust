@@ -5033,6 +5033,9 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                     .map_or(0, |i| i as u64 + has_self + 1)
             })
             .collect();
+        let ignored_inputs = cps.iter().take(u64::BITS as usize).enumerate().fold(0, |bits, (index, (pat, ty))| {
+            bits | (u64::from(matches!(pat, Pat::Wild) && ty.as_ref().is_none_or(|ty| matches!(ty, PTy::Infer))) << index)
+        });
         out.push(ClosureSyn {
             name: name,
             generics: generics,
@@ -5048,6 +5051,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             deref,
             mutated,
             param_caps,
+            ignored_inputs,
         });
     }
     // `-> impl Fn(A) -> B { move |x| .. }`: the type is the struct of the trailing closure

@@ -827,6 +827,8 @@ pub struct ClosureSyn {
     /// Per capture: 1 + the place of the fn's parameter it is (`self` first), where the fn's body binds the name nowhere
     /// else; 0 otherwise. Its type as the generic body writes it is the parameter's (#144, the code generator's gen_ty)
     pub param_caps: Vec<u64>,
+    /// Untyped wildcard parameters, which do not constrain the lifetimes of their input.
+    pub ignored_inputs: u64,
 }
 
 /// The owner of the members of an impl / trait
