@@ -54,9 +54,14 @@ pub struct Rg {
     /// The result is `impl Trait + 'a` of a lifetime other than 'static (`+ '_` too): its hidden type outlives 'a, so
     /// each region of a value returned must (rustc's E0309 / E0311 of a type parameter in it, `fn f<'a, T>(x: T, r:
     /// &'a u8) -> impl Sized + 'a { (x, r) }`, suggestions/lifetimes/issue-105544.rs). The lifetime as written, and
-    /// its region (rg_begin: the elision's for `'_`)
-    pub opaque_lt: Option<String>,
-    pub opaque_lt_r: Option<u32>,
+    /// its region (rg_begin: the elision's for `'_`); each of them where it writes more than one (`+ 'a + 'b`: the
+    /// hidden type outlives both, so returning a `&'a u8` needs 'a: 'b)
+    pub opaque_lt: Vec<String>,
+    pub opaque_lt_r: Vec<u32>,
+    /// That `'_` is 'static: of a free fn whose one parameter with lifetimes writes only `'static` (`fn f<T>(x: T, r:
+    /// &'static ()) -> impl Sized + '_`; rustc's elision takes each parameter's lifetimes, not a `Box<dyn Tr>`'s
+    /// default): its hidden type outlives 'static, as of `+ 'static` (rg_begin, E0310)
+    pub opaque_anon_static: bool,
     /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
     /// hidden type must be one of them or 'static (rustc's member constraints, E0700). Those a `use<..>` list names;
     /// "*" for every lifetime in scope (edition 2024, a trait's method or its impl's)
@@ -119,8 +124,8 @@ pub struct Rg {
     /// output, of the fn's regions (rg_closure_sig)
     pub async_body: usize,
     /// That `async fn`'s output is an `impl Trait` (CloRg::opaque, rg_closure_sig): before edition 2024 for a fn that
-    /// is not generic, the lifetimes its bounds name (opaque_captures); a `+ 'a` bound's lifetime ('static too)
-    pub async_opaque: Option<(Option<Vec<String>>, Option<String>)>,
+    /// is not generic, the lifetimes its bounds name (opaque_captures); the `+ 'a` bounds' lifetimes ('static too)
+    pub async_opaque: Option<(Option<Vec<String>>, Vec<String>)>,
     /// Within that body's closure: where the flows of its result are, the fn's body (rustc's span of the errors of
     /// its hidden type)
     pub opaque_at: Option<Sp>,
@@ -3134,7 +3139,9 @@ impl Cx<'_> {
         // (or one written `+ 'static`: `fn f<T>(x: T) -> impl Any + 'static`, its hidden type T must be 'static (E0310))
         // (not a closure, nor what holds one: its tree is of the variables it captures, not of the places it uses (RFC
         // 2229: `|| drop(&m.a.0)` through a `&'static` field borrows for 'static), which would be required for no reason)
-        let static_opaque = rg.static_opaque && !holds_closure(prog, ret_t, 0);
+        // (and `+ '_` that is 'static (Rg::opaque_anon_static): no region of the parameters is another)
+        let anon_static = rg.opaque_anon_static && self_r.or(one).is_none() && inputs.is_empty();
+        let static_opaque = (rg.static_opaque || anon_static) && !holds_closure(prog, ret_t, 0);
         let opaque = (inputs.is_empty() && !generic && rs.is_none() || static_opaque) && prog.opaque.contains(&rg.base);
         if opaque {
             rg.ret = count(prog, ret_t, 0).filter(|&c| c > 0).map(|c| vec![STATIC; c]);
@@ -3261,9 +3268,10 @@ impl Cx<'_> {
             // (an `impl Trait + 'a` result (Rg::opaque_lt): 'a's region, each region of the result's tree outlives at
             // each value returned (rg_ret_at). A result with no tree (a generic fn's hidden type, which the signature's
             // codes do not describe) is given a fresh one. Not one that holds a closure, whose tree is of its captures)
-            if let Some(l) = rg.opaque_lt.clone().filter(|_| prog.opaque.contains(&rg.base) && !holds_closure(prog, ret_t, 0)) {
-                rg.opaque_lt_r = if l == "'_" { self_r.or(one) } else { rg.lt_names.iter().position(|x| *x == l).and_then(|p| lts.get(p).copied()) };
-                if rg.opaque_lt_r.is_some() && rg.ret.as_ref().is_none_or(|t| t.is_empty()) {
+            if !rg.opaque_lt.is_empty() && prog.opaque.contains(&rg.base) && !holds_closure(prog, ret_t, 0) {
+                let rs: Vec<u32> = rg.opaque_lt.iter().filter_map(|l| if l == "'_" { self_r.or(one) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                rg.opaque_lt_r = rs;
+                if !rg.opaque_lt_r.is_empty() && rg.ret.as_ref().is_none_or(|t| t.is_empty()) {
                     rg.ret = rg.fresh(prog, ret_t).filter(|t| !t.is_empty());
                 }
             }
@@ -5646,7 +5654,8 @@ impl Cx<'_> {
         // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
         let fsp = self.rg.opaque_at.unwrap_or(sp);
         self.rg.flow(prog, et, t, &tr, &rt, fsp);
-        if let Some(a) = self.rg.opaque_lt_r {
+        for k in 0..self.rg.opaque_lt_r.len() {
+            let a = self.rg.opaque_lt_r[k];
             for &r in &rt {
                 self.rg.edge(r, a, fsp);
             }
@@ -5655,7 +5664,8 @@ impl Cx<'_> {
             if let Some(ot) = self.rg.opaque_tree.clone() {
                 self.rg.flow(prog, et, t, &tr, &ot, fsp);
                 // (the hidden type outlives the result's `+ 'x` as well: a binding equal to 'y needs 'y: 'x)
-                if let Some(a) = self.rg.opaque_lt_r {
+                for k in 0..self.rg.opaque_lt_r.len() {
+                    let a = self.rg.opaque_lt_r[k];
                     for &r in &ot {
                         self.rg.edge(r, a, fsp);
                     }
@@ -6785,8 +6795,8 @@ impl Cx<'_> {
         let opaque = is_async_body.then(|| self.rg.async_opaque.clone()).flatten().and_then(|(names, outlives)| {
             let code = |l: &str| if l == "'static" { Some(R_STATIC) } else { lts.iter().find(|(n, _)| n == l).map(|x| x.1) };
             let choices = names.and_then(|ns| ns.iter().map(|l| code(l)).collect::<Option<Vec<u8>>>());
-            let outlives = outlives.and_then(|l| code(&l));
-            (choices.is_some() || outlives.is_some()).then_some(crate::program::CloOpaque { choices, outlives, at: *cpos })
+            let outlives: Vec<u8> = outlives.iter().filter_map(|l| code(l)).collect();
+            (choices.is_some() || !outlives.is_empty()).then_some(crate::program::CloOpaque { choices, outlives, at: *cpos })
         });
         let any_cap = caps.iter().any(|cs| cap_split(cs.clone()).1.is_some_and(|tr| tr.iter().any(|&c| c >= CLO_U || c < CAP_BOUND_END)));
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
@@ -7353,7 +7363,7 @@ impl Cx<'_> {
                     rg.member_choices = choices;
                     rg.member_at = Some(op.at);
                 }
-                rg.opaque_lt_r = op.outlives.map(|c| reg(&mut rg, c));
+                rg.opaque_lt_r = op.outlives.iter().map(|&c| reg(&mut rg, c)).collect();
                 rg.opaque_at = Some(op.at);
                 rg.ret = Some(tr);
             }

@@ -4364,14 +4364,23 @@ impl Cx<'_> {
             };
         // (an `impl Trait + 'a` result of a lifetime other than 'static: its hidden type outlives 'a (Rg::opaque_lt).
         // Not an `async fn`'s, whose result is its body's future)
-        self.rg.opaque_lt = None;
-        self.rg.opaque_lt_r = None;
+        self.rg.opaque_lt.clear();
+        self.rg.opaque_lt_r.clear();
+        self.rg.opaque_anon_static = false;
         if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
-                self.rg.opaque_lt = bs.iter().find_map(|b| match b {
+                self.rg.opaque_lt = bs.iter().filter_map(|b| match b {
                     crate::parse::Bound::Lifetime(l) if l != "'static" => Some(l.clone()),
                     _ => None,
-                });
+                }).collect();
+                if self.rg.opaque_lt.iter().any(|l| l == "'_") && f.sig.recv_ty.is_none() {
+                    let mut with_lts = f.sig.params.iter().filter_map(|(_, t)| {
+                        let mut v = vec![];
+                        crate::regions::lifetimes_in(t, &mut v);
+                        (!v.is_empty()).then_some(v)
+                    });
+                    self.rg.opaque_anon_static = matches!((with_lts.next(), with_lts.next()), (Some(v), None) if v.iter().all(|l| l == "'static"));
+                }
             }
         }
         // (before edition 2024, an `impl Trait` result whose bounds name lifetimes: what its hidden type may capture,
@@ -4479,14 +4488,14 @@ impl Cx<'_> {
                 _ => None,
             };
             if let Some(crate::parse::Ty::Impl(bs)) = written {
-                let outlives = bs.iter().find_map(|b| match b {
+                let outlives: Vec<String> = bs.iter().filter_map(|b| match b {
                     crate::parse::Bound::Lifetime(l) if l != "'_" => Some(l.clone()),
                     _ => None,
-                });
-                let members = (self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && outlives.as_deref() != Some("'static"))
+                }).collect();
+                let members = (self.edition() < 2024 && !sig.is_generic() && self.rg.inst_args.is_empty() && !outlives.iter().any(|l| l == "'static"))
                     .then(|| crate::regions::opaque_captures(bs, &elides))
                     .flatten();
-                if members.is_some() || outlives.is_some() {
+                if members.is_some() || !outlives.is_empty() {
                     self.rg.async_opaque = Some((members, outlives));
                 }
             }

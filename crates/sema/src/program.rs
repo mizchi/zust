@@ -2382,12 +2382,12 @@ pub struct CloRg {
 }
 
 /// CloRg::opaque: before edition 2024, the codes of the lifetimes the bounds name, one of which (or 'static) each
-/// region of the hidden type must be (rustc's member constraints, E0700); a `+ 'a` bound's code, which each outlives;
+/// region of the hidden type must be (rustc's member constraints, E0700); the `+ 'a` bounds' codes, which each outlives;
 /// and where rustc reports either, the fn's body
 #[derive(Clone, Debug, Default)]
 pub struct CloOpaque {
     pub choices: Option<Vec<u8>>,
-    pub outlives: Option<u8>,
+    pub outlives: Vec<u8>,
     pub at: crate::parse::Pos,
 }
 
