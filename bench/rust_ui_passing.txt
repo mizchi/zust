@@ -2189,6 +2189,8 @@ compile-fail	consts/array-repeat-expr-not-const.rs
 check-pass	consts/array-to-slice-cast.rs
 check-pass	consts/assoc-const-elided-lifetime.rs
 check-pass	consts/assoc-const-with-self-in-trait-object.rs
+run-pass	consts/assoc-const.rs
+check-pass	consts/associated_const_generic.rs
 compile-fail	consts/bad-array-size-in-type-err.rs
 run-pass	consts/bool-comparison-in-const-array-len.rs
 run-pass	consts/cast-discriminant-zst-enum.rs
@@ -2510,6 +2512,7 @@ run-pass	consts/issue-37991.rs
 check-pass	consts/issue-39161-bogus-error.rs
 compile-fail	consts/issue-39974.rs
 compile-fail	consts/issue-43105.rs
+run-pass	consts/issue-44255.rs
 run-pass	consts/issue-46553.rs
 check-pass	consts/issue-47789.rs
 check-pass	consts/issue-54387.rs
@@ -4160,6 +4163,8 @@ check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
 compile-fail	impl-trait/impl-trait-in-macro.rs
 compile-fail	impl-trait/impl_trait_projections.rs
+check-pass	impl-trait/in-ctfe/array-len.rs
+check-pass	impl-trait/in-ctfe/enum-discr.rs
 check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs
 check-pass	impl-trait/in-ctfe/match-arm-exhaustive.rs
 check-pass	impl-trait/in-trait/assumed-wf-bounds-in-impl.rs
@@ -9159,6 +9164,7 @@ compile-fail	suggestions/return-elided-lifetime.rs
 compile-fail	suggestions/return-without-lifetime.rs
 compile-fail	suggestions/semi-suggestion-when-stmt-and-expr-span-equal.rs
 compile-fail	suggestions/shadowed-lplace-method-2.rs
+compile-fail	suggestions/shadowed-lplace-method.rs
 compile-fail	suggestions/silenced-binding-typo.rs
 compile-fail	suggestions/slice-issue-87994.rs
 compile-fail	suggestions/struct-field-type-including-single-colon.rs

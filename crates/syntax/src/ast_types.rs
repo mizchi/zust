@@ -91,6 +91,29 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         Expr::Path(None, p) if !p.global && p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
             p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<&str>>().join("::")
         }
+        // (a constant of a type the path writes with its arguments, `Succ::<Zero>::VALUE`, or through a qualified
+        // path, `<Succ<Zero>>::VALUE` / `<Succ<Zero> as Nat>::VALUE`: the text, for Program to evaluate the instance's)
+        Expr::Path(None, p) if !p.global && p.segs.len() >= 2 && p.segs.iter().all(|s| s.fn_args.is_none())
+            && p.segs.last().is_some_and(|s| s.args.is_empty()) =>
+        {
+            let parts = p.segs.iter().map(|s| {
+                let one = crate::parse::Path { segs: vec![s.clone()], ..p.clone() };
+                let text = crate::parse::path_text(&one);
+                if s.args.is_empty() { text } else { format!("{}::{}", s.name, &text[s.name.len()..]) }
+            }).collect::<Vec<_>>();
+            let text = parts.join("::");
+            if text.contains("{const}") { return None; }
+            text
+        }
+        Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
+            let owner = crate::parse::ty_text(q);
+            if owner.contains("{const}") { return None; }
+            match p.segs.as_slice() {
+                [member] => format!("<{owner}>::{}", member.name),
+                [tr, member] => format!("<{owner} as {}>::{}", tr.name, member.name),
+                _ => return None,
+            }
+        }
         Expr::Binary(op, l, r, _) => format!("({} {op} {})", const_expr_text(l)?, const_expr_text(r)?),
         Expr::Unary(op, x, _) if op == "-" => format!("(-{})", const_expr_text(x)?),
         Expr::Paren(x) => const_expr_text(x)?,
@@ -377,7 +400,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 },
                 Expr::Path(None, p) if single(p).is_some() => ArrLen::Const(single(p).unwrap().to_string()),
                 // Associated consts `[u8; Buf::CAP]` / `[u8; Self::CAP]`
-                Expr::Path(None, p) if !p.global && p.segs.len() == 2 => ArrLen::Const(format!("{}::{}", self_name(&p.segs[0].name, self_ty), p.segs[1].name)),
+                Expr::Path(None, p) if !p.global && p.segs.len() == 2 && p.segs[0].args.is_empty() => ArrLen::Const(format!("{}::{}", self_name(&p.segs[0].name, self_ty), p.segs[1].name)),
                 Expr::Path(Some(q), p) if p.segs.len() == 1 && matches!(&**q, PTy::Path(None, qp) if single(qp).is_some()) => {
                     let PTy::Path(None, qp) = &**q else { unreachable!() };
                     ArrLen::Const(format!("{}::{}", self_name(single(qp).unwrap(), self_ty), p.segs[0].name))

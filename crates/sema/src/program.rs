@@ -12205,7 +12205,15 @@ impl Program {
                     return self.const_usize(&k);
                 }
                 let d = format!("{tr}::{last}");
-                if self.const_index.contains_key(&d) {
+                if let Some(&index) = self.const_index.get(&d) {
+                    // (a default that names Self, `const VALUE: usize = Self::MyA::VALUE;`: evaluated with base for
+                    // Self, as `<B as TraitB>::VALUE`)
+                    if names_word(&self.consts[index as usize].expr, "Self")
+                        && let Ok(e) = crate::parse::parse_expr(&format!("<{base} as {tr}>::{last}"))
+                        && let Ok((value, _)) = self.eval_t(&e, 1, None)
+                    {
+                        return u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"));
+                    }
                     return self.const_usize(&d);
                 }
                 return self.const_usize(&format!("{base}::{last}"));
@@ -12231,6 +12239,13 @@ impl Program {
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
                 return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
             }
+            value
+        } else if !self.const_index.contains_key(name) && name.contains("::")
+            && let Ok(e) = crate::parse::parse_expr(name)
+            && let Ok((value, _)) = self.eval_t(&e, 1, None)
+        {
+            // (a trait's default the type leaves to it, `B::VALUE` with `const VALUE: usize = Self::MyA::VALUE;`, or a
+            // constant through an associated type, `B::MyA::VALUE`: the expression's value)
             value
         } else {
             self.const_int(name, 0)?
@@ -15735,17 +15750,46 @@ impl Program {
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
-                // (the trait impl's under its qualified name first, where an inherent const took the plain one)
-                if p.segs.len() == 2 {
-                    let q = format!("{} as {}::{}", tp.segs[0].name, p.segs[0].name, p.segs[1].name);
+                // (a type parameter of the const fn being evaluated, or its Self: the constant of the type it
+                // stands for, `<T as MyTrait>::ASSOC` with T = u8)
+                let owner = tp.segs[0].name.as_str();
+                if p.segs.len() == 2 && tp.segs[0].args.is_empty()
+                    && let Some(ty) = env.and_then(|env| match owner {
+                        "Self" => env.self_ty,
+                        _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
+                    })
+                {
+                    let (trait_name, member) = (&p.segs[0].name, &p.segs[1].name);
+                    let q = format!("{} as {trait_name}::{member}", self.tn(ty));
                     if self.const_index.contains_key(&q) {
                         return self.const_int_t(&q, depth);
+                    }
+                    return self.eval_assoc_int(ty, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                }
+                // (a type written with its arguments, `<Succ<Succ<Zero>> as Nat>::VALUE`: the instance's constant)
+                if p.segs.len() == 2 && !tp.segs[0].args.is_empty()
+                    && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env)
+                {
+                    return value;
+                }
+                // (the trait impl's under its qualified name first, where an inherent const took the plain one)
+                if p.segs.len() == 2 {
+                    let key = format!("{} as {}::{}", tp.segs[0].name, p.segs[0].name, p.segs[1].name);
+                    if self.const_index.contains_key(&key) {
+                        return self.const_int_t(&key, depth);
                     }
                     if let Some(k) = self.blanket_defines(&p.segs[0].name, &p.segs[1].name) {
                         return self.const_int_t(&k, depth);
                     }
                     let d = format!("{}::{}", p.segs[0].name, p.segs[1].name);
-                    if self.const_index.contains_key(&d) {
+                    if let Some(&index) = self.const_index.get(&d) {
+                        // (a default that names Self, `<B as TraitB>::VALUE` with `const VALUE: usize =
+                        // Self::MyA::VALUE;`: evaluated with B for Self)
+                        if names_word(&self.consts[index as usize].expr, "Self")
+                            && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env)
+                        {
+                            return value;
+                        }
                         return self.const_int_t(&d, depth);
                     }
                 }
@@ -15756,6 +15800,17 @@ impl Program {
                 let t = Ty::prim(&tp.segs[0].name).ok_or("unsupported path in constant")?;
                 self.prim_const_t(t, &p.segs.last().unwrap().name)
             }
+            // (a type the path writes with its arguments, or one an associated type names: `Succ::<Zero>::VALUE`,
+            // `B::MyA::VALUE` (a trait default's `Self::MyA::VALUE` for B): the constant of that instance)
+            Expr::Path(None, p) if !p.global && (p.segs.len() == 3 || p.segs.len() == 2 && !p.segs[0].args.is_empty())
+                && let Some(value) = self.written_type_const(
+                    &crate::parse::Ty::Path(None, crate::parse::Path { segs: p.segs[..p.segs.len() - 1].to_vec(), ..p.clone() }),
+                    None, &p.segs[p.segs.len() - 1].name, depth, env,
+                ) => value,
+            // (`<Succ<Zero> as Nat>::VALUE`, `<B::MyA as TraitA>::VALUE`)
+            Expr::Path(Some(q), p) if p.segs.len() == 2
+                && !matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1 && tp.segs[0].args.is_empty())
+                && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env) => value,
             Expr::Path(None, p) if p.segs.len() == 2 => {
                 // (a primitive's own const before a trait impl's of the name: `Self::MANTISSA_DIGITS` in zmij's `impl
                 // Float for f64 { const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is f64's)
@@ -15799,6 +15854,14 @@ impl Program {
                 // (a trait's default, for a type with an impl of the trait: `f64::EXP_MASK` with zmij's `const
                 // EXP_MASK: i32 = (1 << Self::NUM_EXP_BITS) - 1;` in FloatTraits)
                 if let Some(r) = self.trait_default_const(&p.segs[0].name, &p.segs[1].name, depth) {
+                    return r;
+                }
+                // (a trait's default for a type whose impl of the trait has no constant: `B::VALUE` with `impl TraitB
+                // for B { type MyA = A; }`)
+                if Ty::prim(&p.segs[0].name).is_none() && let Some(r) = self.written_type_const(
+                    &crate::parse::Ty::Path(None, crate::parse::Path { segs: vec![p.segs[0].clone()], ..p.clone() }),
+                    None, &p.segs[1].name, depth, env,
+                ) {
                     return r;
                 }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
@@ -16024,6 +16087,74 @@ impl Program {
     }
 
     /// Evaluate an associated integer constant with the type arguments of its owner.
+    /// The constant `member` of the type `owner` writes (of its impl of `trait_name`, when the path names one): an
+    /// instance of a generic impl's (`<Succ<Zero>>::VALUE` with `impl<N: Nat> Nat for Succ<N>`), or a trait's default
+    /// through an associated type (`B::MyA::VALUE`). None when `owner` is no concrete type
+    fn written_type_const(
+        &self, owner: &crate::parse::Ty, trait_name: Option<&str>, member: &str, depth: u32, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        // (not a type a module path names, `crate::W::MAX` / `m::V::MAX`: those are the module's, found by its path
+        // (module_type_name), where a written type's syntax would read the module as a type)
+        if let crate::parse::Ty::Path(None, path) = owner
+            && path.segs[..path.segs.len().saturating_sub(1)].iter().any(|s| {
+                matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && Ty::prim(&s.name).is_none()
+            })
+        {
+            return None;
+        }
+        let syntax = crate::ast_types::tysyn(owner, None).ok()?;
+        let ty = self.resolve_env(&syntax, env.unwrap_or(&TyEnv::default())).ok()?;
+        if self.has_param(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(..)) {
+            return None;
+        }
+        if let Some(value) = self.eval_assoc_int(ty, member, depth) {
+            return Some(value);
+        }
+        let name = match ty {
+            Ty::Struct(sid) if self.base_of(sid) == sid => self.structs[sid as usize].name.clone(),
+            Ty::Struct(_) => return None,
+            _ => self.tn(ty),
+        };
+        if let Some(trait_name) = trait_name {
+            let qualified = format!("{name} as {trait_name}::{member}");
+            if self.const_index.contains_key(&qualified) {
+                return Some(self.const_int_t(&qualified, depth));
+            }
+        }
+        if let Some(value) = self.trait_default_const(&name, member, depth) {
+            return Some(value);
+        }
+        // (the default of a trait the type implements, whose impl has no constant of its own: `impl TraitB for B {
+        // type MyA = A; }` and `const VALUE: usize = Self::MyA::VALUE;`, evaluated with B for Self)
+        let suffix = format!("::{member}");
+        let mut found = None;
+        for (key, &index) in &self.const_index {
+            let Some(tr) = key.strip_suffix(suffix.as_str()).filter(|tr| !tr.contains("::") && !tr.contains(' ')) else { continue };
+            // (an impl the associated types show, before the impls are known: a signature's or a field's `[u8;
+            // B::VALUE]`, read before the functions)
+            if trait_name.is_some_and(|t| t != tr) || !self.user_traits.contains(tr) || self.consts[index as usize].expr.trim().is_empty()
+                || !(self.implements(ty, tr) || self.assocs.iter().any(|a| a.ngen == 0 && a.self_ty == ty && a.trait_name == tr))
+            {
+                continue;
+            }
+            if found.replace(index).is_some() {
+                return None;
+            }
+        }
+        let constant = &self.consts[found? as usize];
+        let self_sid = match ty { Ty::Struct(sid) => Some(self.base_of(sid)), _ => None };
+        let env = TyEnv { self_sid, self_ty: Some(ty), params: vec![] };
+        Some((|| {
+            let expr = crate::parse::parse_expr(&constant.expr)?;
+            let declared = It::of_ty(constant.ty);
+            let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
+            Ok(match declared {
+                Some(ty) => (ty.wrap(value), Some(ty)),
+                None => (value, inferred),
+            })
+        })())
+    }
+
     fn eval_assoc_int(&self, ty: Ty, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
         if self.has_param(ty) {
             return None;
@@ -17301,7 +17432,9 @@ impl Program {
             seen.push(tr);
             // (a lifetime bound, `F: 'static`, implies no trait; std's closure traits only each other: `Fn: FnMut`,
             // `FnMut: FnOnce`, so `F: FnOnce()` is not `F: Send` (closures/closure-bounds-cant-promote-superkind-in-struct))
-            if tr.starts_with('\'') {
+            // (nor does a summary's marker among the supertraits, `#Clone` of `trait MyTrait: Copy`, which no trait is
+            // named: not a trait zustc does not know, which `unknown` would take to give any (impl-trait/in-ctfe))
+            if tr.starts_with(['\'', '#']) {
                 continue;
             }
             if matches!(tr, "Fn" | "FnMut" | "FnOnce") && !self.user_traits.contains(tr) {
