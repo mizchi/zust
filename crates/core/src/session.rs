@@ -6684,8 +6684,9 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                     Stmt::Let(pat, ty, init, ..) => {
                         let k = if ty.is_none() { init.as_ref().and_then(|e| self.kind_with(e, depth + 1, &inner)) } else { None };
                         Self::unbind(&mut inner, pat);
-                        if let crate::parse::Pat::Ident(_, _, name, None) = pat {
-                            inner.insert(name.clone(), k);
+                        // (`let ref x = a;` binds a reference to a's value, of a kind of its own)
+                        if let crate::parse::Pat::Ident(by_ref, _, name, None) = pat {
+                            inner.insert(name.clone(), if *by_ref { None } else { k });
                         }
                     }
                     Stmt::Item(_) => return None,
@@ -6751,8 +6752,13 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                 _ => false,
             }
         }
+        // (a block with a tail has the tail's type, `{ return; one() }` is `one()`'s, and is `!` when the tail is;
+        // one without a tail is `!` when a statement of its own is)
         fn block_diverges(b: &crate::parse::Block) -> bool {
-            b.stmts.iter().any(|st| matches!(st, Stmt::Expr(x, _) if Self::diverges(x)))
+            match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) => Self::diverges(t),
+                _ => b.stmts.iter().any(|st| matches!(st, Stmt::Expr(x, _) if Self::diverges(x))),
+            }
         }
         // (the traits a result's value has and the methods it has, when its bounds are all std traits whose methods
         // are known: theirs, their supertraits', and the ones every type has (`into`, `borrow`, `type_id`); none when a
@@ -7072,8 +7078,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
                             self.block(b, false, depth + 1);
                         }
                         self.forget(pat);
-                        if let crate::parse::Pat::Ident(_, _, name, None) = pat {
-                            let k = if ty.is_none() { init.as_ref().and_then(|e| self.kind(e, 0)) } else { None };
+                        if let crate::parse::Pat::Ident(by_ref, _, name, None) = pat {
+                            let k = if ty.is_none() && !*by_ref { init.as_ref().and_then(|e| self.kind(e, 0)) } else { None };
                             self.env.insert(name.clone(), k);
                         }
                     }
@@ -7542,12 +7548,19 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], moved: &m
 /// non-generic fns written `-> Result<..>`
 fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
     use crate::parse::{Block, Expr, GParam, Pat, Stmt};
-    // (`Ok(..)` or `Result::Ok(..)`, with no type arguments)
-    fn ok_call(e: &Expr) -> bool {
+    // (`Ok(..)` or `Result::Ok(..)`, with no type arguments; not `Result::Ok` where the program has a `Result` of its
+    // own, an alias that may fix the error type)
+    fn ok_call(e: &Expr, own_result: bool) -> bool {
         let Expr::Call(c, a) = e else { return false };
         let Expr::Path(None, p) = &**c else { return false };
         let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
-        a.len() == 1 && p.segs.iter().all(|s| s.args.is_empty()) && matches!(names.as_slice(), ["Ok"] | ["Result", "Ok"] | ["std" | "core", "result", "Result", "Ok"]) && !(p.global && names.len() == 1)
+        let std_ok = match names.as_slice() {
+            ["Ok"] => !p.global,
+            ["Result", "Ok"] => !own_result,
+            ["std" | "core", "result", "Result", "Ok"] => true,
+            _ => false,
+        };
+        a.len() == 1 && p.segs.iter().all(|s| s.args.is_empty()) && std_ok
     }
     // (the expression names n: a path, or a word of a macro's arguments)
     fn names(e: &Expr, n: &str) -> bool {
@@ -7572,6 +7585,7 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
         src: &'a str,
         items: &'a [SrcItem],
         f: &'a ItemFn,
+        own_result: bool,
     }
     impl C<'_> {
         // (a value `?` applies to whose error type is known)
@@ -7615,7 +7629,7 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
                     }
                 }
                 Expr::Return(v, _) => match v.as_deref() {
-                    Some(v) if ok_call(v) => {
+                    Some(v) if ok_call(v, self.own_result) => {
                         first.get_or_insert(crate::parse::expr_pos(v));
                     }
                     _ => {
@@ -7665,7 +7679,7 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
                     },
                     t => t,
                 };
-                if !ok_call(tail) {
+                if !ok_call(tail, self.own_result) {
                     continue;
                 }
                 let used = b.stmts[j + 1..].iter().any(|s| match s {
@@ -7714,20 +7728,27 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
     if !closure && !(prog.index.contains_key("__exr_async") && memchr::memmem::find(user, b"= async").is_some()) {
         return None;
     }
-    // (a program's own item named `Ok`, or one it imports by that name: its `Ok(..)` is not `Result`'s)
-    let user_text = std::str::from_utf8(user).unwrap_or_default();
+    // (a program's own item by a name, or one it imports by it: an identifier token of the program's items, not a
+    // word of a string or a comment, after an item's keyword or on a `use` line)
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    if user_text.match_indices("Ok").any(|(at, _)| {
-        let (before, after) = (&user_text[..at], &user_text[at + 2..]);
-        if before.ends_with(word) || after.starts_with(word) {
-            return false;
-        }
-        let line = before.rsplit('\n').next().unwrap_or(before).trim_start();
-        let line = line.strip_prefix("pub").map_or(line, |l| l.trim_start_matches(|c: char| c != ' ' && c != '\t').trim_start());
-        line.starts_with("use ") || ["fn", "struct", "enum", "union", "const", "static", "type", "mod", "macro_rules!"].iter().any(|k| before.trim_end().ends_with(k) && !before.trim_end()[..before.trim_end().len() - k.len()].ends_with(word))
-    }) {
+    let declares = |name: &str| {
+        items.iter().take(prog.prelude_from as usize).any(|it| {
+            it.idents.iter().any(|&(a, b)| {
+                if src.get(a as usize..b as usize) != Some(name) {
+                    return false;
+                }
+                let before = &src[..a as usize];
+                let line = before.rsplit('\n').next().unwrap_or(before).trim_start();
+                let line = line.strip_prefix("pub").map_or(line, |l| l.trim_start_matches(|c: char| c != ' ' && c != '\t').trim_start());
+                line.starts_with("use ") || ["fn", "struct", "enum", "union", "const", "static", "type", "mod", "macro_rules!"].iter().any(|k| before.trim_end().ends_with(k) && !before.trim_end()[..before.trim_end().len() - k.len()].ends_with(word))
+            })
+        })
+    };
+    // (its `Ok(..)` is not `Result`'s)
+    if declares("Ok") {
         return None;
     }
+    let own_result = declares("Result");
     let bound = |t: &str| t.contains("= |") || t.contains("= move |") || t.contains("= async");
     for it in items.iter().take(prog.prelude_from as usize) {
         let Some(t) = src.get(it.start..it.end) else { continue };
@@ -7735,7 +7756,7 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem]) -> Opti
             continue;
         }
         let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
-        let c = C { prog, src, items, f: &f };
+        let c = C { prog, src, items, f: &f, own_result };
         if let Some(p) = c.block(&f.block, 0) {
             let line = it.line + p.line as usize - 1;
             return Some(format!("{}:{}: type annotations needed (E0282)", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
