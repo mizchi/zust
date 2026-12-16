@@ -460,37 +460,43 @@ fn abi_sret(s: &FnSig, wasm_scalar: Option<Type>) -> bool {
     is_sret(s) && !s.ret.is_fat() && wasm_scalar.is_none()
 }
 
-/// Wasm's C ABI returns a record with exactly one scalar leaf like the scalar itself.
+/// The scalar leaf of a wasm C ABI argument or result, with its storage at offset zero.
+pub fn wasm_c_scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Ty> {
+    if depth == 0 {
+        return None;
+    }
+    match ty {
+        Ty::Struct(id) => {
+            let record = &prog.structs[id as usize];
+            let base = &prog.structs[prog.base_of(id) as usize];
+            if record.is_enum || record.symbolic || !base.laid || prog.unions.contains(&base.name) {
+                return None;
+            }
+            let mut fields = record.fields.iter().filter(|field| prog.size_align(field.1).0 != 0);
+            let &(_, field, offset) = fields.next()?;
+            if offset != 0 || fields.next().is_some() || prog.size_align(field).0 != record.size {
+                return None;
+            }
+            wasm_c_scalar(prog, field, depth - 1)
+        }
+        Ty::Array(element, 1) => wasm_c_scalar(prog, *element, depth - 1),
+        Ty::Bool | Ty::Char | Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32
+        | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64 => Some(ty),
+        t if t.is_pointer_sized() && !t.is_fat() => Some(t),
+        _ => None,
+    }
+}
+
 fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
     if !sig.foreign_abi || sig.is_main || !prog.target.is_wasm() || !sig.ret.is_agg()
         || sig.params.iter().any(|ty| ty.is_agg())
     {
         return None;
     }
-    fn scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Type> {
-        if depth == 0 {
-            return None;
-        }
-        match ty {
-            Ty::Struct(id) => {
-                let record = &prog.structs[id as usize];
-                let base = &prog.structs[prog.base_of(id) as usize];
-                if record.is_enum || record.symbolic || !base.laid || prog.unions.contains(&base.name) {
-                    return None;
-                }
-                let mut fields = record.fields.iter().filter(|field| prog.size_align(field.1).0 != 0);
-                let &(_, field, offset) = fields.next()?;
-                if offset != 0 || fields.next().is_some() || prog.size_align(field).0 != record.size {
-                    return None;
-                }
-                scalar(prog, field, depth - 1)
-            }
-            Ty::Array(element, 1) => scalar(prog, *element, depth - 1),
-            Ty::Bool | Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64 => clif_ty(ty),
-            _ => None,
-        }
-    }
-    scalar(prog, sig.ret, 24)
+    // Pointer-sized leaves occupy four bytes in memory. The boundary wrapper
+    // handles these results so the internal code can still use wide pointers.
+    let ty = wasm_c_scalar(prog, sig.ret, 24).filter(|ty| !ty.is_pointer_sized())?;
+    clif_ty(ty)
 }
 
 /// sig passes or returns a fat pointer (its machine form differs from acg's)

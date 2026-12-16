@@ -13945,6 +13945,31 @@ impl Cx<'_> {
     /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
     /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
+        // Qualified Wasm imports are called through a boundary wrapper. Function
+        // pointers refer to this wrapper or a local function with the same internal ABI.
+        if self.prog.target.is_wasm() && sig.foreign_abi && !sig.variadic
+            && (matches!(target, CCall::Pointer(_)) || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)
+        {
+            let signature = clif_sig(self.prog, sig);
+            let args = self.abi_args(sig, &cv);
+            let call = match target {
+                CCall::Symbol(id) => {
+                    let f = self.b.import_function(&sym_name('f', id), signature.returns.iter().map(|r| r.value_type).collect());
+                    self.b.ins().call(f, &args)
+                }
+                CCall::Pointer(pointer) => {
+                    let signature = self.b.import_signature(signature);
+                    self.b.ins().call_indirect(signature, pointer, &args)
+                }
+            };
+            if sig.ret == Ty::Never {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                return Ok(self.dead());
+            }
+            self.abi_result(call, sig, &cv);
+            return Ok((sret.or_else(|| self.b.inst_results(call).first().copied()), sig.ret));
+        }
+
         let mut it = cv.into_iter();
         let mut args = vec![];
         let imported_c = matches!(target, CCall::Symbol(_)) && !sig.extern_rust;

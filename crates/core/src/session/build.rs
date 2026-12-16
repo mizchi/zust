@@ -714,7 +714,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }).collect();
         imports.sort_unstable_by_key(|(id, _)| *id);
         for (id, sig) in imports {
-            if let Some(wrapper) = wasm_c_wrapper(sig, backend, prog.opt, WasmCBoundary::Import(id))? {
+            if let Some(wrapper) = wasm_c_wrapper(prog, sig, backend, prog.opt, WasmCBoundary::Import(id))? {
                 import_names.insert(id, wrapper.0.clone());
                 import_wrappers.push(wrapper);
             }
@@ -952,7 +952,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         if a.target.is_wasm() && (a.wasm_exports.contains(&uid) || ctx.lib.is_none() && global) {
             let export = match (s, a.cl) {
-                (Some(sig), Some(backend)) => wasm_c_wrapper(sig, backend, prog.opt, WasmCBoundary::Export)?,
+                (Some(sig), Some(backend)) => wasm_c_wrapper(prog, sig, backend, prog.opt, WasmCBoundary::Export)?,
                 _ => None,
             };
             if let Some(wrapper) = export {
@@ -1330,54 +1330,159 @@ enum WasmCBoundary {
     Export,
 }
 
-fn wasm_c_wrapper(sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
-    use crate::ir::{IntCC, Recorder, Type};
+#[derive(Clone, Copy)]
+enum WasmCValue {
+    Omitted,
+    Scalar(Ty),
+    Indirect,
+}
 
-    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_agg() || sig.params.iter().any(|ty| ty.is_agg()) {
+impl WasmCValue {
+    fn of(prog: &Program, ty: Ty) -> Self {
+        if !ty.is_agg() {
+            if acg::clif_ty(ty).is_some() { Self::Scalar(ty) } else { Self::Omitted }
+        } else if prog.size_align(ty).0 == 0 {
+            Self::Omitted
+        } else if let Some(leaf) = acg::wasm_c_scalar(prog, ty, 24) {
+            Self::Scalar(leaf)
+        } else {
+            Self::Indirect
+        }
+    }
+
+    fn wire(self) -> Option<crate::ir::Type> {
+        use crate::ir::Type;
+        match self {
+            Self::Omitted => None,
+            Self::Scalar(ty) if !ty.is_pointer_sized() => acg::clif_ty(ty),
+            Self::Scalar(_) | Self::Indirect => Some(Type::I32),
+        }
+    }
+}
+
+fn wasm_c_addr_to_wire(builder: &mut crate::ir::Recorder, value: crate::ir::Value) -> crate::ir::Value {
+    use crate::ir::{IntCC, Type};
+    let outside_memory32 = builder.icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
+    builder.trapnz(outside_memory32);
+    builder.ireduce(Type::I32, value)
+}
+
+fn wasm_c_slot(prog: &Program, builder: &mut crate::ir::Recorder, ty: Ty) -> crate::ir::Value {
+    let (size, align) = prog.size_align(ty);
+    let slot = builder.create_stack_slot(size.max(1), align);
+    builder.stack_addr(slot, 0)
+}
+
+fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
+    use crate::ir::{Recorder, Type};
+
+    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
         return Ok(None);
     }
-    let pointer = |ty| matches!(ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_));
-    let memory32 = |ty| matches!(ty, Ty::Usize | Ty::Isize) || pointer(ty);
-    if !memory32(sig.ret) && !sig.params.iter().any(|&ty| memory32(ty)) {
+    if !std::iter::once(&sig.ret).chain(&sig.params).any(|ty| ty.is_agg() || ty.is_pointer_sized()) {
         return Ok(None);
     }
-    let params: Vec<_> = sig.params.iter().filter_map(|&ty| acg::clif_ty(ty).map(|ir| (ty, ir))).collect();
-    let inner_returns: Vec<_> = acg::clif_ty(sig.ret).into_iter().collect();
-    let wire_returns = if memory32(sig.ret) { vec![Type::I32] } else { inner_returns.clone() };
+    let result = WasmCValue::of(prog, sig.ret);
+    let params: Vec<_> = sig.params.iter().map(|&ty| (ty, WasmCValue::of(prog, ty))).collect();
+    let wire_sret = matches!(result, WasmCValue::Indirect);
+    let wire_params: Vec<_> = wire_sret.then_some(Type::I32).into_iter()
+        .chain(params.iter().filter_map(|&(_, value)| value.wire())).collect();
+    let wire_rets: Vec<_> = if wire_sret { vec![] } else { result.wire().into_iter().collect() };
+    let signature = acg::clif_sig(prog, sig);
+    let inner_params: Vec<_> = signature.params.iter().map(|param| param.value_type).collect();
+    let inner_rets: Vec<_> = signature.returns.iter().map(|param| param.value_type).collect();
+    if wire_params == inner_params && wire_rets == inner_rets
+        && !params.iter().any(|(ty, value)| ty.is_agg() && matches!(value, WasmCValue::Scalar(_)))
+    {
+        return Ok(None);
+    }
+
     let import = matches!(boundary, WasmCBoundary::Import(_));
-    let wrapper_params = params.iter().map(|&(ty, ir)| if !import && memory32(ty) { Type::I32 } else { ir }).collect();
-    let (wrapper_returns, call_returns) = if import { (inner_returns, wire_returns) } else { (wire_returns, inner_returns) };
-
-    let mut builder = Recorder::new(wrapper_params, wrapper_returns);
+    let inner_sret = sig.ret.is_agg() && inner_rets.is_empty();
+    let (mut builder, call_rets) = if import {
+        (Recorder::new(inner_params, inner_rets), wire_rets)
+    } else {
+        (Recorder::new(wire_params, wire_rets), inner_rets)
+    };
     let block = builder.create_block();
     builder.switch_to_block(block);
     let callee = builder.import_function(&sig.symbol);
-    let args: Vec<_> = builder.func_params().into_iter().zip(params).map(|(value, (ty, ir))| {
-        if !memory32(ty) {
-            value
-        } else if import {
-            if pointer(ty) {
-                let outside_memory32 = builder.icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
-                builder.trapnz(outside_memory32);
-            }
-            builder.ireduce(Type::I32, value)
-        } else if ty == Ty::Isize {
-            builder.sextend(ir, value)
-        } else {
-            builder.uextend(ir, value)
+    let mut values = builder.func_params().into_iter();
+    let mut args = Vec::with_capacity(params.len() + 1);
+    let mut result_place = None;
+
+    if import {
+        if inner_sret {
+            result_place = values.next();
         }
-    }).collect();
-    let mut result = builder.call(callee, &args, &call_returns);
-    if memory32(sig.ret) {
-        result[0] = if !import {
-            builder.ireduce(Type::I32, result[0])
-        } else if sig.ret == Ty::Isize {
-            builder.sextend(Type::I64, result[0])
+        if wire_sret {
+            args.push(wasm_c_addr_to_wire(&mut builder, result_place.unwrap()));
+        }
+    } else if inner_sret {
+        let place = if wire_sret {
+            builder.uextend(Type::I64, values.next().unwrap())
         } else {
-            builder.uextend(Type::I64, result[0])
+            wasm_c_slot(prog, &mut builder, sig.ret)
         };
+        args.push(place);
+        result_place = Some(place);
     }
-    builder.return_(&result);
+
+    for (ty, value) in params {
+        let arg = match value {
+            WasmCValue::Omitted if !ty.is_agg() => continue,
+            WasmCValue::Omitted if import => {
+                values.next();
+                continue;
+            }
+            WasmCValue::Omitted => wasm_c_slot(prog, &mut builder, ty),
+            WasmCValue::Indirect if import => wasm_c_addr_to_wire(&mut builder, values.next().unwrap()),
+            WasmCValue::Indirect => builder.uextend(Type::I64, values.next().unwrap()),
+            WasmCValue::Scalar(_) if ty.is_agg() => {
+                let v = values.next().unwrap();
+                if import {
+                    builder.load(value.wire().unwrap(), v, 0)
+                } else {
+                    let place = wasm_c_slot(prog, &mut builder, ty);
+                    builder.store(v, place, 0);
+                    place
+                }
+            }
+            WasmCValue::Scalar(leaf) => {
+                let v = values.next().unwrap();
+                if !leaf.is_pointer_sized() {
+                    v
+                } else if !import {
+                    if leaf == Ty::Isize { builder.sextend(Type::I64, v) } else { builder.uextend(Type::I64, v) }
+                } else if matches!(leaf, Ty::Usize | Ty::Isize) {
+                    builder.ireduce(Type::I32, v)
+                } else {
+                    wasm_c_addr_to_wire(&mut builder, v)
+                }
+            }
+        };
+        args.push(arg);
+    }
+
+    let mut results = builder.call(callee, &args, &call_rets);
+    if let WasmCValue::Scalar(leaf) = result {
+        if let Some(place) = result_place {
+            if import {
+                builder.store(results.pop().unwrap(), place, 0);
+            } else {
+                results.push(builder.load(result.wire().unwrap(), place, 0));
+            }
+        } else if leaf.is_pointer_sized() {
+            results[0] = if !import {
+                builder.ireduce(Type::I32, results[0])
+            } else if leaf == Ty::Isize {
+                builder.sextend(Type::I64, results[0])
+            } else {
+                builder.uextend(Type::I64, results[0])
+            };
+        }
+    }
+    builder.return_(&results);
     let (code, relocs, _) = crate::lower::lower(&builder, &[], opt, Some(backend))?;
     let (symbol, exported) = match boundary {
         WasmCBoundary::Import(id) => (format!(".Lxwi{id}"), false),
