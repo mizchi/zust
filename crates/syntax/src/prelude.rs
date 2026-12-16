@@ -4555,6 +4555,10 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         if str_methods && need.contains("String") {
             changed |= need.insert("as_str");
         }
+        // (`s.as_ref()` of a String, as `&str`: acg rewrites it to `s.as_str()` (as_ref_rewrite))
+        if need.contains("String") && need.contains("as_ref") {
+            changed |= need.insert("as_str");
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase") || need.contains("__exr_slice_bound_pair")) {

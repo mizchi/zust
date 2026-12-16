@@ -3149,6 +3149,17 @@ impl Cx<'_> {
         }
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
         if method == "as_ref" && margs.is_empty() {
+            // (`bar().as_ref()` of a `bar() -> impl AsRef<str>` where a `&[u8]` is expected: E0308. Not for a target
+            // that derefs to more (`impl AsRef<String>` where a `&str` is expected))
+            if gargs.is_empty() && !self.prog.opaque_return_bounds.is_empty() && self.user_code
+                && let Some(want @ Ty::Ref(false, wanted)) = expected
+                && !self.prog.has_param(want)
+                && let Some(found) = self.opaque_conversion_target(recv, "AsRef")
+                && matches!(found, Ty::Str | Ty::Slice(_)) && found != *wanted && !matches!(wanted, Ty::Dyn(_))
+            {
+                let found = Ty::Ref(false, crate::types::intern(found));
+                return err(expr_start(e), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(found)));
+            }
             if gargs.is_empty()
                 && let Some(target @ Ty::Ref(false, Ty::Struct(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
                 && let Some((id, arg)) = self.sequence_as_ref_impl(recv, target)
@@ -3719,6 +3730,16 @@ impl Cx<'_> {
         }
         // `x.into()`: 期待型の `T::from(x)` (String は String::from、整数は広げるキャスト)
         if method == "into" && margs.is_empty() {
+            // (`bar().into()` of a `bar() -> impl Into<u64>` where a `u8` is expected: E0308, as rustc knows the
+            // result by its bounds alone. Not where a coercion could take the value (references, pointers, boxes))
+            if gargs.is_empty() && !self.prog.opaque_return_bounds.is_empty() && self.user_code
+                && let Some(want) = expected
+                && !self.prog.has_param(want) && !matches!(want, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Never)
+                && let Some(found) = self.opaque_conversion_target(recv, "Into")
+                && found != want && !matches!(found, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Never)
+            {
+                return err(expr_start(e), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(found)));
+            }
             let rt = self.peek(recv);
             let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
@@ -6475,6 +6496,36 @@ impl Cx<'_> {
         })?;
         let (arg, _) = self.borrow_as(recv, receiver, source, source)?;
         Some((id, arg))
+    }
+
+    /// The X of the one `Into<X>` / `AsRef<X>` bound of the `impl Trait` result of the non-generic fn a call names
+    /// (ast_infer's opaque_conversion_target): what rustc knows `bar().into()` / `bar().as_ref()` to give
+    #[cold]
+    fn opaque_conversion_target(&self, recv: &Expr, trait_name: &str) -> Option<Ty> {
+        let prog = self.prog;
+        let method = if trait_name == "Into" { "into" } else { "as_ref" };
+        if prog.user_traits.contains(trait_name) || trait_name == "Into" && prog.user_traits.contains("From")
+            || !prog.user_trait_methods(method).is_empty()
+        {
+            return None;
+        }
+        let Expr::Call(callee, _) = strip_paren(recv) else { return None };
+        let Expr::Path(None, path) = strip_paren(callee) else { return None };
+        if ident_of(path).is_some_and(|name| self.lookup(name).is_some()) {
+            return None;
+        }
+        let id = prog.fn_by_p(&PPath::of(path), self.self_sid)?;
+        if !prog.sigs[id as usize].generics.is_empty() {
+            return None;
+        }
+        let mut bounds = prog.opaque_return_bounds.get(&id)?.iter()
+            .filter_map(|bound| crate::ast_summary::bound_args(bound)).filter(|(name, _)| name == trait_name);
+        let (_, arguments) = bounds.next()?;
+        if bounds.next().is_some() {
+            return None;
+        }
+        let [argument] = arguments.as_slice() else { return None };
+        prog.resolve_g(argument, &[]).ok()
     }
 
     /// 組み込みの AsRef (`s.as_ref()` → `s.as_bytes()` / `&s[..]`)。受け手が as_ref を持つ構造体 (Option など) なら None

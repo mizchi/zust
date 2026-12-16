@@ -5955,9 +5955,14 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 let written = (f.sig.recv.is_some(), f.sig.params.as_slice(), f.sig.ret.as_ref());
                 complete(crate::ast_infer::infer_opaque_return(prog, written, &f.block, &sig, &env, decl, id))
             };
+            // (an `Into<X>` bound gives the hidden type's untyped literals their types, `impl Into<[u8; 1]> { [99] }`:
+            // ast_infer's constrain_opaque_return)
+            let into_bound = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if bs.iter().any(|b| {
+                matches!(b, crate::parse::Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Into" && !s.args.is_empty()))
+            })) && !prog.tdb.user.contains("Into") && !prog.tdb.user.contains("From");
             let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_fn_type).is_some() {
                 infer_with_bounds()
-            } else if deref_bound.is_some() {
+            } else if deref_bound.is_some() || into_bound {
                 infer_with_bounds().or_else(|| complete(r))
             } else {
                 complete(r).or_else(infer_with_bounds)
@@ -5997,9 +6002,17 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 _ => false,
             }
         }
-        if f.block.stmts.len() == 1 && matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_)))
-            && let Some(crate::parse::Stmt::Expr(e, false)) = f.block.stmts.last()
-            && only_self(e, &me, 0)
+        // (or that binds it first, `let x = f(); x`)
+        let let_tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+            [crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, false, n, None), None, Some(init), None, _),
+                crate::parse::Stmt::Expr(crate::parse::Expr::Path(None, p), false)] => {
+                p.segs.len() == 1 && p.segs[0].name == *n && only_self(init, &me, 0)
+            }
+            _ => false,
+        };
+        if matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_)))
+            && (f.block.stmts.len() == 1 && matches!(f.block.stmts.last(), Some(crate::parse::Stmt::Expr(e, false)) if only_self(e, &me, 0))
+                || let_tail(&f.block))
         {
             prog.sigs[id as usize].ret = Ty::Unit;
             done[k] = true;
