@@ -144,6 +144,40 @@ fn main() {
 }
 
 #[test]
+fn tokio_framed_read_polls_with_a_discarded_ready_value() {
+    let project = Scratch::new("tokio-framed-read");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-codec-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+tokio-util = { version = "=0.7.20", features = ["codec"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::StreamExt;
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+fn main() {
+    let data: &[u8] = b"ab\ncd\n";
+    let mut lines = FramedRead::new(data, LinesCodec::new());
+    println!("{:?}", futures::executor::block_on(lines.next()));
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "Some(Ok(\"ab\"))\n");
+}
+
+#[test]
 fn path_workspace() {
     let m = fixture("path-ws/Cargo.toml");
     let t = tdir("path-ws");
