@@ -17624,6 +17624,7 @@ impl Cx<'_> {
         let pinned = matches!(sig.params[0], Ty::Struct(p) if prog.structs[prog.base_of(p) as usize].name == "Pin"
             && prog.struct_item.get(prog.base_of(p) as usize).is_some_and(|&i| i >= prog.prelude_from)
             && matches!(prog.structs[p as usize].args.first(), Some(Ty::Ref(..))));
+        let skips_receiver_loan = sig.ret_from & ((1 << 63) | 1) == 1 << 63;
         if let Some(rs) = sig.regions.as_deref() {
             let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return None };
             if rs.slots.len() != sig.params.len() + 1 {
@@ -17632,7 +17633,14 @@ impl Cx<'_> {
             // (only regions written by name or 'static: an elided or unknown one follows other rules; but an elided one
             //  of `self: Pin<&mut Self>` reaches no result that names no elided region)
             let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
-            if !(named(p0) || pinned) || !named(ret) {
+            // A concrete output can name lifetimes of the pinned value, even
+            // when the pin's own elided borrow ends at the call.
+            let explicit_pin_output = pinned && skips_receiver_loan
+                && matches!(p0.as_slice(), [crate::types::R_ELIDED_ADT, crate::types::R_ELIDED, ..])
+                && rs.ret_proj.is_empty()
+                && ret.iter().all(|&c| c <= crate::types::R_STATIC || c == crate::types::R_ELIDED_ADT)
+                && regionck::count(prog, sig.ret, 0) == Some(ret.iter().filter(|&&c| c <= crate::types::R_STATIC).count());
+            if !(named(p0) || pinned) || !(named(ret) || explicit_pin_output) {
                 return None;
             }
             let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
@@ -17647,9 +17655,9 @@ impl Cx<'_> {
                 }
             }
             if p0.iter().any(|c| reach.contains(c)) {
-                return None;
+                return explicit_pin_output.then_some(false);
             }
-        } else if !(pinned && sig.ret_from >> 63 & 1 == 1 && sig.ret_from & 1 == 0) {
+        } else if !(pinned && skips_receiver_loan) {
             // (no lifetime written: of a pinned self, the elision's own answer (ret_from) that the result borrows none of it)
             return None;
         }
