@@ -17527,6 +17527,12 @@ fn part175_hidden_types_against_std_bounds_with_type_arguments() {
         ("pub fn f() -> impl std::ops::Not { 1u32 }\n", None, None),
         ("pub fn f() -> impl AsRef<str> { 1i32 }\n", Some((1, "the trait bound `i32: AsRef<str>` is not satisfied")), Some((1, "the trait bound `i32: AsRef<str>` is not satisfied"))),
         ("pub fn f() -> impl AsMut<[u8]> { 1u8 }\n", Some((1, "the trait bound `u8: AsMut<[u8]>` is not satisfied")), Some((1, "the trait bound `u8: AsMut<[u8]>` is not satisfied"))),
+        // (the program's own impls of AsRef / AsMut for a scalar, of its type: the solver's)
+        ("pub struct Local;\nstatic L: Local = Local;\nimpl AsRef<Local> for u8 { fn as_ref(&self) -> &Local { &L } }\npub fn f() -> impl AsRef<Local> { 1u8 }\n", None, None),
+        ("pub struct Local;\nstatic L: Local = Local;\nimpl AsRef<Local> for u8 { fn as_ref(&self) -> &Local { &L } }\npub fn f() -> impl AsRef<Local> { 1 }\n", None, None),
+        ("pub struct Local;\nimpl AsMut<Local> for u8 { fn as_mut(&mut self) -> &mut Local { Box::leak(Box::new(Local)) } }\npub fn f() -> impl AsMut<Local> { 1u8 }\n", None, None),
+        ("pub struct Local;\nstatic L: Local = Local;\nimpl AsRef<Local> for u16 { fn as_ref(&self) -> &Local { &L } }\npub fn f() -> impl AsRef<str> { 1u8 }\n", Some((4, "the trait bound `u8: AsRef<str>` is not satisfied")), Some((4, "the trait bound `u8: AsRef<str>` is not satisfied"))),
+        ("pub struct Local;\nstatic L: Local = Local;\nimpl<T> AsRef<Local> for Vec<T> { fn as_ref(&self) -> &Local { &L } }\npub fn f() -> impl AsRef<Local> { 1u8 }\n", Some((4, "the trait bound `u8: AsRef<Local>` is not satisfied")), Some((4, "the trait bound `u8: AsRef<Local>` is not satisfied"))),
         ("pub fn f() -> impl std::borrow::Borrow<u8> { 1u8 }\n", None, None),
         ("pub fn f() -> impl std::borrow::Borrow<u16> { 1u8 }\n", Some((1, "the trait bound `u8: Borrow<u16>` is not satisfied")), Some((1, "the trait bound `u8: Borrow<u16>` is not satisfied"))),
         ("pub fn f() -> impl Copy + Into<u64> { 1i16 }\n", Some((1, "the trait bound `u64: From<i16>` is not satisfied")), Some((1, "the trait bound `u64: From<i16>` is not satisfied"))),

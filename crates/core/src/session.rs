@@ -8739,7 +8739,16 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem]) -> R<Option<
         // (std's conversion, comparison and operator traits of a scalar, with their arguments: `-> impl Into<u64>` of
         // `1i32` is "the trait bound `u64: From<i32>` is not satisfied" at the signature, `-> impl PartialEq<String>`
         // of `1` "can't compare `{integer}` with `String`")
+        // (std has no `AsRef` / `AsMut` of a scalar, but the program may: `impl AsRef<Local> for u8` of its own type
+        // `Local`, or a blanket `impl<T> AsRef<Local> for T`; those the solver judges. One for the hidden type, or for
+        // any type of its kind where the value is an untyped literal)
+        let own_impl = matches!(n, "AsRef" | "AsMut")
+            && prog.impl_targs.get(n).is_some_and(|v| v.iter().any(|&(s, _, _)| {
+                s == t || matches!(s, Ty::Param(_))
+                    || matches!(lit.get(), TailNumber::Untyped(_)) && (s.is_int() && t.is_int() || s.is_float() && t.is_float())
+            }));
         if !user
+            && !own_impl
             && !prog.tdb.user.contains("From")
             && let Some(r) = hidden_scalar_bound(t, &crate::traits::display_ty(prog, t), b, lit.get())
         {
