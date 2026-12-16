@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797406490547,
+  "lastUpdate": 1797406501318,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -522870,6 +522870,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/5aad203a9d56d7ecac5dbc4b5d569c89445fb174"
         },
         "date": 1797404105557,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2209,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 128,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6555,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc1b27cc2d798994ac56e4066c3d6150fea1dfad",
+          "message": "Resolve crate self-alias macros and add Result::map_or_else (#2111)\n\n* Resolve exported macros through crate self aliases\n\n* Support Result::map_or_else in the prelude\n\n* Record the Result::map_or_else regression output",
+          "timestamp": "2026-12-16T16:17:58+09:00",
+          "tree_id": "b1fb49ca9d13a274a75d30d801659f81777571e7",
+          "url": "https://github.com/mizchi/zust/commit/cc1b27cc2d798994ac56e4066c3d6150fea1dfad"
+        },
+        "date": 1797406499983,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
