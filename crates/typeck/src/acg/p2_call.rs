@@ -10082,7 +10082,12 @@ impl Cx<'_> {
                 _ => false,
             };
             if sig.has_self && callable_receiver && sig.comparable_method_regions() && sol.contains(&None) {
+                let unresolved = sol.iter().filter(|ty| ty.is_none()).count();
                 self.solve_from_fn_bounds(&sig, &mut sol);
+                // A callable's result can supply the subject of an associated type bound.
+                if (1..unresolved).contains(&sol.iter().filter(|ty| ty.is_none()).count()) {
+                    self.solve_assoc_bounds(&sig, &mut sol);
+                }
             }
             // prelude の helper のダミーの型引数 `G` (呼ばれた分だけインスタンスにするためのもの) は ()
             for (i, g) in sig.generics.iter().enumerate() {
