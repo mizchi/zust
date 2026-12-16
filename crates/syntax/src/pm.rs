@@ -688,25 +688,25 @@ type Toks = [(u8, usize, usize)];
 
 impl<'a> Scope<'a> {
     pub fn new(libs: &'a [Lib], b: &[u8], toks: &Toks) -> Scope<'a> {
-        let mut imported = vec![];
-        let mut renames = vec![];
-        let mut origins = vec![];
-        let mut globs = vec![];
-        use_names(b, toks, |_, root, name, alias| {
-            if std_or_tool(root) {
-                return;
-            }
-            if name == "*" {
-                globs.push(root.to_string());
-                return;
-            }
-            imported.push(alias.to_string());
-            if name != alias {
-                renames.push((name.to_string(), alias.to_string()));
-            }
-            origins.push((alias.to_string(), root.to_string()));
-        });
-        Scope { libs, imported, renames, origins, globs }
+        let mut scope = Scope { libs, imported: vec![], renames: vec![], origins: vec![], globs: vec![] };
+        use_names(b, toks, |_, root, name, alias| scope.add(root, name, alias));
+        scope
+    }
+
+    /// A name a `use` brings in (use_names: the crate its path starts from, the name, the name it is brought in under)
+    fn add(&mut self, root: &str, name: &str, alias: &str) {
+        if std_or_tool(root) {
+            return;
+        }
+        if name == "*" {
+            self.globs.push(root.to_string());
+            return;
+        }
+        self.imported.push(alias.to_string());
+        if name != alias {
+            self.renames.push((name.to_string(), alias.to_string()));
+        }
+        self.origins.push((alias.to_string(), root.to_string()));
     }
 
     /// Whether a path starts from a proc-macro crate's name, or from a library's that re-exports its macro
@@ -843,6 +843,58 @@ fn use_names(b: &[u8], toks: &Toks, mut f: impl FnMut(bool, &str, &str, &str)) {
     }
 }
 
+/// The names the `use`s of the dependencies' macros (a text's part after macros::DEP_MACROS_MARKER) bring in, in order
+/// (use_names: (the crate the path starts from, the name, the name it is brought in under)), for the scope of a scan of
+/// the part before it (expand_items_spanned's `tail`), which reads the same of the whole text: None when an attribute
+/// outside the macros' bodies and calls is not one of the language's own (but `derive`), which could be a proc macro's
+/// and is expanded by a scan of the whole text. Kept for the last text asked of
+pub(crate) fn tail_uses(text: &str) -> Option<std::rc::Rc<Vec<(String, String, String)>>> {
+    thread_local! {
+        static TAIL: std::cell::RefCell<Option<(Vec<u8>, Option<std::rc::Rc<Vec<(String, String, String)>>>)>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(hit) = TAIL.with(|t| t.borrow().as_ref().filter(|(k, _)| k.as_slice() == text.as_bytes()).map(|(_, v)| v.clone())) {
+        return hit;
+    }
+    let b = text.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let n = toks.len();
+    let (close, _) = crate::macros::brackets_of(b, &toks);
+    let tk = |k: usize| -> &[u8] { toks.get(k).map_or(&[][..], |t| &b[t.1..t.2]) };
+    let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && b[toks[k].1] == c;
+    let opens = |k: usize| k < n && toks[k].0 == 1 && matches!(b[toks[k].1], b'(' | b'[' | b'{') && close[k] != usize::MAX;
+    // (as expand_items_spanned passes over the text: a macro call's arguments and a definition's body skipped, and an
+    // attribute of one name of the language's, which no scope makes a proc macro's)
+    let mut plain = true;
+    let mut k = 0;
+    while k < n {
+        if toks[k].0 == 0 && sym(k + 1, b'!') {
+            let g = if tk(k) == b"macro_rules" && toks.get(k + 2).is_some_and(|t| t.0 == 0) { k + 3 } else { k + 2 };
+            if opens(g) {
+                k = close[g] + 1;
+                continue;
+            }
+        }
+        if !(sym(k, b'#') && sym(k + 1, b'[') && close[k + 1] != usize::MAX) {
+            k += 1;
+            continue;
+        }
+        let j = k + 2;
+        let name = std::str::from_utf8(tk(j)).unwrap_or("");
+        if !(toks.get(j).is_some_and(|t| t.0 == 0) && name != "derive" && BUILTIN_ATTRS.contains(&name) && !(sym(j + 1, b':') && sym(j + 2, b':'))) {
+            plain = false;
+            break;
+        }
+        k = close[k + 1] + 1;
+    }
+    let uses = plain.then(|| {
+        let mut uses = vec![];
+        use_names(b, &toks, |_, root, name, alias| uses.push((root.to_string(), name.to_string(), alias.to_string())));
+        std::rc::Rc::new(uses)
+    });
+    TAIL.with(|t| *t.borrow_mut() = Some((b.to_vec(), uses.clone())));
+    uses
+}
+
 /// A library's `pub use`s: (the crate the path starts from, the name, the name it is given; `*` for a glob)
 pub fn pub_uses(text: &str) -> Vec<(String, String, String)> {
     let mut v = vec![];
@@ -873,7 +925,7 @@ pub fn note_reexports(libs: &mut [Lib], lib: &str, uses: &[(String, String, Stri
 /// The attribute and derive uses in a text (the outermost of each item: what an expansion gives is read again later),
 /// expanded: (start, end, output) for each, in order. The arguments of macro calls are not read (their expansion is)
 pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Result<Vec<(usize, usize, String)>, String> {
-    expand_items_spanned(text, libs, env, |offset, message| diagnostic_at(text, offset, message))
+    expand_items_spanned(text, libs, env, None, |offset, message| diagnostic_at(text, offset, message))
         .map(|items| items.into_iter().map(|item| (item.start, item.end, item.text)).collect())
 }
 
@@ -884,8 +936,9 @@ pub(crate) struct ItemExpansion {
     pub(crate) origins: Vec<(usize, usize)>,
 }
 
+/// `tail`: the uses of the text's part after it (tail_uses), when text is a text's part before the dependencies' macros
 pub(crate) fn expand_items_spanned(
-    text: &str, libs: &[Lib], env: &[(String, String)], diagnostic: impl Fn(usize, &str) -> String,
+    text: &str, libs: &[Lib], env: &[(String, String)], tail: Option<&[(String, String, String)]>, diagnostic: impl Fn(usize, &str) -> String,
 ) -> Result<Vec<ItemExpansion>, String> {
     let mut reps = vec![];
     if libs.is_empty() || !text.contains("#") {
@@ -895,7 +948,10 @@ pub(crate) fn expand_items_spanned(
     let toks = crate::lexer::tokenize(b);
     let n = toks.len();
     let (close, depth) = crate::macros::brackets_of(b, &toks);
-    let scope = Scope::new(libs, b, &toks);
+    let mut scope = Scope::new(libs, b, &toks);
+    for (root, name, alias) in tail.unwrap_or(&[]) {
+        scope.add(root, name, alias);
+    }
     let tk = |k: usize| -> &[u8] { toks.get(k).map_or(&[][..], |t| &b[t.1..t.2]) };
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && b[toks[k].1] == c;
     let opens = |k: usize| k < n && toks[k].0 == 1 && matches!(b[toks[k].1], b'(' | b'[' | b'{') && close[k] != usize::MAX;

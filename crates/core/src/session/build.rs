@@ -44,11 +44,16 @@ pub fn build(src: &str, output: &std::path::Path, opt: bool, linker: Option<&str
 
 
 impl Session {
+    /// How many jobs compile_many splits n fns across (at least 16 per child; ZUSTC_BUILD_PAR_MIN for tests: 1 splits
+    /// nearly every wave)
+    fn compile_jobs(&self, n: usize) -> usize {
+        let per_job = std::env::var("ZUSTC_BUILD_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).max(1);
+        self.opts.jobs.min(n / per_job).max(1)
+    }
+
     /// Compiles ids (split across forked child processes when jobs > 1 and there are many). The results are in the same order as ids
     fn compile_many(&self, a: &Analysis, insts: &Mutex<Insts>, ids: &[u32]) -> R<Vec<Blob>> {
-        // (at least 16 per child; ZUSTC_BUILD_PAR_MIN for tests: 1 splits nearly every wave)
-        let per_job = std::env::var("ZUSTC_BUILD_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).max(1);
-        let jobs = self.opts.jobs.min(ids.len() / per_job).max(1);
+        let jobs = self.compile_jobs(ids.len());
         // (forked only from a process of one thread (single_threaded))
         if cfg!(target_arch = "wasm32") || jobs <= 1 || !single_threaded() {
             let mut out = vec![];
@@ -252,6 +257,12 @@ impl Session {
                     let args = g.get(id).map(|i| i.args.iter().map(|&t| a.prog.tn(t)).collect::<Vec<_>>().join(",")).unwrap_or_default();
                     eprintln!("compiled {}<{args}>", a.prog.names[b as usize]);
                 }
+            }
+            // (fns split across forked jobs: the preparation that verifies a predicted one, beside which this may run
+            // (analyze_then), is waited for first, as a fork needs a process of one thread; and a prediction that
+            // missed stops this here, to be done again of the analysis done again)
+            if self.compile_jobs(misses.len()) > 1 && !self.settle_speculation() {
+                return Err(SPEC_MISSED.into());
             }
             let compiled = self.compile_many(a, &insts, &misses)?;
             rep.fns_compiled += misses.len();
@@ -516,6 +527,10 @@ struct LateSpans {
     path: std::path::PathBuf,
     decoding: std::thread::JoinHandle<Option<crate::macro_spans::MacroSpans>>,
 }
+
+/// compile_object's error when the prediction its analysis was made of missed (settle_speculation): never shown,
+/// analyze_then drops it with the analysis
+const SPEC_MISSED: &str = "the predicted preparation missed";
 
 /// (an interface's spans of at least this many bytes are decoded on a thread, LateSpans)
 const LATE_SPANS_BYTES: usize = 64 << 10;
@@ -3780,13 +3795,20 @@ impl Session {
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
                 self.spec_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
-                let a = self.analyze(&src).map_err(|e| {
+                // (the codegen runs beside the full preparation that verifies a predicted one (analyze_then): of the
+                // analysis done again too, with the counts as they were before it)
+                let counts = (r.fns_hit, r.fns_compiled);
+                let (a, obj) = self.analyze_then(&src, |s, a| {
+                    (r.fns_hit, r.fns_compiled) = counts;
+                    s.compile_object(a, &src, &mut r, None)
+                });
+                let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
                     ((bodies::err_line(&e), None), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
                 // (an error of the codegen: at the place of the prepared source a body left out is at, if it is at one.
                 // The analysis is freed aside then too: a type error in a body is found here)
-                match self.compile_object(&a, &src, &mut r, None) {
+                match obj.expect("analyze_then runs the codegen of an analysis") {
                     Ok(obj) => Ok((a, obj)),
                     Err(e) => {
                         let e = build_const_err(e, &src, &a);

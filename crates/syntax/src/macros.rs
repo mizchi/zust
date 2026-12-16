@@ -4676,9 +4676,14 @@ fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
 fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
-    let preps = crate::pm::expand_items_spanned(text, pms, env, |offset, message| {
-        origins.proc_diagnostic(source, text, offset, message)
-    })?;
+    // (the items before the dependencies' macros, with the scope their uses add (pm::tail_uses): the macros' text,
+    // which no round changes, is not read again each round)
+    let diagnostic = |offset: usize, message: &str| origins.proc_diagnostic(source, text, offset, message);
+    let tail = text.find(DEP_MACROS_MARKER).and_then(|m| Some((m, crate::pm::tail_uses(&text[m..])?)));
+    let preps = match &tail {
+        Some((m, uses)) => crate::pm::expand_items_spanned(&text[..*m], pms, env, Some(uses), diagnostic)?,
+        None => crate::pm::expand_items_spanned(text, pms, env, None, diagnostic)?,
+    };
     if preps.is_empty() {
         return Ok(false);
     }
@@ -5151,7 +5156,7 @@ fn expand_joined(
         }
         let b = text.as_bytes();
         // (a proc macro's items may have changed the text: tokenized again)
-        let toks = match next_toks.take().filter(|_| pms.is_empty()) {
+        let toks = match next_toks.take().filter(|_| !pm_done) {
             Some(toks) => {
                 if verify_toks && toks != crate::lexer::tokenize(b) {
                     panic!("internal: the tokens moved with the expansions differ from the text's");

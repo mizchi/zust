@@ -1283,6 +1283,10 @@ pub struct Session {
     pub(crate) spec_path: Option<std::path::PathBuf>,
     /// What the analysis at that path reads, read beside what comes before it (prefetch_for_analysis)
     spec_prefetch: Option<Prefetch>,
+    /// While analyze_then's `then` runs beside the full preparation that verifies the predicted one: whether it has
+    /// not been waited for (settle_speculation), and what that found once it was (finish_speculation's answer)
+    spec_open: bool,
+    spec_settled: Option<Option<bool>>,
     /// (a workspace crate's `zago check`) Where the check's record (ChkMemo) is kept between builds: `<name>.check-record`
     pub(crate) chk_path: Option<std::path::PathBuf>,
     /// In a check of a source with `macro_rules!` macros of its own: the key of the text its analysis read, for the
@@ -1400,7 +1404,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1653,9 +1657,20 @@ impl Session {
     /// prep_spec), the analysis of the prediction stands once the full preparation that runs beside it is found to be
     /// the same; otherwise it is done again with the real one
     pub fn analyze(&mut self, src0: &str) -> R<Analysis> {
+        self.analyze_then(src0, |_, _| ()).0
+    }
+
+    /// analyze, and `then` of its analysis (when it has one), which runs beside the full preparation that verifies a
+    /// predicted one, before it is waited for: with the analysis done again, it is run again of that one
+    /// (settle_speculation waits for it inside `then`)
+    pub fn analyze_then<T>(&mut self, src0: &str, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
-        let Some(path) = self.spec_path.take() else { return self.analyze_once(src0) };
+        let Some(path) = self.spec_path.take() else {
+            let r = self.analyze_once(src0);
+            let t = r.as_ref().ok().map(|a| then(self, a));
+            return (r, t);
+        };
         // (what was read beside what came before, if it is this one's)
         let mut pre = self.spec_prefetch.take();
         if let Some(p) = pre.take_if(|p| p.path != path) {
@@ -1697,8 +1712,14 @@ impl Session {
         memo.spec_keep = true;
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
         let mut r = self.analyze_once(src0);
+        self.spec_open = true;
+        let mut t = r.as_ref().ok().map(|a| then(self, a));
+        self.spec_open = false;
         let waited = now_ns();
-        let finished = self.sel.prep.finish_speculation();
+        let finished = match self.spec_settled.take() {
+            Some(f) => f,
+            None => self.sel.prep.finish_speculation(),
+        };
         if std::env::var_os("ZUSTC_PROF").is_some() {
             eprintln!("  {:<10} {:>8.2} ms  waiting for the full preparation", "(prep)", (now_ns() - waited) as f64 / 1e6);
         }
@@ -1706,6 +1727,7 @@ impl Session {
             if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
                 eprintln!("prep: the prediction missed; analyzed again");
             }
+            drop(t);
             drop(r);
             // (the program of the prediction's analysis is not kept)
             self.prog_write = None;
@@ -1714,6 +1736,7 @@ impl Session {
             self.sel.prep.set_calls(calls);
             self.sel.prep.expanded = expanded;
             r = self.analyze_once(src0);
+            t = r.as_ref().ok().map(|a| then(self, a));
         } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             eprintln!("prep: {}", if self.sel.prep.spec_new.is_some() { "recorded" } else { "not recorded" });
         }
@@ -1753,7 +1776,18 @@ impl Session {
             }
         }
         self.sum_keys_path = None;
-        r
+        (r, t)
+    }
+
+    /// Inside analyze_then's `then`: waits for the full preparation that verifies the predicted one, and whether the
+    /// analysis stands (false: it is done again, and `then` with it). True outside one, or once waited for
+    pub(crate) fn settle_speculation(&mut self) -> bool {
+        if !std::mem::replace(&mut self.spec_open, false) {
+            return self.spec_settled != Some(Some(false));
+        }
+        let f = self.sel.prep.finish_speculation();
+        self.spec_settled = Some(f);
+        f != Some(false)
     }
 
     /// Writes what `make` makes to `path`, on a thread of its own: whole (to a temporary file, then renamed), by the time
