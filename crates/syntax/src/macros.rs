@@ -3558,7 +3558,12 @@ fn collect_defs(
                 usage.add(rules.get(), &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
-            if dependency.is_none() {
+            if (dependency.is_some() || external) && local.names.contains_key(&name)
+                && !local.dependency_collisions.contains(&name)
+            {
+                local.dependency_collisions.push(name.clone());
+            }
+            if dependency.is_none() && !external {
                 // Cache the surrounding group for consecutive definitions in the same scope.
                 if (depth[i] != scope.0 || i >= scope.1) && depth[i] != 0 {
                     let end = (0..i).rev().map(|open| close[open]).find(|&end| end != usize::MAX && end > i).unwrap_or(toks.len());
@@ -3597,6 +3602,7 @@ fn collect_defs(
 struct LocalMacros {
     names: HashMap<String, Vec<usize>>,
     definitions: Vec<LocalMacro>,
+    dependency_collisions: Vec<String>,
 }
 
 struct LocalMacro {
@@ -5341,8 +5347,9 @@ fn expand_joined(
             let (_, ident_start, ident_end) = toks[i];
             let name = text.get(ident_start..ident_end).unwrap_or("");
             let is_stringify = name == "stringify";
-            let bare_stringify = is_stringify && !colons(i);
-            let key = if colons(i) { name } else { origins.scoped_name(name, ident_start) };
+            let qualified = colons(i);
+            let bare_stringify = is_stringify && !qualified;
+            let key = if qualified { name } else { origins.scoped_name(name, ident_start) };
             let module_target = aliases.module_macros.as_deref().and_then(|paths| {
                 aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
             });
@@ -5369,7 +5376,18 @@ fn expand_joined(
                 aliases.has_local.then(preferred).flatten().or_else(|| {
                     // A qualified call to a local alias can wait for its
                     // module to be emitted in another round.
-                    if colons(i) && aliases.has_local_alias(key) { None } else { macros.get(key) }
+                    if qualified && aliases.has_local_alias(key) {
+                        return None;
+                    }
+                    let direct = macros.get(key)?;
+                    // A dependency's definition can share a name with a textual macro.
+                    if !qualified
+                        && local_macros.dependency_collisions.iter().any(|name| name == key)
+                        && let Some(target) = local_macros.target(key, ident_start, &origins.edits)
+                    {
+                        return local_macros.get(target);
+                    }
+                    Some(direct)
                 })
             }.or_else(|| local_macros.rules(imported()?.0, &macros));
             if is_stringify
@@ -7971,6 +7989,37 @@ const VALUE: V = include!("value.rs");
         assert!(expand(own).is_err());
         let dep = format!("fn main() {{ m!(); }}\n{DEP_MACROS_MARKER}macro_rules! m {{ () => {{}}; }}\n");
         assert!(expand(&dep).is_ok(), "{:?}", expand(&dep).err());
+    }
+
+    #[test]
+    fn textual_macro_shadows_a_dependency_macro_used_through_an_alias() {
+        let own = r#"
+            mod caller {
+                use dependency::define as imported;
+                macro_rules! define {
+                    ($name:ident) => { imported!($name, 17); };
+                }
+                define!(LOCAL);
+                dependency::define!(QUALIFIED, 29);
+            }
+            dependency::define!(OUTSIDE, 31);
+        "#;
+        let dep = "macro_rules! define { ($name:ident, $value:literal) => { const $name: u8 = $value; }; }";
+        let source = format!("{own}{DEP_MACROS_MARKER}{dep}");
+        let start = own.len() + DEP_MACROS_MARKER.len();
+        let cfg = crate::cfg::CfgSet {
+            macro_reexports: vec![DependencyMacroReexports {
+                roots: vec!["dependency".into()],
+                definitions: start..source.len(),
+                aliases: vec![(vec!["define".into()], "define".into())],
+            }],
+            ..Default::default()
+        };
+        let expanded = expand_cfg(&source, Some(&cfg)).unwrap().unwrap();
+        let compact = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (name, value) in [("LOCAL", 17), ("QUALIFIED", 29), ("OUTSIDE", 31)] {
+            assert!(compact.contains(&format!("const {name} : u8 = {value}")), "{expanded}");
+        }
     }
 
     #[test]
