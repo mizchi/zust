@@ -2062,37 +2062,6 @@ impl Session {
         }
     }
 
-    /// stub::items of a dependency crate's interface, kept in out_dir/<name>.items by the text's hash: the interface
-    /// of a crate that did not change is the same at each build of the crates that use it. With
-    /// ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an error
-    /// (with full false: a kept one with only its items' ranges, `use` flags and hashes (stub::decode_item_ranges),
-    /// what pruning by a kept reach reads (Reach); the bool says whether the items are whole)
-    fn dep_stub_items(&self, out_dir: &std::path::Path, name: &str, text: &str, key: &str, full: bool) -> (Vec<crate::stub::StubItem>, bool) {
-        if self.opts.no_cache {
-            return (crate::stub::items(text), true);
-        }
-        let p = out_dir.join(format!("{name}.items").as_str());
-        let kept = std::fs::read_to_string(p.as_path()).ok().and_then(|old| {
-            let rest = old.strip_prefix(key)?.strip_prefix('\n')?;
-            if full { crate::stub::decode_items(rest) } else { crate::stub::decode_item_ranges(rest) }
-        });
-        match kept {
-            Some(items) => {
-                if full && std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && crate::stub::items(text) != items {
-                    panic!("internal: the kept items of `{name}`'s interface differ from its interface's");
-                }
-                (items, full)
-            }
-            None => {
-                let items = crate::stub::items(text);
-                if let Some(enc) = crate::stub::encode_items(&items) {
-                    let _ = crate::fsw::write(p.as_path(), format!("{key}\n{enc}"));
-                }
-                (items, true)
-            }
-        }
-    }
-
     /// A dependency interface text's fns (stub::fn_bodies), kept by the text's fingerprint (bodies::text_fp)
     fn kept_fn_bodies(&mut self, t: &str, fp: Key) -> crate::stub::FnBodies {
         let key = {
@@ -2150,11 +2119,47 @@ impl Session {
 
     /// The key a dependency's interface text keeps its stub items by (dep_stub_items), and its reach by (Reach)
     fn stub_items_key(&self, text: &str) -> String {
-        let mut h = KeyHasher::new();
-        h.add(&self.cid);
-        h.add("stub items 2");
-        h.add(&crate::key::text_key(text.as_bytes()));
-        key_hex(h.finish())
+        stub_items_key(self.cid, text)
+    }
+}
+
+/// The key of a dependency interface's items (dep_stub_items): of its text
+fn stub_items_key(cid: Key, text: &str) -> String {
+    let mut h = KeyHasher::new();
+    h.add(&cid);
+    h.add("stub items 2");
+    h.add(&crate::key::text_key(text.as_bytes()));
+    key_hex(h.finish())
+}
+
+/// stub::items of a dependency crate's interface, kept in out_dir/<name>.items by the text's hash: the interface
+/// of a crate that did not change is the same at each build of the crates that use it. With
+/// ZUSTC_ITEMS_VERIFY, also made again, and a kept one that differs is an error
+/// (with full false: a kept one with only its items' ranges, `use` flags and hashes (stub::decode_item_ranges),
+/// what pruning by a kept reach reads (Reach); the bool says whether the items are whole)
+fn dep_stub_items(no_cache: bool, out_dir: &std::path::Path, name: &str, text: &str, key: &str, full: bool) -> (Vec<crate::stub::StubItem>, bool) {
+    if no_cache {
+        return (crate::stub::items(text), true);
+    }
+    let p = out_dir.join(format!("{name}.items").as_str());
+    let kept = std::fs::read_to_string(p.as_path()).ok().and_then(|old| {
+        let rest = old.strip_prefix(key)?.strip_prefix('\n')?;
+        if full { crate::stub::decode_items(rest) } else { crate::stub::decode_item_ranges(rest) }
+    });
+    match kept {
+        Some(items) => {
+            if full && std::env::var_os("ZUSTC_ITEMS_VERIFY").is_some() && crate::stub::items(text) != items {
+                panic!("internal: the kept items of `{name}`'s interface differ from its interface's");
+            }
+            (items, full)
+        }
+        None => {
+            let items = crate::stub::items(text);
+            if let Some(enc) = crate::stub::encode_items(&items) {
+                let _ = crate::fsw::write(p.as_path(), format!("{key}\n{enc}"));
+            }
+            (items, true)
+        }
     }
 }
 
@@ -2806,8 +2811,13 @@ struct Reach {
 /// A reach write_reach kept under key: the words it was found from, and (crate, item, the item's hash), each crate by its
 /// place in deps (a line marked `-`: an item of the full reach only)
 fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(ReachWords, Reach)> {
+    read_kept_reach(path, deps).filter(|(k, _, _)| k == key).map(|(_, words, reach)| (words, reach))
+}
+
+/// read_reach under whichever key it was kept (the first line's)
+fn read_kept_reach(path: &std::path::Path, deps: &[usize]) -> Option<(String, ReachWords, Reach)> {
     let text = std::fs::read_to_string(path).ok()?;
-    let rest = text.strip_prefix(key)?.strip_prefix('\n')?;
+    let (key, rest) = text.split_once('\n')?;
     let (words, rest) = rest.split_once('\n')?;
     let (has_part, rest) = match rest.split_once('\n')? {
         ("part", rest) => (true, rest),
@@ -2829,7 +2839,7 @@ fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(Reac
         }
         f.next().is_none().then_some((j, k, hash))
     }).collect::<Option<Vec<_>>>()?;
-    Some((words, Reach { full, part: has_part.then_some(part) }))
+    Some((key.to_string(), words, Reach { full, part: has_part.then_some(part) }))
 }
 
 fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[usize], reach: &Reach) {
@@ -4782,6 +4792,51 @@ impl Session {
             let mut item_keys: Vec<Option<String>> = vec![None; crates.len()];
             let verify_reach = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             let mut keep: Vec<(usize, String)> = vec![];
+            // (the stale crates' dependencies' interface keys and their items' ranges (what a kept reach reads), read
+            // beside each other: megabytes of interfaces, hashed, and their items' files decoded)
+            let mut pre_items: Vec<Option<(Vec<crate::stub::StubItem>, bool)>> = (0..crates.len()).map(|_| None).collect();
+            // (and each stale crate's kept reach (<name>.reach), under the key it was kept by: compared below)
+            let mut pre_reach: Vec<Option<Option<(String, ReachWords, Reach)>>> = (0..crates.len()).map(|_| None).collect();
+            if !cfg!(target_arch = "wasm32") {
+                let mut want = vec![false; crates.len()];
+                for &(i, _) in &stale {
+                    for j in all_deps(i) {
+                        want[j] = dep_v[j].is_some();
+                    }
+                }
+                let mut by_size: Vec<(usize, usize)> = (0..crates.len()).filter(|&j| want[j]).map(|j| (dep_v[j].as_ref().unwrap().0.len(), j)).collect();
+                by_size.sort_unstable_by(|a, b| b.cmp(a));
+                let n = self.opts.jobs.clamp(1, 4).min(by_size.len());
+                let mut parts: Vec<(usize, Vec<usize>)> = vec![(0, vec![]); n];
+                for (sz, j) in by_size {
+                    let p = parts.iter_mut().min_by_key(|p| p.0).unwrap();
+                    p.0 += sz;
+                    p.1.push(j);
+                }
+                let (cid, no_cache, dep_v) = (self.cid, self.opts.no_cache, &dep_v);
+                let reaches: Vec<(usize, Vec<usize>)> = if no_cache { vec![] } else { stale.iter().map(|&(i, _)| (i, all_deps(i))).collect() };
+                let got: Vec<Vec<(usize, String, (Vec<crate::stub::StubItem>, bool))>> = std::thread::scope(|sc| {
+                    let reads = (!reaches.is_empty()).then(|| sc.spawn(|| {
+                        reaches.iter().map(|(i, deps)| (*i, read_kept_reach(out_dir.join(format!("{}.reach", crates[*i].name).as_str()).as_path(), deps))).collect::<Vec<_>>()
+                    }));
+                    let hs: Vec<_> = parts.into_iter().map(|(_, js)| sc.spawn(move || {
+                        js.into_iter().map(|j| {
+                            let text = &dep_v[j].as_ref().unwrap().0;
+                            let key = stub_items_key(cid, text);
+                            let items = dep_stub_items(no_cache, out_dir, &crates[j].name, text, &key, false);
+                            (j, key, items)
+                        }).collect()
+                    })).collect();
+                    for (i, r) in reads.and_then(|h| h.join().ok()).unwrap_or_default() {
+                        pre_reach[i] = Some(r);
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                });
+                for (j, key, items) in got.into_iter().flatten() {
+                    item_keys[j] = Some(key);
+                    pre_items[j] = Some(items);
+                }
+            }
             for (i, fp) in std::mem::take(&mut stale) {
                 let deps = all_deps(i);
                 let (own, own_map) = own_v[i].as_ref().unwrap();
@@ -4809,7 +4864,10 @@ impl Session {
                 // (a kept reach found from words that cover own's is the reach; else one is found from its words and
                 // own's (from own's alone where it has many own has not: what was written and taken away))
                 let cur = ReachWords::of(&crates[i], own, &deps, crates);
-                let stored = reach_key.as_deref().and_then(|key| read_reach(reach_file.as_path(), key, &deps));
+                let stored = reach_key.as_deref().and_then(|key| match pre_reach[i].take() {
+                    Some(kept) => kept.filter(|(k, _, _)| k == key).map(|(_, words, reach)| (words, reach)),
+                    None => read_reach(reach_file.as_path(), key, &deps),
+                });
                 let (words, mut kept) = match stored {
                     Some((words, kept)) if words.covers(&cur) => (words, Some(kept)),
                     Some((mut words, _)) if words.beyond(&cur) <= 256 => {
@@ -4822,7 +4880,10 @@ impl Session {
                     let full = full || kept.is_none() || verify_reach;
                     for &j in &deps {
                         if dep_items[j].is_none() || full && !whole_items[j] {
-                            let (items, whole) = self.dep_stub_items(out_dir, &crates[j].name, &dep_v[j].as_ref().unwrap().0, item_keys[j].as_deref().unwrap(), full);
+                            let (items, whole) = match pre_items[j].take() {
+                                Some(x) if !full || x.1 => x,
+                                _ => dep_stub_items(self.opts.no_cache, out_dir, &crates[j].name, &dep_v[j].as_ref().unwrap().0, item_keys[j].as_deref().unwrap(), full),
+                            };
                             dep_items[j] = Some(items);
                             whole_items[j] = whole;
                         }

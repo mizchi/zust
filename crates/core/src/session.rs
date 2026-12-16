@@ -7375,11 +7375,6 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         return None;
     }
     let text_of = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
-    // (each item's lines as written)
-    let range = |it: &SrcItem| {
-        let a = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
-        (a, a + text_of(it).matches('\n').count())
-    };
     let hoisted: Vec<usize> = (0..items.len())
         .filter(|&i| {
             let t = text_of(&items[i]);
@@ -7620,29 +7615,47 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
             _ => (vec![], vec![]),
         }
     };
-    // (each item's lines once: the loop below asks them of every item for every hoisted one; its place as written and
-    // whether it has a fn, when asked)
-    // (each item's first line, and its last when one starts before the line looked at: a dependency's lines come after
-    // the crate's own, whose items are the ones hoisted)
+    // (each item's lines once, its first and its last: a dependency's lines come after the crate's own, whose items are
+    // the ones hoisted; its place as written and whether it has a fn, when asked)
     let starts: Vec<usize> = items.iter().map(|it| crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line)).collect();
-    let ends: Vec<std::cell::OnceCell<usize>> = items.iter().map(|_| Default::default()).collect();
-    let range_of = |i: usize| (starts[i], *ends[i].get_or_init(|| range(&items[i]).1));
+    // (the items each hoisted one's line is in (from its first line to its last), in their order: by a sweep over the
+    // lines, the hoisted ones by their line, the others put in as their first line is reached and taken out once their
+    // last one is passed)
+    let ends: Vec<usize> = items.iter().zip(&starts).map(|(it, &a)| a + crate::newlines::count(text_of(it).as_bytes())).collect();
+    let around: Vec<Vec<usize>> = {
+        let mut by_start: Vec<usize> = (0..items.len()).collect();
+        by_start.sort_by_key(|&g| starts[g]);
+        let mut by_line: Vec<usize> = (0..hoisted.len()).collect();
+        by_line.sort_by_key(|&q| starts[hoisted[q]]);
+        let mut out = vec![vec![]; hoisted.len()];
+        let (mut active, mut next): (Vec<usize>, usize) = (vec![], 0);
+        for q in by_line {
+            let line = starts[hoisted[q]];
+            while next < by_start.len() && starts[by_start[next]] <= line {
+                active.push(by_start[next]);
+                next += 1;
+            }
+            active.retain(|&g| line <= ends[g]);
+            let mut v = active.clone();
+            v.sort_unstable();
+            out[q] = v;
+        }
+        out
+    };
     let at_cache: Vec<std::cell::OnceCell<Option<usize>>> = items.iter().map(|_| Default::default()).collect();
     let orig_at_i = |i: usize| *at_cache[i].get_or_init(|| orig_at(&items[i]));
     let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
-    for &h in &hoisted {
+    for (q, &h) in hoisted.iter().enumerate() {
         let it = &items[h];
         // (the locals of the fns it is written in, before it is read: most hoisted items are in none, as a derive's
         // `const _: () = { impl .. }`; `scoped`, those of the fns whose lets are known, for a constant's layout uses)
         let line = starts[h];
         let mut outer: Vec<String> = vec![];
         let mut scoped = Vec::new();
-        for (g, gi) in items.iter().enumerate() {
-            if g == h || starts[g] > line {
-                continue;
-            }
-            let (a, b) = range_of(g);
-            if !(a <= line && line <= b) || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
+        for &g in &around[q] {
+            let gi = &items[g];
+            let (a, b) = (starts[g], ends[g]);
+            if g == h || !*has_fn[g].get_or_init(|| text_of(gi).contains("fn ")) {
                 continue;
             }
             // (on the line a fn starts or ends on, its columns say whether it is around: `fn a(x: u8) {} fn b() {
