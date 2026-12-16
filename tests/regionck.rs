@@ -18569,3 +18569,60 @@ fn part185_impl_trait_bindings_against_the_hidden_types_impl() {
     let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
     part118_cases(&cases);
 }
+
+#[test]
+fn part186_impl_trait_bindings_and_the_impls_where_clauses() {
+    // (the impl that gives an `impl Trait` result's binding asks what its header's where clauses do of its type
+    // parameters: `T::Item: Foo + 'a` with `'a` the binding's `'static` asks it of the projection's value, here
+    // `&'s Box<dyn Foo>` through slice::Iter's impl, and `T: 'a` of the parameter's type. "lifetime may not live long
+    // enough" at the returned value. Each as rustc 1.97 in both editions, by line
+    // (suggestions/lifetimes/trait-object-nested-in-impl-trait.rs))
+    const OUTLIVES: &str = "lifetime may not live long enough";
+    let hq = "trait Foo {}\nimpl<'a, T: Foo> Foo for &'a T {}\nimpl<T: Foo + ?Sized> Foo for Box<T> {}\nimpl Foo for u8 {}\nstruct Iter<'a, T> { current: Option<Box<dyn Foo + 'a>>, remaining: T }\nimpl<'a, T> Iterator for Iter<'a, T> where T: Iterator, <T as Iterator>::Item: Foo + 'a {\n    type Item = Box<dyn Foo + 'a>;\n    fn next(&mut self) -> Option<Self::Item> { let r = self.current.take(); self.current = self.remaining.next().map(|f| Box::new(f) as _); r }\n}\n";
+    let hb = "trait Foo {}\nimpl<'a, T: Foo> Foo for &'a T {}\nimpl<T: Foo + ?Sized> Foo for Box<T> {}\nimpl Foo for u8 {}\nstruct Iter<'a, T> { current: Option<Box<dyn Foo + 'a>>, remaining: T }\nimpl<'a, T> Iterator for Iter<'a, T> where T: Iterator<Item: Foo + 'a> {\n    type Item = Box<dyn Foo + 'a>;\n    fn next(&mut self) -> Option<Self::Item> { let r = self.current.take(); self.current = self.remaining.next().map(|f| Box::new(f) as _); r }\n}\n";
+    let hn = "trait Foo {}\nimpl<'a, T: Foo> Foo for &'a T {}\nimpl<T: Foo + ?Sized> Foo for Box<T> {}\nimpl Foo for u8 {}\nstruct Iter<'a, T> { current: Option<Box<dyn Foo + 'a>>, remaining: T }\nimpl<'a, T> Iterator for Iter<'a, T> where T: Iterator {\n    type Item = Box<dyn Foo + 'a>;\n    fn next(&mut self) -> Option<Self::Item> { None }\n}\n";
+    let h = "trait Foo {}\nimpl<'a, T: Foo> Foo for &'a T {}\nimpl<T: Foo + ?Sized> Foo for Box<T> {}\nimpl Foo for u8 {}\nstruct Iter<'a, T> { current: Option<Box<dyn Foo + 'a>>, remaining: T }\nimpl<'a, T> Iterator for Iter<'a, T> where T: Iterator, T::Item: Foo + 'a {\n    type Item = Box<dyn Foo + 'a>;\n    fn next(&mut self) -> Option<Self::Item> { let r = self.current.take(); self.current = self.remaining.next().map(|f| Box::new(f) as _); r }\n}\n";
+    let ww = "struct W<'a, T>(Option<&'a u8>, T);\nimpl<'a, T> Iterator for W<'a, T> where T: 'a { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } }\n";
+    let ws = "struct W<'a, T>(Option<&'a u8>, T);\nimpl<'a, T: 'static> Iterator for W<'a, T> { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } }\n";
+    let w0 = "struct W<'a, T>(Option<&'a u8>, T);\nimpl<'a, T> Iterator for W<'a, T> { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } }\n";
+    let w = "struct W<'a, T>(Option<&'a u8>, T);\nimpl<'a, T: 'a> Iterator for W<'a, T> { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } }\n";
+    let p = "trait Tr { type A; }\nimpl<'s> Tr for &'s u8 { type A = &'s u8; }\nimpl Tr for u16 { type A = u16; }\nstruct W<'a, T>(Option<&'a u8>, T);\nimpl<'a, T: Tr> Iterator for W<'a, T> where T::A: 'a { type Item = &'a u8; fn next(&mut self) -> Option<&'a u8> { None } }\n";
+    let cases = [
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter<'a>(&'a self) -> impl Iterator<Item = Box<dyn Foo>> + 'a {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter<'a>(&'a self) -> impl Iterator<Item = Box<dyn Foo>> {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo + '_>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter<'s>(&'s self) -> impl Iterator<Item = Box<dyn Foo + 's>> + 's {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter<'s>(&'s self) -> impl Iterator<Item = Box<dyn Foo + 's>> {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&'static self) -> impl Iterator<Item = Box<dyn Foo>> {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{h}struct Bu(Vec<u8>);\nimpl Bu {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> {{\n        Iter {{ current: None, remaining: self.0.clone().into_iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{h}struct Bu(Vec<u8>);\nimpl Bu {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{h}fn it(v: Vec<Box<dyn Foo>>) -> impl Iterator<Item = Box<dyn Foo>> {{ Iter {{ current: None, remaining: v.into_iter() }} }}\n"), None, None),
+        (format!("{h}fn it<'s>(v: &'s [Box<dyn Foo>]) -> impl Iterator<Item = Box<dyn Foo>> + 's {{ Iter {{ current: None, remaining: v.iter() }} }}\n"), Some((10, OUTLIVES)), Some((10, OUTLIVES))),
+        (format!("{h}fn it<'s>(v: &'s [Box<dyn Foo>]) -> impl Iterator<Item = Box<dyn Foo + 's>> + 's {{ Iter {{ current: None, remaining: v.iter() }} }}\n"), None, None),
+        (format!("{h}fn it(v: &'static [Box<dyn Foo>]) -> impl Iterator<Item = Box<dyn Foo>> {{ Iter {{ current: None, remaining: v.iter() }} }}\n"), None, None),
+        (format!("{hq}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{hb}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), Some((13, OUTLIVES)), Some((13, OUTLIVES))),
+        (format!("{hn}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        Iter {{ current: None, remaining: self.0.iter() }}\n    }}\n}}\n"), None, None),
+        (format!("{w}fn f(v: &[u8]) -> impl Iterator<Item = &'static u8> + '_ {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{w}fn f<'x>(v: &'x [u8]) -> impl Iterator<Item = &'static u8> + 'x {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{ww}fn f(v: &[u8]) -> impl Iterator<Item = &'static u8> + '_ {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{ws}fn f(v: &[u8]) -> impl Iterator<Item = &'static u8> + '_ {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{ws}fn f<'x>(v: &'x [u8]) -> impl Iterator<Item = &'x u8> + 'x {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{w0}fn f(v: &[u8]) -> impl Iterator<Item = &'static u8> + '_ {{ W(None, v) }}\n"), None, None),
+        (format!("{w}fn f<'x>(v: &'x [u8]) -> impl Iterator<Item = &'x u8> + 'x {{ W(None, v) }}\n"), None, None),
+        (format!("{w}fn f(v: &'static [u8]) -> impl Iterator<Item = &'static u8> {{ W(None, v) }}\n"), None, None),
+        (format!("{w}fn f(v: Vec<u8>) -> impl Iterator<Item = &'static u8> {{ W(None, v) }}\n"), None, None),
+        (format!("{w}fn f<'x, 'y: 'x>(v: &'y [u8]) -> impl Iterator<Item = &'x u8> + 'x {{ W(None, v) }}\n"), None, None),
+        (format!("{w}fn f<'x, 'y>(v: &'y [u8]) -> impl Iterator<Item = &'x u8> + 'x + 'y {{ W(None, v) }}\n"), Some((3, OUTLIVES)), Some((3, OUTLIVES))),
+        (format!("{p}fn f(v: &u8) -> impl Iterator<Item = &'static u8> + '_ {{ W(None, v) }}\n"), Some((6, OUTLIVES)), Some((6, OUTLIVES))),
+        (format!("{p}fn f<'x>(v: &'x u8) -> impl Iterator<Item = &'x u8> + 'x {{ W(None, v) }}\n"), None, None),
+        (format!("{p}fn f(_v: &u8) -> impl Iterator<Item = &'static u8> {{ W(None, 1u16) }}\n"), None, None),
+        (format!("{p}fn f(v: &'static u8) -> impl Iterator<Item = &'static u8> {{ W(None, v) }}\n"), None, None),
+        (format!("{h}struct Bar(Vec<Box<dyn Foo>>);\nimpl Bar {{\n    fn iter(&self) -> impl Iterator<Item = Box<dyn Foo>> + '_ {{\n        let it = self.0.iter();\n        Iter {{ current: None, remaining: it }}\n    }}\n}}\n"), Some((14, OUTLIVES)), Some((14, OUTLIVES))),
+        (format!("{w}fn f(v: &[u8]) -> impl Iterator<Item = &'static u8> + '_ {{\n    let w = W(None, v);\n    w\n}}\n"), Some((5, OUTLIVES)), Some((5, OUTLIVES))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}

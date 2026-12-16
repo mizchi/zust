@@ -1618,6 +1618,11 @@ pub struct Program {
     /// lifetimes, the impl's self type's codes, the `'d: 'a` its header declares of them, and the codes of the
     /// lifetimes its trait path writes (RImplSyn::trait_lts)
     pub assoc_regions: FxMap<u32, AssocRegions>,
+    /// The `T: 'a` and `T::Item: 'a` its impl's header declares, by associated type (one of assoc_regions): the type
+    /// parameter's index, the associated type's name and the traits the parameter's bounds name (none for T itself),
+    /// and the lifetime's code. What the hidden type of an `impl Trait` result must meet for the impl to give the
+    /// binding (regionck's rg_opaque_bindings)
+    pub assoc_ty_outlives: FxMap<u32, Vec<AssocTyOutlives>>,
     /// The item (an impl's member) each associated type is defined in, by its index in assocs: a function's cache
     /// key holds the definitions of the program's own, whose values (and their lifetimes) the function's types and
     /// region check read
@@ -1817,6 +1822,9 @@ fn default_object_region_codes(codes: &[u8]) -> bool {
 
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
 pub type AssocRegions = (Vec<u8>, Vec<u8>, Vec<(u8, u8)>, Vec<u8>);
+
+/// Program::assoc_ty_outlives' entry: (type parameter, associated type and the traits of the parameter's bounds, code)
+pub type AssocTyOutlives = (u8, Option<(String, Vec<String>)>, u8);
 
 pub(crate) const ITERATOR_ITEM: &str = "#tr:Iterator:Item";
 
@@ -3989,6 +3997,7 @@ impl Program {
             const_regions: FxMap::default(),
             blanket_consts: FxMap::default(),
             assoc_regions: FxMap::default(),
+            assoc_ty_outlives: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
             const_generics: FxMap::default(),
@@ -19284,8 +19293,37 @@ impl Program {
         // Keep it on a method's written return slot, without inferring a lifetime
         // for other projections of the associated type.
         if !default_object_region_codes(&codes) || !outlives.is_empty() {
-            self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+            let ai = self.assocs.len() as u32 - 1;
+            self.assoc_regions.insert(ai, (codes.into_owned(), self_slots, outlives, trait_lts));
+            let tyo = self.impl_ty_outlives(sums, h as usize, &sums[ii].assocs[k].generics);
+            if !tyo.is_empty() {
+                self.assoc_ty_outlives.insert(ai, tyo);
+            }
         }
+    }
+
+    /// The `T: 'a` and `T::Item: 'a` (or `<T as Tr>::Item: 'a`) the header of impl h declares of its type parameters
+    /// (names), with the traits T's bounds name (Program::assoc_ty_outlives)
+    fn impl_ty_outlives(&self, sums: &[Summary], h: usize, names: &[String]) -> Vec<AssocTyOutlives> {
+        let Some(r) = sums[h].hdr_regions.as_ref() else { return vec![] };
+        let mut out = vec![];
+        for (name, c) in &r.ty_outlives {
+            // (not one qualified by its trait's lifetime arguments, `T::Output@'b`, nor the mark of other types, `#?`)
+            if name.contains('@') || name.starts_with('#') {
+                continue;
+            }
+            let (param, assoc) = match name.split_once("::") {
+                Some((t, a)) => (t, Some(a)),
+                None => (name.as_str(), None),
+            };
+            let Some(k) = names.iter().position(|n| n == param).filter(|&k| k < 256) else { continue };
+            let assoc = assoc.map(|a| {
+                let traits = sums[h].impl_generics.iter().filter(|(n, _)| n == param).flat_map(|(_, bs)| bs).filter_map(|b| b.split('<').next().and_then(|t| t.trim().path_tail()).map(str::to_owned)).collect();
+                (a.to_owned(), traits)
+            });
+            out.push((k as u8, assoc, *c));
+        }
+        out
     }
 
     /// Expand the region slots of an alias used as an associated type value.
