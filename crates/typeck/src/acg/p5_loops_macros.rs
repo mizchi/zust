@@ -5485,33 +5485,11 @@ impl Cx<'_> {
             .then(|| format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(t)))
     }
 
-    /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have
-    /// and no constant of the program (an impl's, a trait's default) is named, of a primitive type the program does
-    /// not shadow. Not a method's name: zustc's prelude does not have each of std's
+    /// `i32::ID` / `<i32>::ID` (E0599): a constant std's primitive does not have (Program::prim_lacks_const)
     #[cold]
     fn no_prim_assoc_const(&self, prim: &str, name: &str, p: &Path) -> Option<String> {
-        let t = crate::types::Ty::prim(prim)?;
-        if p.segs.iter().any(|s| !s.args.is_empty())
-            || !name.starts_with(|c: char| c.is_ascii_uppercase())
-            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            || self.prog.const_by_last.get(name).is_some_and(|v| !v.is_empty())
-            || self.prog.struct_index.contains_key(prim)
-            || self.prog.aliases.contains_key(prim)
-            || self.prog.traits.contains_key(prim)
-        {
-            return None;
-        }
-        let std_has = match t {
-            Ty::F32 | Ty::F64 => matches!(
-                name,
-                "RADIX" | "MANTISSA_DIGITS" | "DIGITS" | "EPSILON" | "MIN" | "MIN_POSITIVE" | "MAX" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" | "NAN" | "INFINITY" | "NEG_INFINITY"
-            ),
-            Ty::Char => matches!(name, "MIN" | "MAX" | "REPLACEMENT_CHARACTER" | "UNICODE_VERSION"),
-            t if t.is_int() => matches!(name, "MIN" | "MAX" | "BITS"),
-            Ty::Bool | Ty::Str => false,
-            _ => return None,
-        };
-        (!std_has).then(|| format!("no associated function or constant named `{name}` found for type `{prim}` in the current scope (E0599)"))
+        (!p.segs.iter().any(|s| !s.args.is_empty()) && self.prog.prim_lacks_const(prim, name))
+            .then(|| format!("no associated function or constant named `{name}` found for type `{prim}` in the current scope (E0599)"))
     }
 
     /// The integer type the first two segments of a three-segment path name as an associated type (`Self::Value`

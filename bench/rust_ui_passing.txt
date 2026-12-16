@@ -184,6 +184,7 @@ compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-47814.rs
 compile-fail	associated-consts/issue-58022.rs
 compile-fail	associated-consts/issue-63496.rs
+compile-fail	associated-consts/no-assoc-item-bytes-on-usize.rs
 compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
@@ -3862,6 +3863,7 @@ check-pass	generic-associated-types/issue-93341.rs
 check-pass	generic-associated-types/issue-93342.rs
 check-pass	generic-associated-types/issue-93874.rs
 run-pass	generic-associated-types/iterable.rs
+compile-fail	generic-associated-types/method-unsatisfied-assoc-type-predicate.rs
 compile-fail	generic-associated-types/mismatched-where-clause-regions.rs
 compile-fail	generic-associated-types/missing-bounds.rs
 compile-fail	generic-associated-types/missing_lifetime_args.rs

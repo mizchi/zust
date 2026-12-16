@@ -132,6 +132,9 @@ pub struct TraitDb {
     assoc_supers: FxMap<String, Vec<String>>,
     /// Defaulted associated types also participate in projection name lookup.
     default_assoc_types: FxSet<(String, String)>,
+    /// By impl item, the generic associated types whose value names none of their own parameters (`type Y<T> =
+    /// bool;`): that value for any arguments. Read only for a binding the value does not meet (closed_gat_value)
+    closed_gats: FxMap<usize, Vec<(String, Ty)>>,
     /// Lazily narrow goals on nominal types in large impl groups.
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
     projected_subject_traits: FxSet<String>,
@@ -976,7 +979,14 @@ impl TraitDb {
             let mut assocs = vec![];
             for a in defs.get(&ii).into_iter().flatten() {
                 // (a generic associated type is not normalized here)
-                if a.generics.iter().any(|g| g == "#gat") {
+                if let Some(k) = a.generics.iter().position(|g| g == "#gat") {
+                    let text = format!("{:?}", a.value);
+                    if a.generics[..k].iter().map(String::as_str).eq(gn.iter().copied())
+                        && !a.generics[k + 1..].iter().any(|g| text.contains(&format!("\"{g}\"")))
+                        && let Ok(v) = p.resolve_impl_bound_ty(&a.value, &gn, &s.impl_generics, s.impl_self_ty.as_ref())
+                    {
+                        db.closed_gats.entry(ii).or_default().push((a.name.clone(), v));
+                    }
                     continue;
                 }
                 let agn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
@@ -4476,6 +4486,24 @@ impl Cx<'_> {
             return r;
         }
         if !self.db.user.contains(&w.tr) || !w.eqs_read {
+            // (an iterator's binding of std's that normalizes to another type, `IntoIter<u8>: Iterator<Item = i32>`, of a
+            // type whose Item zustc knows: no. A blanket impl with that bound, `impl<T: Iterator<Item = i32>> M for T`,
+            // is not the type's, nor are its methods (E0599). Not of a parameter's, a placeholder's or an opaque
+            // value's, which other bounds may decide. Nor one a reference to the type meets, `&Vec<u8>: IntoIterator<Item =
+            // &u8>`: a method call's receiver `v: &Vec<u8>` may be the impl's Self, which zustc's probe does not try
+            // after Vec<u8>)
+            let by_ref = |x: Ty| w.tr == "IntoIterator" && !matches!(w.ty, Ty::Ref(..))
+                && [false, true].iter().any(|&m| self.std_iterator_item(Ty::Ref(m, crate::types::intern(w.ty)), "IntoIterator") == Some(x));
+            if w.eqs_read && matches!(w.tr.as_str(), "Iterator" | "IntoIterator") && !self.db.user.contains(&w.tr)
+                && self.concrete(w.ty)
+                && w.eqs.iter().any(|(n, x)| n == "Item" && self.concrete(*x)
+                    && self.normalize_binding(w.ty, n, &w.tr, args).map(|(u, _)| u)
+                        .or_else(|| args.is_none_or(<[Ty]>::is_empty).then(|| self.std_iterator_item(w.ty, &w.tr)).flatten())
+                        .is_some_and(|u| u != *x && self.concrete(u))
+                    && !by_ref(*x))
+            {
+                return Ans::No;
+            }
             return if self.strict && r == Ans::Yes { Ans::Overflow } else { r };
         }
         let mut bindings = Ans::Yes;
@@ -4494,10 +4522,69 @@ impl Cx<'_> {
                     }
                 }
                 Some(_) => return Ans::No,
+                // (a generic associated type's binding, `X<Y<i32> = i32>`, which the parser reads as `Y = i32`, of
+                // an impl whose value names none of its parameters, `type Y<T> = bool;`: another type, no)
+                None if self.concrete(*x)
+                    && self.closed_gat_value(w.ty, n, &w.tr, args).is_some_and(|u| u != *x && self.concrete(u)) =>
+                {
+                    return Ans::No;
+                }
                 None => bindings = Ans::Overflow,
             }
         }
         r.and(bindings)
+    }
+
+    /// The Item of std's Iterator / IntoIterator for t as the program knows it, where the solver's clauses (the
+    /// program's traits only) give none: an impl of the program's for its type (`impl Iterator for C { type Item = u8;
+    /// }`), the prelude's (`IntoIter<u8>`), or std's IntoIterator of a collection or an array (`Vec<u8>`, `[u8; 2]`)
+    fn std_iterator_item(&self, t: Ty, tr: &str) -> Option<Ty> {
+        let item = self.p.normalize(t, tr, "Item");
+        if tr != "IntoIterator" {
+            return item;
+        }
+        item.or_else(|| self.p.normalize(t, "Iterator", "Item")).or_else(|| self.p.std_into_iter_assoc(t, "Item"))
+    }
+
+    /// The value of generic associated type `name` of the one impl of tr for t, where it names none of its own
+    /// parameters (TraitDb::closed_gats). None where no impl or more than one may be t's, or one is not fully read
+    fn closed_gat_value(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if self.db.closed_gats.is_empty() || !self.concrete(t) {
+            return None;
+        }
+        let mut found = None;
+        for c in self.db.clauses.get(tr)? {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            if !mtch(self.p, c.self_ty?, t, &mut sol, false, 0) {
+                continue;
+            }
+            let head_args = c.args.as_deref()?;
+            match args {
+                Some(args) if head_args.len() == args.len() => {
+                    if !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0)) {
+                        continue;
+                    }
+                }
+                None if head_args.is_empty() => {}
+                _ => return None,
+            }
+            if found.is_some() || !c.exact || !c.where_ok {
+                return None;
+            }
+            let &(_, v) = self.db.closed_gats.get(&c.item)?.iter().find(|g| g.0 == name)?;
+            // (a value over the impl's parameters, `impl<U> X for W<U> { type Y<T> = U; }`: of the ones t gives them)
+            let v = if self.p.has_param(v) { self.isubst(v, &sol, 0)? } else { v };
+            if self.p.has_param(v) {
+                return None;
+            }
+            found = Some(v);
+        }
+        found
+    }
+
+    /// t names no parameter, placeholder, associated type or opaque type: a type whose impls are known
+    fn concrete(&self, t: Ty) -> bool {
+        ground(self.p, t, 0) && !self.p.names_placeholder(t, 0) && !self.p.mentions_assoc(t)
     }
 
     /// A binding on a subtrait can name an inherited item. A qualified projection
