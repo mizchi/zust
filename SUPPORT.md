@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-15, 10bbbf2<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-16, 817d3d0<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -49,7 +49,7 @@ same run.
 | const generics | <!-- ui:const-generics -->88.1% (89 / 101) | <!-- cf:const-generics -->86.8% (112 / 129) | `generic_const_exprs`; `type_name` of a const generic instance ([const-generic-type_name](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/const-generics/const-generic-type_name.rs)) |
 | generic associated types | <!-- ui:generic-associated-types -->100.0% (45 / 45) | <!-- cf:generic-associated-types -->90.2% (55 / 61) | |
 | casts | <!-- ui:cast -->96.6% (28 / 29) | <!-- cf:cast -->91.7% (44 / 48) | `as _` / `as *const _` take the source or expected type; a pointer of unknown kind is E0641 |
-| `impl Trait` | <!-- ui:impl-trait -->93.2% (110 / 118) | <!-- cf:impl-trait -->98.2% (160 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
+| `impl Trait` | <!-- ui:impl-trait -->94.1% (111 / 118) | <!-- cf:impl-trait -->98.2% (160 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
 | layout | <!-- ui:packed,layout -->87.1% (27 / 31) | <!-- cf:packed,layout -->85.0% (17 / 20) | no niche optimization (see enums) |
 
 Also supported, with no directory of their own: type aliases and paths (`impl foo::Point`) as impl self types,
@@ -428,19 +428,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>impl-trait</code>: 11 failing (pass tests 110 / 118 · compile-fail 160 / 163)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| check | unsupported expression in constant | 3 | [in-ctfe/array-len-size-of.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len-size-of.rs), [in-ctfe/array-len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len.rs), [in-ctfe/enum-discr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/enum-discr.rs) |
-| fail | accepted: no error reported | 3 | [in-trait/cannot-capture-intersection.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-trait/cannot-capture-intersection.rs), [issues/issue-100075.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/issues/issue-100075.rs), [recursive-ice-101862.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/recursive-ice-101862.rs) |
-| run | cannot infer the `…` return type of `…` | 2 | [closure-in-impl-trait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/closure-in-impl-trait.rs), [issues/issue-36792.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/issues/issue-36792.rs) |
-| check | cannot infer the `…` return type of `…` | 1 | [lifetime-ambiguity-regression.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/lifetime-ambiguity-regression.rs) |
-| check | cannot infer the return type of this closure; annotate it (`…`) | 1 | [nested-hkl-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nested-hkl-lifetime.rs) |
-| run | no method `…` on type `…` | 1 | [nesting.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nesting.rs) |
-
-</details>
-
 <details><summary><code>span</code>: 11 failing (pass tests 5 / 5 · compile-fail 74 / 85)</summary>
 
 | kind | reason | tests | examples |
@@ -478,6 +465,19 @@ at no annotated line. Each reason links to some of the tests.
 | fail, wrong line | couldn't read `…`: No such file or directory (os error N) | 1 | [extented-attribute-macro-error.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/attributes/extented-attribute-macro-error.rs) |
 | fail, wrong line | in `…`: nested items are not supported (Struct) | 1 | [dont-allow-inline-and-repr-at-invalid-positions.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/attributes/dont-allow-inline-and-repr-at-invalid-positions.rs) |
 | run | no `…` function | 1 | [inner-attrs-impl-cfg.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/attributes/inner-attrs-impl-cfg.rs) |
+
+</details>
+
+<details><summary><code>impl-trait</code>: 10 failing (pass tests 111 / 118 · compile-fail 160 / 163)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| check | unsupported expression in constant | 3 | [in-ctfe/array-len-size-of.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len-size-of.rs), [in-ctfe/array-len.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/array-len.rs), [in-ctfe/enum-discr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-ctfe/enum-discr.rs) |
+| fail | accepted: no error reported | 3 | [in-trait/cannot-capture-intersection.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/in-trait/cannot-capture-intersection.rs), [issues/issue-100075.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/issues/issue-100075.rs), [recursive-ice-101862.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/recursive-ice-101862.rs) |
+| check | cannot infer the `…` return type of `…` | 1 | [lifetime-ambiguity-regression.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/lifetime-ambiguity-regression.rs) |
+| check | cannot infer the return type of this closure; annotate it (`…`) | 1 | [nested-hkl-lifetime.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nested-hkl-lifetime.rs) |
+| run | cannot infer the `…` return type of `…` | 1 | [issues/issue-36792.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/issues/issue-36792.rs) |
+| run | no method `…` on type `…` | 1 | [nesting.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/impl-trait/nesting.rs) |
 
 </details>
 
