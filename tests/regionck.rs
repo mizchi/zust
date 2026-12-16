@@ -18389,3 +18389,118 @@ fn part183_closure_kinds_against_async_fn_bounds() {
         ("pub fn need<F: AsyncFn(&mut i32)>(_: F) {}\npub fn t() {\n    need(async |x: &mut i32| { *x += 1; });\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part184_auto_trait_cycles_by_scope_and_reference_locals() {
+    // (Review follow-ups of part 168: the locals a body binds are in scope until its block ends, a `return` gives the
+    // value it names where it is, a result whose written bounds give the auto trait leaks nothing, a `let ref` local is
+    // a reference, the results' hidden types are followed to any depth, and E0283's position is the argument's first
+    // token. 10 error cases and 11 accepted, each as rustc 1.97, by line)
+    part118_cases(&[
+        // (a block's `let` out of scope at its end; a `return` of the local before it is bound again; a written `+ Send` on a
+        // result another forwards; `let ref`, a reference to the value)
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = 0u8; { let x = b(); let _ = x; } need(x); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a(flag: bool) -> impl Clone { let x = 0u8; if flag { return x; } let x = b(); let _ = x; 0u8 }\nfn b() -> impl Clone { need(a(true)); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { need(b()); 0u8 }\nfn b() -> impl Clone { c() }\nfn c() -> impl Clone + Send { need(a()); 0u8 }\n", None, None),
+        ("fn make() -> impl Clone { 0u8 }\nfn f() { let ref x = make(); let _: &_ = x; }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { need(b()); 0u8 }\nfn b() -> impl Clone { let x = c(); x }\nfn c() -> impl Clone + Send { need(a()); 0u8 }\n", None, None),
+        // (locals bound again by a closure's parameter, a `match` arm, an `if let`, a `for` or a tuple pattern; a closure's
+        // `return`)
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); let f = |x: u8| need(x); f(1); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); match 1u8 { x => need(x) } let _ = x; 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); if let Some(x) = Some(1u8) { need(x); } let _ = x; 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); for x in [1u8] { need(x); } let _ = x; 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); let (x, _) = (1u8, 2u8); need(x); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); let f = || { return x; }; let _ = f; 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", None, None),
+        // (the call of the fn where a local of its name is out of scope or not yet bound; a block's value; a `let ref`'s
+        // auto trait through the reference; a chain of 18 results)
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { { let need = |_: u8| {}; need(1); } need(b()); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { need(b()); let need = |_: u8| {}; need(1); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let y = { let x = b(); x }; need(y); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let x = b(); { let x = 1u8; need(x); } need(x); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { let ref x = b(); need(x); 0u8 }\nfn b() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone { need(b0()); 0u8 }\nfn b0() -> impl Clone { b1() }\nfn b1() -> impl Clone { b2() }\nfn b2() -> impl Clone { b3() }\nfn b3() -> impl Clone { b4() }\nfn b4() -> impl Clone { b5() }\nfn b5() -> impl Clone { b6() }\nfn b6() -> impl Clone { b7() }\nfn b7() -> impl Clone { b8() }\nfn b8() -> impl Clone { b9() }\nfn b9() -> impl Clone { b10() }\nfn b10() -> impl Clone { b11() }\nfn b11() -> impl Clone { b12() }\nfn b12() -> impl Clone { b13() }\nfn b13() -> impl Clone { b14() }\nfn b14() -> impl Clone { b15() }\nfn b15() -> impl Clone { b16() }\nfn b16() -> impl Clone { b17() }\nfn b17() -> impl Clone { need(a()); 0u8 }\n", Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`")), Some((2, "cycle detected when computing type of opaque `a::{opaque#0}`"))),
+        // (E0283 at the argument: a tuple's `(` on its own line)
+        ("fn need<T: Send>(_: T) {}\nfn a() -> impl Clone {\n    need(((), a()));\n    0u8\n}\n", Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((3, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        ("fn need2<T: Send, U: Send>(_: T, _: U) {}\nfn a() -> impl Clone {\n    need2(\n        ',',\n        (a(), 1),\n    );\n    0u8\n}\n", Some((5, "type annotations needed: cannot satisfy `impl Clone: Send`")), Some((5, "type annotations needed: cannot satisfy `impl Clone: Send`"))),
+        // (a `let ref` local is a reference to a result: E0308 against a scalar, and its deref the result)
+        ("fn make() -> impl Clone { 0u8 }\nfn f() { let ref x = make(); let _: u8 = x; }\n", Some((2, "mismatched types: expected `u8`, found `&impl Clone`")), Some((2, "mismatched types: expected `u8`, found `&impl Clone`"))),
+        ("fn make() -> impl Clone { 0u8 }\nfn f() -> u8 { let y = { let ref x = make(); x }; *y }\n", Some((2, "mismatched types: expected `u8`, found `impl Clone`")), Some((2, "mismatched types: expected `u8`, found `impl Clone`"))),
+    ]);
+}
+
+#[test]
+fn part184_impl_trait_bounds_of_one_trait_twice_and_trait_defaults() {
+    part118_cases(&[
+        // (the refining lint compares the impl's bounds with the trait's bound of the same trait arguments: one
+        // trait named twice with different arguments is not a refinement)
+        ("#![deny(refining_impl_trait)]\npub trait Mark<A> { type Assoc; }\nimpl Mark<u8> for () { type Assoc = (); }\nimpl Mark<u16> for () { type Assoc = u8; }\npub trait Make { fn make() -> impl Mark<u8> + Mark<u16, Assoc = u8>; }\npub struct S;\nimpl Make for S { fn make() -> impl Mark<u8> + Mark<u16, Assoc = u8> { () } }\n", None, None),
+        // (`impl Mark` with a default `A = u8` meets a `T: Mark<u8>` parameter of the type it is given to)
+        ("pub trait Mark<A = u8> {}\nimpl Mark for () {}\npub struct W<T: Mark<u8>>(T);\npub trait F { fn f() -> W<impl Mark>; }\n", None, None),
+        ("pub trait Mark<A = u8> {}\nimpl Mark for () {}\npub struct W<T: Mark<u8>>(T);\npub fn f() -> W<impl Mark> { W(()) }\n", None, None),
+        // (a default other than the required argument, and `A = Self`, do not)
+        ("pub trait Mark<A = u8> {}\nimpl Mark for () {}\npub struct W<T: Mark<u16>>(T);\npub trait F { fn f() -> W<impl Mark>; }\n", Some((4, "the trait bound `impl Mark: Mark<u16>` is not satisfied")), Some((4, "the trait bound `impl Mark: Mark<u16>` is not satisfied"))),
+        ("pub trait Mark<A = Self> {}\nimpl Mark for () {}\npub struct W<T: Mark<u8>>(T);\npub trait F { fn f() -> W<impl Mark>; }\n", Some((4, "the trait bound `impl Mark: Mark<u8>` is not satisfied")), Some((4, "the trait bound `impl Mark: Mark<u8>` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part184_array_length_comparisons_method_bounds_of_opaque_receivers_and_one_letter_types() {
+    let get = "trait P { type A; }\nimpl P for u8 { type A = u8; }\nimpl P for u16 { type A = u16; }\ntrait Get { fn get<U: P<A = u8>>(&self, u: U); }\nstruct H;\nimpl Get for H { fn get<U: P<A = u8>>(&self, _u: U) {} }\n";
+    let e0271 = Some((8, "type mismatch resolving `<V as P>::A == u8`"));
+    let cases = [
+        // (a comparison in an array length is no generic argument list: the refining lint still sees the result)
+        ("#![deny(refining_impl_trait)]\npub trait T { fn f(x: [u8; 1]) -> impl Sized; }\npub struct S;\nimpl T for S { fn f(_x: [u8; (1 < 2) as usize]) -> u8 { 0 } }\n".to_string(), Some((4, "impl trait in impl method signature does not match trait method signature")), Some((4, "impl trait in impl method signature does not match trait method signature"))),
+        // (the method's own bound `U: P<A = u8>` is checked at a receiver that is a generic fn's or a plain fn's
+        // result, whatever the receiver's type)
+        (format!("{get}fn mk<T>(_t: T) -> H {{ H }}\nfn g<V: P<A = u16>>(v: V) {{ mk(1u8).get(v); }}\n"), e0271, e0271),
+        (format!("{get}fn mk() -> H {{ H }}\nfn g<V: P<A = u16>>(v: V) {{ mk().get(v); }}\n"), e0271, e0271),
+        (format!("{get}fn mk<T>(_t: T) -> impl Get {{ H }}\nfn g<V: P<A = u16>>(v: V) {{ mk(1u8).get(v); }}\n"), e0271, e0271),
+        // (a type of the program's whose name is one letter is no parameter left unsubstituted: the mismatch in a
+        // generic body is reported)
+        ("struct H;\nfn mk<T>(_t: T) -> H { H }\nfn h<V>(_v: V) { let _: u8 = mk(1u8); }\n".to_string(), Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        // (a where clause of the impl's header gives the type Clone: `self.clone()` is the value's clone)
+        ("struct P<T>(T);\nimpl<T> P<T> where P<T>: Clone { fn g(&self) -> P<T> { self.clone() } }\n".to_string(), None, None),
+        ("struct Pair<T>(T);\nimpl<T> Pair<T> where Pair<T>: Clone { fn g(p: &Pair<T>) -> Pair<T> { p.clone() } }\n".to_string(), None, None),
+        ("struct Pair<T>(T);\nimpl<T> Pair<T> where Self: Clone { fn g(&self) -> Self { self.clone() } }\n".to_string(), None, None),
+        ("struct Pair<T>(T);\ntrait Q { fn g(&self) -> Self; }\nimpl<T> Q for Pair<T> where Pair<T>: Clone { fn g(&self) -> Self { self.clone() } }\n".to_string(), None, None),
+        ("struct Pair<T>(T);\nimpl<T> Pair<T> where Pair<T>: Clone { fn g(&self) -> u8 { self.clone() } }\n".to_string(), Some((2, "mismatched types")), Some((2, "mismatched types"))),
+    ];
+    let cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = cases.iter().map(|(s, a, b)| (s.as_str(), *a, *b)).collect();
+    part118_cases(&cases);
+}
+
+#[test]
+fn part184_untyped_literal_tails_of_impl_trait_take_the_one_type_with_the_bound() {
+    // (Review follow-ups of part 175, each as rustc 1.97 in both editions, by line)
+    part118_cases(&[
+        // (the one type of an untyped literal's kind with the bound is the literal's type: its range, rustc's
+        // overflowing_literals, at the literal or its `-`; a program's trait, std's conversion traits)
+        ("trait Tag {}\nimpl Tag for u8 {}\nfn f() -> impl Tag { 256 }\n", Some((3, "literal out of range for `u8`")), Some((3, "literal out of range for `u8`"))),
+        ("trait Tag {}\nimpl Tag for i8 {}\nfn f() -> impl Tag { -129 }\n", Some((3, "literal out of range for `i8`")), Some((3, "literal out of range for `i8`"))),
+        ("trait Tag {}\nimpl Tag for f32 {}\nfn f() -> impl Tag { 1e40 }\n", Some((3, "literal out of range for `f32`")), Some((3, "literal out of range for `f32`"))),
+        ("fn f() -> impl Into<u8> { 0x100 }\n", Some((1, "literal out of range for `u8`")), Some((1, "literal out of range for `u8`"))),
+        ("fn f() -> impl Into<i8> {\n    { 200 }\n}\n", Some((2, "literal out of range for `i8`")), Some((2, "literal out of range for `i8`"))),
+        // (a negated literal whose type is unsigned: `Neg` of it)
+        ("trait Tag {}\nimpl Tag for u8 {}\nfn f() -> impl Tag { -1 }\n", Some((3, "the trait bound `u8: Neg` is not satisfied")), Some((3, "the trait bound `u8: Neg` is not satisfied"))),
+        ("fn f() -> impl Into<u8> { -1 }\n", Some((1, "the trait bound `u8: Neg` is not satisfied")), Some((1, "the trait bound `u8: Neg` is not satisfied"))),
+        // (several types with the bound leave the literal its fallback, none `{integer}`'s, each type asked by itself)
+        ("trait Tag {}\nimpl Tag for u8 {}\nimpl Tag for u16 {}\nfn f() -> impl Tag { 256 }\n", Some((4, "the trait bound `i32: Tag` is not satisfied")), Some((4, "the trait bound `i32: Tag` is not satisfied"))),
+        ("trait Tag {}\nimpl Tag for &u8 {}\nfn f() -> impl Tag { 1 }\n", Some((3, "the trait bound `{integer}: Tag` is not satisfied")), Some((3, "the trait bound `{integer}: Tag` is not satisfied"))),
+        // (a fn in a fn body: its error at its written line)
+        ("fn g() {\n    fn f() -> impl std::ops::Add<u64> { 1u8 }\n}\n", Some((2, "cannot add `u64` to `u8`")), Some((2, "cannot add `u64` to `u8`"))),
+        ("fn g() {\n    fn f() -> impl Into<u8> { 256 }\n}\n", Some((2, "literal out of range for `u8`")), Some((2, "literal out of range for `u8`"))),
+        // (an inherent method's result)
+        ("trait Tag {}\nimpl Tag for u8 {}\npub struct S;\nimpl S {\n    pub fn f(&self) -> impl Tag { 256 }\n}\n", Some((5, "literal out of range for `u8`")), Some((5, "literal out of range for `u8`"))),
+        // (literals in the range, the fallback with the bound, a bound with arguments, a blanket impl, the lint
+        // allowed)
+        ("trait Tag {}\nimpl Tag for u8 {}\nfn f() -> impl Tag { 255 }\n", None, None),
+        ("trait Tag {}\nimpl Tag for i8 {}\nfn f() -> impl Tag { -128 }\n", None, None),
+        ("trait Tag {}\nimpl Tag for i32 {}\nimpl Tag for u8 {}\nfn f() -> impl Tag { 256 }\n", None, None),
+        ("trait Tag<T> {}\nimpl Tag<u8> for u8 {}\nimpl Tag<u16> for u16 {}\nfn f() -> impl Tag<u16> { 300 }\n", None, None),
+        ("trait Tag {}\nimpl<T: Copy> Tag for T {}\nfn f() -> impl Tag { 1 }\n", None, None),
+        ("#![allow(overflowing_literals)]\ntrait Tag {}\nimpl Tag for u8 {}\nfn f() -> impl Tag { 256 }\n", None, None),
+        ("trait Tag {}\nimpl Tag for i64 {}\nfn f() -> impl Tag { -1 }\n", None, None),
+        ("fn f() -> impl Into<u8> { 0xFF }\n", None, None),
+    ]);
+}
