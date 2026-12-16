@@ -9,6 +9,7 @@ anstyle-parse
 anstyle-query
 anyhow
 arrayvec
+async-trait
 atomic-waker
 autocfg
 axum
@@ -52,6 +53,7 @@ der
 deranged
 derive_more[from]
 digest
+displaydoc
 dyn-clone
 either
 embassy-embedded-hal
@@ -78,6 +80,7 @@ futures-channel
 futures-core
 futures-executor
 futures-io
+futures-macro
 futures-sink
 futures-task
 futures-util
@@ -156,6 +159,7 @@ phf
 phf_generator
 phf_shared
 pin-project
+pin-project-internal
 pin-project-lite
 pkg-config
 portable-atomic
@@ -166,6 +170,7 @@ prettyplease
 proc-macro-crate
 proc-macro2
 prost
+prost-derive
 quick-xml
 quinn
 quinn-proto
@@ -179,6 +184,7 @@ rayon
 rayon-core
 redox_syscall
 ref-cast
+ref-cast-impl
 regex
 regex-automata
 regex-syntax
@@ -191,6 +197,7 @@ rustls
 rustls-native-certs
 rustls-pki-types
 rustls-webpki
+rustversion
 ryu
 same-file
 schemars
@@ -199,6 +206,7 @@ semver
 serde
 serde[derive]
 serde_core
+serde_derive
 serde_json
 serde_spanned
 serde_urlencoded
@@ -220,19 +228,23 @@ static_assertions
 static_cell
 strsim
 strum
+strum_macros
 subtle
 syn
 sync_wrapper
 synstructure
 tempfile
 thiserror
+thiserror-impl
 thread_local
 time
 time-core
+time-macros
 tinystr
 tinyvec
 tinyvec_macros
 tokio
+tokio-macros
 tokio-rustls
 tokio-stream
 tokio-util
@@ -246,6 +258,7 @@ tower-http
 tower-layer
 tower-service
 tracing
+tracing-attributes
 tracing-core
 tracing-log
 tracing-subscriber
@@ -274,10 +287,14 @@ winnow
 wit-bindgen
 writeable
 yoke
+yoke-derive
 zerocopy
+zerocopy-derive
 zerofrom
+zerofrom-derive
 zeroize
 zerotrie
 zerovec
+zerovec-derive
 zlib-rs
 zmij
