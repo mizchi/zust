@@ -3134,7 +3134,7 @@ impl Cx<'_> {
         let Expr::Try(texpr) = t else { unreachable!() };
         let prog = self.prog;
         if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
-            && let Some((output, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
+            && let Some((_, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
         {
             let source = if optional {
                 "match () {
@@ -3152,7 +3152,9 @@ impl Cx<'_> {
             };
             let Expr::Match(_, arms) = crate::parse::parse_expr_at(source, expr_start(texpr))? else { unreachable!() };
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
-            return self.expr(expression, Some(output));
+            // The operand's inferred payload can still reflect the enclosing function's result.
+            // Use the actual match binding to infer the Ready arm's type.
+            return self.expr(expression, expected);
         }
         let operand_hint = match self.try_operand_hint(texpr, expected) {
             None => self.try_fallback_hint(texpr, expected),

@@ -50,6 +50,7 @@ fn main() {
     let mut t = Twice(Count(1), vec!["first".to_string()]);
     println!("{}", Pin::new(&mut t).poll(&mut cx).is_pending());
     more();
+    discarded_ready();
     if let Poll::Ready(v) = Pin::new(&mut t).poll(&mut cx) {
         println!("{v:?}");
     }
@@ -83,4 +84,41 @@ pub fn more() {
         println!("{:?}", next(&mut items));
     }
     println!("{:?} {:?}", unit(true), unit(false));
+}
+
+trait AsyncRead {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, count: &mut usize) -> Poll<std::io::Result<()>>;
+}
+
+struct Reader(u32);
+
+impl AsyncRead for Reader {
+    fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, count: &mut usize) -> Poll<std::io::Result<()>> {
+        self.0 += 1;
+        match self.0 {
+            1 => Poll::Pending,
+            2 => {
+                *count = 3;
+                Poll::Ready(Ok(()))
+            }
+            _ => Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))),
+        }
+    }
+}
+
+fn read<T: AsyncRead + ?Sized>(reader: Pin<&mut T>, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
+    let count = {
+        let mut count = 0;
+        ready!(reader.poll_read(cx, &mut count)?);
+        count
+    };
+    Poll::Ready(Ok(count))
+}
+
+fn discarded_ready() {
+    let mut reader = Reader(0);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(read(Pin::new(&mut reader), &mut cx), Poll::Pending));
+    assert!(matches!(read(Pin::new(&mut reader), &mut cx), Poll::Ready(Ok(3))));
+    assert!(matches!(read(Pin::new(&mut reader), &mut cx), Poll::Ready(Err(_))));
 }
