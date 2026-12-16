@@ -1264,6 +1264,8 @@ pub struct Program {
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
     pub borrow_imported: bool,
+    /// Source scopes that import the standard BorrowMut trait.
+    pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -4175,6 +4177,7 @@ impl Program {
             op_assign_imports: 0,
             op_imports: 0,
             borrow_imported: false,
+            borrow_mut_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             impld_traits: FxSet::default(),

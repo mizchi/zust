@@ -5463,16 +5463,24 @@ pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
     }
 }
 
-fn standard_borrows_mutably(p: &Program, receiver: Ty, target: Ty) -> bool {
-    match (receiver, target) {
-        (Ty::Ref(true, inner) | Ty::Box(inner), target) => *inner == target,
-        (Ty::Array(element, _), Ty::Slice(target)) => element == target,
-        (Ty::Struct(id), Ty::Slice(element)) if prelude_struct_name(p, id) == "Vec" => {
-            p.structs[id as usize].args.as_slice() == [*element]
-        }
-        (Ty::Struct(id), Ty::Str) => prelude_struct_name(p, id) == "String",
+fn borrow_mut_view(p: &Program, receiver: Ty) -> Option<StandardBorrowView> {
+    match receiver {
+        Ty::Ref(true, _) | Ty::Box(_) | Ty::Array(..) => borrow_view(p, receiver),
+        Ty::Struct(id) if matches!(prelude_struct_name(p, id), "String" | "Vec") => borrow_view(p, receiver),
+        _ => None,
+    }
+}
+
+pub fn standard_borrows_mutably(p: &Program, receiver: Ty, target: Ty) -> bool {
+    match (borrow_mut_view(p, receiver), target) {
+        (Some(StandardBorrowView::Exact(found)), target) => found == target,
+        (Some(StandardBorrowView::SliceOf(found)), Ty::Slice(element)) => found == *element,
         _ => false,
     }
+}
+
+pub fn has_standard_borrow_mut_view(p: &Program, receiver: Ty) -> bool {
+    borrow_mut_view(p, receiver).is_some()
 }
 
 /// An open Borrow goal is solved by the reflexive impl when no other impl can match.
