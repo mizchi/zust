@@ -5855,7 +5855,9 @@ impl Program {
                     let mut inherited_bound = None;
                     for name in names {
                         if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
-                            if p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name) {
+                            if !p.trait_super_args.is_empty()
+                                && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
+                            {
                                 let bound = inherited_bound.get_or_insert_with(|| {
                                     let params: Vec<_> = sums[header as usize].trait_generics.iter()
                                         .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
@@ -22150,8 +22152,8 @@ impl Program {
 
     /// Resolve a type written in a default method with its supertrait's arguments.
     pub fn resolve_trait_body_type(&self, ty: &TySyn, trait_name: &str, env: &TyEnv, edition: u16) -> R<Ty> {
-        if (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
-            && syn_has_assoc(ty)
+        if syn_has_assoc(ty)
+            && (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
             && let Some(projection) = self.qualify_inherited_body_projections(ty, trait_name)
         {
             return self.resolve_env_edition(&projection, env, edition);
