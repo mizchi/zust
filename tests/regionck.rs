@@ -19220,3 +19220,90 @@ fn part193_methods_of_projection_bounds_and_deref_coercions() {
         ("fn f<I: Iterator>(i: I) -> I::Item where I::Item: Clone + Default {\n    let v: Vec<I::Item> = i.collect();\n    v.get(0).unwrap_or(&Default::default()).clone()\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part194_projections_of_gats_and_of_impl_and_trait_methods() {
+    // A projection that no bound gives a value against a concrete type or another parameter: a generic associated
+    // type's (`T::Y<i32>`, `<T as X>::Y<i32>`, `Self::Y<i32>` of a trait's default method) and a plain one's in the
+    // methods of impls and traits (`T::Z` of `impl<T: X> S<T>`, `U::Z` of a method's or a trait's own parameter,
+    // `Option<I::Item>` of `self.0.next()`): E0308 to rustc. Accepted where a bound binds it (`T: X<Y<i32> = Vec<i32>>`,
+    // `impl<T: X<Z = Vec<i32>>>`, a method's `where I: Iterator<Item = u8>`) or the types are the same projection. Each
+    // as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<i32>) {\n    let b: Vec<i32> = a;\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait X { type Y<T>; }\ntrait W: X {\n    fn h(a: Self::Y<i32>) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X {\n    type Y<T>;\n    fn h(a: Self::Y<i32>) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: <T as X>::Y<i32>) {\n    let b: Vec<i32> = a;\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<T::Z>) {\n    let b: Vec<i32> = a;\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn f(a: T::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn g<U: X>(a: U::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\ntrait V {\n    fn h<U: X>(a: U::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\ntrait V<U: X> {\n    fn h(a: U::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn f(a: T::Z) -> Vec<i32> {\n        a\n    }\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn f(a: <T as X>::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn f(a: T::Y<u8>) {\n        let b: Vec<u8> = a;\n    }\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<i32>) -> T::Z {\n    a\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X, U>(a: T::Y<i32>) -> U {\n    a\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("struct S<I>(I);\nimpl<I: Iterator> S<I> {\n    fn h(&mut self) -> Option<u8> {\n        self.0.next()\n    }\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<i32>) -> T::Y<i32> {\n    a\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X<Y<i32> = Vec<i32>>>(a: T::Y<i32>) {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nfn f<T>(a: T::Y<i32>) where T: X<Y<i32> = Vec<i32>> {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<i32>) -> Vec<i32> where T::Y<i32>: Into<Vec<i32>> {\n    a.into()\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nfn f<T: X>(a: T::Y<i32>) {\n    let b: T::Y<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X<Z = Vec<i32>>> S<T> {\n    fn f(a: T::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T> S<T> where T: X<Z = Vec<i32>> {\n    fn f(a: T::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn g<U: X<Z = i32>>(a: U::Z) {\n        let b: i32 = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait V: X<Z = Vec<i32>> {\n    fn h(a: Self::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait V where Self: X<Z = Vec<i32>> {\n    fn h(a: Self::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait V<U> where U: X<Z = Vec<i32>> {\n    fn h(a: U::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("struct S<I>(I);\nimpl<I: Iterator<Item = u8>> S<I> {\n    fn h(&mut self) -> Option<u8> {\n        self.0.next()\n    }\n}\n", None, None),
+        ("struct S<I>(I);\nimpl<I> S<I> where I: Iterator<Item = u8> {\n    fn h(&mut self) -> Option<u8> {\n        self.0.next()\n    }\n}\n", None, None),
+        ("struct S<I>(I);\nimpl<I: Iterator> S<I> {\n    fn h(&mut self) -> Option<u8> where I: Iterator<Item = u8> {\n        self.0.next()\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part194_supertrait_bindings_give_projections_values() {
+    // A bound whose trait has a supertrait with a binding (`trait Sub2: X<Z = Vec<i32>>`, `where Self: X<Z = ..>`, of a
+    // supertrait's supertrait too) gives the projection that value: `T::Z` of `T: X + Sub2` is a `Vec<i32>`, which
+    // zustc reported as E0308 before. Also a trait's default methods with such supertraits and impls of other kinds.
+    // Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait X { type Z; }\ntrait Sub2: X<Z = Vec<i32>> {}\nfn f<T: X + Sub2>(a: T::Z) {\n    let b: Vec<i32> = a;\n}\nfn g<T: Sub2 + X>(a: T::Z) {\n    let b: Vec<i32> = a;\n}\nfn h<T: X>(a: T::Z) where T: Sub2 {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2: X<Z = Vec<i32>> {}\nfn f<T: X + Sub2>(a: T::Z) {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2: X<Z = Vec<i32>> {}\nfn f<T: X>(a: T::Z) where T: Sub2 {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2 where Self: X<Z = Vec<i32>> {}\nfn f<T: X + Sub2>(a: T::Z) {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2: X<Z = Vec<i32>> {}\ntrait Sub3: Sub2 {}\nfn f<T: X + Sub3>(a: T::Z) {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait SubG: X<Y<i32> = Vec<i32>> {}\nfn f<T: X + SubG>(a: T::Y<i32>) {\n    let b: Vec<i32> = a;\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2: X<Z = Vec<i32>> {}\nstruct S<T>(T);\nimpl<T> S<T> where T: X, T: Sub2 {\n    fn f(a: T::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait X { type Z; type Y<T>; }\ntrait Sub2: X<Z = Vec<i32>> {}\ntrait V: X + Sub2 {\n    fn h(a: Self::Z) {\n        let b: Vec<i32> = a;\n    }\n}\n", None, None),
+        ("trait V: Iterator {\n    fn h(&mut self) -> Option<Self::Item> {\n        self.next()\n    }\n}\n", None, None),
+        ("use std::ops::Deref;\nstruct S<D>(D);\nimpl<D: Deref<Target = str>> S<D> {\n    fn h(&self) -> &str {\n        &*self.0\n    }\n}\n", None, None),
+        ("use std::ops::Deref;\nstruct S<D>(D);\nimpl<D: Deref> S<D> where D::Target: AsRef<str> {\n    fn h(&self) -> &str {\n        self.0.as_ref()\n    }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part194_deref_bounds_of_projections_and_trait_defaults_of_qualified_paths() {
+    // A reference to a projection where a reference to another type is wanted is E0308 unless the projection's bounds
+    // deref it: a bound of Deref, DerefMut or a trait with one of them among its supertraits, not one whose name has
+    // `Deref` in it (`NotDeref`, `DerefLike`). And `<S as B>::N` of an impl that leaves N to B's default is B's
+    // default, not the `N` of another trait S implements; a `Self::M` in that default is the trait's M, not an
+    // inherent constant of S's of the name. Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait NotDeref {}\ntrait Tr { type A: NotDeref; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait DerefLike {}\ntrait Tr { type A: DerefLike; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Tr { type A; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Tr { type A: std::ops::Deref<Target = u32>; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", None, None),
+        ("trait Tr { type A: std::ops::DerefMut<Target = u32>; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", None, None),
+        ("trait D: std::ops::Deref<Target = u32> {}\ntrait Tr { type A: D; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", None, None),
+        ("trait Tr {\n    const M: usize = 3;\n    const N: usize = Self::M;\n}\nstruct S;\nimpl S { const M: usize = 7; }\nimpl Tr for S {}\nfn f(_: [u8; <S as Tr>::N]) {}\nfn g() { f([0; 3]); }\n", None, None),
+        ("trait Tr {\n    const M: usize = 3;\n    const N: usize = Self::M;\n}\nstruct S;\nimpl S { const M: usize = 7; }\nimpl Tr for S {}\nfn f(_: [u8; <S as Tr>::N]) {}\nfn g() { f([0; 7]); }\n", Some((9, "mismatched types")), Some((9, "mismatched types"))),
+        ("trait A {\n    const M: usize;\n    const N: usize = 3;\n}\ntrait B {\n    const N: usize = 5;\n}\nstruct S;\nimpl A for S { const M: usize = 7; }\nimpl B for S {}\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 5]); }\n", None, None),
+        ("trait A {\n    const M: usize;\n    const N: usize = 3;\n}\ntrait B {\n    const N: usize = 5;\n}\nstruct S;\nimpl A for S { const M: usize = 7; }\nimpl B for S {}\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 3]); }\n", Some((12, "mismatched types")), Some((12, "mismatched types"))),
+        ("trait A {\n    const M: usize;\n    const N: usize = 3;\n}\ntrait B {\n    const N: usize = Self::K + 1;\n    const K: usize = 4;\n}\nstruct S;\nimpl A for S { const M: usize = 7; }\nimpl B for S {}\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 5]); }\n", None, None),
+        ("trait A {\n    const M: usize;\n    const N: usize = 3;\n}\ntrait B {\n    const N: usize = Self::K + 1;\n    const K: usize = 4;\n}\nstruct S;\nimpl A for S { const M: usize = 7; }\nimpl B for S {}\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 3]); }\n", Some((13, "mismatched types")), Some((13, "mismatched types"))),
+        ("trait A { const N: usize = 3; }\ntrait B { const N: usize = 5; }\nstruct S;\nimpl A for S {}\nimpl B for S {}\nfn f(_: [u8; <S as B>::N]) {}\nfn g(_: [u8; <S as A>::N]) {}\nfn h() { f([0; 5]); g([0; 3]); }\n", None, None),
+        ("trait B {\n    const K: usize = 4;\n    const N: usize = Self::K + 1;\n}\nstruct S;\nimpl B for S { const K: usize = 6; }\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 7]); }\n", None, None),
+    ]);
+}
