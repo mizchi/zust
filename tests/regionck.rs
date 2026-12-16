@@ -17818,5 +17818,18 @@ fn part177_one_type_of_values_with_diverging_values_and_their_own_bindings() {
         ("pub fn m(n: u8) { let a = async {}; let _x = match n { 0 => a, a => { let _ = a; async {} } }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
         ("pub fn m() { let a = async {}; let b = async {}; let _x = match (b, 1) { (a, _) => a, }; drop(a); }\n", None, None),
         ("pub fn m(o: Option<u8>) { let a = async {}; let _x = match o { None => a, Some(a) => { let _ = a; async {} } }; }\n", Some((1, "`match` arms have incompatible types")), Some((1, "`match` arms have incompatible types"))),
+        // (review follow-ups: a `ref` binding is a reference to the value, a block with a tail has the tail's type
+        // after a statement that diverges, a program's own `Result` alias fixes `Result::Ok`'s error type, and an
+        // `Ok` in a string is not an item)
+        ("pub fn one() -> impl std::fmt::Debug { 1u8 }\npub fn m() {\n    let a = one();\n    let _ = { let ref x = a; x }.clone();\n}\n", None, None),
+        ("pub fn one() -> impl std::fmt::Debug { 1u8 }\nfn takes<T: Clone>(_: T) {}\npub fn m() {\n    let a = one();\n    takes({ let ref x = a; x });\n}\n", None, None),
+        ("pub fn one() -> impl std::fmt::Debug { 1u8 }\npub fn m() {\n    let a = one();\n    let ref x = a;\n    let _ = x.clone();\n}\n", None, None),
+        ("pub fn one() -> impl std::fmt::Debug { 1u8 }\npub fn m() {\n    let a = one();\n    let _ = { let x = a; x }.clone();\n}\n", Some((4, "no method named `clone` found")), Some((4, "no method named `clone` found"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m() {\n    let _ = [{ return; one() }, two()];\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m(b: bool) {\n    let _ = if b { return; one() } else { two() };\n}\n", Some((4, "`if` and `else` have incompatible types")), Some((4, "`if` and `else` have incompatible types"))),
+        ("pub fn one() -> impl Copy { 1u8 }\npub fn two() -> impl Copy { 2u8 }\npub fn m() {\n    let _ = [{ return; }, two()];\n    let _ = [{ return }, one()];\n}\n", None, None),
+        ("type Result<T> = std::result::Result<T, u8>;\npub fn m() {\n    let _c = || {\n        let _: () = Err(1u8)?;\n        Result::Ok(())\n    };\n}\n", None, None),
+        ("type Result<T> = std::result::Result<T, u8>;\npub fn m() {\n    let _c = || {\n        let _: () = Err(1u8)?;\n        Ok(())\n    };\n}\n", Some((5, "type annotations needed")), Some((5, "type annotations needed"))),
+        ("pub fn m() {\n    let _s = \"fn Ok\";\n    // struct Ok\n    let _c = || {\n        let _: () = Err(1u8)?;\n        Ok(())\n    };\n}\n", Some((6, "type annotations needed")), Some((6, "type annotations needed"))),
     ]);
 }
