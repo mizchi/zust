@@ -503,10 +503,13 @@ compile-fail	async-await/async-closures/ice-async-closure-variance-issue-148488.
 build-pass	async-await/async-closures/implements-fnmut.rs
 compile-fail	async-await/async-closures/kind-due-to-arg-with-box-wrap.rs
 check-pass	async-await/async-closures/mac-body.rs
+check-pass	async-await/async-closures/moro-example.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
 compile-fail	async-await/async-closures/not-clone-closure.rs
+compile-fail	async-await/async-closures/not-fn.rs
 compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
+build-pass	async-await/async-closures/signature-deduction.rs
 compile-fail	async-await/async-closures/suggest-async-block-issue-140265.rs
 compile-fail	async-await/async-closures/suggest-impl-async-fn-issue-148493.rs
 compile-fail	async-await/async-closures/tainted-body-2.rs

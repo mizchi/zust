@@ -12551,6 +12551,15 @@ impl Cx<'_> {
             {
                 self.inherited_callback_inputs(&sig0, trait_name, &mut sol, inputs, bound);
             }
+            // (a closure written there that takes another number of parameters than the bound gives: E0593, at the
+            // call, as rustc's. An async closure's outer closure takes the parameters written)
+            if let (Some(x), Expr::Closure(_, ps, ..), true) = (&fbt, strip_paren(a), self.user_code)
+                && ps.len() != x.0.len()
+            {
+                let s = |n: usize| if n == 1 { "" } else { "s" };
+                let (want, has) = (x.0.len(), ps.len());
+                return Err(format!("closure is expected to take {want} argument{}, but it takes {has} argument{} (E0593)", s(want), s(has)));
+            }
             let fb = fbt.as_ref().map(|x| (x.0.clone(), x.1));
             if exp.is_none() && fb.is_none() && matches!(pt, Ty::Param(_)) && let Some(result) = result_hint
                 && let Some(item) = self.fn_item(strip_paren(a)) && self.prog.sigs[item as usize].is_generic()
@@ -12651,6 +12660,11 @@ impl Cx<'_> {
                     None => want.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('(')),
                 };
                 if let Some(t @ Ty::Struct(_)) = self.peek(a) {
+                    if by_ref.is_none()
+                        && let Some(e) = self.async_lend_error(t, want)
+                    {
+                        return Err(e);
+                    }
                     let has = if self.bk.fnonce.contains(&t) && (kind("Fn") || kind("FnMut")) {
                         Some("FnOnce")
                     } else if self.bk.fnmut.contains(&t) && kind("Fn") {
@@ -12664,6 +12678,15 @@ impl Cx<'_> {
                         return Err(self.at(at, format!("expected a closure that implements the `{w}` trait, but this closure only implements `{has}` (E0525)")));
                     }
                 }
+            }
+            // (an async closure passed by name where a bound wants `AsyncFn` / `AsyncFnMut`: by its kind, E0525)
+            if fbt.is_none()
+                && let Some(a) = named.filter(|_| by_ref.is_none() && self.bk_on())
+                && let Some(want) = self.async_fn_bound_kind(&sig0, pt)
+                && let Some(t @ Ty::Struct(_)) = self.peek(a)
+                && let Some(e) = self.async_kind_error(t, want)
+            {
+                return Err(e);
             }
             // 関数アイテム (`or_insert_with(Vec::new)`) なら、境界を関数ポインタの期待型にして型引数を決める
             if let (Some((bps, bret)), None, Expr::Path(..)) = (&fb, exp, strip_paren(a)) {
@@ -12733,6 +12756,12 @@ impl Cx<'_> {
                     self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
                 } else if let Some(hint) = self.trait_closure_hint(&sig0, pt, &sol, inputs.len()) {
                     self.closure_hint = Some(hint);
+                } else if let Some(params) = self.async_fn_bound_inputs(&sig0, pt)
+                    && params.len() == inputs.len()
+                {
+                    // (`need(async |x| x)` for `F: AsyncFn(u8) -> u8`: the bound's inputs, its result the future's)
+                    self.closure_hint = Some((params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect(), None));
+                    self.closure_async_hint = true;
                 }
             }
             let ref_self = hold_ref_self && i == 0;
@@ -12935,7 +12964,39 @@ impl Cx<'_> {
             // (also `Box::new(|| ..)` where a `Box<dyn Fn()>` is expected: the coercion wants it `Fn`)
             if let (Some(x), true) = (&fbt, self.bk_on()) {
                 let want = x.2.to_string();
+                // (an async closure written there whose future borrows its captures: no `Fn` / `FnMut`, as rustc's)
+                if let Some(t @ Ty::Struct(_)) = r.as_ref().ok().map(|x| x.1)
+                    && crate::ast_closure::async_closure_inner(strip_paren(a)).is_some()
+                    && let Some(e) = self.async_lend_error(t, &want)
+                {
+                    return Err(e);
+                }
                 self.fn_kind_move_check(a, &want)?;
+            }
+            // (an async closure written where a bound wants `AsyncFn` / `AsyncFnMut`: it is that, so its future's body
+            // moving out a capture is E0507, and mutating one where `AsyncFn` is wanted E0596, at the closure, as
+            // rustc's. A closure that returns a future (`move || async move { .. }`) is not given the bound's kind: by
+            // what its body does, E0525)
+            if self.bk_on()
+                && let Some(want @ ("AsyncFn" | "AsyncFnMut")) = self.async_fn_bound_kind(&sig0, pt)
+                && let c @ Expr::Closure(..) = strip_paren(a)
+            {
+                let ca = c as *const Expr as usize;
+                if let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(c) {
+                    if let Some((_, n)) = self.bk.async_once.iter().find(|x| x.0 == ca) {
+                        return Err(self.at(super::borrowck::pos(c), format!("cannot move out of `{n}`, a captured variable in an `{want}` closure (E0507)")));
+                    }
+                    if want == "AsyncFn" && self.bk.fnmut_exprs.contains(&ca) {
+                        let caps = crate::ast_closure::free_vars(c);
+                        if let Some((_, n, _)) = self.fn_mutation(body, &caps) {
+                            return Err(self.at(super::borrowck::pos(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
+                        }
+                    }
+                } else if let Some(t @ Ty::Struct(_)) = r.as_ref().ok().map(|x| x.1)
+                    && let Some(e) = self.async_kind_error(t, want)
+                {
+                    return Err(e);
+                }
             }
             // (`take(m::BAR)`: a static moved out by its module's path, E0507; by its name alone, the read of the
             // place checks it. A path is no place expression, so it is read as a value elsewhere too (a method's
@@ -13155,6 +13216,40 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+            // (and of an `AsyncFn(A) -> R` bound, R from the output of the closure's future: `need(async |x| x)` of
+            // `need<R, F: AsyncFn(u8) -> R>`. An async closure written there whose future gives another type than a
+            // known R is E0308 at its body, as rustc's)
+            if fb.is_none()
+                && let Some((bps, bret)) = self.async_fn_bound_sig(&sig0, pt)
+                && let Some((cps, cret)) = self.closure_sig(t)
+                && let Some(out) = self.prog.future_output(cret)
+            {
+                for (&b, &c) in bps.iter().zip(&cps) {
+                    self.prog.match_ty(b, c, &mut sol);
+                }
+                let want = self.prog.partial_subst(bret, &sol);
+                if self.user_code
+                    && let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(strip_paren(a))
+                    && want != out
+                    && !self.prog.has_param(want)
+                    && !self.prog.has_param(out)
+                    && !self.prog.names_placeholder(want, 0)
+                    && !self.prog.names_placeholder(out, 0)
+                {
+                    // (the body's start: an expression body's, which the lowering made the tail of a block of its
+                    // own; a block's `{` is not kept, the closure's line instead)
+                    let at = match body.as_ref() {
+                        Expr::Block(None, false, b) if b.spos.get(0).is_none() => match b.stmts.as_slice() {
+                            [Stmt::Expr(e, false)] => expr_start(e),
+                            _ => SP,
+                        },
+                        _ => SP,
+                    };
+                    let at = if at.line == 0 { super::borrowck::pos(strip_paren(a)) } else { at };
+                    return Err(self.at(at, format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(out))));
+                }
+                self.prog.match_ty(bret, out, &mut sol);
             }
             // クロージャの実際の引数・戻り値の型から境界の型パラメータを解く (`map<U, F: FnOnce(T) -> U>`)
             if let Some((bps, bret)) = &fb {

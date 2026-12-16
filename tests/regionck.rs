@@ -18215,3 +18215,177 @@ fn part182_closures_made_before_the_call_against_returned_closure_bounds() {
         ("pub fn mk<U, B: Fn() -> U, F: FnOnce() -> B>(_: F) {}\npub fn t(mut v: Vec<u8>) {\n    let c = move || { v.push(1); v.len() };\n    let d = c;\n    mk(|| d);\n}\n", Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnMut`")), Some((3, "expected a closure that implements the `Fn` trait, but this closure only implements `FnMut`"))),
     ]);
 }
+
+#[test]
+fn part183_async_closures_returned_as_impl_async_fn() {
+    // an async closure returned as `impl AsyncFn()` / `impl AsyncFnMut()` (or passed by name to such a bound) whose
+    // body moves a capture or changes one is only `AsyncFnOnce` / `AsyncFnMut`: E0525 at the closure, as rustc's
+    part118_cases(&[
+        ("pub fn f(foo: impl Into<bool>) -> impl AsyncFnOnce() {\n    let c = async move || { let _ = foo.into(); };\n    c\n}\n", None, None),
+        ("pub fn f(s: String) -> impl AsyncFn() {\n    let c = async move || { drop(s); };\n    c\n}\n", Some((2, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`")), Some((2, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn f(s: String) -> impl AsyncFn() {\n    let c = async move || { let _ = s.len(); };\n    c\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); };\n    need(c);\n}\n", Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`")), Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); };\n    need(c);\n}\n", Some((4, "expected a closure that implements the `AsyncFnMut` trait, but this closure only implements `AsyncFnOnce`")), Some((4, "expected a closure that implements the `AsyncFnMut` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let mut x = 0;\n    let c = async || { x += 1; };\n    need(c);\n}\n", Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`")), Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`"))),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let mut x = 0;\n    let c = async || { x += 1; };\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async move || { drop(s); });\n}\n", Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure")), Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure"))),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    needs_fn(async || {\n        x += 1;\n    });\n}\n", Some((4, "async closure does not implement `FnMut` because it captures state from its environment")), Some((4, "async closure does not implement `FnMut` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let x = 1;\n    needs_fn(async || {\n        let _ = x;\n    });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    needs_fn(async || {});\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl FnOnce() -> T) {}\npub fn t() {\n    let mut x = 1;\n    needs_fn(async || { x += 1; });\n}\n", None, None),
+        ("pub fn f() -> impl AsyncFnMut() {\n    let mut x = 0;\n    let c = async move || { x += 1; };\n    c\n}\n", None, None),
+        ("pub fn f() -> impl AsyncFn() {\n    let mut x = 0;\n    let c = async move || { x += 1; };\n    c\n}\n", Some((3, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`")), Some((3, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`"))),
+        ("pub async fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); };\n    c().await;\n    c().await;\n}\n", Some((5, "use of moved value: `c` (moved at 4:5)")), Some((5, "use of moved value: `c` (moved at 4:5)"))),
+        ("pub fn need<F>(_: F) where F: AsyncFn() -> u8 {}\npub fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); 1u8 };\n    need(c);\n}\n", Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`")), Some((4, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`"))),
+    ]);
+}
+
+#[test]
+fn part183_async_closures_passed_by_name_against_async_fn_bounds() {
+    // an async closure passed by name meets `AsyncFn*` bounds (no false E0277 on the lowered closure); a weaker kind
+    // than the bound's is E0525
+    part118_cases(&[
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let c = async || {};\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let c = async || {};\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); };\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let x = 1;\n    let c = async || { let _ = x; };\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn() -> u8>(_: F) {}\npub fn t() {\n    let c = async || 1u8;\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let mut v = Vec::new();\n    let c = async || { v.push(1); };\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let mut x = 0;\n    need(async || { x += 1; });\n}\n", None, None),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let mut x = 0;\n    let c = async move || { x += 1; };\n    need(c);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn(u8) -> u8>(_: F) {}\npub fn t() {\n    let c = async |x: u8| x;\n    need(c);\n}\n", None, None),
+        ("pub fn need(_: impl AsyncFnMut()) {}\npub fn t() {\n    let mut x = 0;\n    let c = async || { x += 1; };\n    need(c);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part183_async_closures_written_against_async_fn_bounds() {
+    // async closures, closures returning futures and async fns against `AsyncFn(A) -> R`: the bound's inputs type
+    // the closure's parameters, R comes from the future's output (a literal's type too), and another output than a
+    // known R is E0308 at the body
+    part118_cases(&[
+        ("pub async fn foo() {}\npub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    need(foo);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn(u8) -> u8>(_: F) {}\npub fn t() {\n    need(async |x| x);\n}\n", None, None),
+        ("pub fn need<F: AsyncFn(&str) -> usize>(_: F) {}\npub fn t() {\n    need(async |x| x.len());\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    need(|| async {});\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    need(|| 1u8);\n}\n", Some((3, "the trait bound `t::{closure#0}<u8>: AsyncFn ()` is not satisfied (for `F`)")), Some((3, "the trait bound `t::{closure#0}<u8>: AsyncFn ()` is not satisfied (for `F`)"))),
+        ("pub fn need<F: AsyncFn() -> u8>(_: F) {}\npub fn t() {\n    need(async || 1u16);\n}\n", Some((3, "mismatched types: expected `u8`, found `u16`")), Some((3, "mismatched types: expected `u8`, found `u16`"))),
+        ("pub async fn call<F: AsyncFn(u8) -> u8>(f: F) -> u8 {\n    f(1).await + f(2).await\n}\npub async fn t() -> u8 {\n    call(async |x| x + 1).await\n}\n", None, None),
+        ("pub async fn call<F: AsyncFnMut()>(mut f: F) {\n    f().await;\n    f().await;\n}\npub async fn t() {\n    let mut n = 0;\n    call(async || { n += 1; }).await;\n}\n", None, None),
+        ("pub async fn call<F: AsyncFnOnce() -> String>(f: F) -> String {\n    f().await\n}\npub async fn t() -> String {\n    let s = String::from(\"a\");\n    call(async move || s).await\n}\n", None, None),
+        ("pub fn mk() -> impl AsyncFn(u8) -> u8 {\n    async |x| x\n}\n", None, None),
+        ("pub fn mk(s: String) -> impl AsyncFn() -> usize {\n    async move || s.len()\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part183_async_closures_called_in_async_bodies() {
+    // calling an async closure in an async body: a `FnMut`-like one needs a `mut` binding (E0596), one that moves a
+    // capture is used up by its first call (E0382)
+    part118_cases(&[
+        ("pub async fn t() {\n    let s = String::new();\n    let c = async move || { drop(s); };\n    c().await;\n    c().await;\n}\n", Some((5, "use of moved value: `c` (moved at 4:5)")), Some((5, "use of moved value: `c` (moved at 4:5)"))),
+        ("pub async fn t() {\n    let mut n = 0;\n    let mut c = async || { n += 1; };\n    c().await;\n    c().await;\n}\n", None, None),
+        ("pub async fn t() {\n    let mut n = 0;\n    let c = async || { n += 1; };\n    c().await;\n}\n", Some((4, "cannot borrow `c` as mutable, as `c` is not declared as mutable")), Some((4, "cannot borrow `c` as mutable, as `c` is not declared as mutable"))),
+        ("pub async fn t() {\n    let s = String::new();\n    let c = async || { let _ = s.len(); };\n    c().await;\n    c().await;\n    drop(s);\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part183_async_closures_against_fn_bounds_that_capture_state() {
+    // an async closure passed where `Fn` / `FnMut` is wanted: its future borrows what the closure captures, so a
+    // `move` closure that captures by value has no `Fn` / `FnMut` ("captures state from its environment"), as rustc's
+    part118_cases(&[
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { println!(\"{x}\"); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl FnOnce() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { x += 1; });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || { println!(\"{s}\"); });\n}\n", Some((6, "async closure does not implement `Fn` because it captures state from its environment")), Some((6, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl FnOnce() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || { drop(s); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { let _ = s.len(); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { let _ = s.len(); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let c = async || { x += 1; };\n    needs_fn(c);\n}\n", Some((6, "async closure does not implement `FnMut` because it captures state from its environment")), Some((6, "async closure does not implement `FnMut` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || { println!(\"{x}\"); });\n}\n", Some((6, "async closure does not implement `Fn` because it captures state from its environment")), Some((6, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &s;\n    needs_fn(async move || { println!(\"{r}\"); });\n}\n", Some((7, "async closure does not implement `Fn` because it captures state from its environment")), Some((7, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || { let y = x; let _ = y; });\n}\n", Some((6, "async closure does not implement `Fn` because it captures state from its environment")), Some((6, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let m = &mut x;\n    needs_fn(async move || { *m += 1; });\n}\n", Some((7, "async closure does not implement `FnMut` because it captures state from its environment")), Some((7, "async closure does not implement `FnMut` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl FnOnce() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || { let _ = s.len(); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { x += 1; });\n}\n", Some((6, "async closure does not implement `FnMut` because it captures state from its environment")), Some((6, "async closure does not implement `FnMut` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async || { x += 1; });\n}\n", Some((6, "cannot assign to `x`, as it is a captured variable in a `Fn` closure")), Some((6, "cannot assign to `x`, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async move || {});\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let c = async move || { println!(\"{s}\"); };\n    needs_fn(c);\n}\n", Some((6, "async closure does not implement `Fn` because it captures state from its environment")), Some((6, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &x;\n    needs_fn(async move || { let a = *r + 2; let _ = a; });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &s;\n    needs_fn(async move || { let _ = r.len(); });\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &s;\n    let c = async move || { let _ = r.len(); };\n    needs_fn(c);\n}\n", None, None),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &x;\n    needs_fn(async move || { let y = &r; let _ = y; });\n}\n", Some((7, "async closure does not implement `Fn` because it captures state from its environment")), Some((7, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl Fn() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    let r = &x;\n    needs_fn(async move || { let y = r; let _ = y; });\n}\n", Some((7, "async closure does not implement `Fn` because it captures state from its environment")), Some((7, "async closure does not implement `Fn` because it captures state from its environment"))),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1;\n    let s = String::new();\n    let _ = (&mut x, &s);\n    needs_fn(async |a: u8| { x += a; });\n}\n", Some((6, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((6, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+    ]);
+}
+
+#[test]
+fn part183_async_closures_moving_captures_against_async_fn_bounds() {
+    // an async closure written where `AsyncFn` / `AsyncFnMut` is wanted is that kind, so its body moving a capture out
+    // is E0507 at the closure; `AsyncFnOnce` allows it
+    part118_cases(&[
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async move || { drop(s); });\n}\n", Some((4, "cannot move out of `s`, a captured variable in an `AsyncFnMut` closure")), Some((4, "cannot move out of `s`, a captured variable in an `AsyncFnMut` closure"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async || { drop(s); });\n}\n", Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure")), Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async move || { let _x = s; });\n}\n", Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure")), Some((4, "cannot move out of `s`, a captured variable in an `AsyncFn` closure"))),
+        ("pub fn need<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async move || { drop(s); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async move || { let _ = s.len(); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFnMut()>(_: F) {}\npub fn t() {\n    let s = String::new();\n    need(async || { drop(s); });\n}\n", Some((4, "cannot move out of `s`, a captured variable in an `AsyncFnMut` closure")), Some((4, "cannot move out of `s`, a captured variable in an `AsyncFnMut` closure"))),
+        ("pub fn need<F: AsyncFn(String)>(_: F) {}\npub fn t() {\n    need(async move |a: String| { drop(a); });\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part183_closures_taking_another_number_of_parameters() {
+    // a closure written where a bound (user or std: `map`, `fold`, `sort_by`, `unwrap_or_else`, `thread::spawn`)
+    // gives another number of parameters: E0593 at the call, as rustc's
+    part118_cases(&[
+        ("pub fn needs_fn<F: Fn(u8, u8) -> u8>(_: F) {}\npub fn t() {\n    needs_fn(|a: u8| a);\n}\n", Some((3, "closure is expected to take 2 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 2 arguments, but it takes 1 argument"))),
+        ("pub fn needs_fn<F: Fn(u8, u8) -> u8>(_: F) {}\npub fn t() {\n    needs_fn(\n        |a: u8| a);\n}\n", Some((3, "closure is expected to take 2 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 2 arguments, but it takes 1 argument"))),
+        ("pub fn needs_fn<F: FnOnce()>(_: F) {}\npub fn t() {\n    needs_fn(|a: u8| { let _ = a; });\n}\n", Some((3, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+        ("pub fn needs_fn<F: FnMut((u8, u8)) -> u8>(_: F) {}\npub fn t() {\n    needs_fn(|(a, b)| a + b);\n}\n", None, None),
+        ("pub fn needs_fn<F: FnMut((u8, u8)) -> u8>(_: F) {}\npub fn t() {\n    needs_fn(|a, b| a + b);\n}\n", Some((3, "closure is expected to take 1 argument, but it takes 2 arguments")), Some((3, "closure is expected to take 1 argument, but it takes 2 arguments"))),
+        ("pub fn t() {\n    let v = Some(1u8).map(|a, b| a);\n    let _ = v;\n}\n", Some((2, "closure is expected to take 1 argument, but it takes 2 arguments")), Some((2, "closure is expected to take 1 argument, but it takes 2 arguments"))),
+        ("pub fn t() {\n    let v = Some(1u8)\n        .map(|| 1u8);\n    let _ = v;\n}\n", Some((3, "closure is expected to take 1 argument, but it takes 0 arguments")), Some((3, "closure is expected to take 1 argument, but it takes 0 arguments"))),
+        ("pub fn t() {\n    let v: Vec<u8> = vec![1, 2].into_iter().map(|a| a).collect();\n    let _ = v;\n}\n", None, None),
+        ("pub fn t() {\n    let v: Vec<u8> = vec![1, 2].into_iter().map(|a, b| a).collect();\n    let _ = v;\n}\n", Some((2, "closure is expected to take 1 argument, but it takes 2 arguments")), Some((2, "closure is expected to take 1 argument, but it takes 2 arguments"))),
+        ("pub fn t() {\n    let s = vec![1u8, 2].iter().fold(0u8, |acc| acc);\n    let _ = s;\n}\n", Some((2, "closure is expected to take 2 arguments, but it takes 1 argument")), Some((2, "closure is expected to take 2 arguments, but it takes 1 argument"))),
+        ("pub fn t() {\n    let mut v = vec![3u8, 1];\n    v.sort_by(|a| a.cmp(a));\n}\n", Some((3, "closure is expected to take 2 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 2 arguments, but it takes 1 argument"))),
+        ("pub fn t() {\n    let mut v = vec![3u8, 1];\n    v.sort_by(|a, b| a.cmp(b));\n}\n", None, None),
+        ("pub struct S;\nimpl S {\n    pub fn each<F: FnMut(u8)>(&self, mut f: F) { f(1) }\n}\npub fn t() {\n    S.each(|| ());\n}\n", Some((6, "closure is expected to take 1 argument, but it takes 0 arguments")), Some((6, "closure is expected to take 1 argument, but it takes 0 arguments"))),
+        ("pub struct S;\nimpl S {\n    pub fn each<F: FnMut(u8)>(&self, mut f: F) { f(1) }\n}\npub fn t() {\n    S.each(|_| ());\n}\n", None, None),
+        ("pub fn needs_fn(_: impl Fn(u8) -> u8) {}\npub fn t() {\n    needs_fn(|| 1);\n}\n", Some((3, "closure is expected to take 1 argument, but it takes 0 arguments")), Some((3, "closure is expected to take 1 argument, but it takes 0 arguments"))),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    let mut x = 1u8;\n    needs_fn(|a: u8| { x += a; });\n}\n", Some((4, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((4, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+        ("pub fn needs_fn<T>(_: impl FnMut() -> T) {}\npub fn t() {\n    needs_fn(async |a: u8| { let _ = a; });\n}\n", Some((3, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+        ("pub fn t() {\n    std::thread::spawn(|x: u8| x);\n}\n", Some((2, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((2, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+        ("pub fn t() {\n    let o: Option<u8> = None;\n    let _ = o.unwrap_or_else(|_| 1);\n}\n", Some((3, "closure is expected to take 0 arguments, but it takes 1 argument")), Some((3, "closure is expected to take 0 arguments, but it takes 1 argument"))),
+        ("pub fn t() {\n    let r: Result<u8, u8> = Ok(1);\n    let _ = r.unwrap_or_else(|| 1);\n}\n", Some((3, "closure is expected to take 1 argument, but it takes 0 arguments")), Some((3, "closure is expected to take 1 argument, but it takes 0 arguments"))),
+    ]);
+}
+
+#[test]
+fn part183_closure_kinds_against_async_fn_bounds() {
+    // an async closure written where `AsyncFn` is wanted that mutates a capture: E0596 at the closure. A closure that
+    // returns a future (`move || async move { .. }`) has the kind its body gives it: E0525, written or passed by name.
+    // A parameter written with another type than an `AsyncFn(..)` bound gives: E0631
+    part118_cases(&[
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut x = 1;\n    need(async || {\n        x += 1;\n    });\n}\n", Some((6, "cannot borrow `x` as mutable, as it is a captured variable in a `Fn` closure")), Some((6, "cannot borrow `x` as mutable, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut v = vec![1];\n    need(async || {\n        v.push(2);\n    });\n}\n", Some((6, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure")), Some((6, "cannot borrow `v` as mutable, as it is a captured variable in a `Fn` closure"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    need(move || async move {\n        println!(\"{x}\");\n    });\n}\n", Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`")), Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    need_mut(move || async move {\n        drop(x);\n    });\n}\n", Some((6, "expected a closure that implements the `AsyncFnMut` trait, but this closure only implements `AsyncFnOnce`")), Some((6, "expected a closure that implements the `AsyncFnMut` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut n = 0;\n    need(|| {\n        n += 1;\n        async {}\n    });\n}\n", Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`")), Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnMut`"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    let f = move || async move { drop(x); };\n    need(f);\n}\n", Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`")), Some((6, "expected a closure that implements the `AsyncFn` trait, but this closure only implements `AsyncFnOnce`"))),
+        ("pub fn need<F: AsyncFn(&mut i32)>(_: F) {}\npub fn t() {\n    need(|_: i32| async {});\n}\n", Some((3, "type mismatch in closure arguments: the closure takes `i32` where the bound gives `&mut i32`")), Some((3, "type mismatch in closure arguments: the closure takes `i32` where the bound gives `&mut i32`"))),
+        ("pub fn need<F: AsyncFn(i32)>(_: F) {}\npub fn t() {\n    need(|_: u8| async {});\n}\n", Some((3, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `i32`")), Some((3, "type mismatch in closure arguments: the closure takes `u8` where the bound gives `i32`"))),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    need(async || { println!(\"{x}\"); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut x = 1;\n    need_mut(async || { x += 1; });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = 1;\n    need(move || async move { println!(\"{x}\"); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    need(|| async {});\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    need_once(move || async move { drop(x); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut n = 0;\n    need_mut(|| { n += 1; async {} });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let x = String::new();\n    let r = &x;\n    need(move || async move { println!(\"{r}\"); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn()>(_: F) {}\npub fn need_mut<F: AsyncFnMut()>(_: F) {}\npub fn need_once<F: AsyncFnOnce()>(_: F) {}\npub fn t() {\n    let mut v = vec![1];\n    need_mut(async || { v.push(2); });\n}\n", None, None),
+        ("pub fn need<F: AsyncFn(&mut i32)>(_: F) {}\npub fn t() {\n    need(|_x: &mut i32| async {});\n}\n", None, None),
+        ("pub fn need<F: AsyncFn(&mut i32)>(_: F) {}\npub fn t() {\n    need(async |x: &mut i32| { *x += 1; });\n}\n", None, None),
+    ]);
+}
