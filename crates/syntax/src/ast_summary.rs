@@ -6037,7 +6037,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
     let trait_parameters: Vec<_> = sm.trait_generics.iter().map(|(name, _)| name.clone()).collect();
     sm.adt_defaults = adt_defaults(g, &trait_parameters, Some(&TySyn::Named("Self".into())))?;
-    hdr_assoc_preds(g, &mut sm.assoc_bounds);
+    hdr_assoc_preds(g, &mut sm.assoc_bounds, true);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -6410,7 +6410,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         }
     }
     collect_generics(g, &mut sm.impl_generics, Some(&[]))?;
-    hdr_assoc_preds(g, &mut sm.assoc_bounds);
+    hdr_assoc_preds(g, &mut sm.assoc_bounds, false);
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     if let Some(name) = unconstrained_impl_type_param(g, tr.as_ref().map(|(_, path)| path), self_ty) {
@@ -7390,8 +7390,10 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
 }
 
 /// Header predicates on a type other than a generic parameter.
-/// `owner_of` carries these predicates to the members of the impl or trait.
-fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+/// `owner_of` carries these predicates to the members of the impl or trait. A trait's (`self_param`) take its `Self`
+/// as a parameter: `trait W: X where Self::Z: Into<String>` holds in W's members, though a bound `T: W` does not
+/// imply it (it is not a supertrait)
+fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, self_param: bool) {
     fn parameter_projection(t: &PTy, is_parameter: &impl Fn(&str) -> bool) -> bool {
         let PTy::Path(base, path) = t else { return false };
         match base {
@@ -7417,7 +7419,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         }
         crate::parse::ty_text(t)
     }
-    let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
+    let param = |n: &str| (self_param && n == "Self") || g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
     for (t, bs) in &g.preds {
         // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
         let tr = match t {

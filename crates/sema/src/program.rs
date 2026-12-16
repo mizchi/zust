@@ -17216,6 +17216,50 @@ impl Program {
         }
     }
 
+    /// Whether the declaration of t's generic associated type, a projection `<(T0, u8)>::#gat:A`, has a bound that
+    /// derefs it (Deref, DerefMut or a trait with one of them among its supertraits) to want, or to a type this does
+    /// not tell from it: `type A<U>: Deref<Target = u32>` for a `&u32` wanted, not for a `&bool`. The declaration is
+    /// of the projection's own trait: the one its name carries, else one a bound of its self type implies (`T: Plain`
+    /// reads Plain's `A`, not another trait's `A` bounded so; a self type of no bounds zustc reads, any). The deref
+    /// exemption of rigid_associated_mismatch asks it.
+    pub fn gat_derefs_to(&self, t: Ty, root: u32, want: Ty) -> bool {
+        let Ty::Assoc(a) = t else { return false };
+        let (m, owner) = crate::ast_types::split_trait_assoc(&a.name);
+        let Some((member, _)) = crate::ast_types::gat_name(m) else { return false };
+        let tail = |x: &str| -> String {
+            let x = x.split('<').next().unwrap_or(x).trim();
+            x.path_tail().unwrap_or(x).to_string()
+        };
+        let self_bounds: Vec<String> = match a.base {
+            Ty::Struct(tuple) if self.is_tuple(tuple) => match self.structs[tuple as usize].args.first() {
+                Some(&Ty::Struct(base)) if self.is_placeholder(base) => self.structs[base as usize].placeholder.clone().unwrap_or_default(),
+                Some(&Ty::Param(k)) => self.sigs.get(root as usize).and_then(|sg| sg.generics.get(k as usize)).map(|g| g.1.clone()).unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        // (the written target of a deref bound, `u32` of `Deref<Target = u32>`, against a primitive wanted: another
+        // primitive is no type it derefs to, and has no deref of its own)
+        const PRIM: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"];
+        let wanted = self.tn(want);
+        let target_may_be = |bound: &str| {
+            let Some(target) = bound.split_once("Target").and_then(|(_, r)| r.trim_start().strip_prefix('=')) else { return true };
+            let target = target.trim().trim_end_matches('>').trim();
+            !(PRIM.contains(&target) && PRIM.contains(&wanted.as_str()) && target != wanted)
+        };
+        self.assoc_bounds.iter().any(|((tr, n), bs)| {
+            n == member
+                && match owner {
+                    Some(o) => tail(o) == tail(tr),
+                    None => {
+                        let tr = tail(tr);
+                        self_bounds.is_empty() || self_bounds.iter().any(|b| self.bound_implies(b, &[tr.as_str()], false, 0))
+                    }
+                }
+                && bs.iter().any(|x| self.bound_implies(x, &["Deref", "DerefMut"], false, 0) && target_may_be(x))
+        })
+    }
+
     /// Whether a bound of bounds, or a supertrait of one, is a trait of the program declaring an associated type of
     /// the name (any, when none does). A projection of a type parameter no bound of which declares it is not a type
     /// rustc has, but one zustc made: a callee's generics left in it, `<(T0, S)>::#gat:Buffer` for `S::as_ptr`'s
