@@ -6521,6 +6521,11 @@ pub fn root_traits(src: &str) -> Vec<String> {
 
 /// root_traits, with src's tokens (`tokenize(src)`)
 pub fn root_traits_in(src: &str, toks: &[(u8, usize, usize)]) -> Vec<String> {
+    root_traits_depth(src, toks).0
+}
+
+/// root_traits_in, of the tokens of a part of src that starts at the root, and the depth of braces at its end
+pub fn root_traits_depth(src: &str, toks: &[(u8, usize, usize)]) -> (Vec<String>, i32) {
     let s = src.as_bytes();
     let mut out = vec![];
     let mut depth = 0i32;
@@ -6536,7 +6541,7 @@ pub fn root_traits_in(src: &str, toks: &[(u8, usize, usize)]) -> Vec<String> {
             out.push(String::from_utf8_lossy(&s[toks[k + 1].1..toks[k + 1].2]).into_owned());
         }
     }
-    out
+    (out, depth)
 }
 
 /// trait_scopes, with whether src contains `mod` already known (one search of the text for both uses)
@@ -6733,6 +6738,127 @@ pub fn trait_place_positions(src: &str, toks: &[(u8, usize, usize)], places: Vec
         None => ((1, 0), (u32::MAX, u32::MAX), traits),
         Some(open) => (position(open), position(close), traits),
     }).collect()
+}
+
+/// The (line, column in chars) of each byte offset of src, the lines counted once in offset order
+fn offset_positions(src: &str, offsets: &[usize]) -> Vec<(u32, u32)> {
+    let mut sorted = offsets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let b = src.as_bytes();
+    let (mut at, mut line) = (0, 1u32);
+    let lines: Vec<u32> = sorted.iter().map(|&o| {
+        line += count_newlines(&b[at..o]) as u32;
+        at = o;
+        line
+    }).collect();
+    offsets.iter().map(|&o| {
+        let line = lines[sorted.binary_search(&o).unwrap_or_default()];
+        let start = b[..o].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        (line, src[start..o].chars().count() as u32)
+    }).collect()
+}
+
+/// Places (TraitPlace) of a source of two parts, as bytes: the own part's tokens first (`own` of them, the other
+/// part starting at a line's start, after `lines` lines), then another's that is the same at each read. A place at an
+/// own token is kept as its entry of the own part's skeleton (`at`), as trait_places_bytes keeps it; one at the other
+/// part's as its position there (`scopes`: trait_place_positions of the places), its line less the own part's. None
+/// where an own token is no entry's
+pub fn trait_part_places_bytes(places: &[TraitPlace], scopes: &[TraitScope], at: &[u32], own: usize, lines: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(places.len() as u32).to_le_bytes());
+    for ((open, close, traits), (from, to, _)) in places.iter().zip(scopes) {
+        let mut end = |k: usize, (l, c): (u32, u32)| -> Option<()> {
+            if k < own {
+                out.push(1);
+                out.extend_from_slice(&(at.binary_search(&u32::try_from(k).ok()?).ok()? as u32).to_le_bytes());
+            } else {
+                out.push(2);
+                out.extend_from_slice(&l.checked_sub(lines)?.to_le_bytes());
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            Some(())
+        };
+        match open {
+            None => out.push(0),
+            Some(k) => {
+                end(*k, *from)?;
+                end(*close, *to)?;
+            }
+        }
+        out.extend_from_slice(&(traits.len() as u32).to_le_bytes());
+        for t in traits {
+            out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            out.extend_from_slice(t.as_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// trait_part_places_bytes read back as scopes (TraitScope), for a source whose own part has the same skeleton (its
+/// tokens `own_toks`, `at` its entries' tokens, `lines` its lines) and whose other part is the same
+pub fn trait_part_scopes_of(b: &[u8], src: &str, own_toks: &[(u8, usize, usize)], at: &[u32], lines: u32) -> Option<Vec<TraitScope>> {
+    fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+        let v = b.get(*pos..*pos + n)?;
+        *pos += n;
+        Some(v)
+    }
+    fn u32_at(b: &[u8], pos: &mut usize) -> Option<u32> {
+        Some(u32::from_le_bytes(take(b, pos, 4)?.try_into().ok()?))
+    }
+    // (an end: an own token's offset, or a position in the other part)
+    enum End {
+        Own(usize),
+        At(u32, u32),
+    }
+    let pos = &mut 0;
+    let end = |pos: &mut usize, tag: u8| -> Option<End> {
+        match tag {
+            1 => {
+                let k = *at.get(u32_at(b, pos)? as usize)? as usize;
+                Some(End::Own(own_toks.get(k)?.1))
+            }
+            2 => Some(End::At(u32_at(b, pos)?.checked_add(lines)?, u32_at(b, pos)?)),
+            _ => None,
+        }
+    };
+    let n = u32_at(b, pos)? as usize;
+    let mut ends: Vec<Option<(End, End)>> = Vec::with_capacity(n.min(1 << 16));
+    let mut traits_of = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let tag = *take(b, pos, 1)?.first()?;
+        ends.push(match tag {
+            0 => None,
+            _ => {
+                let from = end(pos, tag)?;
+                let tag = *take(b, pos, 1)?.first()?;
+                Some((from, end(pos, tag)?))
+            }
+        });
+        let count = u32_at(b, pos)? as usize;
+        let mut traits = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let len = u32_at(b, pos)? as usize;
+            traits.push(std::str::from_utf8(take(b, pos, len)?).ok()?.to_owned());
+        }
+        traits_of.push(traits);
+    }
+    if *pos != b.len() {
+        return None;
+    }
+    let offsets: Vec<usize> = ends.iter().flatten().flat_map(|(a, z)| [a, z]).filter_map(|e| match e {
+        End::Own(o) => Some(*o),
+        End::At(..) => None,
+    }).collect();
+    let mut own_at = offset_positions(src, &offsets).into_iter();
+    let mut place = |e: &End| match *e {
+        End::Own(_) => own_at.next().unwrap_or_default(),
+        End::At(l, c) => (l, c),
+    };
+    Some(ends.iter().zip(traits_of).map(|(e, traits)| match e {
+        None => ((1, 0), (u32::MAX, u32::MAX), traits),
+        Some((a, z)) => (place(a), place(z), traits),
+    }).collect())
 }
 
 fn resolve_trait_scopes<const LEXICAL: bool>(

@@ -3881,7 +3881,7 @@ impl Session {
             imported_traits.sort_unstable();
             imported_traits.dedup();
             if disambiguate_numeric_from {
-                prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), &crates, &imported_traits);
+                prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), dep_part_of(), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
@@ -4035,7 +4035,7 @@ impl Session {
         };
         let has_unit_impl = items[..user].iter().any(|it| for_unit(&it));
         if has_unit_impl {
-            prog.unit_traits = lexer::root_traits_in(src0, src0_all_toks());
+            prog.unit_traits = self.root_traits_by_part(src0, src0_all_toks(), dep_part_of());
             // (a crate's modules are flattened into one source, their traits renamed (`axum_core__..__IntoResponse`):
             // each trait the crate declares may be the one in scope (rustc checked the crate))
             if self.ctx.lib.is_some() {
@@ -12407,7 +12407,7 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
     let mut lines: FxMap<usize, u32> = FxMap::default();
     let (mut at, mut n) = (0usize, 1u32);
     for &o in &offs {
-        n += b[at..o].iter().filter(|&&c| c == b'\n').count() as u32;
+        n += crate::lexer::count_newlines(&b[at..o]) as u32;
         at = o;
         lines.insert(o, n);
     }
@@ -16809,9 +16809,11 @@ impl Session {
     }
 
     /// lexer::selected_trait_scopes of src0, kept by its skeleton (lexer::trait_scope_skeleton): the last check's
-    /// scopes where an edit wrote none of the tokens they are read from, at those tokens' places now
+    /// scopes where an edit wrote none of the tokens they are read from, at those tokens' places now. With the
+    /// dependencies' part (DepPart), by the own part's skeleton and the part's key: the scopes in the part kept at
+    /// their positions there, the skeleton and the positions read of the own part alone
     fn trait_scopes_by_skeleton(
-        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, crates: &[String], selected: &[&str],
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<DepPart>, crates: &[String], selected: &[&str],
     ) -> Vec<crate::lexer::TraitScope> {
         if selected.is_empty() {
             return vec![];
@@ -16824,29 +16826,89 @@ impl Session {
                 &own
             }
         };
-        let (skeleton, at) = crate::lexer::trait_scope_skeleton(src0, toks);
+        // (the own part's tokens: where none runs on into the dependencies' part)
+        let split = dep.and_then(|d| {
+            let p = toks.partition_point(|x| x.2 <= d.at);
+            toks.get(p).is_some_and(|x| x.1 >= d.at).then_some((d, p))
+        });
+        let (skeleton, at) = crate::lexer::trait_scope_skeleton(src0, split.map_or(toks, |(_, p)| &toks[..p]));
         let key = {
             let mut h = KeyHasher::new();
             h.add("trait scopes by skeleton");
             h.add(&crate::key::text_key(&skeleton));
+            h.add(&split.map(|(d, _)| d.key));
             h.add(&self.ctx.lib);
             h.add(crates);
             h.add(selected);
             h.finish()
         };
         let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
-        if let Some(places) = self.get(key).and_then(|b| crate::lexer::trait_places_of(&b, &at)) {
-            let scopes = crate::lexer::trait_place_positions(src0, toks, places);
-            if verify && scopes != crate::lexer::selected_trait_scopes(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected) {
+        let lib = self.ctx.lib.clone();
+        let whole = |toks| crate::lexer::selected_trait_scopes(src0, Some(toks), lib.as_deref(), crates, selected);
+        let kept = self.get(key).and_then(|b| match split {
+            None => crate::lexer::trait_places_of(&b, &at).map(|places| crate::lexer::trait_place_positions(src0, toks, places)),
+            Some((d, p)) => crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines),
+        });
+        if let Some(scopes) = kept {
+            if verify && scopes != whole(toks) {
                 panic!("internal: the trait scopes kept by their skeleton differ from the source's");
             }
             return scopes;
         }
         let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
-        if let Some(b) = crate::lexer::trait_places_bytes(&places, &at) {
+        let Some((d, p)) = split else {
+            if let Some(b) = crate::lexer::trait_places_bytes(&places, &at) {
+                self.put(key, b);
+            }
+            return crate::lexer::trait_place_positions(src0, toks, places);
+        };
+        let scopes = crate::lexer::trait_place_positions(src0, toks, places.clone());
+        if let Some(b) = crate::lexer::trait_part_places_bytes(&places, &scopes, &at, p, d.lines) {
+            if verify && crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines).as_ref() != Some(&scopes) {
+                panic!("internal: the trait scopes by part read back differ from the source's");
+            }
             self.put(key, b);
         }
-        crate::lexer::trait_place_positions(src0, toks, places)
+        scopes
+    }
+
+    /// lexer::root_traits_in of src0: the own part's, then the dependencies' part's (DepPart), kept by the part's key
+    /// (read where the own part ends at the root, no token running on into the other)
+    fn root_traits_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], dep: Option<DepPart>) -> Vec<String> {
+        let whole = || crate::lexer::root_traits_in(src0, toks);
+        let Some(d) = dep else { return whole() };
+        let p = toks.partition_point(|x| x.2 <= d.at);
+        if !toks.get(p).is_some_and(|x| x.1 >= d.at) {
+            return whole();
+        }
+        let (mut out, depth) = crate::lexer::root_traits_depth(src0, &toks[..p]);
+        if depth != 0 {
+            return whole();
+        }
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency root traits");
+        h.add(&d.key);
+        let k = h.finish();
+        let deps = match self.get(k).and_then(|b| String::from_utf8(b).ok()) {
+            Some(kept) => {
+                let deps: Vec<String> = kept.split('\n').filter(|t| !t.is_empty()).map(str::to_owned).collect();
+                if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && deps != crate::lexer::root_traits_in(src0, &toks[p..]) {
+                    panic!("internal: the kept root traits of the dependencies differ from their own");
+                }
+                deps
+            }
+            None => {
+                let deps = crate::lexer::root_traits_in(src0, &toks[p..]);
+                self.put(k, deps.join("\n").into_bytes());
+                deps
+            }
+        };
+        out.extend(deps);
+        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && out != whole() {
+            panic!("internal: the root traits by part differ from the whole source's");
+        }
+        out
     }
 
     /// A trait_import_scopes scan of src0 (lexer::fmt_trait_scopes and the like), the own part's and the
