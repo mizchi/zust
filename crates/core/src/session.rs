@@ -1007,6 +1007,10 @@ pub struct Options {
     /// wasm32-unknown-unknown: writes the module instead of an ELF object, and does not link (zust_wasm::write_module;
     /// `backend` is then zust_wasm::compile). Session::new makes `target` wasm32 when this is set
     pub module_writer: Option<ModuleWriter>,
+    /// Resolves target-specific static archives before the module's unused functions are stripped.
+    pub module_archive_linker: Option<ModuleArchiveLinker>,
+    /// Module writer used when the linked output carries WIT component type metadata.
+    pub component_module_writer: Option<ModuleWriter>,
     /// The edition (`--edition`, 2021 by default). Only what differs between 2015 and later reads it: the crate root's
     /// own `extern crate std` holds the name `std` in 2015 alone
     pub edition: u16,
@@ -1016,12 +1020,15 @@ pub struct Options {
     pub test: bool,
 }
 
+pub type ModuleFunction = (String, Vec<u8>, Vec<crate::ir::Reloc>, bool);
+pub type ModuleData = (String, Vec<u8>, Vec<(u32, String, i64)>, bool);
 /// Writes the output from the functions and data build.rs lays out (in place of the ELF object)
-pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[(String, Vec<u8>, Vec<(u32, String, i64)>, bool)]) -> Result<Vec<u8>, String>;
+pub type ModuleWriter = fn(&[ModuleFunction], &[ModuleData]) -> Result<Vec<u8>, String>;
+pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[String], &[&std::path::Path]) -> Result<(), String>;
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false }
     }
 }
 
@@ -3614,6 +3621,25 @@ impl Session {
         prog.edition = self.edition();
         // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
         prog.target = self.opts.target;
+        if prog.target.is_wasm() {
+            // Foreign signatures have no body item, so use the configured prelude's declarations.
+            for (name, _) in sums[user..].iter().flat_map(|summary| &summary.fns).filter(|(_, sig)| sig.is_extern) {
+                let symbol = match name.as_str() {
+                    "__exr_write" => crate::ir::WASM_STD_WRITE,
+                    "__exr_putchar" => crate::ir::WASM_STD_PUTCHAR,
+                    "__exr_fflush" => crate::ir::WASM_STD_FLUSH,
+                    "__exr_exit" => crate::ir::WASM_STD_EXIT,
+                    "__exr_abort" => crate::ir::WASM_STD_ABORT,
+                    _ => continue,
+                };
+                if let Some(&id) = prog.index.get(name) {
+                    let sig = &mut prog.sigs[id as usize];
+                    if sig.is_extern {
+                        sig.symbol = symbol.to_owned();
+                    }
+                }
+            }
+        }
         if prog.target.is_wasm() && src.contains("wasm_import_module") {
             for (item, summary) in items.iter().zip(&sums).filter(|(_, summary)| summary.fns.first().is_some_and(|(_, sig)| sig.is_extern)) {
                 let Some(module) = wasm_link_module(&src[item.start..item.end]) else { continue };

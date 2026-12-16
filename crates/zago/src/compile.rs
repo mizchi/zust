@@ -1147,6 +1147,8 @@ fn session_opts(o: &BuildOpts) -> R<Options> {
         Some("wasm32-unknown-unknown") => {
             opts.backend = Some(zustc::wasm_backend::compile);
             opts.module_writer = Some(zustc::wasm_backend::write_module);
+            opts.module_archive_linker = Some(zust_wasm::link_archives);
+            opts.component_module_writer = Some(zust_wasm::write_component_module);
             opts.target = zustc::target::Target::Wasm32;
         }
         #[cfg(not(feature = "backends"))]
