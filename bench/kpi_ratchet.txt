@@ -21,7 +21,7 @@ rw errors edit-app	479.94	0.5	cbb49bf7
 rw errors edit-type	617.44	0.5	fb4bab09
 rw derive no-op	13.895	2	cbb49bf7
 rw derive edit-app	11205.177	0.5	09f8c6db
-rw derive edit-type	9874.229	0.5	64b15ce7
+rw derive edit-type	9811.128	0.5	e722bff7
 rw async no-op	20.301	2	06c37db6
 rw async edit-app	14949.386	0.5	dee139df
 rw async edit-type	14263.779	0.5	b16ec188
