@@ -2458,8 +2458,9 @@ impl Session {
             // (box/box-lifetime-argument-not-allowed): only a struct, enum or alias that writes `Name<'` of a name not
             // in adts, not an impl's whole text)
             let mut zero: Option<FxMap<&str, usize>> = None;
-            for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
-                if sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty() {
+            // (of the crate's own items: its dependencies' builds checked theirs (ext_items))
+            for (i, (it, sm)) in items[..user_src].iter().zip(&sums[..user_src]).enumerate() {
+                if ext_items.get(i) == Some(&true) || (sm.structs.is_empty() && sm.enums.is_empty() && sm.aliases.is_empty()) {
                     continue;
                 }
                 let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("<'")) else { continue };
@@ -2474,7 +2475,10 @@ impl Session {
                 }
             }
             if !adts.is_empty() {
-                for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                for (i, (it, sm)) in items[..user_src].iter().zip(&sums[..user_src]).enumerate() {
+                    if ext_items.get(i) == Some(&true) {
+                        continue;
+                    }
                     let kind = !sm.structs.is_empty() || !sm.enums.is_empty() || !sm.aliases.is_empty() || !sm.consts.is_empty() || !sm.statics.is_empty() || !sm.assocs.is_empty();
                     if !kind {
                         continue;
@@ -2542,8 +2546,9 @@ impl Session {
                         _ => false,
                     }
                 }
-                for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
-                    if sm.adt_generics.is_empty() {
+                // (of the crate's own items, as above)
+                for (i, (it, sm)) in items[..user_src].iter().zip(&sums[..user_src]).enumerate() {
+                    if sm.adt_generics.is_empty() || ext_items.get(i) == Some(&true) {
                         continue;
                     }
                     let named = sm.structs.iter().any(|s| s.1.iter().any(|f| names(&f.1, &statics))) || sm.enums.iter().any(|e| e.1.iter().any(|v| v.fields.iter().any(|f| names(&f.1, &statics))));
@@ -23689,24 +23694,26 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
     let mut impls: Vec<(String, Vec<String>, String, Vec<String>, Vec<String>, usize)> = vec![];
     // (whether each is a dependency's)
     let mut impls_ext: Vec<bool> = vec![];
-    for (it, &dep) in heads.iter().zip(heads_ext) {
+    type Trait = (String, Vec<String>, Vec<(String, Vec<String>)>);
+    type Impl = (String, Vec<String>, String, Vec<String>, Vec<String>, usize);
+    let read = |it: &SrcItem, dep: bool, traits: &mut Vec<Trait>, impls: &mut Vec<Impl>, impls_ext: &mut Vec<bool>| {
         let raw = src.get(it.start..it.end).unwrap_or("");
         let head_raw = &raw[..raw.find('{').unwrap_or(raw.len())];
         if !head_raw.contains('\'') {
-            continue;
+            return;
         }
         let h = norm(head_raw);
         let h = h.trim();
         let h = h.strip_prefix("pub ").unwrap_or(h);
         if let Some(r) = h.strip_prefix("trait ") {
             if r.contains("where") {
-                continue;
+                return;
             }
             let (head, sups) = match r.find(':') {
                 Some(c) if !r[c..].starts_with("::") => (&r[..c], &r[c + 1..]),
-                _ => continue,
+                _ => return,
             };
-            let Some((name, params)) = path_lts(head) else { continue };
+            let Some((name, params)) = path_lts(head) else { return };
             let mut ss = vec![];
             for b in sups.split('+') {
                 if let Some(x) = path_lts(b).filter(|x| !x.1.is_empty()) {
@@ -23716,27 +23723,27 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
             if !ss.is_empty() {
                 traits.push((name, params, ss));
             }
-            continue;
+            return;
         }
-        let Some(r) = h.strip_prefix("impl") else { continue };
+        let Some(r) = h.strip_prefix("impl") else { return };
         let (gens, r) = match r.strip_prefix('<') {
             Some(g) => match g.find('>') {
                 Some(e) => (&g[..e], &g[e + 1..]),
-                None => continue,
+                None => return,
             },
             None => ("", r),
         };
         // (an impl that bounds its lifetimes, or has a where clause: not read)
         if gens.contains(':') || r.contains("where") {
-            continue;
+            return;
         }
         let lts: Vec<String> = gens.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
         if lts.iter().any(|l| !l.starts_with('\'')) {
-            continue;
+            return;
         }
         // (`for` as a word: `T1<'b>for S<'a,'b>`, the text's spaces gone where no identifiers meet)
-        let Some(f) = r.match_indices("for ").map(|(i, _)| i).find(|&i| i > 0 && !r[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')) else { continue };
-        let (Some((tr, targs)), Some((st, sargs))) = (path_lts(&r[..f]), path_lts(&r[f + 4..])) else { continue };
+        let Some(f) = r.match_indices("for ").map(|(i, _)| i).find(|&i| i > 0 && !r[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')) else { return };
+        let (Some((tr, targs)), Some((st, sargs))) = (path_lts(&r[..f]), path_lts(&r[f + 4..])) else { return };
         // (the self type's place as written)
         let at = head_raw.rfind(&format!("for {st}")).or_else(|| head_raw.rfind(" for").map(|k| k + 1)).map_or(it.start, |k| {
             let k = k + 3;
@@ -23744,6 +23751,25 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
         });
         impls.push((tr, targs, st, sargs, lts, at));
         impls_ext.push(dep);
+    };
+    // (the crate's own headers first: a dependency's is read only where it writes the name of a trait or a self type
+    // of their impls, as one that could be that trait or an impl for that type; then all in order, as before)
+    for (it, _) in heads.iter().zip(heads_ext).filter(|(_, dep)| !**dep) {
+        read(it, false, &mut traits, &mut impls, &mut impls_ext);
+    }
+    let names: FxSet<String> = impls.iter().flat_map(|i| [i.0.clone(), i.2.clone()]).collect();
+    if names.is_empty() {
+        return None;
+    }
+    (traits, impls, impls_ext) = (vec![], vec![], vec![]);
+    let named = |it: &SrcItem| {
+        let raw = src.get(it.start..it.end).unwrap_or("");
+        raw[..raw.find('{').unwrap_or(raw.len())].split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| names.contains(w))
+    };
+    for (it, &dep) in heads.iter().zip(heads_ext) {
+        if !dep || named(it) {
+            read(it, dep, &mut traits, &mut impls, &mut impls_ext);
+        }
     }
     if traits.is_empty() {
         return None;
