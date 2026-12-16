@@ -453,3 +453,78 @@ fn promoted_data_pointers_come_back_from_the_cache() {
     assert_eq!(b, "ops 43 -5 9 (1, 'c') own 3 7 7 \"text\"\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A field renamed leaves the layout's part of the keys as it was (SrcItem::shape): only the fns that name the field
+/// are compiled again. A field moved where the types keep their order (the same shape) compiles again the fns that
+/// name the fields that moved, and a field renamed that a fn still names is its error, the fn's check not reused
+#[test]
+fn field_renamed_or_moved_invalidates_its_namers() {
+    let dir = std::env::temp_dir().join(format!("d2cache_fields_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |def: &str, make: &str| {
+        let src = format!(r#"
+{def}
+fn first(t: &T) -> u32 {{ t.a }}
+fn second(t: &T) -> u32 {{ t.b }}
+fn total(t: &T) -> u32 {{ first(t) * 10 + second(t) }}
+fn other(n: u32) -> u32 {{ n + 1 }}
+fn make() -> T {{ {make} }}
+fn main() {{ let t = make(); println!("{{}} {{}} {{}}", total(&t), other(3), t.a + t.b); }}
+"#);
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let report = session.build(&src, &out);
+        session.save_cache(&cache).unwrap();
+        report.map(|r| {
+            let result = std::process::Command::new(&out).output().unwrap();
+            assert!(result.status.success());
+            (r.fns_compiled, String::from_utf8(result.stdout).unwrap())
+        })
+    };
+    let (n, o) = run("struct T { a: u32, b: u32, x1: u32 }", "T { a: 1, b: 2, x1: 0 }").unwrap();
+    assert!(n > 4, "{n}");
+    assert_eq!(o, "12 4 3\n");
+    // (renamed: make only)
+    assert_eq!(run("struct T { a: u32, b: u32, x2: u32 }", "T { a: 1, b: 2, x2: 0 }").unwrap(), (1, "12 4 3\n".into()));
+    // (a and b swapped: their readers, main and make, and the same output)
+    let (n, o) = run("struct T { b: u32, a: u32, x2: u32 }", "T { a: 1, b: 2, x2: 0 }").unwrap();
+    assert_eq!(o, "12 4 3\n");
+    assert!((3..=4).contains(&n), "{n}");
+    // (b renamed while `second` reads it)
+    let e = run("struct T { c: u32, a: u32, x2: u32 }", "T { a: 1, c: 2, x2: 0 }").unwrap_err();
+    assert!(e.contains("b"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two variants swapped (the same shape): the fns that name them are compiled again, with their discriminants
+#[test]
+fn variants_swapped_invalidate_their_namers() {
+    let dir = std::env::temp_dir().join(format!("d2cache_variants_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |def: &str| {
+        let src = format!(r#"
+#![allow(dead_code)]
+{def}
+fn is_p(e: &E) -> bool {{ matches!(e, E::P) }}
+fn q(e: &E) -> u32 {{ if let E::Q {{ n }} = e {{ *n }} else {{ 0 }} }}
+fn tag(e: E) -> u32 {{ (std::mem::discriminant(&e) == std::mem::discriminant(&E::R)) as u32 }}
+fn main() {{ println!("{{}} {{}} {{}}", is_p(&E::P), q(&E::Q {{ n: 5 }}), tag(E::R)); }}
+"#);
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let report = session.build(&src, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let result = std::process::Command::new(&out).output().unwrap();
+        assert!(result.status.success());
+        (report.fns_compiled, String::from_utf8(result.stdout).unwrap())
+    };
+    assert_eq!(run("enum E { P, R, Q { n: u32 } }").1, "true 5 1\n");
+    let (n, o) = run("enum E { R, P, Q { n: u32 } }");
+    assert_eq!(o, "true 5 1\n");
+    assert!(n >= 3, "{n}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

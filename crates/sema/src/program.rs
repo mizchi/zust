@@ -1759,6 +1759,22 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+    /// The crate's own definitions whose deep hash is their shape's (SrcItem::shape, which leaves their member names
+    /// out); and each of their member names' parts, by definition (of its name, the member's place among its
+    /// members (member_names) and its deep hash). A fn's cache key takes the parts of the names its text writes, so
+    /// a field renamed changes the keys of the fns that name it only, and of none that move the struct whole
+    pub member_parts: (Vec<u32>, FxMap<String, Vec<(u32, Key)>>),
+}
+
+/// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
+/// an enum's variants, each followed by its named fields
+fn member_names(sd: &StructDef) -> impl Iterator<Item = &str> {
+    let fields = (!sd.is_enum).then(|| sd.fields.iter().map(|f| f.0.as_str())).into_iter().flatten();
+    let variants = sd.variants.iter().flat_map(|v| {
+        let named = matches!(v.kind, VariantKind::Struct).then(|| v.fields.iter().map(|f| f.0.as_str())).into_iter().flatten();
+        std::iter::once(v.name.as_str()).chain(named)
+    });
+    fields.chain(variants)
 }
 
 /// Written OS text types that share their lowered representation with String and str.
@@ -4076,6 +4092,7 @@ impl Program {
             pord: vec![],
             struct_item: vec![],
             adt_regions: FxMap::default(),
+            member_parts: Default::default(),
         };
         // 0. Type aliases (before the types of struct fields)
         // (a struct / enum of the same name wins: the user's `struct Path` over the prelude's `type Path = str`)
@@ -5067,6 +5084,20 @@ impl Program {
             .filter(|sm| sm.impl_trait.as_deref() == Some("Drop"))
             .filter_map(|sm| sm.impl_self.as_deref())
             .collect();
+        // (a definition of the crate's own by its shape, where the names the split left out of it are its members as it
+        // reads them (a definition its item writes with another, or a field the split did not see, is by its text))
+        let shaped: Vec<bool> = (0..n_defs)
+            .map(|sid| {
+                let ii = sdefs[sid].0;
+                items[ii].shape.as_ref().is_some_and(|sh| {
+                    ii < user && dependency_items.get(ii) != Some(&true) && {
+                        let mut h = KeyHasher::new();
+                        member_names(&p.structs[sid]).for_each(|n| h.add(n));
+                        h.finish() == sh.1
+                    }
+                })
+            })
+            .collect();
         let deeps: Vec<Key> = (0..n_defs)
             .map(|id| {
                 let mut seen = HashSet::default();
@@ -5096,8 +5127,13 @@ impl Program {
                                 hs.push(kh.finish());
                             } else if (sid as usize) < n_defs {
                                 // (the definition's hash: its doc attributes are not its layout's, and a doc comment
-                                // a derive's input has is one)
-                                hs.push(items[sdefs[sid as usize].0].def_hash);
+                                // a derive's input has is one; its shape's, which leaves its member names out, where
+                                // it has one (member_parts))
+                                let it = &items[sdefs[sid as usize].0];
+                                hs.push(match &it.shape {
+                                    Some(sh) if shaped[sid as usize] => sh.0,
+                                    _ => it.def_hash,
+                                });
                                 if drop_names.contains(sdefs[sid as usize].1.as_str()) {
                                     hs.push(0xd0d0);
                                 }
@@ -5120,6 +5156,15 @@ impl Program {
             .collect();
         for (i, d) in deeps.into_iter().enumerate() {
             p.structs.get_mut(i).deep = d;
+        }
+        for sid in (0..n_defs).filter(|&sid| shaped[sid]) {
+            let sd = &p.structs[sid];
+            for (k, n) in member_names(sd).enumerate() {
+                let mut h = KeyHasher::new();
+                h.add(&("member", sd.name.as_str(), k, sd.deep));
+                p.member_parts.1.entry(n.to_string()).or_default().push((sid as u32, h.finish()));
+            }
+            p.member_parts.0.push(sid as u32);
         }
         // The types of consts / statics
         let mut k = 0;

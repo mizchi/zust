@@ -50,6 +50,10 @@ pub struct SrcItem {
     /// input has for its doc comments), for what a type's definition decides (the layout's deep hash). `hash` where
     /// it has none
     pub def_hash: Key,
+    /// For a struct, union or enum definition whose member names the split found (Members): (def_hash with those
+    /// names left out, the hash of the names in order (`&str`s: a struct's fields; an enum's variants, each followed
+    /// by its named fields)). A layout's hash, which a field renamed leaves as it was (Program's deep hashes)
+    pub shape: Option<Box<(Key, Key)>>,
     /// アイテム内の識別子トークン (byte range)。参照関係の構文的な過大近似に使う
     pub idents: Vec<(u32, u32)>,
     /// Whether the item contains a decimal floating-point literal.
@@ -155,6 +159,100 @@ struct St<'a> {
     hash_at: usize,
     doc_open: Option<usize>,
     doc_cuts: Vec<(usize, usize)>,
+    /// The last token's range in buf
+    last_tok: (usize, usize),
+}
+
+/// The member names of a struct, union or enum definition the split is in (SrcItem::shape): a field's name (an
+/// identifier where a member starts (after the body's `{`, a `,`, attributes and a `pub (..)`) with a `:` that is not
+/// `::` after it) and an enum's variant names (an identifier where a member starts), at their places
+#[derive(Default)]
+struct Members {
+    /// 0: not in a definition's body; 1: a struct's or union's, its fields at depth `at`; 2: an enum's, its variants
+    /// at `at` and a variant's fields at `at + 1`
+    mode: u8,
+    at: i32,
+    /// Inside a variant's `{ .. }`
+    in_fields: bool,
+    /// At the place a member starts, at `at` and at `at + 1`
+    start: [bool; 2],
+    /// The `#` of an attribute / `pub` just before, there (whose `[` / `(` keeps the place)
+    after: [u8; 2],
+    /// A field's name, its source range and buf range, if a `:` comes next
+    cand: Option<(usize, usize, usize, usize)>,
+    /// An enum with a discriminant (`A = ..`): none of its names are left out
+    off: bool,
+    /// The names' source ranges and buf ranges
+    names: Vec<(usize, usize)>,
+    cuts: Vec<(usize, usize)>,
+}
+
+impl Members {
+    /// The token s[a..b] of `kind` (St::tok_text's) just put at `buf` in buf, at `depth` (a closing delimiter's: the
+    /// depth inside it)
+    #[inline(never)]
+    fn step(&mut self, s: &[u8], buf: (usize, usize), kind: u8, a: usize, b: usize, depth: i32) {
+        let c = s[a];
+        let closer = kind == 5 && matches!(c, b')' | b']' | b'}');
+        let rel = if closer { depth - 1 } else { depth } - self.at;
+        if rel < 0 {
+            // (the body's `}`)
+            self.mode = 0;
+            return;
+        }
+        // (deeper ones: an attribute's, a type's, a discriminant's tokens)
+        let i = match (self.mode, rel) {
+            (1 | 2, 0) => 0,
+            (2, 1) if self.in_fields => 1,
+            _ => return,
+        };
+        let variant = self.mode == 2 && i == 0;
+        if closer {
+            // (an attribute's `]` and a visibility's `)` leave the place as it was)
+            if variant && c == b'}' {
+                self.in_fields = false;
+            }
+            return;
+        }
+        let at_start = self.start[i];
+        let after = std::mem::take(&mut self.after[i]);
+        let cand = self.cand.take();
+        self.start[i] = false;
+        if kind == 5 {
+            match c {
+                b',' => self.start[i] = true,
+                b'#' if at_start => {
+                    self.start[i] = true;
+                    self.after[i] = b'#';
+                }
+                b'[' if at_start && after == b'#' => self.start[i] = true,
+                b'(' if at_start && after == b'p' => self.start[i] = true,
+                b':' if !variant && s.get(a + 1) != Some(&b':') && (a == 0 || s[a - 1] != b':') => {
+                    if let Some((na, nb, ba, bb)) = cand {
+                        self.names.push((na, nb));
+                        self.cuts.push((ba, bb));
+                    }
+                }
+                b'=' if variant => self.off = true,
+                b'{' if variant => {
+                    self.in_fields = true;
+                    self.start[1] = true;
+                    self.after[1] = 0;
+                }
+                _ => {}
+            }
+        } else if kind == 2 && at_start {
+            if !variant && &s[a..b] == b"pub" {
+                self.start[i] = true;
+                self.after[i] = b'p';
+            } else if variant {
+                self.names.push((a, b));
+                self.cuts.push(buf);
+            } else {
+                self.cand = Some((a, b, buf.0, buf.1));
+            }
+        }
+    }
 }
 
 impl St<'_> {
@@ -211,6 +309,7 @@ impl St<'_> {
         let text = if text.is_empty() { &self.s[st..en] } else { text };
         self.buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(text);
+        self.last_tok = (at, self.buf.len());
         self.prev_punct = op;
         if kind == 2 {
             item.2.push((st as u32, en as u32));
@@ -322,7 +421,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         hash_at: 0,
         doc_open: None,
         doc_cuts: vec![],
+        last_tok: (0, 0),
     };
+    let mut mem = Members::default();
     // `use` / `const` / `static` / `type` は `}` ではなく `;` で終わる (`use a::{b, c};` / `const P: T = T { .. };`)
     let mut semi_only = false;
     // impl ブロックの中にいるときは、メンバの区切りを depth 1 で判定する
@@ -335,9 +436,12 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
     // `#![...]` (クレート属性) の途中か
     let mut inner_attr = false;
     macro_rules! tok {
-        ($a:expr, $b:expr, $k:expr) => {
-            st.tok($a, $b, $k)
-        };
+        ($a:expr, $b:expr, $k:expr) => {{
+            st.tok($a, $b, $k);
+            if mem.mode != 0 {
+                mem.step(s, st.last_tok, $k, $a, $b, depth);
+            }
+        }};
     }
 
     // Collect doc comment spans for out-of-line validation after splitting.
@@ -402,6 +506,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             i = end;
             if doc_attr_text(s, start, end) {
                 st.tok_text(start, end, 1u8, b"\"\"");
+                if mem.mode != 0 {
+                    mem.step(s, st.last_tok, 1, start, end, depth);
+                }
                 st.doc_open = Some(st.hash_at);
             } else {
                 tok!(start, i, 1u8);
@@ -516,6 +623,15 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             inner_attr = j < n && s[j] == b'!';
         }
         tok!(start, i, 5u8);
+        // (a struct's, union's or enum's body: its member names (Members))
+        if c == b'{' && depth == base && angle <= 0 && mem.mode == 0 && mem.at == 0 && st.n_head >= 2 {
+            let h0 = &s[st.head[0].0 as usize..st.head[0].1 as usize];
+            if matches!(h0, b"struct" | b"union" | b"enum") {
+                mem.mode = if h0 == b"enum" { 2 } else { 1 };
+                mem.at = base + 1;
+                mem.start[0] = true;
+            }
+        }
         match c {
             b'(' | b'[' | b'{' => depth += 1,
             // (generic arguments in an item's head may hold a block: `fn f() -> Foo<{ N }> {` /
@@ -585,6 +701,31 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 d.add(&kept[..]);
                 d.finish()
             };
+            // (and with its member names left out: each one's tokens a mark in buf, and the names, as program.rs
+            // hashes those of the definition it reads, to see they are the same)
+            let shape = (!mem.off && !mem.cuts.is_empty() && kind == ItemKind::Normal).then(|| {
+                let mut cuts: Vec<(usize, usize, bool)> = st.doc_cuts.iter().map(|&(a, z)| (a, z, false))
+                    .chain(mem.cuts.iter().map(|&(a, z)| (a, z, true))).collect();
+                cuts.sort_unstable();
+                let mut kept = Vec::with_capacity(st.buf.len());
+                let mut at = 0;
+                for &(a, z, mark) in &cuts {
+                    kept.extend_from_slice(&st.buf[at.min(a)..a]);
+                    if mark {
+                        kept.push(0xee);
+                    }
+                    at = at.max(z);
+                }
+                kept.extend_from_slice(&st.buf[at..]);
+                let mut d = KeyHasher::new();
+                d.add(&kept[..]);
+                let mut n = KeyHasher::new();
+                for &(a, z) in &mem.names {
+                    n.add(std::str::from_utf8(&s[a..z]).ok()?);
+                }
+                Some(Box::new((d.finish(), n.finish())))
+            }).flatten();
+            mem = Members::default();
             st.doc_cuts.clear();
             st.doc_open = None;
             st.buf.clear();
@@ -605,6 +746,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 line: ln,
                 hash,
                 def_hash,
+                shape,
                 idents,
                 float_literal,
                 kind,
@@ -2366,6 +2508,47 @@ mod aliased {
         assert_ne!(defs("#[doc = \"a\"] struct S { a: u8 }"), defs("#[doc = \"a\"] struct S { a: u16 }"));
         assert_eq!(defs("#[serde(rename = \"a\")] struct S;"), hashes("#[serde(rename = \"a\")] struct S;"));
         assert_ne!(defs("#[serde(rename = \"a\")] struct S;"), defs("#[serde(rename = \"b\")] struct S;"));
+    }
+
+    #[test]
+    fn shape_leaves_out_member_names() {
+        let sh = |src: &str| split(src).unwrap().into_iter().map(|it| it.shape.map(|b| *b)).collect::<Vec<_>>();
+        let one = |src: &str| sh(src)[0];
+        let names = |ns: &[&str]| {
+            let mut h = KeyHasher::new();
+            ns.iter().for_each(|n| h.add(*n));
+            h.finish()
+        };
+        // (a field renamed: the same shape, other names)
+        let a = one("#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u32, pub(crate) id: u64, title: String }").unwrap();
+        let b = one("#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_2: u32, pub(crate) id: u64, title: String }").unwrap();
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, names(&["x_1", "id", "title"]));
+        assert_eq!(b.1, names(&["x_2", "id", "title"]));
+        // (a type, an attribute, a visibility, the name of the type: another shape)
+        for other in [
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u64, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { pub x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Job { #[serde(skip)] pub x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u32, title: String, pub(crate) id: u64 }",
+        ] {
+            assert_ne!(a.0, one(other).unwrap().0, "{other}");
+        }
+        // (paths in types, a fn pointer's parameters, bounds, a const block: not members)
+        let c = one("struct S<T: Clone> where T: Copy { a: std::vec::Vec<T>, f: fn(x: u32) -> u32, n: [u8; { const K: usize = 2; K }] }").unwrap();
+        assert_eq!(c.1, names(&["a", "f", "n"]));
+        // (an enum's variants, each with its named fields)
+        let e = one("enum E { #[default] A, B(u32, fn(y: u8)), C { x: u32, pub y: String }, D }").unwrap();
+        assert_eq!(e.1, names(&["A", "B", "C", "x", "y", "D"]));
+        assert_eq!(e.0, one("enum E { #[default] Q, B(u32, fn(y: u8)), C { z: u32, pub y: String }, D }").unwrap().0);
+        assert_ne!(e.0, one("enum E { #[default] A, B(u64, fn(y: u8)), C { x: u32, pub y: String }, D }").unwrap().0);
+        // (none for an enum with a discriminant, a tuple or unit struct, other items)
+        assert_eq!(one("enum E { A = 1, B }"), None);
+        assert_eq!(sh("struct P(pub u32, u64); struct U; fn f() { let s = S { a: 1 }; }"), vec![None, None, None]);
+        // (the doc attributes left out too, as def_hash leaves them)
+        assert_eq!(one("struct S { # [doc = \" x\"] a: u8 }").unwrap().0, one("struct S { b: u8 }").unwrap().0);
+        assert_eq!(one("union U { a: u32, b: f32 }").unwrap().1, names(&["a", "b"]));
     }
 
     #[test]

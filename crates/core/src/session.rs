@@ -15885,6 +15885,38 @@ impl Session {
         // which its parse reads (parse_fn_with_spans). Not the whole source's, whose offsets every edit that changes a
         // length before them moves: one edit of the crate's own code made every fn of a dependency with spans miss)
         let spans_of = |ri: usize| a.macro_spans.as_ref().map(|m| m.range_key(a.items[ri].start, a.items[ri].end)).unwrap_or_default();
+        // (the parts of the member names an item's text writes, of the definitions `seen` keeps (Program::member_parts):
+        // the deep hashes leave those definitions' names out, which the fns that name a member read)
+        let member_parts = |item: usize, h: &mut KeyHasher, seen: &dyn Fn(u32) -> bool| {
+            for &(start, end) in &a.items[item].idents {
+                if let Some(ps) = a.prog.member_parts.1.get(&a.src[start as usize..end as usize]) {
+                    for &(sid, part) in ps {
+                        if seen(sid) {
+                            h.add(&part);
+                        }
+                    }
+                }
+            }
+        };
+        // (and of the constants it names, and those they name in turn: their initializers are compiled into it)
+        let const_member_parts = |id: usize, h: &mut KeyHasher, seen: &dyn Fn(u32) -> bool| {
+            let mut pending = a.crefs[id].clone();
+            let mut done = FxSet::default();
+            while let Some(c) = pending.pop() {
+                if !done.insert(c) {
+                    continue;
+                }
+                let item = a.prog.consts[c as usize].item as usize;
+                member_parts(item, h, seen);
+                for &(start, end) in &a.items[item].idents {
+                    let name = &a.src[start as usize..end as usize];
+                    pending.extend(a.prog.const_index.get(name).copied());
+                    if let Some(cs) = a.prog.const_by_last.get(name) {
+                        pending.extend_from_slice(cs);
+                    }
+                }
+            }
+        };
         let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
@@ -15997,6 +16029,13 @@ impl Session {
             h.add(&a.items[ii].hash);
             hash_variant_imports(id, &mut h);
             h.add(&a.sig_key(id as u32));
+            if !a.prog.member_parts.0.is_empty() {
+                let seen = |sid: u32| in_u(a.prog.struct_item.get(sid as usize).copied());
+                if a.prog.member_parts.0.iter().any(|&sid| seen(sid)) {
+                    member_parts(ii, &mut h, &seen);
+                    const_member_parts(id, &mut h, &seen);
+                }
+            }
             let uk = {
                 let mut uh = KeyHasher::new();
                 uh.add(u);
@@ -16113,6 +16152,12 @@ impl Session {
             h.add(&a.prog.names[id]);
         }
         h.add(&a.sig_key(id as u32));
+        // (the prelude's fns name none of the crate's own definitions)
+        let any_member = !a.prog.member_parts.0.is_empty();
+        if any_member && ii < pf {
+            member_parts(ii, &mut h, &|_| true);
+            const_member_parts(id, &mut h, &|_| true);
+        }
         let each = |r: u32, h: &mut KeyHasher| -> bool {
             if closed && a.prog.item_of[r as usize].is_some_and(|ri| (ri as usize) < pf) {
                 return false;
@@ -16126,6 +16171,16 @@ impl Session {
                         h.add(&origin.line_base);
                     }
                     hash_variant_imports(r as usize, h);
+                    // (and the member names the inlined body writes, and those of the user fns inlined into it)
+                    if any_member {
+                        member_parts(ri as usize, h, &|_| true);
+                        const_member_parts(r as usize, h, &|_| true);
+                        for r2 in a.ref_fns(r as usize) {
+                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
+                                member_parts(ri2 as usize, h, &|_| true);
+                            }
+                        }
+                    }
                     if scalar_scopes || io_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
