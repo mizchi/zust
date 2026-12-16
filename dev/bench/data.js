@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797410816049,
+  "lastUpdate": 1797410825623,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -523612,6 +523612,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6c9cbcd2d072be9dfb63c9643d4ae462629ba6d5"
         },
         "date": 1797408666906,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2209,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 128,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6556,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e722bff7643404799a30d92ee80aea100be1e74d",
+          "message": "Run generated wasm-bindgen bindings in the crate support ratchet (#2110)\n\n* Use the memory32 stack ABI for wasm-bindgen modules\n\n* Marshal aggregates at the Wasm C ABI boundary\n\n* Keep the associated type owner in trait default methods\n\n* Protect generated wasm-bindgen bindings with a Node.js runtime test\n\n* Compare generated Wasm bindings with the rustc output\n\n* Record Rustc output for the default-method projection fixture\n\n* Keep Wasm ABI and default projection checks off common paths\n\n* Qualify only the default method projections used by its signature\n\n* Index associated type definitions for qualified lookup\n\n* Reuse qualified projection candidates and matching storage\n\n* Collect default projections directly from the signature\n\n* Keep Wasm aggregate result lowering off the native path",
+          "timestamp": "2026-12-16T17:32:25+09:00",
+          "tree_id": "710348d101a360e2e8eb6d60cd9f75c5de69ad34",
+          "url": "https://github.com/mizchi/zust/commit/e722bff7643404799a30d92ee80aea100be1e74d"
+        },
+        "date": 1797410824699,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
