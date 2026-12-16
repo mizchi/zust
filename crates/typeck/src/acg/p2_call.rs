@@ -4693,6 +4693,7 @@ impl Cx<'_> {
         // (the first type reached through whose `Deref` has no `DerefMut` (`Rc`): what follows is shared)
         let mut shared_deref: Option<String> = None;
         let mut derefs = 0;
+        let mut shared_pointer = None;
         // (the receiver's type before the derefs: `(*self).into_abi()` of a `&str` that type inference did not record
         // reaches `str`; `impl Tr for &str`'s `str::__ref_into_abi` is its method)
         let p0_ty = p.ty();
@@ -4746,6 +4747,17 @@ impl Cx<'_> {
         // (of this instance's impl, not another's of the same name: `S<u8>`'s pinned method is none of `S<u16>`'s. And
         // not where the call names a trait, `Ext::consume(&mut p, 2)`: that trait's method is the one called)
         let explicit = self.explicit_trait.as_ref().is_some_and(|(m, _)| *m == name);
+        let borrows_shared_pointer = |id: u32, base: u32, pointee: Ty| {
+            let sig = &prog.sigs[id as usize];
+            let Some(Ty::Ref(false, ty)) = sig.params.first() else { return false };
+            let Some((declared_base, target)) = prog.rc_receiver(**ty) else { return false };
+            if declared_base != base {
+                return false;
+            }
+            let owner = sig.self_ty.or_else(|| sig.trait_of.as_ref().map(|_| Ty::Param(0))).unwrap_or(pointee);
+            let mut solved = vec![None; sig.generics.len()];
+            prog.match_ty_exact(owner, pointee, &mut solved) && prog.match_ty_exact(target, pointee, &mut solved)
+        };
         let pin_target = pin_base.filter(|_| !explicit).and_then(|pin| {
             let Ty::Struct(ps) = p0_ty else { return None };
             let Some(&Ty::Ref(true, inner)) = prog.structs[ps as usize].args.first() else { return None };
@@ -5186,6 +5198,29 @@ impl Cx<'_> {
             if let Some(c) = found {
                 // Inherent methods on other instances do not stop the dereference search.
                 if !self.other_instances_only(c, sid) {
+                    // The pointee's inherent `self: &Arc<Self>` can compete at
+                    // the same autoref as a trait method on Arc itself.
+                    let sig = &prog.sigs[c as usize];
+                    let shared_or_later = match sig.params.first() {
+                        Some(Ty::Ref(true, _)) => wrap != Some(true),
+                        Some(Ty::Ref(false, _)) => sig.impl_trait.is_some() || sig.trait_of.is_some(),
+                        _ => false,
+                    };
+                    if !explicit && shared_or_later
+                        && let Some((base, pointee @ Ty::Struct(target))) = prog.rc_receiver(receiver)
+                        && let Some(id) = prog.method(target, &name)
+                        && !prog.inherent_method_hidden(target, &name)
+                    {
+                        let candidate = prog.arbitrary_receiver_method(id, |id| {
+                            let sig = &prog.sigs[id as usize];
+                            sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
+                                && borrows_shared_pointer(id, base, pointee) && prog.impl_bounds_hold(id, pointee)
+                        });
+                        if let Ok(Some(id)) = candidate {
+                            shared_pointer = Some((sid, self.addr_plus(a, o), derefs));
+                            break (a, o, target, id);
+                        }
+                    }
                     break (a, o, sid, c);
                 }
                 if self.user_code && self.prog.method(sid, "deref").is_none() {
@@ -5214,7 +5249,9 @@ impl Cx<'_> {
                 };
                 let target = self.prog.partial_subst(target, &gens.iter().map(|&g| Some(g)).collect::<Vec<_>>());
                 let addr = self.addr_plus(a, o);
-                let _ = base;
+                if matches!(base.as_str(), "Rc" | "Arc") && prog.is_prelude_rc(prog.base_of(sid)) {
+                    shared_pointer = Some((sid, addr, derefs));
+                }
                 let (v, vt) = self.call_fn_vals(did, &[(addr, Ty::Ref(false, intern(Ty::Struct(sid))))], SP)?;
                 if margs.is_empty() && gargs.is_empty()
                     && self.explicit_trait.as_ref().is_none_or(|(member, _)| member != method)
@@ -5515,9 +5552,22 @@ impl Cx<'_> {
                 return err(SP, format!("cannot move out of a shared reference: `{name}` takes `self` by value and `{sname}` is not `Copy` (E0507)"));
             }
         }
-        let recv_ty = match self.prog.sigs[id as usize].params[0] {
-            Ty::Ref(m, _) => Ty::Ref(m, intern(st)),
-            _ => st,
+        let declared_recv = prog.sigs[id as usize].params[0];
+        // An explicit `self: &Arc<Self>` / `&Rc<Self>` borrows the pointer
+        // used to find the method on Self. Its pointee is a different place.
+        let (recv_ty, recv_sid) = if matches!(declared_recv, Ty::Ref(false, _))
+            && let Some((pointer, addr, depth)) = shared_pointer
+            && let Some((base, pointee)) = prog.rc_receiver(Ty::Struct(pointer))
+            && pointee == st && borrows_shared_pointer(id, base, st)
+        {
+            recv_v = addr;
+            via_deref = depth != 0;
+            (Ty::Ref(false, intern(Ty::Struct(pointer))), pointer)
+        } else {
+            match declared_recv {
+                Ty::Ref(m, _) => (Ty::Ref(m, intern(st)), sid),
+                _ => (st, sid),
+            }
         };
         // (`Pin::new(&mut s).poll(cx)` with `fn poll(self: Pin<&mut Self>, ..)`: the Pin value, not what it points to)
         let p0t = p0.ty();
@@ -5686,7 +5736,7 @@ impl Cx<'_> {
                 // (not a receiver a call returned as a reference (`id(&a).get()`): dropping the reference frees
                 // nothing)
                 if !through_ref && !matches!(p0.ty(), Ty::Ref(..)) {
-                    self.bk_temp_borrow(recv, m, st);
+                    self.bk_temp_borrow(recv, m, Ty::Struct(recv_sid));
                 }
             }
             let bk_recv_ty = if self.bk.shared_recv == e as *const Expr as usize { Ty::Ref(false, intern(st)) } else { recv_ty };
@@ -5951,7 +6001,7 @@ impl Cx<'_> {
                 && self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
                 && self.prog.method(sid, "next").is_none()
                 && !self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("NonNull::as_ref") || n.ends_with("NonNull::as_mut"));
-            self.rg_recv(recv, recv_ty, sid, (user || exact).then_some(e), exact);
+            self.rg_recv(recv, recv_ty, recv_sid, (user || exact).then_some(e), exact);
         }
         // (the region check reports at the method call: call_fn is given no span for it; also when it may begin there)
         if self.rg_on() || self.rg.eligible {
@@ -6039,7 +6089,8 @@ impl Cx<'_> {
             self.bk_frame();
             (receiver, left)
         });
-        let saved_overload = text_as_ref.map(|id| self.keep_overload.replace(Some(id)));
+        let selected_overload = text_as_ref.or((recv_sid != sid).then_some(id));
+        let saved_overload = selected_overload.map(|id| self.keep_overload.replace(Some(id)));
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
         if let Some(saved) = saved_overload {
             self.keep_overload.set(saved);
