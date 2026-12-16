@@ -17,4 +17,11 @@ fn main() {
     println!("{:?} {:?}", big, small);
     let (e, o): (Vec<i32>, Vec<i32>) = (1..7).partition(|x| x % 2 == 0);
     println!("{:?} {:?}", e, o);
+
+    let (above_two, others): (Vec<_>, Vec<_>) = v
+        .iter()
+        .filter_map(|value| Some((value, value)))
+        .partition(|(value, _)| **value > 2);
+    assert_eq!((*above_two[0].0, *above_two[1].1), (5, 7));
+    assert_eq!((*others[0].0, *others[1].1), (1, 2));
 }
