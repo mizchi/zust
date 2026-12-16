@@ -1934,15 +1934,21 @@ fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
 }
 
 /// shadow_reps of user_src by part (r: the dependencies' part, front::DepMemo::range): the module names the `use`s
-/// of each part give (std_module_aliases), and each part's replacements, the dependencies' kept by their text
+/// of each part give (std_module_aliases), and each part's replacements, the dependencies' kept by their text, and
+/// those of the text after them too when it is long (DepMemo::tail_key: the items preprocessing hoisted)
 fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize)) -> Option<Vec<(usize, usize, String)>> {
     let (oa, oz) = deps.range(orig)?;
+    let tail = deps.tail_key(user_src, z);
     let mut aliases: Vec<String> = vec![];
     if user_src.contains("use") {
         let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
         let part = &user_src[a..z];
         let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
-        for w in uses(&user_src[..a]).into_iter().chain(uses_b).chain(uses(&user_src[z..])) {
+        let uses_c = match &tail {
+            Some(k) => names_of(&deps.get_or(kept_key("front: std module uses after the part", k, b""), || Some(names_bytes(&uses(&user_src[z..]))))?)?,
+            None => uses(&user_src[z..]),
+        };
+        for w in uses(&user_src[..a]).into_iter().chain(uses_b).chain(uses_c) {
             if !aliases.contains(&w) {
                 aliases.push(w);
             }
@@ -1951,25 +1957,51 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
             let opart = &orig[oa..oz];
             let crates_key = crates.join("\n");
             let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
-            let own: Vec<String> = own_modules(&orig[..oa], crates).into_iter().chain(own_b).chain(own_modules(&orig[oz..], crates)).collect();
+            let own_c = match deps.tail_key(orig, oz) {
+                Some(k) => names_of(&deps.get_or(kept_key("front: own modules after the part", &k, crates_key.as_bytes()), || {
+                    Some(names_bytes(&own_modules(&orig[oz..], crates)))
+                })?)?,
+                None => own_modules(&orig[oz..], crates),
+            };
+            let own: Vec<String> = own_modules(&orig[..oa], crates).into_iter().chain(own_b).chain(own_c).collect();
             aliases.retain(|w| !own.contains(w));
         }
     }
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let part = &user_src[a..z];
-    let key = part_key("front: std paths to shadowed names", &[part, &defined.join("\n"), &aliases.join("\n")]);
-    let kept = deps.get_or(key, || {
-        let mut b = vec![];
-        for (x, y, t) in shadow_reps(part, defined, &alias_refs) {
-            b.extend_from_slice(&u32::try_from(x).ok()?.to_le_bytes());
-            b.extend_from_slice(&u32::try_from(y).ok()?.to_le_bytes());
-            b.extend_from_slice(&u32::try_from(t.len()).ok()?.to_le_bytes());
-            b.extend_from_slice(t.as_bytes());
-        }
-        Some(b)
-    })?;
+    let (defined_key, aliases_key) = (defined.join("\n"), aliases.join("\n"));
+    let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
+    let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
     let mut reps = shadow_reps(&user_src[..a], defined, &alias_refs);
-    let mut r = &kept[..];
+    reps.extend(reps_of(&kept, a)?);
+    match &tail {
+        Some(k) => {
+            let extra = [defined_key.as_bytes(), b"\0", aliases_key.as_bytes()].concat();
+            let kept = deps.get_or(kept_key("front: std paths to shadowed names after the part", k, &extra), || {
+                reps_bytes(&shadow_reps(&user_src[z..], defined, &alias_refs))
+            })?;
+            reps.extend(reps_of(&kept, z)?);
+        }
+        None => reps.extend(shadow_reps(&user_src[z..], defined, &alias_refs).into_iter().map(|(x, y, t)| (x + z, y + z, t))),
+    }
+    Some(reps)
+}
+
+/// shadow_reps' replacements as bytes (each start, end and text's length, then the text)
+fn reps_bytes(reps: &[(usize, usize, String)]) -> Option<Vec<u8>> {
+    let mut b = vec![];
+    for (x, y, t) in reps {
+        b.extend_from_slice(&u32::try_from(*x).ok()?.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(*y).ok()?.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(t.len()).ok()?.to_le_bytes());
+        b.extend_from_slice(t.as_bytes());
+    }
+    Some(b)
+}
+
+/// The replacements of reps_bytes, moved by at
+fn reps_of(mut r: &[u8], at: usize) -> Option<Vec<(usize, usize, String)>> {
+    let mut reps = vec![];
     while !r.is_empty() {
         let n = |r: &mut &[u8]| -> Option<usize> {
             let (x, rest) = r.split_at_checked(4)?;
@@ -1979,9 +2011,8 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
         let (x, y, len) = (n(&mut r)?, n(&mut r)?, n(&mut r)?);
         let (t, rest) = r.split_at_checked(len)?;
         r = rest;
-        reps.push((x + a, y + a, String::from_utf8(t.to_vec()).ok()?));
+        reps.push((x + at, y + at, String::from_utf8(t.to_vec()).ok()?));
     }
-    reps.extend(shadow_reps(&user_src[z..], defined, &alias_refs).into_iter().map(|(x, y, t)| (x + z, y + z, t)));
     Some(reps)
 }
 

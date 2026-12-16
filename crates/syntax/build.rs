@@ -14,6 +14,10 @@ mod penc;
 #[allow(dead_code)]
 mod lexer;
 
+#[path = "src/newlines.rs"]
+#[allow(dead_code)]
+mod newlines;
+
 #[path = "src/prelude_names.rs"]
 mod prelude_names;
 

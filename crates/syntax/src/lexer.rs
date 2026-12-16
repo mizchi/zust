@@ -108,34 +108,9 @@ fn is_ident_cont(c: u8) -> bool {
     (IDENT_CONT[(c >> 6) as usize] >> (c & 63)) & 1 != 0
 }
 
-/// The number of `\n` in b: eight bytes at a time
+/// The number of `\n` in b (newlines::count: 32 bytes at a time)
 pub fn count_newlines(b: &[u8]) -> usize {
-    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
-    const EVEN: u64 = 0x00ff_00ff_00ff_00ff;
-    let mut n = 0usize;
-    let mut i = 0;
-    while i + 8 <= b.len() {
-        // (each byte of acc counts the newlines at its place in up to 255 words, then the bytes are summed: a popcount
-        // a word was most of the time)
-        let end = i + ((b.len() - i) / 8).min(255) * 8;
-        let mut acc = 0u64;
-        while i < end {
-            let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) ^ NL;
-            // (a byte's high bit is set where the byte is not zero, that is, not a newline; no carry crosses bytes)
-            let nonzero = ((w & LOW7) + LOW7) | w;
-            acc += (!nonzero & HIGH) >> 7;
-            i += 8;
-        }
-        let pairs = (acc & EVEN) + ((acc >> 8) & EVEN);
-        n += (pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize;
-    }
-    while i < b.len() {
-        n += (b[i] == b'\n') as usize;
-        i += 1;
-    }
-    n
+    crate::newlines::count(b)
 }
 
 type Cur = Option<(usize, usize, Vec<(u32, u32)>)>;
