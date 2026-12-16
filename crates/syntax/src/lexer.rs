@@ -3443,7 +3443,27 @@ fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet
 thread_local! {
     /// The last large texts tokenized and their tokens (tokenize): the preparation's passes read the same text one
     /// after another, each tokenizing it again when the one before changed nothing
-    static TOKENIZED: std::cell::RefCell<Vec<(Vec<u8>, Arc<Vec<(u8, usize, usize)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TOKENIZED: std::cell::RefCell<Vec<(Arc<[u8]>, Kept)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A kept text's tokens (TOKENIZED): worked out, or to be worked out when read from those of the text a rewrite made it
+/// of (note_rewrite: the old text, its tokens, the edits), as the last pass of a stage's are not
+enum Kept {
+    Tokens(Arc<Vec<(u8, usize, usize)>>),
+    Rewrite(Arc<[u8]>, Arc<Vec<(u8, usize, usize)>>, Vec<(usize, usize, usize)>),
+}
+
+impl Kept {
+    /// The tokens of text (this entry's), worked out now if they are a rewrite's
+    fn tokens(&mut self, text: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
+        if let Kept::Rewrite(old, old_toks, edits) = self {
+            *self = Kept::Tokens(Arc::new(retokenize(old, old_toks, text, edits)));
+        }
+        match self {
+            Kept::Tokens(t) => t.clone(),
+            Kept::Rewrite(..) => unreachable!(),
+        }
+    }
 }
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
@@ -3466,9 +3486,9 @@ pub fn tokenize_shared(s: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
     }
     let hit = TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
-        let i = m.iter().position(|e| e.0.as_slice() == s)?;
-        let e = m.remove(i);
-        let toks = e.1.clone();
+        let i = m.iter().position(|e| &*e.0 == s)?;
+        let mut e = m.remove(i);
+        let toks = e.1.tokens(&e.0);
         m.push(e);
         Some(toks)
     });
@@ -3619,6 +3639,19 @@ fn token_reach(s: &[u8], t: (u8, usize, usize)) -> usize {
     end
 }
 
+/// s.partition_point(pred), searched from s's start a doubling step at a time: where it is near the start (the next
+/// edit's tokens, a few after the last), reading what is there, not halves of the whole (a cache miss each)
+fn gallop_partition<T>(s: &[T], pred: impl Fn(&T) -> bool) -> usize {
+    // (pred holds for s[..lo]; then fails at s[lo + step - 1], or s ends before it)
+    let (mut lo, mut step) = (0, 1);
+    while lo + step <= s.len() && pred(&s[lo + step - 1]) {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(s.len());
+    lo + s[lo..hi].partition_point(pred)
+}
+
 /// tokenize_text(new), from the tokens of old (old_toks: tokenize_text(old)), which edits (ascending, apart: (start,
 /// end, length in new) of old's ranges) rewrite to new: old's tokens, moved, but near an edit, where new is read again
 /// from an earlier token's end until a token of it starts where one of old's does, past the edits before it, with what
@@ -3640,7 +3673,7 @@ fn retokenize(old: &[u8], old_toks: &[(u8, usize, usize)], new: &[u8], edits: &[
         // other tokens reached less far than they end))
         let mut end = match edits.get(ei) {
             None => old_toks.len(),
-            Some(e) => oi + old_toks[oi..].partition_point(|t| t.2 + RELEX_LOOK <= e.0),
+            Some(e) => oi + gallop_partition(&old_toks[oi..], |t| t.2 + RELEX_LOOK <= e.0),
         };
         let mut j = end;
         while j > oi && old_toks[j - 1].0 == 1 && old[old_toks[j - 1].1] == b'#' && (j == end || old_toks[j].1 == old_toks[j - 1].2) {
@@ -3714,12 +3747,13 @@ pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize
     if new.len() < TOKENIZED_MIN || old.len() < TOKENIZED_MIN {
         return;
     }
-    let toks = TOKENIZED.with(|m| {
-        let m = m.borrow();
-        let e = m.iter().rev().find(|e| e.0.as_slice() == old)?;
-        edits_rewrite(old, new, edits).then(|| retokenize(old, &e.1, new, edits))
+    // (old's text and tokens (worked out now if they are a rewrite's): new's are worked out from them when read)
+    let from = TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        let (text, kept) = m.iter_mut().rev().find(|e| &*e.0 == old)?;
+        edits_rewrite(old, new, edits).then(|| (text.clone(), kept.tokens(text)))
     });
-    let Some(toks) = toks else {
+    let Some((old_text, old_toks)) = from else {
         if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
             eprintln!("tok: no rewrite of {} bytes to {} ({} edits{}, {})", old.len(), new.len(), edits.len(),
                 if edits_rewrite(old, new, edits) { "" } else { ", which do not rewrite it" }, std::panic::Location::caller());
@@ -3729,10 +3763,11 @@ pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize
     if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
         eprintln!("tok: {} bytes to {} by {} edits ({})", old.len(), new.len(), edits.len(), std::panic::Location::caller());
     }
-    if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && toks != tokenize_text(new) {
+    let mut kept = if edits.is_empty() { Kept::Tokens(old_toks) } else { Kept::Rewrite(old_text, old_toks, edits.to_vec()) };
+    if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && *kept.tokens(new) != tokenize_text(new) {
         panic!("internal: the tokens worked out from a rewrite's edits ({}) are not the text's", edits.len());
     }
-    keep_tokens(new, Arc::new(toks));
+    keep(new, kept);
 }
 
 /// The kept tokens of a large text, if this thread has them (to hand to another thread: keep_tokens_of)
@@ -3740,7 +3775,7 @@ pub(crate) fn kept_tokens(s: &[u8]) -> Option<Arc<Vec<(u8, usize, usize)>>> {
     if s.len() < TOKENIZED_MIN {
         return None;
     }
-    TOKENIZED.with(|m| m.borrow().iter().find(|e| e.0.as_slice() == s).map(|e| e.1.clone()))
+    TOKENIZED.with(|m| m.borrow_mut().iter_mut().find(|e| &*e.0 == s).map(|(text, kept)| kept.tokens(text)))
 }
 
 /// Keeps another thread's tokens of s (kept_tokens) for this thread's tokenize. In debug builds, checked
@@ -3753,15 +3788,19 @@ pub(crate) fn keep_tokens_of(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
 
 /// Keeps the tokens of a large text (tokenize), the oldest kept dropped
 fn keep_tokens(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
+    keep(s, Kept::Tokens(toks));
+}
+
+fn keep(s: &[u8], kept: Kept) {
     TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(i) = m.iter().position(|e| e.0.as_slice() == s) {
+        if let Some(i) = m.iter().position(|e| &*e.0 == s) {
             m.remove(i);
         }
         if m.len() >= TOKENIZED_KEEP {
             m.remove(0);
         }
-        m.push((s.to_vec(), toks));
+        m.push((Arc::from(s), kept));
     });
 }
 
