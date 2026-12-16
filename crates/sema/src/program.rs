@@ -8928,6 +8928,20 @@ impl Program {
         {
             return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
         }
+        // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
+        // impls over the Fn traits: `async || ..`, `|| async {}`, an `async fn`). As for an Fn bound, the signature
+        // is the caller's to check, and a closure's kind the borrow check's
+        if tr.starts_with("AsyncFn")
+            && let Some((_, ps, _)) = crate::ast_summary::parse_async_fn_bound(tr)
+        {
+            match t {
+                Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
+                    return self.structs[sid as usize].args.last().is_some_and(|&r| self.future_output(r).is_some());
+                }
+                Ty::Fn(f) => return f.implements_call_traits() && ps.len() == f.params.len() && self.future_output(f.ret).is_some(),
+                _ => {}
+            }
+        }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
         if let Some(i) = tr.find('<') {
             if parse_fn_bound(tr).is_none() {

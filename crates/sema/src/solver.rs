@@ -119,6 +119,9 @@ pub struct Solver<'p> {
     /// A type parameter's Fn bound whose value is no callable yet: the value's variable, and the variables of the
     /// bound's parameters and result (finish_fn_bound_waits)
     pub(crate) fn_bound_waits: Vec<(u32, Vec<u32>, u32)>,
+    /// An `AsyncFn` bound's result and the result of its value, a callable whose body is not inferred yet
+    /// (unify_async_fn_bound)
+    pub(crate) async_out_waits: Vec<(u32, u32)>,
     /// Calls with a declared trait bound whose hidden type still needs inference.
     pub(crate) deferred_opaque: Option<Box<Vec<DeferredOpaque>>>,
     /// Unifying with a type the program writes (a turbofish): it is the type, whatever the value's arguments say
@@ -211,6 +214,7 @@ impl<'p> Solver<'p> {
             conversion_callee: None,
             waiting_opaque: None,
             fn_bound_waits: vec![],
+            async_out_waits: vec![],
             deferred_opaque: None,
             written: 0,
             brk: vec![],
@@ -1806,6 +1810,9 @@ impl<'p> Solver<'p> {
         let mut waiting = vec![];
         for (g, (_, bounds)) in generics.iter().enumerate() {
             if !bounds.iter().any(|b| b.starts_with("Fn")) {
+                if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
+                    self.unify_async_fn_bound(generics, self_ty, pv, g);
+                }
                 continue;
             }
             let Some((_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else {
@@ -1849,9 +1856,50 @@ impl<'p> Solver<'p> {
             self.unify(cr, k);
         }
     }
+    /// An `AsyncFn(A) -> R` bound (`AsyncFnMut`, `AsyncFnOnce`) of a type parameter whose value is a callable: its
+    /// parameters are A, and the output of the `__AsyncFut<T>` it returns (an async closure's) is R, once its body is
+    /// inferred (finish_fn_bound_waits): `need(async || 1)` of `F: AsyncFn() -> u8` gives a u8, as rustc's
+    fn unify_async_fn_bound(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>, g: usize) {
+        let Some((_, ps, r)) = generics[g].1.iter().filter(|b| b.starts_with("AsyncFn")).find_map(|b| crate::ast_summary::parse_async_fn_bound(b)) else { return };
+        let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else { return };
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        for (t, c) in ps.iter().zip(cps) {
+            if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
+                let k = self.known_g(t, pv);
+                self.unify(c, k);
+            }
+        }
+        let Ok(t) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) else { return };
+        let k = self.known_g(t, pv);
+        if !self.async_output(cr, k) && self.defer > 0 && self.async_out_waits.len() < 64 {
+            self.async_out_waits.push((cr, k));
+        }
+    }
+    /// The output T of `__AsyncFut<T>`, the value of variable f, with variable k: false while f is not known yet
+    fn async_output(&mut self, f: u32, k: u32) -> bool {
+        let root = self.find(f);
+        match self.shape[root as usize] {
+            None => false,
+            Some(Shape::Adt(b, st, 1)) if self.prog.is_async_fut(b) => {
+                let t = self.adt_args[st as usize];
+                self.unify(t, k);
+                true
+            }
+            _ => true,
+        }
+    }
     /// The Fn bounds that wait for their value to be a callable (unify_fn_bounds), once the closures of a call's
     /// arguments are inferred: those whose value is one now
     pub fn finish_fn_bound_waits(&mut self) {
+        let mut k = 0;
+        while k < self.async_out_waits.len() {
+            let (f, t) = self.async_out_waits[k];
+            if self.async_output(f, t) {
+                self.async_out_waits.swap_remove(k);
+            } else {
+                k += 1;
+            }
+        }
         let mut k = 0;
         while k < self.fn_bound_waits.len() {
             let (v, n) = (self.fn_bound_waits[k].0, self.fn_bound_waits[k].1.len());

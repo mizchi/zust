@@ -882,6 +882,7 @@ impl<'p> Cx<'p> {
             closure_bound: None,
             closure_prelude: false,
             closure_fn_only: false,
+            closure_async_hint: false,
             lub_fnptr: 0,
             hr_lost: vec![],
             clo_ann: vec![],
@@ -2315,6 +2316,9 @@ pub struct Cx<'p> {
     pub closure_prelude: bool,
     /// The closure being lowered is passed where a bound wants `Fn`: it may not mutate what it captures
     pub closure_fn_only: bool,
+    /// The closure being lowered has its parameters' types from an `AsyncFn(..)` bound (closure_hint): one it writes
+    /// with another type is E0631, as for a closure-trait bound's
+    pub closure_async_hint: bool,
     /// >0 while lowering match arms / array or vec! elements whose fn-pointer type came from closures_lub: a closure
     /// local there is coerced to its fn pointer (nowhere else: calling a closure local must not become a fn pointer)
     pub lub_fnptr: u32,
@@ -4648,6 +4652,24 @@ impl Cx<'_> {
         let (v, t) = self.block(&f.block, Some(self.ret))?;
         if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk_on()) {
             self.ret_closure_kind(&f.block, want, t)?;
+        }
+        // (`-> impl AsyncFn()` / `impl AsyncFnMut()` of a closure the tail names (`let c = async move || ..; c`): its
+        // kind, E0525 at the closure)
+        if self.bk_on()
+            && !self.bk.async_kinds.is_empty()
+            && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret
+            && let Some(want) = bs.iter().find_map(|b| match b {
+                crate::parse::Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_some()).and_then(|s| match s.name.as_str() {
+                    "AsyncFn" => Some("AsyncFn"),
+                    "AsyncFnMut" => Some("AsyncFnMut"),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            && matches!(f.block.stmts.last(), Some(Stmt::Expr(e, false)) if matches!(strip_paren(e), Expr::Path(None, _)))
+            && let Some(e) = self.async_kind_error(t, want)
+        {
+            return Err(e);
         }
         self.bk_cap_escape();
         // (the temporaries of the body's tail go away after its locals (edition 2021))

@@ -4343,6 +4343,23 @@ pub fn opaque_fn_type(ty: &PTy) -> Option<PTy> {
     })
 }
 
+/// opaque_fn_type's hint, or for `impl AsyncFn(A) -> R` (`AsyncFnMut`, `AsyncFnOnce`) a fn type of its inputs whose
+/// result is left to the body (`fn(A) -> _`): the async closure's future
+pub fn opaque_callable_hint(ty: &PTy) -> Option<PTy> {
+    opaque_fn_type(ty).or_else(|| {
+        let PTy::Impl(bounds) = ty else { return None };
+        bounds.iter().find_map(|bound| {
+            let Bound::Trait(false, path) = bound else { return None };
+            let seg = path.segs.last()?;
+            if !matches!(seg.name.as_str(), "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") {
+                return None;
+            }
+            let (params, _) = seg.fn_args.as_ref()?;
+            Some(PTy::Fn(params.clone(), Box::new(PTy::Infer), Default::default()))
+        })
+    })
+}
+
 /// (kind, arguments, return value) if it is a bound of the form `Fn(A, B) -> R`
 pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     // (one that is no Fn bound is told by its first word, before the cache)
@@ -4350,6 +4367,12 @@ pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
         return None;
     }
     memo(&FN_BOUNDS, s, read_fn_bound)
+}
+
+/// `AsyncFn(A, B) -> R` (`AsyncFnMut`, `AsyncFnOnce`): the Fn bound of its call, R being the output of the future
+/// the call gives (core's blanket impls: `impl<F: Fn(A) -> Fut, Fut: Future<Output = R>> AsyncFn(A) -> R for F`)
+pub fn parse_async_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
+    parse_fn_bound(s.strip_prefix("Async")?)
 }
 
 fn read_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {

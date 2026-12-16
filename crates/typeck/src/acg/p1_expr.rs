@@ -4900,6 +4900,7 @@ impl Cx<'_> {
             }
         }
         let to_prelude = std::mem::take(&mut self.closure_prelude);
+        let async_hint = std::mem::take(&mut self.closure_async_hint);
         // (or the body's tail where the result is `impl Fn()`: rustc gives the closure the bound's kind)
         let mut fn_only = self.closure_fn_only || self.bk.ret_fn_kind == Some("Fn") && self.bk.tail == c as *const Expr as usize;
         self.closure_fn_only = false;
@@ -5056,7 +5057,7 @@ impl Cx<'_> {
         }
         // (E0631: a parameter written with another type than the bound of a callee of the program's gives it (`|_: ()|
         // {}` for `F: Fn(&())`), regions aside; not where either names a type parameter or writes a hole)
-        if (bound.is_some() || to_prelude) && self.user_code {
+        if (bound.is_some() || to_prelude || async_hint) && self.user_code {
             if let Some((hps, _)) = hint.as_ref() {
                 for (i, p) in inputs.iter().enumerate() {
                     let (Some(a), Some(&h)) = (p.1.as_ref(), hps.get(i)) else { continue };
@@ -5553,6 +5554,22 @@ impl Cx<'_> {
                 self.bk.ty_info.insert(st, (false, true));
             }
         }
+        // (an async closure's kind as rustc's: `AsyncFnOnce` where its future's body moves a capture (fnonce_sure's
+        // for one without `move`), `AsyncFnMut` where it mutates one)
+        if async_closure && self.bk_on() {
+            let ca = c as *const Expr as usize;
+            let once = self.bk.async_once.iter().any(|x| x.0 == ca);
+            let kind = if once { "AsyncFnOnce" } else if self.bk.fnmut_exprs.contains(&ca) { "AsyncFnMut" } else { "AsyncFn" };
+            if !self.bk.async_kinds.iter().any(|x| x.0 == st) {
+                self.bk.async_kinds.push((st, kind));
+            }
+            // (its future borrows the closure's captures: an `async move` closure's each one it does not move out, a
+            // closure's that it mutates (`async || x += 1`))
+            let lends = if *by_move { cd.captures.iter().any(|n| !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == *n)) } else { kind == "AsyncFnMut" };
+            if lends && !self.bk.async_lends.contains(&st) {
+                self.bk.async_lends.push(st);
+            }
+        }
         self.rg_closure(c, st);
         let a = self.temp(st);
         let fields = prog.structs[sid as usize].fields.clone();
@@ -5751,7 +5768,7 @@ impl Cx<'_> {
 
     /// The first assignment to, `&mut` of, or `&mut self` method call of a captured variable in a closure's body (a
     /// closure in it too): where, which, whether an assignment
-    fn fn_mutation(&self, e: &Expr, caps: &[String]) -> Option<(Sp, String, bool)> {
+    pub(crate) fn fn_mutation(&self, e: &Expr, caps: &[String]) -> Option<(Sp, String, bool)> {
         let hit = |l: &Expr| borrowck::root_local(strip_paren(l)).filter(|n| caps.iter().any(|c| c == n)).map(|n| n.to_string());
         match e {
             Expr::Assign(l, _, _) | Expr::AssignOp(_, l, _, _) => {
@@ -7523,6 +7540,62 @@ impl Cx<'_> {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let ps = ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig.self_ty).ok()).collect::<Option<Vec<Ty>>>()?;
         Some((ps, self.prog.resolve_bound_g(&r, &names, sig.self_ty).ok()?, text))
+    }
+
+    /// The `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce` trait of a bound on pt, a type parameter of sig
+    pub(crate) fn async_fn_bound_kind(&self, sig: &FnSig, pt: Ty) -> Option<&'static str> {
+        let Ty::Param(g) = pt else { return None };
+        let (_, bounds) = sig.generics.get(g as usize)?;
+        bounds.iter().find_map(|b| ["AsyncFnOnce", "AsyncFnMut", "AsyncFn"].into_iter().find(|k| b.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('('))))
+    }
+
+    /// E0525 for an async closure of kind has (Bk::async_kinds) where want is wanted: `AsyncFnOnce` for `AsyncFn` or
+    /// `AsyncFnMut`, `AsyncFnMut` for `AsyncFn`. At the closure. A closure that returns a future (`move || async move
+    /// { .. }`) has the kind its body gives it, named as rustc's: `FnOnce` is `AsyncFnOnce`, `FnMut` `AsyncFnMut`
+    pub(crate) fn async_kind_error(&self, t: Ty, want: &str) -> Option<String> {
+        let has = match self.bk.async_kinds.iter().find(|x| x.0 == t) {
+            Some(&(_, has)) => has,
+            None if self.bk.fnonce.contains(&t) => "AsyncFnOnce",
+            None if self.bk.fnmut.contains(&t) => "AsyncFnMut",
+            None => return None,
+        };
+        let less = match want {
+            "AsyncFn" => has != "AsyncFn",
+            "AsyncFnMut" => has == "AsyncFnOnce",
+            _ => false,
+        };
+        let at = self.bk.clo_at.iter().find(|c| c.0 == t).map(|c| c.1)?;
+        less.then(|| self.at(at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{has}` (E0525)")))
+    }
+
+    /// The error of an async closure of type t where a bound wants `Fn` / `FnMut` (want, the bound's text) and its
+    /// future borrows the closure's captures (Bk::async_lends): rustc's has no such impl then. At the closure
+    pub(crate) fn async_lend_error(&self, t: Ty, want: &str) -> Option<String> {
+        let want = want.trim_start();
+        let w = ["FnMut", "Fn"].into_iter().find(|k| want.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('(')))?;
+        if !self.bk.async_lends.contains(&t) {
+            return None;
+        }
+        let at = self.bk.clo_at.iter().find(|c| c.0 == t).map(|c| c.1)?;
+        Some(self.at(at, format!("async closure does not implement `{w}` because it captures state from its environment")))
+    }
+
+    /// The parameters of an `AsyncFn(A, B) -> R` bound (`AsyncFnMut`, `AsyncFnOnce`) on pt, a type parameter of sig: the
+    /// types an async closure given for it takes, as rustc deduces them from the bound (its result is the future the
+    /// closure's body makes)
+    pub(crate) fn async_fn_bound_inputs(&self, sig: &FnSig, pt: Ty) -> Option<Vec<Ty>> {
+        self.async_fn_bound_sig(sig, pt).map(|x| x.0)
+    }
+
+    /// The parameters and the result (the output of the future a call gives) of an `AsyncFn(A, B) -> R` bound on pt,
+    /// a type parameter of sig, in sig's type parameters
+    pub(crate) fn async_fn_bound_sig(&self, sig: &FnSig, pt: Ty) -> Option<(Vec<Ty>, Ty)> {
+        let Ty::Param(g) = pt else { return None };
+        let (_, bounds) = sig.generics.get(g as usize)?;
+        let (_, ps, ret) = bounds.iter().filter(|b| b.starts_with("AsyncFn")).find_map(|b| crate::ast_summary::parse_async_fn_bound(b))?;
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let ps = ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig.self_ty).ok()).collect::<Option<Vec<_>>>()?;
+        Some((ps, self.prog.resolve_bound_g(&ret, &names, sig.self_ty).ok()?))
     }
 
     /// The fn pointer type that expressions es all coerce to when they are two or more distinct closures with no

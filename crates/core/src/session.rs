@@ -5995,7 +5995,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let into_bound = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if bs.iter().any(|b| {
                 matches!(b, crate::parse::Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Into" && !s.args.is_empty()))
             })) && !prog.tdb.user.contains("Into") && !prog.tdb.user.contains("From");
-            let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_fn_type).is_some() {
+            let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_callable_hint).is_some() {
                 infer_with_bounds()
             } else if deref_bound.is_some() || into_bound {
                 infer_with_bounds().or_else(|| complete(r))
