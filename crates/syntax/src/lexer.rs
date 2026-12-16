@@ -3414,14 +3414,19 @@ fn is_keyword(n: &[u8]) -> bool {
 
 // The alias resolver needs the complete span of a raw name. Plain raw names
 // share their lookup key with the equivalent spelling without the prefix.
-fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet<usize> {
+/// (the tokens copied only from the first one to join: most texts have none, and their tokens are shared)
+fn join_raw_alias_tokens(s: &[u8], tokens: &mut Arc<Vec<(u8, usize, usize)>>) -> LSet<usize> {
+    let raw_at = |t: &[(u8, usize, usize)]| matches!(t, [r, hash, name, ..] if r.0 == 0 && r.2 == r.1 + 1 && s[r.1] == b'r'
+        && hash.0 == 1 && s[hash.1] == b'#' && hash.1 == r.2 && name.0 == 0 && name.1 == hash.2);
     let mut unraw = LSet::default();
-    let (mut read, mut write) = (0, 0);
+    let Some(first) = (0..tokens.len()).find(|&i| raw_at(&tokens[i..])) else {
+        return unraw;
+    };
+    let tokens = Arc::make_mut(tokens);
+    let (mut read, mut write) = (first, first);
     while read < tokens.len() {
         let token = tokens[read];
-        if let [r, hash, name, ..] = &tokens[read..] && r.0 == 0 && &s[r.1..r.2] == b"r"
-            && hash.0 == 1 && s[hash.1] == b'#' && hash.1 == r.2 && name.0 == 0 && name.1 == hash.2
-        {
+        if let [r, _, name, ..] = &tokens[read..] && raw_at(&tokens[read..]) {
             let start = if is_keyword(&s[name.1..name.2]) {
                 r.1
             } else {
@@ -3928,13 +3933,146 @@ pub fn hoist_nested_items_parts(src: &str) -> Option<(String, Vec<(usize, String
 }
 
 pub(crate) fn hoist_nested_items_parts_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None, &[], spans)
+    hoist_parts_at(src, 0, None, &[], spans, None)
 }
 
 /// hoist_nested_items_parts_with_spans for a text of crates (their names; the items are `name__item` after the
 /// modules' flattening): an item moved out of a crate's item is named from where it is written (stable_hoist_names)
 pub(crate) fn hoist_nested_items_parts_in(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None, crates, spans)
+    hoist_parts_at(src, 0, None, crates, spans, None)
+}
+
+/// hoist_nested_items_parts_in of body, for a body whose text before tail (its prefix) is one the hoist moved all
+/// its items out of, and which ends there with an item's `}` or `;` (prep_after_flattening's layers: the last layer's
+/// text, then the items it moved): the hoist of the text from tail on, with what the prefix adds to its reads of the
+/// whole (HoistPrefix). It moves and renames nothing in the prefix, which has no item to move and is outside every
+/// block a rename is in. ZUSTC_HOIST_TAIL_OFF: the hoist of the whole body; ZUSTC_HOIST_TAIL_VERIFY: both, checked
+pub(crate) fn hoist_tail_parts_in(body: &str, tail: usize, crates: &[String], mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+    let whole = |spans: Option<&mut MacroSpans>| hoist_nested_items_parts_in(body, crates, spans);
+    if std::env::var_os("ZUSTC_HOIST_TAIL_OFF").is_some() || tail == 0 || tail >= body.len() || body.as_bytes()[tail] != b'\n' {
+        return whole(spans);
+    }
+    let prefix = &body[..tail];
+    let ptoks = tokenize_shared(prefix.as_bytes());
+    // (the prefix ends with an item: its last token a `}` / `;`, past it only whitespace. A rewrite's prefix and tail
+    // tokens are then the whole text's, and the head of the first item in the tail starts in the tail)
+    let ends_item = ptoks.last().is_some_and(|t| t.0 == 1 && matches!(prefix.as_bytes()[t.1], b'}' | b';')
+        && prefix.as_bytes()[t.2..].iter().all(u8::is_ascii_whitespace));
+    if !ends_item {
+        return whole(spans);
+    }
+    let expected = std::env::var_os("ZUSTC_HOIST_TAIL_VERIFY").is_some().then(|| {
+        let mut spans = spans.as_deref().cloned();
+        (whole(spans.as_mut()), spans)
+    });
+    let hp = HoistPrefix::new(prefix, ptoks.clone());
+    let r = hoist_parts_at(&body[tail..], 0, None, crates, None, Some(&hp));
+    let r = r.map(|(text, parts)| {
+        let mut out = String::with_capacity(tail + text.len());
+        out.push_str(prefix);
+        out.push_str(&text);
+        // (the tokens of the whole: the prefix's, then those of the tail's text, which its rewrites kept)
+        if tracks_tokens(out.len()) {
+            let ttoks = tokenize_shared(text.as_bytes());
+            let mut toks = Vec::with_capacity(ptoks.len() + ttoks.len());
+            toks.extend_from_slice(&ptoks);
+            toks.extend(ttoks.iter().map(|&(k, a, b)| (k, a + tail, b + tail)));
+            if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && toks != tokenize_text(out.as_bytes()) {
+                panic!("internal: the tokens of a hoisted tail and its prefix are not the whole text's");
+            }
+            keep_tokens_of(out.as_bytes(), Arc::new(toks));
+        }
+        (out, parts.into_iter().map(|(at, item)| (at + tail, item)).collect::<Vec<_>>())
+    });
+    if let Some(spans) = spans.as_deref_mut() {
+        for edits in hp.edits.take() {
+            spans.rewrite(edits.into_iter().map(|(a, b, n)| (a + tail, b + tail, n)).collect::<Vec<_>>());
+        }
+    }
+    if let Some((r0, s0)) = expected {
+        assert!(r == r0 && spans.as_deref() == s0.as_ref(), "internal: the hoist of a body's tail is not the whole body's");
+    }
+    r
+}
+
+/// What a prefix adds to hoist_parts_at's reads of a whole text (hoist_tail_parts_in): its items' names at the top,
+/// the identifiers a new name could capture, the members its impls and traits declare, and its enums' variants. The
+/// edits the hoist made of the tail, for the spans
+pub(crate) struct HoistPrefix<'a> {
+    s: &'a [u8],
+    toks: Arc<Vec<(u8, usize, usize)>>,
+    top: LSet<&'a [u8]>,
+    existing: std::cell::OnceCell<LSet<&'a [u8]>>,
+    members: std::cell::OnceCell<LSet<&'a [u8]>>,
+    variants: std::cell::OnceCell<LSet<(&'a [u8], &'a [u8])>>,
+    edits: std::cell::RefCell<Vec<Vec<(usize, usize, usize)>>>,
+}
+
+impl<'a> HoistPrefix<'a> {
+    fn new(prefix: &'a str, toks: Arc<Vec<(u8, usize, usize)>>) -> Self {
+        let s = prefix.as_bytes();
+        let top = hoist_top_names(s, &toks);
+        HoistPrefix { s, toks, top, existing: Default::default(), members: Default::default(), variants: Default::default(), edits: Default::default() }
+    }
+
+    fn text(&self) -> &str {
+        // (a prefix of a str's, ending at a char boundary)
+        std::str::from_utf8(self.s).unwrap_or("")
+    }
+
+    fn tok(&self, k: usize) -> &'a [u8] {
+        let s: &'a [u8] = self.s;
+        &s[self.toks[k].1..self.toks[k].2]
+    }
+
+    /// (as hoist_parts_at's existing_names)
+    fn existing(&self) -> &LSet<&'a [u8]> {
+        self.existing.get_or_init(|| (0..self.toks.len()).filter(|&k| self.toks[k].0 == 0).map(|k| self.tok(k))
+            .filter(|w| w.last().is_some_and(|c| c.is_ascii_digit() || *c == b'_') && w.windows(3).any(|x| x == b"__h"))
+            .collect())
+    }
+
+    /// (as hoist_parts_at's members)
+    fn members(&self) -> &LSet<&'a [u8]> {
+        self.members.get_or_init(|| {
+            let m = hoist_member_decls(self.s, &self.toks);
+            (0..self.toks.len()).filter(|&k| m[k]).map(|k| self.tok(k)).collect()
+        })
+    }
+
+    /// (as hoist_parts_at's variants, by their names: the enum's and the variant's)
+    fn variants(&self) -> &LSet<(&'a [u8], &'a [u8])> {
+        self.variants.get_or_init(|| enum_variant_decls(self.s, &self.toks).into_iter().map(|(e, v)| (self.tok(e), self.tok(v))).collect())
+    }
+}
+
+/// The names hoist_parts_at's top_names has of a text: those after an item's keyword at its top, outside braces,
+/// parentheses and brackets (`static mut`'s past the `mut`)
+fn hoist_top_names<'a>(s: &'a [u8], toks: &[(u8, usize, usize)]) -> LSet<&'a [u8]> {
+    let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
+    let (mut depth, mut nest) = (0i32, 0i32);
+    let mut top = LSet::default();
+    for k in 0..toks.len() {
+        match toks[k].0 {
+            0 if depth == 0 && nest == 0 && k + 1 < toks.len()
+                && matches!(tok(k), b"fn" | b"struct" | b"enum" | b"const" | b"static" | b"union" | b"trait" | b"type") =>
+            {
+                let nk = if tok(k) == b"static" && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
+                if nk < toks.len() && toks[nk].0 == 0 {
+                    top.insert(tok(nk));
+                }
+            }
+            1 => match s[toks[k].1] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b'(' | b'[' => nest += 1,
+                b')' | b']' => nest = (nest - 1).max(0),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    top
 }
 
 /// The digits of a stable hoisted name's suffix, `NAME__h<16 digits>` (the position-numbered ones are shorter)
@@ -5276,8 +5414,78 @@ pub fn opener_of(c: u8) -> u8 {
     }
 }
 
-/// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
-fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crates: &[String], mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+/// The tokens that name a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` (hoist_parts_at)
+fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
+    let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let mut m = vec![false; toks.len()];
+    // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
+    // `impl L<{ 1 + 1 }> {`, after which the header goes on)
+    let mut stack: Vec<u8> = vec![];
+    let mut start = 0usize;
+    for k in 0..toks.len() {
+        let t = tok(k);
+        if toks[k].0 == 1 && t == b"{" {
+            // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
+            // `fn f() -> impl Tr {`)
+            let mut j = start;
+            while j < k {
+                if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
+                    let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
+                    let mut d = 0i32;
+                    j += usize::from(tok(j) == b"#");
+                    while j < k {
+                        if tok(j) == open {
+                            d += 1;
+                        } else if tok(j) == close {
+                            d -= 1;
+                            if d <= 0 {
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    j += 1;
+                } else if toks[j].0 == 1 && tok(j) == b"!" {
+                    j += 1;
+                } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
+            let angle = (start..k).fold(0i32, |d, j| {
+                if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
+                    d
+                } else if tok(j) == b"<" {
+                    d + 1
+                } else if tok(j) == b">" {
+                    d - 1
+                } else {
+                    d
+                }
+            });
+            if block && angle > 0 {
+                stack.push(2);
+                continue;
+            }
+            stack.push(u8::from(block));
+            start = k + 1;
+        } else if toks[k].0 == 1 && t == b"}" {
+            if stack.pop() != Some(2) {
+                start = k + 1;
+            }
+        } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
+            start = k + 1;
+        } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
+            m[k] = true;
+        }
+    }
+    m
+}
+
+/// Whether a text may have an item hoist_parts_at moves (each of its lines looked at alone)
+fn hoist_gate(src: &str) -> bool {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
     let kws = hoist_kws;
@@ -5291,11 +5499,16 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (nor an item after a `{` / `;` / `}` on its line, `fn main() { fn g() {} g() }`: looked for here too, so that
     // whether it is moved does not depend on the rest of the source having an indented item (prep's incremental path
     // preprocesses a source of the changed chunks and the others' skeletons))
-    if !indented
-        && !(PM_EXPANDED.load(std::sync::atomic::Ordering::Relaxed) && src.contains(PM_MARK))
-        && !src.contains("const _")
-        && !has_inline_item(src)
-    {
+    indented
+        || (PM_EXPANDED.load(std::sync::atomic::Ordering::Relaxed) && src.contains(PM_MARK))
+        || src.contains("const _")
+        || has_inline_item(src)
+}
+
+/// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
+fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crates: &[String], mut spans: Option<&mut MacroSpans>, prefix: Option<&HoistPrefix>) -> Option<(String, Vec<(usize, String)>)> {
+    // (a prefix's lines may have them too: the whole text's are the prefix's and src's)
+    if !hoist_gate(src) && !prefix.is_some_and(|p| hoist_gate(p.text())) {
         return None;
     }
     let s = src.as_bytes();
@@ -5783,7 +5996,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
         let same = &same_name[n.as_slice()];
         // (an item of a crate's item: named from its place, whether or not another has its name here)
-        let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice());
+        let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
         let stable = stable_names.suffix(same, i, dup, n, *b);
         if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
@@ -5829,7 +6042,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 .map(|&(_, a, b)| &s[a..b])
                 .filter(|w| w.last().is_some_and(|c| c.is_ascii_digit() || *c == b'_') && w.windows(3).any(|x| x == b"__h"))
                 .collect());
-            while existing.contains(nn.as_slice()) { nn.push(b'_'); }
+            while existing.contains(nn.as_slice()) || prefix.is_some_and(|p| p.existing().contains(nn.as_slice())) { nn.push(b'_'); }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
@@ -5971,73 +6184,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         };
         // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
         // method the `.len()` calls keep their name for)
-        let member_decl = {
-            let mut m = vec![false; toks.len()];
-            // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
-            // `impl L<{ 1 + 1 }> {`, after which the header goes on)
-            let mut stack: Vec<u8> = vec![];
-            let mut start = 0usize;
-            for k in 0..toks.len() {
-                let t = tok(k);
-                if toks[k].0 == 1 && t == b"{" {
-                    // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
-                    // `fn f() -> impl Tr {`)
-                    let mut j = start;
-                    while j < k {
-                        if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
-                            let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
-                            let mut d = 0i32;
-                            j += usize::from(tok(j) == b"#");
-                            while j < k {
-                                if tok(j) == open {
-                                    d += 1;
-                                } else if tok(j) == close {
-                                    d -= 1;
-                                    if d <= 0 {
-                                        break;
-                                    }
-                                }
-                                j += 1;
-                            }
-                            j += 1;
-                        } else if toks[j].0 == 1 && tok(j) == b"!" {
-                            j += 1;
-                        } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
-                    let angle = (start..k).fold(0i32, |d, j| {
-                        if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
-                            d
-                        } else if tok(j) == b"<" {
-                            d + 1
-                        } else if tok(j) == b">" {
-                            d - 1
-                        } else {
-                            d
-                        }
-                    });
-                    if block && angle > 0 {
-                        stack.push(2);
-                        continue;
-                    }
-                    stack.push(u8::from(block));
-                    start = k + 1;
-                } else if toks[k].0 == 1 && t == b"}" {
-                    if stack.pop() != Some(2) {
-                        start = k + 1;
-                    }
-                } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
-                    start = k + 1;
-                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
-                    m[k] = true;
-                }
-            }
-            m
-        };
+        let member_decl = hoist_member_decls(s, &toks);
         // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
         // name. A module's `inner::len` is the nested item still)
         // (a type's name, also as a crate's sources have it after their items took the crate's name, `zmij__Table`
@@ -6049,7 +6196,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
                 && toks[k - 3].0 == 0
-                && members.contains(tok(k))
+                && (members.contains(tok(k)) || prefix.is_some_and(|p| p.members().contains(tok(k))))
                 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
         };
         let mut variant_ref = |k: usize| {
@@ -6065,8 +6212,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             let name = tok(owner);
             name == b"Self" || (toks[owner].0 == 0 && type_name(name)
-                && variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
-                    .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k)))
+                && (variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
+                    .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k))
+                    || prefix.is_some_and(|p| p.variants().contains(&(name, tok(k))))))
         };
         // (each block once, with the names its renames change: a crate's text has hundreds of renames, many in one
         // block. A token's candidates are in the order of the renames, as `at`'s sort keeps them)
@@ -6209,7 +6357,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::new();
-        let track = spans.is_some() || tracks_tokens(s.len());
+        let track = spans.is_some() || tracks_tokens(s.len()) || prefix.is_some();
         for &(k, ri) in &at {
             let t = toks[k];
             while let Some(&(a, b, cri)) = captures.get(next_capture).filter(|c| c.0 < t.1) {
@@ -6272,13 +6420,16 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             return hoist_plain(s, &moves, |a| anon_moves.get(&a).and_then(|open| anon_traits.get(open).map(Vec::as_slice)));
         }
         note_rewrite(s, renamed.as_bytes(), &edits);
+        if let Some(p) = prefix {
+            p.edits.borrow_mut().push(edits.clone());
+        }
         if let Some(spans) = spans.as_deref_mut() {
             spans.rewrite(edits);
         }
         if owner_names.is_some() {
             return Some((renamed, vec![]));
         }
-        return match hoist_parts_at(&renamed, redo + 1, None, crates, spans) {
+        return match hoist_parts_at(&renamed, redo + 1, None, crates, spans, prefix) {
             Some(r) => Some(r),
             None => Some((renamed, vec![])),
         };
@@ -8271,7 +8422,7 @@ fn rename_module_collisions_pass(
         })
     };
     let mut toks = tokenize_shared(s);
-    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, Arc::make_mut(&mut toks)) } else { LSet::default() };
+    let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
     let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
@@ -8912,7 +9063,7 @@ fn rename_module_collisions_pass(
             matches!(path.as_slice(), [name] if name == b"atomic")
                 && !use_lead(*at) && local_atomic_type(scope_of(*at), *at, b"atomic").is_some()
         })
-        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), &[], spans.as_deref_mut())
+        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), &[], spans.as_deref_mut(), None)
     {
         return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
     }
@@ -9686,7 +9837,7 @@ fn rename_module_collisions_pass(
                 .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
                 .map(|(_, name)| name.as_slice()).collect();
             if rename_local_owners && !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
-                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), &[], spans.as_deref_mut())
+                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), &[], spans.as_deref_mut(), None)
             {
                 return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
             }

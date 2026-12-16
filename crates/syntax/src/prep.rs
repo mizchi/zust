@@ -360,7 +360,7 @@ pub(crate) fn prep_after_flattening(
             }
             lexer::note_rewrite(&body.as_bytes()[..blanked], body.as_bytes(), &[(blanked, blanked, body.len() - blanked)]);
             if !nested { break; }
-            let Some((next, children)) = lexer::hoist_nested_items_parts_in(&body, crates, spans.as_deref_mut()) else { break };
+            let Some((next, children)) = lexer::hoist_tail_parts_in(&body, blanked, crates, spans.as_deref_mut()) else { break };
             multiple_layers |= !children.is_empty();
             body = next;
             parts = children;
