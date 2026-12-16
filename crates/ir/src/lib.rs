@@ -2,6 +2,20 @@
 //! acg (type checking and code generation) only records instructions into a Recorder; turning them into machine code is done by the backend (minclif / Cranelift),
 //! which replays the record. check (LSP) discards the record without a backend. Depends on no external crates (zustc itself can compile it)
 
+/// The relocation symbol for a Wasm function imported from a named module.
+pub fn wasm_import_symbol(module: &str, name: &str) -> String {
+    format!("\0{}:{module}{name}", module.len())
+}
+
+/// Decode a module-qualified relocation symbol, or import an ordinary symbol from env.
+pub fn wasm_import_name(symbol: &str) -> (&str, &str) {
+    let qualified = symbol.strip_prefix('\0').and_then(|encoded| {
+        let (length, name) = encoded.split_once(':')?;
+        name.split_at_checked(length.parse().ok()?)
+    });
+    qualified.unwrap_or(("env", symbol))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Type {
     I8,
