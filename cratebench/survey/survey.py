@@ -58,6 +58,7 @@ DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 TARGET = "x86_64-unknown-linux-gnu"
+WASM_CONSUMERS = ("js-sys", "wit-bindgen")
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
 # (crates for another platform: built on Linux they are empty or fail as rustc's build would; listed, not probed)
@@ -250,16 +251,18 @@ def probe_dependency(r):
     return f'{r["name"]} = {dep}\n'
 
 
-def probe_manifest(r, member=False):
+def probe_manifest(r, member=False, cdylib=False):
+    crate_type = 'crate-type = ["cdylib"]\n' if cdylib else ""
     return (f'[package]\nname = "probe-{dir_of(r)}"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
-            f'[lib]\npath = "lib.rs"\n\n[dependencies]\n{probe_dependency(r)}' + ("" if member else "\n[workspace]\n"))
+            f'[lib]\npath = "lib.rs"\n{crate_type}\n[dependencies]\n{probe_dependency(r)}' + ("" if member else "\n[workspace]\n"))
 
 
 def cmd_lock(a):
     work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
     ws = os.path.join(work, "lock")
     shutil.rmtree(ws, ignore_errors=True)
-    rows = [r for r in read_list() if r["kind"] != "other-platform"]
+    rows = [r for r in read_list() if r["kind"] != "other-platform"
+            or (r["name"] in WASM_CONSUMERS and not r["features"])]
     members = []
     for r in rows:
         d = os.path.join(ws, dir_of(r))
@@ -591,31 +594,39 @@ def verify_proc_macro_consumers(rows, work):
     print("Macro consumers: async-trait, quote, strum_macros, syn, time-macros passed.")
 
 
-def verify_wasm_consumer(rows, work):
-    """Protect the default js-sys profile and its wasm-bindgen dependency on Wasm."""
-    profile = next((row for row in rows if row["name"] == "js-sys" and not row["features"]), None)
+def verify_wasm_consumer(rows, work, name):
+    """Check and build a pinned default Wasm profile through a consumer."""
+    profile = next((row for row in rows if row["name"] == name and not row["features"]), None)
     if profile is None:
-        sys.exit("Protected wasm32 js-sys profile missing from crates.tsv")
+        sys.exit(f"Protected wasm32 {name} profile missing from crates.tsv")
     target = "wasm32-unknown-unknown"
-    package = Path(work) / "probes" / "wasm32-js-sys"
+    package = Path(work) / "probes" / f"wasm32-{name}"
+    component = name == "wit-bindgen"
     shutil.rmtree(package, ignore_errors=True)
     package.mkdir(parents=True)
-    (package / "Cargo.toml").write_text(probe_manifest(profile))
-    (package / "lib.rs").write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
+    (package / "Cargo.toml").write_text(probe_manifest(profile, cdylib=component))
+    if component:
+        shutil.copy(Path(HERE) / "wit_bindgen_guest.rs", package / "lib.rs")
+    else:
+        (package / "lib.rs").write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
     shutil.copy(LOCK, package / "Cargo.lock")
     env = {"CARGO_TARGET_DIR": str(package / "target")}
     commands = [("resolve", ["cargo", "metadata", "--format-version", "1", "--filter-platform", target])]
     commands.extend((phase, [ZAGO, phase, "--offline", "--locked", "--target", target,
                              "--proc-macro-compiler", "rustc", "-j", "2"]) for phase in ("check", "build"))
+    if component:
+        module = package / "target" / "zust" / target / "debug" / "probe_wit_bindgen.wasm"
+        commands.append(("run", ["node", str(Path(HERE) / "wit_bindgen_guest.mjs"), str(module)]))
     try:
         for phase, command in commands:
             code, _, err, _ = sh(command, cwd=package, env=env)
             (package / f"{phase}.log").write_text(err)
             if code != 0:
-                sys.exit(f"Wasm js-sys {phase} failed (exit {code}):\n{err}")
+                sys.exit(f"Wasm {name} {phase} failed (exit {code}):\n{err}")
     finally:
         shutil.rmtree(package / "target", ignore_errors=True)
-    print(f"Wasm consumer: js-sys {profile['version']} checked and built for {target}.")
+    verified = "checked, built and run" if component else "checked and built"
+    print(f"Wasm consumer: {name} {profile['version']} {verified} for {target}.")
 
 
 def cmd_verify(a):
@@ -640,7 +651,8 @@ def cmd_verify(a):
     if not ratchet.report(required, crates):
         raise SystemExit(1)
     verify_proc_macro_consumers(catalog, work)
-    verify_wasm_consumer(catalog, work)
+    for name in WASM_CONSUMERS:
+        verify_wasm_consumer(catalog, work, name)
 
 
 def cmd_run(a):
