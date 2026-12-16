@@ -1532,7 +1532,7 @@ impl Cx<'_> {
                 self.same(SP, ht, lt)?;
                 (hi.unwrap(), *closed)
             }
-            None => (self.int_const(lt, crate::program::prim_assoc_const(lt, "MAX").unwrap()), true),
+            None => (self.int_const(lt, self.prog.prim_assoc_const(lt, "MAX").unwrap()), true),
         };
         let s = lt.signed();
         let ct = clif_ty(lt).unwrap();
@@ -3477,7 +3477,7 @@ impl Cx<'_> {
             let storage = match t {
                 Ty::F32 => types::I32,
                 Ty::F64 => types::I64,
-                _ => result,
+                _ => self.scalar_storage_type(t, result),
             };
             let n = storage.bytes();
             let (v, _) = self.expr(input, Some(Ty::Array(intern(Ty::U8), n)))?;
@@ -3486,7 +3486,11 @@ impl Cx<'_> {
             flags.set_notrap();
             let bits = self.b.ins().load(storage, flags, a, 0);
             let bits = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(bits) } else { bits };
-            let value = if t.is_float() { self.b.ins().bitcast(result, MemFlagsData::new(), bits) } else { bits };
+            let value = if t.is_float() {
+                self.b.ins().bitcast(result, MemFlagsData::new(), bits)
+            } else {
+                self.scalar_from_storage(t, result, storage, bits)
+            };
             return Ok(Some((Some(value), t)));
         }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
@@ -5194,7 +5198,7 @@ impl Cx<'_> {
         // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
         if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
             if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char)
-                && (crate::program::prim_assoc_const(*t, &segs[1]).is_some() || Self::float_inherent_const(*t, &segs[1]).is_some())) {
+                && (self.prog.prim_assoc_const(*t, &segs[1]).is_some() || Self::float_inherent_const(*t, &segs[1]).is_some())) {
                 let mut np = p.clone();
                 np.segs[0].name = self.prog.tn(t);
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
@@ -5261,7 +5265,7 @@ impl Cx<'_> {
                 Ty::from_suffix(&prim).or_else(|| crate::ast_types::ffi_alias(&prim).filter(|t| t.is_int() && !self.prog.struct_index.contains_key(prim.as_str())))
             };
             if let Some(t) = Ty::from_suffix(&segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }).or_else(alias) {
-                if let Some(v) = crate::program::prim_assoc_const(t, &segs[1]) {
+                if let Some(v) = self.prog.prim_assoc_const(t, &segs[1]) {
                     let t = if segs[1] == "BITS" { Ty::U32 } else { t };
                     let c = self.int_const(t, v);
                     return Ok((Some(c), t));
@@ -5278,7 +5282,7 @@ impl Cx<'_> {
             && q.is_none()
             && p.segs.iter().all(|segment| segment.args.is_empty())
             && let Some(item) = segs.last()
-            && let Some(value) = crate::program::prim_assoc_const(t, item)
+            && let Some(value) = self.prog.prim_assoc_const(t, item)
         {
             let ty = if item == "BITS" { Ty::U32 } else { t };
             return Ok((Some(self.int_const(ty, value)), ty));
@@ -5588,7 +5592,7 @@ impl Cx<'_> {
         if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
             if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
                 if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
-                    if crate::program::prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
+                    if self.prog.prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
                         return None;
                     }
                 }
@@ -5596,7 +5600,7 @@ impl Cx<'_> {
         }
         if let (Some(owner), [member]) = (qself.as_deref(), p.segs.as_slice())
             && let Some(t) = written_float(owner)
-            && (Self::float_inherent_const(t, &member.name).is_some() || crate::program::prim_assoc_const(t, &member.name).is_some())
+            && (Self::float_inherent_const(t, &member.name).is_some() || self.prog.prim_assoc_const(t, &member.name).is_some())
         {
             return None;
         }
@@ -5857,7 +5861,7 @@ impl Cx<'_> {
             // constant or an enum's variant of the name, only when one trait has it, and not when an impl of no
             // named type has one of the name: a blanket impl's own `impl<T> Tr for T { const N }`, whose value
             // is not the default's)
-            if let Some(t) = ty.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none() && Self::float_inherent_const(t, &n).is_none()) {
+            if let Some(t) = ty.filter(|&t| self.prog.prim_assoc_const(t, &n).is_none() && Self::float_inherent_const(t, &n).is_none()) {
                 if let Ty::Struct(sid) = t {
                     if self.prog.structs[sid as usize].variants.iter().any(|v| v.name == n) {
                         return None;
@@ -5905,7 +5909,7 @@ impl Cx<'_> {
             // (a type named as written, `u8::C` / `S::C`, of a blanket impl's const: as for a type parameter's)
             if ty.is_none() && !self.prog.blanket_consts.is_empty() {
                 let t = Ty::prim(&a).or_else(|| self.prog.struct_index.get(&a).map(|&sid| Ty::Struct(sid)));
-                if let Some(t) = t.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
+                if let Some(t) = t.filter(|&t| self.prog.prim_assoc_const(t, &n).is_none()) {
                     return self.blanket_const(t, None, None, &n).and_then(|b| b.ok());
                 }
             }

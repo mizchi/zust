@@ -2680,11 +2680,23 @@ impl Cx<'_> {
         self.b.ins().iadd(base, off)
     }
 
+    /// Primitive integer methods observe the target width. General address arithmetic keeps its widened inputs.
+    pub(crate) fn integer_method_overflow(&mut self, kind: u8, signed: bool, l: Value, r: Value, ty: Ty) -> (Value, Value) {
+        if !self.stores_word_narrowly(ty) {
+            return self.arith_ovf(kind, signed, l, r, ty);
+        }
+        let l = self.b.ins().ireduce(types::I32, l);
+        let r = self.b.ins().ireduce(types::I32, r);
+        let narrow_type = if signed { Ty::I32 } else { Ty::U32 };
+        let (value, overflow) = self.arith_ovf(kind, signed, l, r, narrow_type);
+        (self.scalar_from_storage(ty, PTR, types::I32, value), overflow)
+    }
+
     /// (result, overflowed) of add (kind 0) / sub (1) / mul (2). 128 bit is built by hand (no Cranelift *_overflow)
     pub(crate) fn arith_ovf(&mut self, kind: u8, s: bool, l: Value, r: Value, t: Ty) -> (Value, Value) {
         if t.bits() < 128 {
             let ins = self.b.ins();
-            return match (kind, s) {
+            let (value, overflow) = match (kind, s) {
                 (0, true) => ins.sadd_overflow(l, r),
                 (0, false) => ins.uadd_overflow(l, r),
                 (1, true) => ins.ssub_overflow(l, r),
@@ -2692,6 +2704,22 @@ impl Cx<'_> {
                 (_, true) => ins.smul_overflow(l, r),
                 (_, false) => ins.umul_overflow(l, r),
             };
+            if !self.stores_word_narrowly(t) {
+                return (value, overflow);
+            }
+            // Retain high bits of an already widened address so the Wasm memory checks can reject it.
+            // For ordinary pointer-sized integers, also diagnose overflow at their 32-bit width.
+            let (l, r, unsigned_value) = if s {
+                let bias = 1i64 << 31;
+                (self.b.ins().iadd_imm(l, bias), self.b.ins().iadd_imm(r, bias), self.b.ins().iadd_imm(value, bias))
+            } else {
+                (l, r, value)
+            };
+            let operands = self.b.ins().bor(l, r);
+            let normal = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, operands, u32::MAX as i64);
+            let too_wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, unsigned_value, u32::MAX as i64);
+            let target_overflow = self.b.ins().band(normal, too_wide);
+            return (value, self.b.ins().bor(overflow, target_overflow));
         }
         if kind < 2 {
             let v = if kind == 0 { self.b.ins().iadd(l, r) } else { self.b.ins().isub(l, r) };

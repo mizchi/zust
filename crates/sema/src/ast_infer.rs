@@ -6038,11 +6038,7 @@ impl Inf<'_> {
                 if segs.len() == 2 && args.len() == 1 && matches!(segs[1].name.as_str(), "from_le_bytes" | "from_be_bytes" | "from_ne_bytes") {
                     if let Some(t) = self.prog.numeric_associated_owner(&segs[0].name, self.clo_root.map(|r| r.0)) {
                         let a = self.expr(&args[0]);
-                        let n = match t {
-                            Ty::F32 => 4,
-                            Ty::F64 => 8,
-                            _ => t.bits() / 8,
-                        };
+                        let n = self.prog.size_align(t).0;
                         let k = self.known(Ty::Array(intern(Ty::U8), n));
                         self.unify(a, k);
                         return self.known(t);
@@ -9246,7 +9242,8 @@ impl Inf<'_> {
         }
         if let Some(t) = recv_ty.filter(|t| t.is_int()) {
             if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") {
-                return self.known(Ty::Array(intern(Ty::U8), t.bits() / 8));
+                let width = self.prog.size_align(t).0;
+                return self.known(Ty::Array(intern(Ty::U8), width));
             }
             // (the unsigned integer of the same width)
             if name == "unsigned_abs" || name == "cast_unsigned" && t.signed() {

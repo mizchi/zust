@@ -1858,7 +1858,7 @@ impl Cx<'_> {
         };
         let mut at = a_ty;
         while let Ty::Ref(_, i) = at {
-            a = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), a, 0);
+            a = self.load_scalar(*i, clif_ty(*i).unwrap_or(PTR), a, 0);
             at = *i;
         }
         if let Some(op) = unchecked {
@@ -1884,9 +1884,16 @@ impl Cx<'_> {
         let r: V = match name {
             "cast_unsigned" => (Some(a), crate::ast_infer::unsigned_of(t)),
             "cast_signed" => (Some(a), crate::ast_infer::signed_of(t)),
-            "wrapping_add" => {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 let b = arg(self, 0, t)?;
-                (Some(self.b.ins().iadd(a, b)), t)
+                let value = match name {
+                    "wrapping_add" => self.b.ins().iadd(a, b),
+                    "wrapping_sub" => self.b.ins().isub(a, b),
+                    _ => self.b.ins().imul(a, b),
+                };
+                let value = self.scalar_to_storage(t, value);
+                let storage_type = self.scalar_storage_type(t, ct);
+                (Some(self.scalar_from_storage(t, ct, storage_type, value)), t)
             }
             // (unsigned: `sum.wrapping_add_signed(isize::from(d))`, unicode-width's; the bits of the signed one added)
             // (and `i.checked_add_signed(offset)`, matchit's: None below 0 or past MAX, where the sum's bits are past
@@ -1904,7 +1911,7 @@ impl Cx<'_> {
                     let past = self.b.ins().icmp(IntCC::UnsignedLessThan, v, a);
                     let of = self.b.ins().select(neg, below, past);
                     if name == "saturating_add_signed" {
-                        let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                        let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                         let limit = self.b.ins().select(neg, z, max);
                         (Some(self.b.ins().select(of, limit, v)), t)
                     } else {
@@ -1920,7 +1927,7 @@ impl Cx<'_> {
             "checked_add_unsigned" | "checked_sub_unsigned" => {
                 let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
                 let add = name == "checked_add_unsigned";
-                let edge = self.int_const(t, crate::program::prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
+                let edge = self.int_const(t, self.prog.prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
                 // The distance from a to the signed limit fits in its unsigned counterpart.
                 let (value, distance) = if add {
                     (self.b.ins().iadd(a, b), self.b.ins().isub(edge, a))
@@ -1930,21 +1937,13 @@ impl Cx<'_> {
                 let overflow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, b, distance);
                 self.option_if(value, t, overflow)?
             }
-            "wrapping_sub" => {
-                let b = arg(self, 0, t)?;
-                (Some(self.b.ins().isub(a, b)), t)
-            }
-            "wrapping_mul" => {
-                let b = arg(self, 0, t)?;
-                (Some(self.b.ins().imul(a, b)), t)
-            }
             "wrapping_neg" => (Some(self.b.ins().ineg(a)), t),
             "wrapping_abs" => (Some(if s { self.b.ins().iabs(a) } else { a }), t),
             // (MIN saturates to MAX)
             "saturating_abs" | "saturating_neg" if s => {
                 let v = if name == "saturating_abs" { self.b.ins().iabs(a) } else { self.b.ins().ineg(a) };
-                let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                 let bad = self.b.ins().icmp(IntCC::Equal, a, min);
                 (Some(self.b.ins().select(bad, max, v)), t)
             }
@@ -1952,7 +1951,7 @@ impl Cx<'_> {
             "overflowing_neg" | "overflowing_abs" => {
                 let v = if name == "overflowing_abs" { if s { self.b.ins().iabs(a) } else { a } } else { self.b.ins().ineg(a) };
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::Equal, a, min)
                 } else if name == "overflowing_neg" {
                     self.b.ins().icmp_imm_u(IntCC::NotEqual, a, 0)
@@ -1975,7 +1974,7 @@ impl Cx<'_> {
             "abs" => {
                 // (as in debug, abs of MIN panics)
                 if self.overflow_checks && s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let bad = self.b.ins().icmp(IntCC::Equal, a, min);
                     self.ovf_panic(bad, 6, expr_start(mc));
                 }
@@ -1998,7 +1997,7 @@ impl Cx<'_> {
             "checked_abs" | "checked_neg" => {
                 let v = if name == "checked_abs" { self.b.ins().iabs(a) } else { self.b.ins().ineg(a) };
                 let bad = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::Equal, a, min)
                 } else if name == "checked_neg" {
                     // (for unsigned, only 0)
@@ -2146,9 +2145,9 @@ impl Cx<'_> {
                     }
                     "saturating_pow" => {
                         // MIN for an odd power of a negative base, MAX otherwise
-                        let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                        let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                         let sat = if s {
-                            let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                            let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                             let z = self.iconst_t(ct, 0);
                             let nb = self.b.ins().icmp(IntCC::SignedLessThan, a, z);
                             let odd = self.b.ins().band_imm_u(e0, 1);
@@ -2173,8 +2172,8 @@ impl Cx<'_> {
                     (false, false) => self.b.ins().usub_overflow(a, b),
                     (false, true) => self.b.ins().ssub_overflow(a, b),
                 };
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
-                let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
+                let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                 let sat = if s {
                     // overflows downward if the number added is negative, upward if the number subtracted is negative
                     let z = self.iconst_t(ct, 0);
@@ -2190,10 +2189,10 @@ impl Cx<'_> {
             // (MAX on an overflow, or MIN when the signs differ)
             "saturating_mul" => {
                 let b = arg(self, 0, t)?;
-                let (v, of) = self.arith_ovf(2, s, a, b, t);
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                let (v, of) = self.integer_method_overflow(2, s, a, b, t);
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                 let sat = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let x = self.b.ins().bxor(a, b);
                     let z = self.iconst_t(ct, 0);
                     let neg = self.b.ins().icmp(IntCC::SignedLessThan, x, z);
@@ -2206,14 +2205,14 @@ impl Cx<'_> {
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" => {
                 let b = arg(self, 0, t)?;
                 let (v, of) = match name {
-                    "checked_add" => self.arith_ovf(0, s, a, b, t),
-                    "checked_sub" => self.arith_ovf(1, s, a, b, t),
-                    "checked_mul" => self.arith_ovf(2, s, a, b, t),
+                    "checked_add" => self.integer_method_overflow(0, s, a, b, t),
+                    "checked_sub" => self.integer_method_overflow(1, s, a, b, t),
+                    "checked_mul" => self.integer_method_overflow(2, s, a, b, t),
                     _ => {
                         // division by 0 (and signed MIN / -1) is None. Replace with a safe divisor before dividing
                         let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                         let bad = if s {
-                            let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                            let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                             let am = self.b.ins().icmp(IntCC::Equal, a, min);
                             let bm = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                             let both = self.b.ins().band(am, bm);
@@ -2294,7 +2293,7 @@ impl Cx<'_> {
                 let rem = name.ends_with("rem");
                 self.ovf_panic(zero, if rem { 4 } else { 3 }, SP);
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let a_min = self.b.ins().icmp(IntCC::Equal, a, min);
                     let m1 = self.iconst_t(ct, -1);
                     let b_m1 = self.b.ins().icmp(IntCC::Equal, b, m1);
@@ -2320,9 +2319,9 @@ impl Cx<'_> {
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
                 let b = arg(self, 0, t)?;
                 let (v, of) = match name {
-                    "overflowing_add" => self.arith_ovf(0, s, a, b, t),
-                    "overflowing_sub" => self.arith_ovf(1, s, a, b, t),
-                    _ => self.arith_ovf(2, s, a, b, t),
+                    "overflowing_add" => self.integer_method_overflow(0, s, a, b, t),
+                    "overflowing_sub" => self.integer_method_overflow(1, s, a, b, t),
+                    _ => self.integer_method_overflow(2, s, a, b, t),
                 };
                 self.pair_with_bool(v, t, of)?
             }
@@ -2372,7 +2371,7 @@ impl Cx<'_> {
                 let b = arg(self, 0, t)?;
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 let bad = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let am = self.b.ins().icmp(IntCC::Equal, a, min);
                     let bm = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                     let both = self.b.ins().band(am, bm);
@@ -2392,7 +2391,7 @@ impl Cx<'_> {
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 self.ovf_panic(zero, if rem { 4 } else { 3 }, SP);
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let a_min = self.b.ins().icmp(IntCC::Equal, a, min);
                     let m1 = self.iconst_t(ct, -1);
                     let b_m1 = self.b.ins().icmp(IntCC::Equal, b, m1);
@@ -2532,7 +2531,7 @@ impl Cx<'_> {
                 let lo_ok = if s && !dt.signed() {
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, z)
                 } else if s {
-                    let lo = self.int_const(Ty::I128, crate::program::prim_assoc_const(dt, "MIN").unwrap());
+                    let lo = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, lo)
                 } else {
                     self.b.ins().iconst(types::I8, 1)
@@ -2540,7 +2539,7 @@ impl Cx<'_> {
                 let hi_ok = if dt == Ty::U128 {
                     self.b.ins().iconst(types::I8, 1)
                 } else {
-                    let hi = self.int_const(Ty::I128, crate::program::prim_assoc_const(dt, "MAX").unwrap());
+                    let hi = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MAX").unwrap());
                     if t == Ty::U128 {
                         self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, w, hi)
                     } else {

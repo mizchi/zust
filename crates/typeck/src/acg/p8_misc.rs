@@ -12,12 +12,12 @@ fn tf_of(tf: &[GArg]) -> Option<&[GArg]> {
 
 impl Cx<'_> {
     pub(crate) fn scalar_to_bytes(&mut self, value: Value, ty: Ty, big_endian: bool) -> V {
-        let len = ty.bits() / 8;
+        let len = self.prog.size_align(ty).0;
         let bits = if ty.is_float() {
             let int = if ty == Ty::F32 { types::I32 } else { types::I64 };
             self.b.ins().bitcast(int, MemFlagsData::new(), value)
         } else {
-            value
+            self.scalar_to_storage(ty, value)
         };
         // Native stores use little-endian byte order on the supported targets.
         let bits = if big_endian && len > 1 { self.b.ins().bswap(bits) } else { bits };

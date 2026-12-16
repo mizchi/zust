@@ -16152,7 +16152,7 @@ impl Program {
 
     /// `u8::MAX` and the like, with their type (`BITS` is a u32)
     fn prim_const_t(&self, t: Ty, name: &str) -> R<(i128, Option<It>)> {
-        let v = prim_assoc_const(t, name).ok_or("unsupported constant")?;
+        let v = self.prim_assoc_const(t, name).ok_or("unsupported constant")?;
         Ok((
             v,
             match name {
@@ -16162,6 +16162,15 @@ impl Program {
                 _ => It::of_ty(t),
             },
         ))
+    }
+
+    pub fn prim_assoc_const(&self, t: Ty, name: &str) -> Option<i128> {
+        let storage_type = match (self.target.is_wasm(), t) {
+            (true, Ty::Isize) => Ty::I32,
+            (true, Ty::Usize) => Ty::U32,
+            _ => t,
+        };
+        prim_assoc_const(storage_type, name)
     }
 
     /// The (built-in) generic definition of an n-element tuple
@@ -22401,7 +22410,7 @@ impl Program {
     }
 
     pub fn pointer_size(&self) -> u32 {
-        if self.target.is_wasm() { 4 } else { 8 }
+        self.target.pointer_size()
     }
 
     pub fn size_align(&self, t: Ty) -> (u32, u32) {
