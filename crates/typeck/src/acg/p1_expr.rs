@@ -5564,8 +5564,15 @@ impl Cx<'_> {
                 self.bk.async_kinds.push((st, kind));
             }
             // (its future borrows the closure's captures: an `async move` closure's each one it does not move out, a
-            // closure's that it mutates (`async || x += 1`))
-            let lends = if *by_move { cd.captures.iter().any(|n| !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == *n)) } else { kind == "AsyncFnMut" };
+            // closure's that it mutates (`async || x += 1`). Not a shared reference it uses through derefs of it only
+            // (`*r + 2`, `r.len()`): the future borrows what it points to, as rustc's does, where `let y = r;` or `&r`
+            // borrows the capture itself)
+            let lends = if *by_move {
+                cd.captures.iter().zip(&caps).any(|(n, &(_, t))| !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == *n)
+                    && !(matches!(t, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, n)))
+            } else {
+                kind == "AsyncFnMut"
+            };
             if lends && !self.bk.async_lends.contains(&st) {
                 self.bk.async_lends.push(st);
             }
