@@ -9575,9 +9575,45 @@ fn first_env_capture(src: &str, orig: &str, items: &[SrcItem], sums: &[Summary])
         })?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
-    // (the fn written at `a` has what is written at `b` in its body: no `}` closes the body between them)
+    // Index matching braces once the enclosure checks would otherwise
+    // tokenize more bytes than the entire original source.
+    let brace_index = std::cell::OnceCell::new();
+    let examined = std::cell::Cell::new(0usize);
     let encloses = |a: usize, b: usize| {
         let Some(seg) = orig.as_bytes().get(a..b) else { return false };
+        examined.set(examined.get().saturating_add(seg.len()));
+        if examined.get() >= orig.len() {
+            let (starts, braces) = brace_index.get_or_init(|| {
+                let mut starts = vec![];
+                let mut braces = Vec::<(usize, usize)>::new();
+                let mut open = vec![];
+                for (kind, pos, _) in crate::lexer::tokenize(orig.as_bytes()) {
+                    starts.push(pos);
+                    if kind != 1 {
+                        continue;
+                    }
+                    match orig.as_bytes()[pos] {
+                        b'{' => {
+                            open.push(braces.len());
+                            braces.push((pos, usize::MAX));
+                        }
+                        b'}' => {
+                            if let Some(index) = open.pop() {
+                                braces[index].1 = pos;
+                            }
+                            braces.push((pos, pos));
+                        }
+                        _ => {}
+                    }
+                }
+                (starts, braces)
+            });
+            if starts.binary_search(&a).is_ok() && starts.binary_search(&b).is_ok() {
+                return braces.get(braces.partition_point(|&(start, _)| start < a))
+                    .is_some_and(|&(start, end)| start < b && b <= end);
+            }
+        }
+        // Textual matches inside tokens still need the local enclosure check.
         let mut d = 0i32;
         for &(k, s, _) in &crate::lexer::tokenize(seg) {
             if k == 1 && seg[s] == b'{' {

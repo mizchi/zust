@@ -5779,7 +5779,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     // (`trait Num: Copy`: the marker supertraits a bound of the trait gives, Copy and Clone; `where Self: Copy`
     // is the same)
     let mut msup = vec![];
-    for b in self_bounds {
+    for b in self_bounds.clone() {
         // The trait header and its where clause can both bound Self's lifetime.
         if let Bound::Lifetime(l) = b {
             if l == "'static" {
@@ -5903,8 +5903,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     }
     // (the supertraits that write type arguments, as written: a method of one through the trait's object takes them,
     // `trait Bar: Foo<u8>` / `trait Bar: for<'a> Foo<&'a ()>` (Program::trait_super_args))
-    let sargs: Vec<String> = supers
-        .iter()
+    let sargs: Vec<String> = self_bounds
         .filter_map(|b| match b {
             Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_none() && s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_)))).map(|s| s.text.clone()),
             _ => None,

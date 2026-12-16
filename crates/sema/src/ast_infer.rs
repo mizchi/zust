@@ -278,6 +278,16 @@ fn ident(p: &Path) -> Option<&str> {
     }
 }
 
+fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
+    let mut candidates = bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Into");
+    let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
+    let [target] = &args[..] else { return None };
+    if candidates.next().is_some() {
+        return None;
+    }
+    prog.resolve_env_edition(target, env, edition).ok().filter(|ty| !prog.has_param(*ty))
+}
+
 fn path1(name: &str) -> Path {
     Path { call_origin: None, global: false, segs: vec![seg(name)], pos: Default::default() }
 }
@@ -824,15 +834,7 @@ fn infer_block(
         .any(|(_, bounds)| bounds.iter().any(|b| b.contains("Into") && trait_name(b) == "Into"));
     if generic_into || params.iter().any(|(_, t)| matches!(t, PTy::Impl(_))) {
         let generic_bounds = |name: &str| generics.iter().chain(root_gens).find(|g| g.0 == name).map(|(_, bs)| bs.as_slice());
-        let into_target = |bounds: &[String]| {
-            let mut candidates = bounds.iter().filter(|b| trait_name(b) == "Into");
-            let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
-            let [target] = &args[..] else { return None };
-            if candidates.next().is_some() {
-                return None;
-            }
-            prog.resolve_env_edition(target, env, edition).ok().filter(|t| !prog.has_param(*t))
-        };
+        let into_target = |bounds: &[String]| into_bound_target(prog, bounds, env, edition);
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if !matches!(pat, Pat::Ident(_, _, _, None)) {
                 continue;
@@ -2811,13 +2813,32 @@ impl Inf<'_> {
         }
     }
 
-    /// Preserve the written generic type of a binding after destructuring an owned tuple or array.
+    /// Preserve the written generic type of a binding when an owned value is destructured.
     #[cold]
     fn written_pattern_bindings(&mut self, pat: &Pat, ty: Ty, start: usize) {
         match (pat, ty) {
             (Pat::Ident(false, _, name, None), _) => {
                 if let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope[start..].iter().rev().find(|(n, _)| n == name)) {
                     self.gen_vars.push((variable, ty));
+                    if let (Some(root), Ty::Param(parameter)) = (self.gen_root, ty)
+                        && let Some((_, bounds)) = self.prog.sigs[root as usize].generics.get(parameter as usize)
+                        && let Some(target) = into_bound_target(self.prog, bounds, self.env, self.edition)
+                    {
+                        self.into_of.push((IntoSource::Value(variable), target));
+                    }
+                }
+            }
+            (Pat::TupleStruct(path, patterns), Ty::Struct(id)) => {
+                let base = self.prog.base_of(id);
+                let Some((owner, variant)) = self.variant_by(path) else { return };
+                if self.prog.base_of(owner) != base { return; }
+                let fields = &self.prog.structs[base as usize].variants[variant].fields;
+                let args = &self.prog.structs[id as usize].args;
+                if patterns.len() == fields.len() && !patterns.iter().any(|pat| matches!(pat, Pat::Rest)) {
+                    for (pat, (_, field, _)) in patterns.iter().zip(fields) {
+                        let field = self.prog.subst(*field, args);
+                        self.written_pattern_bindings(pat, field, start);
+                    }
                 }
             }
             (Pat::Tuple(patterns), Ty::Struct(id)) if self.prog.is_tuple(id) => {
@@ -4463,9 +4484,13 @@ impl Inf<'_> {
                 let mut shared = Some(Ty::Never);
                 let mut coerced = false;
                 let mut array_lengths_agree = true;
+                let written = self.gen_ty(x, 0).filter(|&ty| self.prog.has_param(ty));
                 for arm in arms {
                     self.scopes.push(vec![]);
                     self.pat(&arm.pat, sv, None);
+                    if let Some(written) = written {
+                        self.written_pattern_bindings(&arm.pat, written, 0);
+                    }
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
