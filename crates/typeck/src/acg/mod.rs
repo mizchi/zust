@@ -487,9 +487,8 @@ pub fn wasm_c_scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Ty> {
     }
 }
 
-#[inline]
 fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
-    if !prog.target.is_wasm() || !sig.foreign_abi || sig.is_main || !sig.ret.is_agg()
+    if !sig.foreign_abi || sig.is_main || !prog.target.is_wasm() || !sig.ret.is_agg()
         || sig.params.iter().any(|ty| ty.is_agg())
     {
         return None;

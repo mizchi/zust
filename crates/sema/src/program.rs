@@ -1888,6 +1888,18 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
+fn has_self_projection(ty: &TySyn, self_ty: &TySyn, member: &str) -> bool {
+    let has = |ty: &TySyn| has_self_projection(ty, self_ty, member);
+    match ty {
+        TySyn::Assoc(base, name) => {
+            if &**base == self_ty { name == member } else { has(base) }
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => has(inner),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(has),
+        _ => false,
+    }
+}
+
 /// Find the declaration of a bound's associated type with its inherited arguments.
 fn bound_projection_owner(
     p: &Program, subject: &TySyn, bound: &str, member: &str,
@@ -5645,12 +5657,15 @@ impl Program {
                     && ss.has_body
                     && let Some(trait_name) = &ss.trait_of
                     && let Some(names) = default_projection_names.get(trait_name)
-                    && ss.params.iter().chain([&ss.ret]).any(syn_has_assoc)
                 {
-                    let args: Vec<_> = sums[header as usize].trait_generics.iter()
-                        .filter(|(param, _)| !param.starts_with('#'))
-                        .map(|(param, _)| TySyn::Named(param.clone())).collect();
-                    for name in names {
+                    let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
+                    let written = |name: &&String| ss.params.iter().chain([&ss.ret])
+                        .any(|ty| has_self_projection(ty, self_ty, name));
+                    let mut args = None;
+                    for name in names.iter().filter(written) {
+                        let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
+                            .filter(|(param, _)| !param.starts_with('#'))
+                            .map(|(param, _)| TySyn::Named(param.clone())).collect::<Vec<_>>());
                         let projection = if args.is_empty() {
                             TySyn::Assoc(Box::new(trait_self.clone()), format!("{}{trait_name}:{name}", crate::ast_types::TRAIT_ASSOC))
                         } else {
