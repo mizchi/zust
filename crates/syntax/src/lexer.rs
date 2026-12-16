@@ -8400,7 +8400,10 @@ fn rename_module_collisions_pass(
             j += 1;
         }
     }
-    let in_crate = |m: usize| -> bool { m != usize::MAX && mods[m].0.first().is_some_and(|r| crates.iter().any(|c| c.as_bytes() == r.as_slice())) };
+    // (whether each module is of one of the crates, and that crate's root module and node: read once, not by a scan of
+    // the crates at each path)
+    let in_crate_v: Vec<bool> = mods.iter().map(|m| m.0.first().is_some_and(|r| crates.iter().any(|c| c.as_bytes() == r.as_slice()))).collect();
+    let in_crate = |m: usize| -> bool { m != usize::MAX && in_crate_v[m] };
     // (each name's scopes, read once (a scan of all the definitions per name is quadratic in a crate of many items):
     // the first scope defining it, whether another scope does too, whether one that is not the root does)
     let mut scopes_of: LMap<&[u8], (usize, bool, bool)> = LMap::default();
@@ -8466,14 +8469,19 @@ fn rename_module_collisions_pass(
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
     // static is a value, which a path's first segment never names)
-    let ty_defs: LSet<(usize, Vec<u8>)> =
-        defs.iter().filter(|d| d.2 >= 1 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(d.2 - 1, w))).map(|d| (d.1, d.0.clone())).collect();
+    let ty_defs: LSet<(usize, &[u8])> =
+        defs.iter().filter(|d| d.2 >= 1 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(d.2 - 1, w))).map(|d| (d.1, d.0.as_slice())).collect();
     // (a dependency under another name, `common = { package = "crypto-common" }` (rustc's `--extern common=..`): the
     //  entry `digest:common=crypto_common` of crates, `:common=crypto_common` for the root of the source (a bin's).
     //  As in rustc's extern prelude, every module of that crate sees the name, after its own names; the crate keeps its
     //  own name everywhere. (the crate's root: its module, or usize::MAX, the name) → the crate's module)
-    let crate_root = |m: usize| -> usize { if in_crate(m) { trie.get(ModTrie::ROOT, &mods[m].0[..1]).unwrap_or(usize::MAX) } else { usize::MAX } };
-    let mut ext_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
+    let croot_v: Vec<(usize, Option<u32>)> = (0..mods.len()).map(|m| if in_crate(m) {
+        (trie.get(ModTrie::ROOT, &mods[m].0[..1]).unwrap_or(usize::MAX), trie.walk(ModTrie::ROOT, &mods[m].0[..1]))
+    } else {
+        (usize::MAX, None)
+    }).collect();
+    let crate_root = |m: usize| -> usize { if m == usize::MAX { usize::MAX } else { croot_v[m].0 } };
+    let mut ext_alias: LMap<(usize, &[u8]), usize> = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
         let Some((alias, target)) = rest.split_once('=') else { continue };
@@ -8490,7 +8498,7 @@ fn rename_module_collisions_pass(
                     continue;
                 }
             }
-            ext_alias.insert((root, alias.as_bytes().to_vec()), t);
+            ext_alias.insert((root, alias.as_bytes()), t);
         }
     }
     // (the module path a path from the extern prelude of the crate of scope `from` names: `common::block` →
@@ -8500,7 +8508,7 @@ fn rename_module_collisions_pass(
         if ext_alias.is_empty() {
             return None;
         }
-        let t = *ext_alias.get(&(crate_root(from), segs.first()?.clone()))?;
+        let t = *ext_alias.get(&(crate_root(from), segs.first()?.as_slice()))?;
         Some(trie.get(trie.node(t), &segs[1..]))
     };
     // モジュールのパス (`crate::a::b` / `a::b` / `self` / `super`) → mods の番号
@@ -8509,7 +8517,7 @@ fn rename_module_collisions_pass(
     let resolve_mod = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         let mut base: u32 = trie.node(from);
         // (クレートのモジュールの中の `crate::` はそのモジュール)
-        let croot: Option<u32> = if in_crate(from) { trie.walk(ModTrie::ROOT, &mods[from].0[..1]) } else { None };
+        let croot: Option<u32> = if from == usize::MAX { None } else { croot_v[from].1 };
         let mut rest = segs;
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
             base = croot.unwrap_or(ModTrie::ROOT);
@@ -8531,7 +8539,7 @@ fn rename_module_collisions_pass(
             // holds, is none of the crate's; a fn of the name is a value)
             if !ext_alias.is_empty() && !rest.is_empty() && rest.len() == segs.len() {
                 let own = |m: usize| !(crate_root(from) == usize::MAX && in_crate(m));
-                let local = trie.get(base, &segs[..1]).is_some_and(own) || ty_defs.contains(&(from, segs[0].clone()));
+                let local = trie.get(base, &segs[..1]).is_some_and(own) || ty_defs.contains(&(from, segs[0].as_slice()));
                 if !local {
                     if let Some(p) = ext_path(from, segs) {
                         return p;
@@ -8584,6 +8592,8 @@ fn rename_module_collisions_pass(
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
     let mut use_ranges = Vec::new();
+    // (each one's tree, use_walk_in's: walked once, read again below)
+    let mut walked: Vec<(Vec<(Vec<Vec<u8>>, Vec<u8>)>, Vec<usize>)> = Vec::new();
     let mut glob_uses = Vec::new();
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
@@ -8633,18 +8643,14 @@ fn rename_module_collisions_pass(
         use_ranges.push((k, e));
         let mut items = vec![];
         let mut selfs = vec![];
-        if uses_atomic {
-            use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
-        } else {
-            use_walk(&toks, s, k + 1, e, vec![], &mut items);
-        }
+        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         // (in the module's own braces (or at the root), or in a block inside them)
         let own = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
         let block = block_of[k];
         let lead = use_lead(k);
-        for (i, (path, local)) in items.into_iter().enumerate() {
+        for (i, (path, local)) in items.iter().enumerate() {
             if local.as_slice() == b"*" {
-                glob_uses.push((sc, k, path, pub_before(&toks, s, k), lead));
+                glob_uses.push((sc, k, path.clone(), pub_before(&toks, s, k), lead));
                 continue;
             }
             if uses_spin_hint && local.as_slice() != b"_" && !path.is_empty() {
@@ -8655,20 +8661,20 @@ fn rename_module_collisions_pass(
             }
             if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
-                if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| importable_module(sc, m)) {
+                if let Some(m) = (if lead { resolve_lead(sc, path) } else { resolve_mod(sc, path) }).filter(|&m| importable_module(sc, m)) {
                     match close_at.get(&block) {
                         // (and its module: a `mod` declared in the block does not see it)
                         Some(&close) if block != own => {
                             if !lead && let [name] = path.as_slice() && name == b"atomic" {
                                 atomic_module_aliases.insert(block_alias.len());
                             }
-                            block_alias.push((block, close, local, m, sc));
+                            block_alias.push((block, close, local.clone(), m, sc));
                         }
                         _ => {
                             if pub_before(&toks, s, k) {
                                 alias_pub.push((sc, local.clone()));
                             }
-                            mod_alias.insert((sc, local), m);
+                            mod_alias.insert((sc, local.clone()), m);
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
@@ -8678,10 +8684,11 @@ fn rename_module_collisions_pass(
                     // `pub use common::typenum::consts`.
                     || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
                 {
-                    deferred_module_imports.push((k, path, local));
+                    deferred_module_imports.push((k, path.clone(), local.clone()));
                 }
             }
         }
+        walked.push((items, selfs));
         k = e + 1;
     }
     // (a path at token `at` in scope `from`: its first segment through the aliases, the innermost block's first)
@@ -9291,11 +9298,8 @@ fn rename_module_collisions_pass(
     }
     drop(sync_names);
     let use_names = names_with!(&final_globs, &no_imports);
-    for &(k, e) in &use_ranges {
+    for (&(k, _), (mut items, selfs)) in use_ranges.iter().zip(std::mem::take(&mut walked)) {
         let sc = scope_of(k);
-        let mut items = vec![];
-        let mut selfs = vec![];
-        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         if !sync_aliases.is_empty() {
             for (path, _) in &mut items {
                 if let Some(full) = resolve_sync(k, path, use_lead(k), &use_names, &sync_aliases) {
