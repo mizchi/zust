@@ -19945,6 +19945,13 @@ impl Program {
             if a.name != name || a.trait_name != tr || a.ngat != 0 {
                 continue;
             }
+            // A callable blanket impl cannot compete with an adapter's
+            // concrete impl when the adapter cannot implement the call traits.
+            if unique && a.fn_bound.is_some() && self.never_callable(t, 0)
+                && ["Fn", "FnMut", "FnOnce"].iter().all(|&kind| !self.user_traits.contains(kind))
+            {
+                continue;
+            }
             let Some(ta) = &a.trait_args else { return None };
             if ta.len() != args.len() {
                 continue;

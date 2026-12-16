@@ -2627,6 +2627,23 @@ impl TraitDb {
         (clause.exact && clause.where_ok).then_some(clause)
     }
 
+    /// An anonymous closure's return can supply the associated type of an impl
+    /// whose only predicate is `F: FnOnce(A...) -> R`.
+    pub(crate) fn projects_callable_output(&self, tr: &str, arity: usize, member: &str) -> bool {
+        let Some(clause) = self.callable_blanket(tr, arity) else { return false };
+        let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
+        let [predicate] = clause.body.as_slice() else { return false };
+        clause.head.is_none() && predicate.tr == "FnOnce" && Some(predicate.ty) == clause.self_ty
+            && predicate.hr.is_none() && !predicate.raw.contains('\'')
+            && clause.args.as_deref() == Some(&signature.params)
+            && signature.params.iter().enumerate().all(|(i, arg)| {
+                matches!(arg, Ty::Param(_)) && Some(*arg) != clause.self_ty && !signature.params[..i].contains(arg)
+            })
+            && matches!(signature.ret, Ty::Param(_)) && !signature.params.contains(&signature.ret)
+            && Some(signature.ret) != clause.self_ty
+            && clause.assocs.iter().any(|(name, value)| name == member && *value == signature.ret)
+    }
+
     /// Recover arguments of a callable blanket impl from the concrete closure's signature.
     #[cold]
     pub fn callable_receiver_trait_args(&self, p: &Program, receiver: Ty, tr: &str, known: &[Option<Ty>]) -> Option<Vec<Ty>> {
