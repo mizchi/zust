@@ -171,6 +171,7 @@ quinn
 quinn-proto
 quinn-udp
 quote
+r-efi
 rand
 rand_chacha
 rand_core
@@ -263,7 +264,11 @@ version_check
 walkdir
 want
 wasm-bindgen
+wasm-bindgen-shared
 webpki-roots
+windows-link
+windows-result
+windows-strings
 winnow
 wit-bindgen
 writeable
