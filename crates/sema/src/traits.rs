@@ -1262,6 +1262,12 @@ impl TraitDb {
         cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
     }
 
+    /// Resolve a binding of a concrete function pointer when no region information is needed.
+    pub(crate) fn infer_closed_fn_binding(&self, p: &Program, t: Ty, tr: &str, name: &str, args: &[Ty]) -> Option<Ty> {
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.closed_fn_binding(t, name, tr, args)
+    }
+
     pub(crate) fn has_future_projection(&self, tr: &str) -> bool {
         let Some([clause]) = self.clauses.get(tr).map(Vec::as_slice) else { return false };
         clause.assocs.iter().any(|(member, _)| self.future_projection_pattern(tr, member).is_some())
@@ -2530,10 +2536,12 @@ impl TraitDb {
         (!p.has_param(ty)).then_some(ty)
     }
 
-    /// Inputs can be known even when the impl leaves the output to the closure body.
-    pub fn closure_input_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static [Ty]> {
+    /// A callable impl can fix the inputs while leaving the output to the closure body.
+    pub fn closure_type_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<(&'static [Ty], Option<Ty>)> {
         let signature = self.partial_closure_signature(p, tr, args)?;
-        signature.params.iter().all(|&ty| !p.has_param(ty) && !p.names_placeholder(ty, 0)).then_some(signature.params.as_slice())
+        let known = |ty| !p.has_param(ty) && !p.names_placeholder(ty, 0);
+        signature.params.iter().all(|&ty| known(ty))
+            .then(|| (signature.params.as_slice(), known(signature.ret).then_some(signature.ret)))
     }
 
     fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
@@ -2552,6 +2560,13 @@ impl TraitDb {
             }
             let mut types = vec![None; clause.n];
             if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
+                continue;
+            }
+            // Matching a blanket identity impl can bind Self to an existing
+            // trait object. The closure itself has a distinct anonymous type.
+            if let Some(Ty::Param(index)) = clause.self_ty
+                && matches!(types.get(index as usize), Some(Some(Ty::Dyn(_))))
+            {
                 continue;
             }
             if signature.is_some() || !clause.exact || !clause.where_ok {
@@ -3559,6 +3574,7 @@ impl Cx<'_> {
             if !clause.exact || !clause.where_ok {
                 return None;
             }
+            self.infer_projection_parameters(clause, &mut substitutions);
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -4852,9 +4868,7 @@ impl Cx<'_> {
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'')
-                    || self.search.rigid_parameters.is_none() && !self.search.region_free && self.db.lt_traits.contains(&pred.tr)
-                {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'') {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
@@ -4865,7 +4879,14 @@ impl Cx<'_> {
                     if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) || self.isubst(*formal, sol, 0).is_some() {
                         continue;
                     }
-                    if let Some((actual, _)) = self.normalize_binding(subject, name, &pred.tr, Some(&args)) {
+                    let projection = if self.search.rigid_parameters.is_none() && !self.search.region_free
+                        && self.db.lt_traits.contains(&pred.tr)
+                    {
+                        self.closed_fn_binding(subject, name, &pred.tr, &args)
+                    } else {
+                        self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
+                    };
+                    if let Some(actual) = projection {
                         let mut inferred = sol.to_vec();
                         if mtch(self.p, *formal, actual, &mut inferred, false, 0)
                             && self.isubst(*formal, &inferred, 0) == Some(actual)
@@ -4881,6 +4902,29 @@ impl Cx<'_> {
             }
             open = remaining;
         }
+    }
+
+    // Generic fn pointer heads are tracked for region checking even when the
+    // actual signature has no regions. A region-independent binding can still
+    // guide the type of an argument in this case.
+    fn closed_fn_binding(&self, subject: Ty, member: &str, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let Ty::Fn(sig) = subject else { return None };
+        if !args.is_empty() || !self.p.types_without_lifetimes(sig.ret, 0)
+            || !sig.params.iter().all(|&ty| self.p.types_without_lifetimes(ty, 0))
+        {
+            return None;
+        }
+        let (owner, owner_args) = self.binding_trait(subject, member, tr, args)?;
+        if !owner_args.is_empty() || !self.db.clauses.get(owner)?.iter().all(|clause| {
+            clause.head.as_deref().is_none_or(|head| {
+                head.self_slots == [crate::types::R_FN] && head.lts.is_empty() && head.trait_lts.is_empty()
+                    && head.trait_args.is_empty() && head.outlives.is_empty() && head.ty_outlives.is_empty()
+            }) && clause.body.iter().all(|pred| pred.hr.is_none() && !pred.raw.contains('\''))
+        }) {
+            return None;
+        }
+        self.normalize(subject, member, Some(owner), Some(&[]))
+            .filter(|&ty| self.p.types_without_lifetimes(ty, 0))
     }
 
     /// t under the impl's parameters' solution, its associated types normalized by the solver (not by
@@ -5544,6 +5588,14 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                     .is_some_and(|(pattern, value)| mtch(p, pattern, value, sol, lenient, depth + 1)),
                 _ => false,
             }
+        }
+        (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
+            let mut inferred = sol.to_vec();
+            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+                return false;
+            }
+            sol.copy_from_slice(&inferred);
+            true
         }
         // (a goal's i32 / f64 may be an integer / float literal zustc defaulted before an impl could choose its type
         // (`f(0, 2)` with `impl A<isize> for isize`): it matches any integer / float, the goal weakened)

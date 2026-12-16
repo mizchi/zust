@@ -9808,6 +9808,18 @@ impl Cx<'_> {
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
             if (n == 2 || n == 3) && p.segs[n - 1].name == "try_from" {
+                // An impl for a primitive may call a different TryFrom impl imported from another crate.
+                if n == 2 && p.segs[0].name == "Self" && p.segs[1].args.is_empty() && self.callee(func).is_none()
+                    && let Some(target) = self.env.self_ty.filter(|ty| ty.is_int())
+                    && let Some(source) = self.peek(x).filter(|&ty| !self.prog.has_param(ty))
+                    && self.prog.std_try_into_via_try_from(source, target).is_some()
+                    && let Ok(Expr::Path(owner, mut path)) = crate::parse::parse_expr_at(
+                        &format!("<{} as TryFrom<{}>>::try_from", self.prog.tn(target), self.prog.tn(source)), p.pos)
+                {
+                    path.call_origin = p.call_origin;
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(owner, path)), vec![x.clone()]));
+                    return self.expr(call, expected);
+                }
                 // (`Self::Value::try_from(x)` / `T::A::try_from(x)`: the integer type the associated type is here,
                 // serde's `int_to_int!` visitors)
                 let t = if n == 2 && p.segs[0].name == "Self" && self.callee(func).is_none() {

@@ -591,6 +591,33 @@ def verify_proc_macro_consumers(rows, work):
     print("Macro consumers: async-trait, quote, strum_macros, syn, time-macros passed.")
 
 
+def verify_wasm_consumer(rows, work):
+    """Protect the default js-sys profile and its wasm-bindgen dependency on Wasm."""
+    profile = next((row for row in rows if row["name"] == "js-sys" and not row["features"]), None)
+    if profile is None:
+        sys.exit("Protected wasm32 js-sys profile missing from crates.tsv")
+    target = "wasm32-unknown-unknown"
+    package = Path(work) / "probes" / "wasm32-js-sys"
+    shutil.rmtree(package, ignore_errors=True)
+    package.mkdir(parents=True)
+    (package / "Cargo.toml").write_text(probe_manifest(profile))
+    (package / "lib.rs").write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
+    shutil.copy(LOCK, package / "Cargo.lock")
+    env = {"CARGO_TARGET_DIR": str(package / "target")}
+    commands = [("resolve", ["cargo", "metadata", "--format-version", "1", "--filter-platform", target])]
+    commands.extend((phase, [ZAGO, phase, "--offline", "--locked", "--target", target,
+                             "--proc-macro-compiler", "rustc", "-j", "2"]) for phase in ("check", "build"))
+    try:
+        for phase, command in commands:
+            code, _, err, _ = sh(command, cwd=package, env=env)
+            (package / f"{phase}.log").write_text(err)
+            if code != 0:
+                sys.exit(f"Wasm js-sys {phase} failed (exit {code}):\n{err}")
+    finally:
+        shutil.rmtree(package / "target", ignore_errors=True)
+    print(f"Wasm consumer: js-sys {profile['version']} checked and built for {target}.")
+
+
 def cmd_verify(a):
     required = ratchet.read(PASSING)
     if a.base is not None:
@@ -613,6 +640,7 @@ def cmd_verify(a):
     if not ratchet.report(required, crates):
         raise SystemExit(1)
     verify_proc_macro_consumers(catalog, work)
+    verify_wasm_consumer(catalog, work)
 
 
 def cmd_run(a):

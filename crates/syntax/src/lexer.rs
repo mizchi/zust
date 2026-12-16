@@ -1138,6 +1138,17 @@ mod tests {
     }
 
     #[test]
+    fn public_standard_crate_reexports_preserve_the_standard_root() {
+        for export in ["pub extern crate core;", "pub use ::core;", "pub use core;"] {
+            let source = format!("mod facade {{ {export} }}\nfn f() {{ let _ = facade::core::marker::PhantomData; }}");
+            let configured = crate::cfg::strip(&source, &crate::cfg::CfgSet::default());
+            let source = configured.as_deref().unwrap_or(&source);
+            let flattened = flatten_modules(source).unwrap_or_else(|| source.to_string());
+            assert!(flattened.contains("let _ = core::marker::PhantomData;"), "{flattened}");
+        }
+    }
+
+    #[test]
     fn nested_type_argument_in_function_parameter_uses_the_import() {
         let source = r#"
 mod types {
@@ -6870,8 +6881,13 @@ fn renames_std(src: &str) -> bool {
             }
             let r = src[i + 3..].trim_start();
             let r = r.strip_prefix("::").unwrap_or(r);
+            let r = r.trim_start();
+            let root_tail = ["std", "core", "alloc"].iter().find_map(|root| r.strip_prefix(root)).map(str::trim_start);
+            if root_tail.is_some_and(|tail| tail.starts_with(';')) {
+                return true;
+            }
             let standard_root = r.starts_with("Option::") || r.starts_with("Result::")
-                || ["std", "core", "alloc"].iter().any(|root| r.strip_prefix(root).is_some_and(|tail| tail.trim_start().starts_with("::")));
+                || root_tail.is_some_and(|tail| tail.starts_with("::"));
             if !standard_root && !r.starts_with(['{', '/']) {
                 continue;
             }

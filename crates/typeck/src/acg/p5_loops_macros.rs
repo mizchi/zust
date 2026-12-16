@@ -5114,19 +5114,40 @@ impl Cx<'_> {
             && member.name == "clone" && member.args.is_empty()
             && !self.prog.user_traits.contains("Clone")
             && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
-            && let Some(ty @ Ty::Struct(sid)) = self.path_self_ty(p)
-            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
-            && self.prog.implements(ty, "Clone")
             && let Some(&id) = self.prog.index.get("__exr_clone")
         {
-            let mut glue = p.clone();
-            glue.global = false;
-            let owner = crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() });
-            glue.segs = vec![crate::parse::Seg {
-                name: "__exr_clone".to_string(), args: vec![GArg::Ty(owner)], fn_args: None, text: "__exr_clone".to_string(),
-            }];
-            let glue = self.keep_expr(Expr::Path(None, glue));
-            return self.fn_value(glue, id, _expected);
+            let owner_path = Path { segs: vec![owner.clone()], ..p.clone() };
+            let inferred = if owner.args.is_empty() {
+                let receiver = match _expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
+                    Some(Ty::Fn(signature)) => signature.params.first().copied(),
+                    _ => self.fn_value_bound.as_ref().and_then(|args| args.first().copied()),
+                };
+                match receiver {
+                    Some(Ty::Ref(false, value @ Ty::Struct(sid)))
+                        if !self.prog.has_param(*value)
+                            && self.prog.struct_by_p(&PPath::of(&owner_path), self.self_sid)
+                                .is_some_and(|owner| self.prog.base_of(owner) == self.prog.base_of(*sid)) => Some(*value),
+                    _ => None,
+                }
+            } else { None };
+            if let Some(ty @ Ty::Struct(sid)) = inferred.or_else(|| self.path_self_ty(p))
+                && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+                && self.prog.implements(ty, "Clone")
+            {
+                let mut glue = path_of("__exr_clone");
+                glue.pos = p.pos;
+                let expected = if inferred.is_some() {
+                    Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                        foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
+                    })))
+                } else {
+                    let owner = crate::parse::Ty::Path(None, owner_path);
+                    glue.segs[0].args.push(GArg::Ty(owner));
+                    _expected
+                };
+                let glue = self.keep_expr(Expr::Path(None, glue));
+                return self.fn_value(glue, id, expected);
+            }
         }
         // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X, and for a primitive,
         // `<u8 as Clone>::clone`, whose clone is a copy)
@@ -5646,11 +5667,10 @@ impl Cx<'_> {
         Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
-    /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
-    /// the trait arguments are needed to select even a single constant of that name.
+    /// Select a constant for an impl indexed under a synthetic type name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
-        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
+    fn unnamed_owner_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
+        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_)) {
             return None;
         }
         let candidates = self.prog.const_by_last.get(name)?;
@@ -5739,7 +5759,7 @@ impl Cx<'_> {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
                 let qualifier = p.segs.len().checked_sub(2).map(|i| &p.segs[i]);
-                if let Some(ci) = self.collection_const(t0, n, qualifier, None) {
+                if let Some(ci) = self.unnamed_owner_const(t0, n, qualifier, None) {
                     return Some(ci);
                 }
                 let mut t = t0;
@@ -5783,8 +5803,8 @@ impl Cx<'_> {
             } else {
                 alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
             };
-            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
-                && let Some(ci) = self.collection_const(t, &n, None, bounds)
+            if let Some(t) = ty
+                && let Some(ci) = self.unnamed_owner_const(t, &n, None, bounds)
             {
                 return Some(ci);
             }

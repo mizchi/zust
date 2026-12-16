@@ -20,6 +20,277 @@ fn main() { accept(None); }
 }
 
 #[test]
+fn function_pointer_associated_types_infer_borrowed_tuple_arguments() {
+    let source = r#"
+#[derive(Clone)]
+struct Text(usize);
+impl From<&str> for Text {
+    fn from(text: &str) -> Self { Text(text.len()) }
+}
+
+trait Signature {
+    type Return;
+}
+trait Signature1: Signature {
+    type Arg1;
+    fn call1(&self, value: &Self::Arg1) -> Self::Return;
+}
+
+impl<A, R> Signature for fn(A) -> R {
+    type Return = R;
+}
+impl<A: Clone, R> Signature1 for fn(A) -> R {
+    type Arg1 = A;
+    fn call1(&self, value: &A) -> R { self(value.clone()) }
+}
+
+struct Function<F>(F);
+trait Arguments<F: Signature> {
+    fn apply(self, function: &Function<F>) -> F::Return;
+}
+impl<A: Clone, R, F: Signature1<Arg1 = A, Return = R>> Arguments<F> for (&A,) {
+    fn apply(self, function: &Function<F>) -> R { function.0.call1(self.0) }
+}
+impl<F: Signature> Function<F> {
+    fn call<A: Arguments<F>>(&self, args: A) -> F::Return {
+        args.apply(self)
+    }
+}
+
+fn call(name: &str) -> usize {
+    let f: Function<fn(Text) -> usize> = Function(|text: Text| text.0);
+    f.call((&name.into(),))
+}
+
+fn main() {
+    assert_eq!(call("Rust"), 4);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn function_pointer_binding_types_a_chained_match_scrutinee() {
+    let source = r#"
+use std::marker::PhantomData;
+
+#[derive(Clone, Copy)]
+struct Js;
+impl JsCast for Js {}
+trait JsCast: Sized {
+    fn dyn_into<T: JsCast + Default>(self) -> Result<T, Self> { Ok(T::default()) }
+}
+trait JsGeneric: JsCast { fn placeholder() -> Self; }
+impl JsGeneric for Js { fn placeholder() -> Self { Self } }
+trait Signature { type Ret; }
+impl<R> Signature for fn() -> R { type Ret = R; }
+impl<A, R> Signature for fn(A) -> R { type Ret = R; }
+
+struct Function<F: Signature = fn(Js) -> Js>(PhantomData<F>);
+impl<F: Signature> Function<F> {
+    fn call0<Ret: JsGeneric>(&self, _context: &Js) -> Result<Ret, Js>
+    where F: Signature<Ret = Ret> {
+        Ok(Ret::placeholder())
+    }
+}
+struct Iterator<T = Js>(PhantomData<T>);
+impl<T> Default for Iterator<T> { fn default() -> Self { Self(PhantomData) } }
+impl<T> JsCast for Iterator<T> {}
+fn try_iter(value: &Js) -> Result<Option<Iterator<Js>>, Js> {
+    let iter_fn: Function = Function(PhantomData);
+    let it: Iterator = match iter_fn.call0(value)?.dyn_into() {
+        Ok(it) => it,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(it))
+}
+fn main() { assert!(matches!(try_iter(&Js), Ok(Some(_)))); }
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn boxed_callback_bound_supplies_the_full_closure_signature() {
+    let source = r#"
+trait ClosureObject {}
+impl<A, R> ClosureObject for dyn FnMut(A) -> R {}
+
+trait IntoCallback<T: ?Sized> {
+    fn convert(self: Box<Self>) -> Box<T>;
+}
+
+impl<F, A, R> IntoCallback<dyn FnMut(A) -> R> for F
+where
+    F: FnMut(A) -> R + 'static,
+{
+    fn convert(self: Box<Self>) -> Box<dyn FnMut(A) -> R> { self }
+}
+
+impl<T: ?Sized + ClosureObject> IntoCallback<T> for T {
+    fn convert(self: Box<Self>) -> Box<T> { self }
+}
+
+struct Closure<T: ?Sized>(Box<T>);
+impl<T: ?Sized + ClosureObject> Closure<T> {
+    fn new<F: IntoCallback<T> + 'static>(f: F) -> Self { Self(Box::new(f).convert()) }
+}
+
+struct Queue {
+    callback: Closure<dyn FnMut(usize) -> Result<(), u32>>,
+}
+
+fn make_queue() -> Queue {
+    let count = 41;
+    Queue { callback: Closure::new(move |_| { assert_eq!(count + 1, 42); Ok(()) }) }
+}
+
+fn main() {
+    let mut queue = make_queue();
+    assert_eq!((queue.callback.0)(1), Ok(()));
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong_result = source.replace("assert_eq!(count + 1, 42); Ok(())", "assert_eq!(count + 1, 42); Ok(7u32)");
+    let diagnostics = check(&wrong_result);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
+fn associated_constants_of_callable_trait_objects_resolve_through_bounds() {
+    let source = r#"
+use std::marker::PhantomData;
+trait Callback { const MUTABLE: bool; }
+impl<R> Callback for dyn Fn() -> R { const MUTABLE: bool = false; }
+impl<R> Callback for dyn FnMut() -> R { const MUTABLE: bool = true; }
+impl<A, R> Callback for dyn Fn(A) -> R { const MUTABLE: bool = false; }
+impl<A, R> Callback for dyn FnMut(A) -> R { const MUTABLE: bool = true; }
+trait Describe { fn describe() -> bool; }
+struct Wrapper<T: ?Sized, const POLL: bool>(PhantomData<T>);
+impl<T, const POLL: bool> Describe for Wrapper<T, POLL>
+where
+    T: Callback + ?Sized,
+{
+    fn describe() -> bool { T::MUTABLE }
+}
+fn main() {
+    let _: bool = <dyn FnMut(usize) -> u32 as Callback>::MUTABLE;
+    assert!(Wrapper::<dyn FnMut(usize) -> u32, true>::describe());
+    assert!(!Wrapper::<dyn Fn(usize) -> u32, false>::describe());
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn static_trait_methods_resolve_for_concrete_callable_objects() {
+    let source = r#"
+trait Describe { fn describe() -> u32; }
+impl<A, R> Describe for dyn Fn(A) -> R + '_ {
+    fn describe() -> u32 { 9 }
+}
+impl<A, R> Describe for dyn FnMut(A) -> R + '_ {
+    fn describe() -> u32 { 42 }
+}
+impl<T: Describe + ?Sized> Describe for &mut T {
+    fn describe() -> u32 { T::describe() }
+}
+fn main() {
+    assert_eq!(<&mut dyn FnMut(usize) -> u32 as Describe>::describe(), 42);
+    assert_eq!(<&mut dyn Fn(usize) -> u32 as Describe>::describe(), 9);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn blanket_impl_can_take_unit_by_value() {
+    let source = r#"
+trait Primitive { fn number() -> u32; }
+impl Primitive for () { fn number() -> u32 { 42 } }
+trait Value { fn extract(self) -> u32; }
+impl<T: Primitive> Value for T { fn extract(self) -> u32 { T::number() } }
+fn main() { assert_eq!(().extract(), 42); }
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn where_self_supertrait_selects_the_bound_method_impl() {
+    let source = r#"
+#[derive(Clone)]
+struct Value(u32);
+#[derive(Clone)]
+struct Object<T>(T);
+#[derive(Clone)]
+struct Widget(Object<Value>);
+impl AsRef<Object<Value>> for Widget {
+    fn as_ref(&self) -> &Object<Value> { &self.0 }
+}
+impl AsRef<Value> for Widget {
+    fn as_ref(&self) -> &Value { &self.0.0 }
+}
+impl AsRef<Widget> for Widget {
+    fn as_ref(&self) -> &Widget { self }
+}
+trait Cast where Self: AsRef<Value> {}
+impl Cast for Widget {}
+fn convert<T: Cast>(value: &T) -> Value { value.as_ref().clone() }
+fn main() {
+    let widget = Widget(Object(Value(42)));
+    assert_eq!(convert(&widget).0, 42);
+}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn enum_field_keeps_its_generic_into_bound() {
+    let source = r#"
+struct Code(u32);
+impl From<&str> for Code { fn from(value: &str) -> Code { Code(value.len() as u32) } }
+trait Abi { fn encode(self) -> u32; }
+impl Abi for &str { fn encode(self) -> u32 { self.len() as u32 } }
+impl Abi for Code { fn encode(self) -> u32 { self.0 } }
+fn lower<E: Into<Code>>(value: Result<(), E>) -> u32 {
+    match value {
+        Ok(()) => 0,
+        Err(error) => { let converted = error.into(); converted.encode() }
+    }
+}
+fn main() { assert_eq!(lower(Err(Code(42))), 42); }
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn generic_clone_item_uses_the_callback_parameter_type() {
+    let source = r#"
+fn with<F>(callback: F) -> Option<String>
+where F: FnOnce(&Option<String>) -> Option<String> {
+    let value = Some(String::from("value"));
+    callback(&value)
+}
+fn main() {
+    let f: fn(&Option<u32>) -> Option<u32> = Option::clone;
+    assert_eq!(f(&Some(42)), Some(42));
+    assert_eq!(with(Option::clone).unwrap(), "value");
+}
+"#;
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn closure_uses_the_declared_consuming_method_of_a_generic_field() {
     let source = r#"
 trait CallOnce<T> {
