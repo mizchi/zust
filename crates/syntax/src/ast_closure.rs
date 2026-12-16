@@ -1092,6 +1092,20 @@ pub fn gives_away(c: &Expr, n: &str, moves_by_name: bool, moves_on_await: bool, 
         })
 }
 
+/// The closure whose body an async closure's future runs: `async move |x| body` is `move |x| __exr_async(move ||
+/// body)`, `async |x| body` `|x| __exr_async_args((x,), |(x,)| body)` (parse.rs's closure). Its call path starts at the
+/// `async` keyword, before the pipes, where a closure returning an async block has its own after them
+pub fn async_closure_inner(c: &Expr) -> Option<&Expr> {
+    let Expr::Closure(_, _, _, body, pos) = c else { return None };
+    let Expr::Call(f, args) = body.as_ref() else { return None };
+    let Expr::Path(None, p) = f.as_ref() else { return None };
+    let lowered = (p.pos.line, p.pos.col) < (pos.line, pos.col)
+        && p.segs.len() == 1
+        && p.segs[0].text.is_empty()
+        && matches!(p.segs[0].name.as_str(), "__exr_async" | "__exr_async_args");
+    args.last().filter(|a| lowered && matches!(a, Expr::Closure(..)))
+}
+
 /// As moves_capture_by, with a typed check for moving a capture or one of its fields.
 pub fn moves_capture_places(c: &Expr, caps: &[String], takes: TakesPlace) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };

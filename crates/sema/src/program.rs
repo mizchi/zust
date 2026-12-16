@@ -2313,7 +2313,10 @@ pub struct Insts {
     /// names: the closure another closure returns (`B` of `F: Fn() -> B, B: Fn() -> U`). The body that makes it
     /// checks it as that kind (acg's closure_value), as rustc deduces its kind from the bound
     pub kind_want: FxMap<u32, &'static str>,
-    /// The closures' bodies kind_free, fnonce_clo or closure_rg was given a fact for, in order: what a function's lowering told
+    /// Those of kind_want made inside a closure that was made before the call (`let f = || move || { n += 1; };` of
+    /// `both(f, f)`): to rustc its kind is its body's, which must be the bound's (E0525 at the closure)
+    pub kind_made: FxSet<u32>,
+    /// The closures' bodies kind_free, fnonce_clo, closure_rg or kind_want was given a fact for, in order: what a function's lowering told
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
     pub fx_log: Vec<u32>,
@@ -2332,7 +2335,7 @@ pub struct Insts {
     pub opaque_unknown: FxSet<u32>,
 }
 
-/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg)
+/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg, Insts::kind_want)
 #[derive(Clone, Debug)]
 pub struct CloFact {
     pub body: u32,
@@ -2340,6 +2343,10 @@ pub struct CloFact {
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
     pub param_bounds: Vec<(u8, u8)>,
+    /// Insts::kind_want: `Fn` or `FnMut`
+    pub want: Option<&'static str>,
+    /// Insts::kind_made
+    pub made: bool,
 }
 
 /// Insts::closure_rg (codes: see typeck's regionck)
@@ -2540,6 +2547,7 @@ impl Insts {
             kind_free: FxSet::default(),
             fnonce_clo: FxSet::default(),
             kind_want: FxMap::default(),
+            kind_made: FxSet::default(),
             fx_log: vec![],
             opaque_hidden: FxMap::default(),
             opaque_fallback: false,
@@ -2578,6 +2586,17 @@ impl Insts {
                 .and_then(|s| self.opaque_hidden.get(&s))
                 .is_some_and(|traits| traits.iter().any(|t| t == name))
         });
+        // (but not a bound the trait's declaration of the method writes too, `fn get<U: P<A = u8>>(&self, u: U)`: the
+        // caller's argument must meet it whatever the hidden type is (`mk(x).get(v)` with `V: P<A = u16>`))
+        let declared = |pn: &str, tr: &str| -> bool {
+            let Some(trait_name) = b.impl_trait.as_deref() else { return false };
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
+            let method = prog.names[base as usize].rsplit("::").next().unwrap_or("");
+            prog.traits.get(trait_name).is_some_and(|ms| ms.iter().any(|&m| {
+                prog.names[m as usize].rsplit("::").next() == Some(method)
+                    && prog.sigs[m as usize].generics.iter().any(|(n, bs)| n == pn && bs.iter().any(|x| x == tr))
+            }))
+        };
         for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
             if let Ty::Dyn(object) = t && object.contains('=')
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
@@ -2679,7 +2698,7 @@ impl Insts {
                 if matches!(tr.as_str(), "Send" | "Sync") && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) && prog.tdb.holds(prog, t, tr) == crate::traits::Ans::No {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
-                if self.lenient && tr.contains('=') && !by_opaque_bound && prog.is_placeholder_ty(t)
+                if self.lenient && tr.contains('=') && (!by_opaque_bound || declared(pn, tr)) && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                     && let Some((projection, got, want)) = prog.tdb.placeholder_binding_mismatch(prog, t, tr, &gn, &args)
                 {
@@ -3056,6 +3075,19 @@ impl Insts {
         out
     }
 
+    /// Closure cid is a call's type parameter with a `Fn` / `FnMut` bound (kind_want): the stronger of two bounds that
+    /// name it (`G: Fn()` and `H: FnMut()` of `both(f, f)`), whatever their order; made: kind_made. Logged in fx_log
+    pub fn want_kind(&mut self, cid: u32, want: &'static str, made: bool) {
+        let k = self.kind_want.entry(cid).or_insert(want);
+        if want == "Fn" {
+            *k = "Fn";
+        }
+        if made {
+            self.kind_made.insert(cid);
+        }
+        self.fx_log.push(cid);
+    }
+
     /// A closure's body's facts
     pub fn facts_of(&self, b: u32) -> Vec<CloFact> {
         vec![CloFact {
@@ -3064,6 +3096,8 @@ impl Insts {
             once: self.fnonce_clo.contains(&b),
             rg: self.closure_rg.get(&b).cloned(),
             param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
+            want: self.kind_want.get(&b).copied(),
+            made: self.kind_made.contains(&b),
         }]
     }
 
@@ -3075,6 +3109,9 @@ impl Insts {
             }
             if f.once {
                 self.fnonce_clo.insert(f.body);
+            }
+            if let Some(w) = f.want {
+                self.want_kind(f.body, w, f.made);
             }
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());
@@ -8901,6 +8938,20 @@ impl Program {
             && !self.has_param(target)
         {
             return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
+        }
+        // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
+        // impls over the Fn traits: `async || ..`, `|| async {}`, an `async fn`). As for an Fn bound, the signature
+        // is the caller's to check, and a closure's kind the borrow check's
+        if tr.starts_with("AsyncFn")
+            && let Some((_, ps, _)) = crate::ast_summary::parse_async_fn_bound(tr)
+        {
+            match t {
+                Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
+                    return self.structs[sid as usize].args.last().is_some_and(|&r| self.future_output(r).is_some());
+                }
+                Ty::Fn(f) => return f.implements_call_traits() && ps.len() == f.params.len() && self.future_output(f.ret).is_some(),
+                _ => {}
+            }
         }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
         if let Some(i) = tr.find('<') {
@@ -17020,11 +17071,13 @@ impl Program {
         // In generic code the receiver's written bounds choose the Clone impl, even when the instantiated type has others.
         let mut written = receiver;
         let mut generic = false;
+        let mut root_of = None;
         if let Some((root, ty)) = declared.filter(|(_, ty)| self.has_param(*ty)) {
             let generics = &self.sigs.get(root as usize)?.generics;
             let args: Vec<Ty> = generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
             written = self.subst(ty, &args);
             generic = true;
+            root_of = Some(root);
         }
 
         while let (Ty::Ref(true, written_inner), Ty::Ref(_, inner)) = (written, receiver) {
@@ -17040,9 +17093,36 @@ impl Program {
             Ty::Ref(true, _) => Some(receiver),
             // (a value of a type of its own, `&S`: the callers' (its clone, or the reference's when S is surely not
             // Clone); not for a wrapper, whose Clone asks it of its payload)
-            ty if self.maybe_unsized(ty) || ((wrapper || generic) && self.surely_not_clone_impl(ty, 0, wrapper)) => Some(receiver),
+            // (but where a where clause on the type gives it Clone, `impl<T> P<T> where P<T>: Clone`: its clone)
+            ty if self.maybe_unsized(ty)
+                || ((wrapper || generic) && self.surely_not_clone_impl(ty, 0, wrapper) && !root_of.is_some_and(|root| self.where_clone(root, ty))) =>
+            {
+                Some(receiver)
+            }
             _ => matches!(*inner, Ty::Ref(false, _)).then_some(*inner),
         }
+    }
+
+    /// Whether a where clause of fn root's, or of its impl's header, gives t Clone (`impl<T> P<T> where P<T>: Clone`),
+    /// t a type of root's placeholders
+    pub fn where_clone(&self, root: u32, t: Ty) -> bool {
+        let Some(preds) = self.fn_preds.get(&root) else { return false };
+        let Ty::Struct(sid) = t else { return false };
+        if !self.holds_placeholder(t, 0) {
+            return false;
+        }
+        let Some(sig) = self.sigs.get(root as usize) else { return false };
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let args: Vec<Ty> = sig.generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
+        let base = self.base_of(sid);
+        preds.iter().any(|(subject, qualifier, bounds)| {
+            bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim().rsplit("::").next() == Some("Clone"))
+                && match self.pred_subject(subject, qualifier, sig, &names, &args) {
+                    Some(s) => s == t,
+                    // (a subject pred_subject cannot resolve: by the type's name)
+                    None => matches!(subject, TySyn::App(n, _) if self.struct_index.get(n).is_some_and(|&s| self.base_of(s) == base)),
+                }
+        })
     }
 
     /// Whether t is surely not Clone (`r.clone()` of `&t` is then the reference's clone): a type of the program with no

@@ -784,6 +784,13 @@ pub fn bound_text(b: &str) -> String {
 /// its bounds
 const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 
+/// std's traits, written without arguments, none of whose supertraits (all the way up) is one of STD_EXACT nor a
+/// formatting trait: `T: ToString` gives no Display (std's blanket impl is the other way), `T: Iterator` no Debug
+const NO_EXACT_SUPERS: &[&str] = &[
+    "ToString", "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "FromStr", "Any", "LowerHex", "UpperHex", "Binary", "Octal",
+    "LowerExp", "UpperExp", "Pointer",
+];
+
 /// The iterator traits' declared supertraits. This describes bounds on a
 /// generic parameter, independently of which iterator impls the prelude loads.
 pub(crate) fn iterator_supertraits(tr: &str) -> Option<&'static [&'static str]> {
@@ -1692,12 +1699,27 @@ impl TraitDb {
     /// knows the supertraits of, and none of them gives tr (Copy gives Clone, Eq PartialEq, Ord Eq and PartialOrd,
     /// PartialOrd PartialEq; the program's traits their recorded supertraits). Its bounds are its whole environment,
     /// so this holds whatever the parameter is
+    /// An associated type's placeholder of a trait of the program's: the trait's where clauses on it, `for<'a>
+    /// Self::Gat<'a>: Debug`, are not read into its bounds (associated-types/imply-relevant-nested-item-bounds-for-gat.rs),
+    /// so what they lack is not known (placeholder_lacks_own's rule)
+    pub fn user_assoc_placeholder(&self, p: &Program, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))))
+    }
+
     pub fn placeholder_lacks(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        STD_EXACT.contains(&tr) && self.placeholder_lacks_std(p, t, tr)
+    }
+
+    /// placeholder_lacks of a formatting trait too (`LowerHex` for `{:x}`, `Pointer` for `{:p}`): no std trait has one
+    /// as a supertrait, and a bound that is one is a std trait it does not judge
+    pub fn placeholder_lacks_fmt(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        const FMT: [&str; 7] = ["LowerHex", "UpperHex", "Binary", "Octal", "LowerExp", "UpperExp", "Pointer"];
+        if FMT.contains(&tr) { self.placeholder_lacks_std(p, t, tr) } else { self.placeholder_lacks(p, t, tr) }
+    }
+
+    fn placeholder_lacks_std(&self, p: &Program, t: Ty, tr: &str) -> bool {
         let Ty::Struct(sid) = t else { return false };
         let Some(bs) = &p.structs[sid as usize].placeholder else { return false };
-        if !STD_EXACT.contains(&tr) {
-            return false;
-        }
         let std_gives = |b: &str, tr: &str| {
             b == tr
                 || (b == "Copy" && tr == "Clone")
@@ -1716,6 +1738,9 @@ impl TraitDb {
                 return false;
             }
             let n = b.path_tail().unwrap_or(&b).to_string();
+            if n == tr {
+                return false;
+            }
             if STD_EXACT.contains(&n.as_str()) {
                 if std_gives(&n, tr) {
                     return false;
@@ -1727,7 +1752,10 @@ impl TraitDb {
                         todo.push(sup.trim().to_string());
                     }
                 }
-            } else if !matches!(n.as_str(), "Sized" | "Send" | "Sync" | "Unpin") {
+            } else if !matches!(n.as_str(), "Sized" | "Send" | "Sync" | "Unpin")
+                // (std's traits whose supertraits give none of STD_EXACT: `T: ToString` has no Display)
+                && !NO_EXACT_SUPERS.contains(&n.as_str())
+            {
                 // (a std trait zustc does not know the supertraits of)
                 return false;
             }
@@ -1838,7 +1866,7 @@ impl TraitDb {
 
     /// Tests an integer candidate against all the arguments written on a bound. Here i32 is
     /// a specific candidate, so it cannot stand for another integer as a defaulted literal can.
-    pub(crate) fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
+    pub fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
         let Some(pr) = pred_of(p, t, bound, &[]) else { return Ans::Overflow };
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)

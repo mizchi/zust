@@ -1340,6 +1340,8 @@ pub struct Parser<'a> {
     pred_binder: bool,
     /// Whether a relaxed bound (`?Sized`) has been read: relaxed_duplicates reads a generics list only then
     relaxed_seen: bool,
+    /// The blocks being read (a fn's body, a constant's): a type there is not an item's (E0228 is not checked)
+    in_body: u32,
 }
 
 type R<T> = Result<T, String>;
@@ -1447,7 +1449,7 @@ fn parse_file_recording(
     macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, trait_member: bool,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1469,7 +1471,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1493,7 +1495,7 @@ impl MacroStatements {
 
     pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
         let i = self.toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
         let end = (p.stmt_mode(true).is_ok() && p.i > i)
             .then(|| p.toks.get(p.i).map_or(self.len, |tok| tok.lo as usize));
         self.toks = p.toks;
@@ -1535,7 +1537,7 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 /// The first comma following a closure expression in a list of struct fields.
 pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
     let toks = tokenize_source(src, true).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
         return None;
     }
@@ -1566,7 +1568,7 @@ pub(crate) fn parse_expr_with_closure_ranges(src: &str) -> R<(Expr, Vec<ClosureR
 
 fn parse_recording_closures(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, closure_ranges: Option<&mut Vec<ClosureRange>>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1586,7 +1588,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false };
+    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     // The first token must be valid at the start of a `pat` macro fragment.
     if p.is_punct("..=") {
         return None;
@@ -2002,7 +2004,19 @@ impl Parser<'_> {
                     self.defer(at.unwrap_or(from), m);
                 }
                 if self.eat_punct("=") {
-                    v.push(GArg::Bind(n, self.ty()?));
+                    let t = self.ty()?;
+                    // (E0228: an object type of the binding's own arguments or of its value, given no default where
+                    // the trait or the GAT is given a lifetime (`Outer<Ty<'r, dyn Inner> = ()>`, `Outer<'r, Ty<dyn
+                    // Inner> = ()>`, `Outer<A<'r> = dyn Inner>`), outside a body: rustc leaves the default
+                    // indeterminate there. ast_summary::indeterminate_object_lifetimes checks the other bindings,
+                    // whose arguments the AST keeps. object-lifetime-default-gat-binding(-item-bounds))
+                    if !self.fragment && self.in_body == 0 && v.iter().chain(&own).any(|a| matches!(a, GArg::Lifetime(_))) {
+                        let at = own.iter().find_map(|a| if let GArg::Ty(t) = a { bare_object(t, 0) } else { None }).or_else(|| bare_object(&t, 0));
+                        if let Some(at) = at {
+                            self.defer_pos(at, "cannot deduce the lifetime bound for this trait object type from context (E0228)");
+                        }
+                    }
+                    v.push(GArg::Bind(n, t));
                 } else {
                     self.expect_punct(":")?;
                     v.push(GArg::Bind(n, Ty::Impl(self.bounds()?)));
@@ -4105,6 +4119,13 @@ impl Parser<'_> {
     // ------------------------------------------------ Statements, blocks
 
     pub fn block(&mut self) -> R<Block> {
+        self.in_body += 1;
+        let b = self.block_inner();
+        self.in_body -= 1;
+        b
+    }
+
+    fn block_inner(&mut self) -> R<Block> {
         let open = self.i;
         self.expect_open("{")?;
         self.fragment_inner_attrs()?;
@@ -6087,6 +6108,20 @@ pub(crate) fn double_binding<'a>(p: &'a Pat, seen: &mut crate::fxhash::FxSet<&'a
             }
             ps.first().and_then(|q| double_binding(q, seen))
         }
+        _ => None,
+    }
+}
+
+/// An object type without a lifetime bound in t that no reference or other type's argument around it gives a default
+/// (`dyn Inner`, `*const dyn Inner`, not `&dyn Inner` or `Box<dyn Inner>`): the position of its first trait (E0228)
+fn bare_object(t: &Ty, depth: u32) -> Option<Pos> {
+    if depth > 16 {
+        return None;
+    }
+    match t {
+        Ty::Dyn(bs) if !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))) => bs.iter().find_map(|b| if let Bound::Trait(_, p) = b { Some(p.pos) } else { None }),
+        Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => bare_object(i, depth + 1),
+        Ty::Tuple(ts) => ts.iter().find_map(|t| bare_object(t, depth + 1)),
         _ => None,
     }
 }

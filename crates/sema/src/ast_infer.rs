@@ -874,7 +874,7 @@ fn infer_block(
             }
         }
     }
-    let callable_hint = opaque.and_then(crate::ast_summary::opaque_fn_type)
+    let callable_hint = opaque.and_then(crate::ast_summary::opaque_callable_hint)
         .and_then(|ty| s.parse_ty(&ty));
     let expected = callable_hint.map(|ty| s.known(ty))
         .or_else(|| ret.filter(|_| ordered_arguments || matches!(body.stmts.last(),
@@ -3551,7 +3551,7 @@ impl Inf<'_> {
             self.defer -= 1;
             let deferred = self.pending.len() > mark;
             self.finish_closures(mark);
-            if deferred && !self.fn_bound_waits.is_empty() {
+            if deferred && (!self.fn_bound_waits.is_empty() || !self.async_out_waits.is_empty()) {
                 self.finish_fn_bound_waits();
             }
             // (an associated type's bound of the call's generics, `U: __Flat<__FlatItem = B>` of `flat_map`: its U is

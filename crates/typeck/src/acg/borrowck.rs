@@ -487,6 +487,16 @@ pub struct Bk {
     pub fnonce_sure: Vec<usize>,
     /// The types of such closures
     pub fnonce: Vec<Ty>,
+    /// The async closures (by address) whose future's body moves a capture that is not `Copy` (`async move ||
+    /// drop(v)`), with that capture: `AsyncFnOnce` only. fnonce_sure has each `async move` closure that holds such a
+    /// value, its future taking it by value (Cx::bk_capture)
+    pub async_once: Vec<(usize, String)>,
+    /// The kinds of the async closures made (their types, `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`), as rustc's
+    /// would be: for E0525 where a bound or an `impl AsyncFn..` result wants more
+    pub async_kinds: Vec<(Ty, &'static str)>,
+    /// The async closures (their types) whose future borrows from the closure's own captures: an `async move` one
+    /// with a capture its future does not move, another that mutates one. rustc's is no `Fn` / `FnMut` then
+    pub async_lends: Vec<Ty>,
     /// Bindings whose opaque return type exposes only FnOnce, even when the hidden closure implements Fn.
     pub opaque_once: Vec<Loc>,
     /// Where the closures of fnmut / fnonce are written
@@ -5616,7 +5626,7 @@ impl Cx<'_> {
         // may be `FnOnce` and for the one that surely is)
         let prog = self.prog;
         if (by_move || move_kw) && !self.bk_ty(t).0 {
-            let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &|e, names, pat| {
+            let takes = |e: &Expr, names: &[String], pat: Option<&crate::parse::Pat>| {
                 if names.is_empty() { return false; }
                 let (place, method) = match strip_paren(e) {
                     Expr::Call(..) => return self.call_moves_capture(e, n),
@@ -5653,9 +5663,17 @@ impl Cx<'_> {
                     if !moves_receiver { return false; }
                 }
                 pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0))
+            };
+            let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &takes);
+            // (an `async move` closure: rustc's lends its captures to the future it makes, so it is `AsyncFnOnce` only
+            // where that future's body moves one. Its kind for the calls zustc makes stays fnonce_sure's: the inner
+            // `move ||` takes the capture by value)
+            let async_moves = crate::ast_closure::async_closure_inner(c).is_some_and(|inner| {
+                if move_kw { matches!(inner, Expr::Closure(true, ..)) && crate::ast_closure::moves_capture_places(inner, &[n.to_string()], &takes) } else { moves }
             });
             if !self.bk.fnonce_exprs.contains(&ca) && (moves || self.bk_may_consume(body, n)) { self.bk.fnonce_exprs.push(ca); }
             if moves && !self.bk.fnonce_sure.contains(&ca) { self.bk.fnonce_sure.push(ca); }
+            if async_moves && !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == n) { self.bk.async_once.push((ca, n.to_string())); }
         }
         for (p, pt, mode, _) in &mut paths {
             // (stop at an index, and a move closure at a deref: it captures the reference. So does a shared reference held by

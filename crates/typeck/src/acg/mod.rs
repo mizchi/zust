@@ -132,6 +132,9 @@ const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_CALLABLE: &str = "(E0618, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
+/// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
+/// its bounds alone (fmt_placeholder_lacking): rustc's E0277 at the generic body, whatever the parameter is
+pub(crate) const RIGID_FMT_BOUND: &str = "(E0277, format bound)";
 const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
@@ -141,8 +144,9 @@ const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, s
 /// A placeholder instance's error that holds whatever its type parameters are: an operator its bounds do not give, or
 /// mismatched types of two types written
 /// out (no projection `T::Item` / `<T as Tr>::X`, no `impl` / `dyn` type, no hole, no lifetime), as `x` of
-/// `impl Debug` returned as a String (a placeholder is `T#`)
-pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> bool {
+/// `impl Debug` returned as a String (a placeholder is `T#`). `letters`: the program's types named by one letter
+/// (`struct H;`), which are no parameters left unsubstituted
+pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letters: &[&str]) -> bool {
     // (a local where a constant goes (E0435), a binding of a variant's name (E0170): hold whatever the parameters are)
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
@@ -212,10 +216,11 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String]) -> boo
             return false;
         }
     }
-    // (a hole `_`, or a type parameter left unsubstituted (`T0`): what inference did not reach)
+    // (a hole `_`, or a type parameter left unsubstituted (`T0`, `T` of `P<T>`): what inference did not reach. Not a
+    // type of one letter of the program's, `struct H;`)
     let unknown = |t: &str| {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
-            w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()))
+            w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()) && !letters.contains(&w))
         })
     };
     // (a `()` where a type with a trait object is expected (a body with no tail, `-> Rc<&dyn Fn(&T)>`): no coercion
@@ -879,6 +884,7 @@ impl<'p> Cx<'p> {
             closure_bound: None,
             closure_prelude: false,
             closure_fn_only: false,
+            closure_async_hint: false,
             lub_fnptr: 0,
             hr_lost: vec![],
             clo_ann: vec![],
@@ -1328,7 +1334,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
             let concrete_mismatch = recheck_static == Some(false) && e.split_once("mismatched types: expected `")
-                .is_some_and(|(_, types)| !types.contains('#') && placeholder_mismatch(e, &[], &[]));
+                .is_some_and(|(_, types)| !types.contains('#') && placeholder_mismatch(e, &[], &[], &[]));
             (recheck && (e.contains("moved value") || e.contains("cannot move out")))
                 || (recheck_static.is_some() && (e.contains("must outlive `'static`") && e.ends_with("(E0310)") || e.ends_with("(E0311)") || e.ends_with("(E0309)")))
                 || (recheck_env && e.contains("lifetime may not live long enough"))
@@ -1343,6 +1349,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_OPERATOR)
                 || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
+                // (a formatting trait a type parameter surely lacks: whatever the parameter is)
+                || e.ends_with(RIGID_FMT_BOUND)
                 || e.ends_with("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
@@ -1373,7 +1381,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             if e.ends_with("(E0320)") {
                 return Err(e.replace('#', ""));
             }
-            return Err(e.replace("#`", "`").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
+            return Err(e.replace("#`", "`").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
@@ -1538,6 +1546,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
+        || e.ends_with(RIGID_FMT_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
@@ -1555,7 +1564,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
     let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#');
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    // (the program's own types named by one letter, `struct H;`, none of the fn's parameters so named)
+    let letters: Vec<&str> = if placeholder && r.is_err() {
+        prog.struct_index.iter().filter(|&(n, &sid)| n.len() == 1 && prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from) && !sig.generics.iter().any(|(g, _)| g == n)).map(|(n, _)| n.as_str()).collect()
+    } else {
+        vec![]
+    };
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -1575,6 +1590,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
+            .replace(RIGID_FMT_BOUND, "(E0277)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")
     } else {
         e
@@ -2308,6 +2324,9 @@ pub struct Cx<'p> {
     pub closure_prelude: bool,
     /// The closure being lowered is passed where a bound wants `Fn`: it may not mutate what it captures
     pub closure_fn_only: bool,
+    /// The closure being lowered has its parameters' types from an `AsyncFn(..)` bound (closure_hint): one it writes
+    /// with another type is E0631, as for a closure-trait bound's
+    pub closure_async_hint: bool,
     /// >0 while lowering match arms / array or vec! elements whose fn-pointer type came from closures_lub: a closure
     /// local there is coerced to its fn pointer (nowhere else: calling a closure local must not become a fn pointer)
     pub lub_fnptr: u32,
@@ -4375,6 +4394,28 @@ impl Cx<'_> {
                 }
             }
         }
+        // (an `impl Trait` result's associated type bindings whose values name regions (`-> impl Iterator<Item =
+        // &'static u8>`): what the hidden type's impl gives there must be them (Rg::opaque_binds). Of a fn that is not
+        // generic, whose hidden type is known)
+        self.rg.opaque_binds.clear();
+        self.rg.opaque_eqs.clear();
+        self.rg.opaque_tree = None;
+        if self.user_code && self.rg.closure.is_none() && self.rg.inst_args.is_empty() && !sig.is_generic() && self.rg.async_body == 0 && !self.prog.assoc_regions.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+            if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
+                for b in bs {
+                    let crate::parse::Bound::Trait(false, p) = b else { continue };
+                    let Some(seg) = p.segs.last() else { continue };
+                    for a in &seg.args {
+                        if let crate::parse::GArg::Bind(name, t) = a
+                            && !matches!(t, crate::parse::Ty::Impl(_))
+                            && (crate::regions::names_lt(t) || crate::regions::has_dyn_or_fn_ptr(t, 0))
+                        {
+                            self.rg.opaque_binds.push((seg.name.clone(), name.clone(), t.clone()));
+                        }
+                    }
+                }
+            }
+        }
         // (a nested `impl Trait` in a higher-ranked bound's associated type binding, `-> impl for<'a> Trait<'a, Assoc =
         // impl Sized>`: its hidden type is the associated type's value in the impl for the result's hidden type, which
         // may not name the lifetime the binder binds (E0700, impl-trait/nested-rpit-hrtb-2.rs))
@@ -4439,8 +4480,9 @@ impl Cx<'_> {
             let static_bounds = n == 1 && regionck::placeholder_static_bounds(self.prog, &self.rg.inst_args);
             // (or a parameter's type that names a struct bounding its parameter by a trait whose impl may ask of its
             // regions: rg_adt_bounds)
-            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
-                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate)
+            if n < 2 && !(n == 1 && regionck::has_dyn(self.prog, sig.ret, 0)) && !opaque && !static_bounds && self.rg.opaque_hr.is_empty() && self.rg.opaque_binds.is_empty() && !(n == 1 && regionck::params_adt_bounded(self.prog, sig.params.iter().copied()))
+                // (nor an `async fn`'s, whose body's closure is checked against it: rg_begin's gate; nor one whose
+                // `impl Trait` result has bindings to check, rg_opaque_bindings, with the receiver's elided region)
                 && !(n == 1 && self.rg.async_body != 0) {
                 self.rg.on = false;
                 let se = f.sig.recv.as_ref().is_some_and(|r| r.starts_with('&'));
@@ -4534,6 +4576,9 @@ impl Cx<'_> {
                         _ => crate::wf::pos_of(f.sig.ret.as_ref().unwrap()).unwrap_or_default(),
                     };
                     self.rg_opaque_obligations(sig.ret, sp);
+                }
+                if self.rg.on && !self.rg.opaque_binds.is_empty() {
+                    self.rg_opaque_bindings(sig.ret);
                 }
                 if self.rg.on && !self.prog.assoc_regions.is_empty() {
                     // (and a projection a parameter's type or the result's is requires what its impl's header declares
@@ -4641,6 +4686,24 @@ impl Cx<'_> {
         let (v, t) = self.block(&f.block, Some(self.ret))?;
         if let Some(want) = self.bk.ret_fn_kind.filter(|_| self.bk_on()) {
             self.ret_closure_kind(&f.block, want, t)?;
+        }
+        // (`-> impl AsyncFn()` / `impl AsyncFnMut()` of a closure the tail names (`let c = async move || ..; c`): its
+        // kind, E0525 at the closure)
+        if self.bk_on()
+            && !self.bk.async_kinds.is_empty()
+            && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret
+            && let Some(want) = bs.iter().find_map(|b| match b {
+                crate::parse::Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_some()).and_then(|s| match s.name.as_str() {
+                    "AsyncFn" => Some("AsyncFn"),
+                    "AsyncFnMut" => Some("AsyncFnMut"),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            && matches!(f.block.stmts.last(), Some(Stmt::Expr(e, false)) if matches!(strip_paren(e), Expr::Path(None, _)))
+            && let Some(e) = self.async_kind_error(t, want)
+        {
+            return Err(e);
         }
         self.bk_cap_escape();
         // (the temporaries of the body's tail go away after its locals (edition 2021))

@@ -2552,6 +2552,155 @@ pub fn hidden_lifetimes(src: &str, it: &SrcItem, adts: &crate::fxhash::FxMap<&st
     Some(format!("{}:{}: {m}", it.line + p.line.max(1) as usize - 1, p.col + 1))
 }
 
+/// E0228: an object type in an item's signature, fields, bounds or header whose default lifetime the context leaves
+/// indeterminate: a type argument of a struct or enum whose parameter has two lifetime bounds (`Ref2<'a, 'b, dyn Test>`
+/// of `struct Ref2<'a, 'b, T: 'a + 'b>`; `ambiguous`, by the place among the type and const parameters), or the value
+/// of an associated type's binding to a trait given a lifetime argument, written or elided (`dyn Foo<'a, Item = dyn
+/// Bar>`, `dyn Foo<Item = dyn Bar>` of `trait Foo<'a>`; `lt_traits`). An object type that writes a lifetime bound
+/// (`dyn Test + 'a`), or under a reference or another type's argument (`&dyn Test`, `Box<dyn Test>`), has a default of
+/// its own. A body infers it instead, and is not read. (object-lifetime-default-ambiguous,
+/// object-lifetime-default-assoc-ty-binding-item-bounds)
+pub fn indeterminate_object_lifetimes(src: &str, it: &SrcItem, ambiguous: &crate::fxhash::FxMap<&str, Vec<bool>>, lt_traits: &[&str]) -> Option<String> {
+    let text = src.get(it.start..it.end)?;
+    // (an impl's or a trait's header, without its members; a member, inside an impl or a trait of its own (a trait's
+    // method may have no body), on the line after)
+    let (text, shift) = match it.kind {
+        LexKind::ImplHeader | LexKind::TraitHeader => (format!("{text}}}"), 0),
+        LexKind::ImplMember(_) => (format!("impl __E {{\n{text}\n}}"), 1),
+        LexKind::TraitMember(_) => (format!("trait __E {{\n{text}\n}}"), 1),
+        _ => (text.to_string(), 0),
+    };
+    let f = parse_file(&text).ok()?;
+    struct W<'x> {
+        ambiguous: &'x crate::fxhash::FxMap<&'x str, Vec<bool>>,
+        lt_traits: &'x [&'x str],
+        tparams: Vec<String>,
+    }
+    impl W<'_> {
+        fn ty(&self, t: &PTy, unknown: bool, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 24 {
+                return None;
+            }
+            match t {
+                PTy::Dyn(bs) => {
+                    if unknown && !bs.iter().any(|b| matches!(b, Bound::Lifetime(_))) {
+                        if let Some(Bound::Trait(_, p)) = bs.iter().find(|b| matches!(b, Bound::Trait(..))) {
+                            return Some(p.pos);
+                        }
+                    }
+                    self.bounds(bs, depth + 1)
+                }
+                PTy::Impl(bs) => self.bounds(bs, depth + 1),
+                PTy::Ref(_, _, i) => self.ty(i, false, depth + 1),
+                PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => self.ty(i, unknown, depth + 1),
+                PTy::Tuple(ts) => ts.iter().find_map(|t| self.ty(t, unknown, depth + 1)),
+                PTy::Fn(ps, r, _) => ps.iter().chain(std::iter::once(&**r)).find_map(|t| self.ty(t, unknown, depth + 1)),
+                PTy::Path(q, p) => q.as_deref().and_then(|q| self.ty(q, false, depth + 1)).or_else(|| self.path(p, depth + 1)),
+                _ => None,
+            }
+        }
+        fn bounds(&self, bs: &[Bound], depth: u32) -> Option<crate::parse::Pos> {
+            bs.iter().find_map(|b| match b {
+                Bound::Trait(_, p) => self.path(p, depth),
+                Bound::Lifetime(_) => None,
+            })
+        }
+        fn path(&self, p: &Path, depth: u32) -> Option<crate::parse::Pos> {
+            use crate::parse::GArg;
+            for (k, s) in p.segs.iter().enumerate() {
+                let own = k + 1 == p.segs.len() && !(p.segs.len() == 1 && self.tparams.iter().any(|t| *t == s.name));
+                let params = own.then(|| self.ambiguous.get(s.name.as_str())).flatten();
+                // (rustc's: the binding's value is given no default where the trait has a lifetime argument; for the
+                // one GATs' own are dropped by the parser, which checks those)
+                let binding = s.args.iter().any(|a| matches!(a, GArg::Lifetime(_))) || self.lt_traits.contains(&s.name.as_str());
+                let mut i = 0;
+                for a in &s.args {
+                    let found = match a {
+                        GArg::Ty(t) => {
+                            i += 1;
+                            self.ty(t, params.and_then(|v| v.get(i - 1)).copied().unwrap_or(false), depth + 1)
+                        }
+                        GArg::Const(_) => {
+                            i += 1;
+                            None
+                        }
+                        GArg::Bind(_, t) => self.ty(t, binding, depth + 1),
+                        GArg::Lifetime(_) => None,
+                    };
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+                if let Some((ps, r)) = &s.fn_args {
+                    if let Some(x) = ps.iter().chain(r.as_deref()).find_map(|t| self.ty(t, false, depth + 1)) {
+                        return Some(x);
+                    }
+                }
+            }
+            None
+        }
+        fn generics(&self, g: &Generics) -> Option<crate::parse::Pos> {
+            g.params.iter().find_map(|p| match p {
+                GParam::Ty(_, bs, d) => self.bounds(bs, 0).or_else(|| d.as_ref().and_then(|d| self.ty(d, false, 0))),
+                _ => None,
+            }).or_else(|| g.preds.iter().find_map(|(t, bs)| self.ty(t, false, 0).or_else(|| self.bounds(bs, 0))))
+        }
+        fn fields(&self, fs: &Fields) -> Option<crate::parse::Pos> {
+            match fs {
+                Fields::Named(v) => v.iter().find_map(|x| self.ty(&x.1, false, 0)),
+                Fields::Tuple(v) => v.iter().find_map(|t| self.ty(t, false, 0)),
+                Fields::Unit => None,
+            }
+        }
+        fn item(&mut self, item: &Item, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 8 {
+                return None;
+            }
+            let tps = |g: &Generics| g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect::<Vec<_>>();
+            match &item.kind {
+                ItemKind::Fn(sig, _) => {
+                    self.tparams = tps(&sig.generics);
+                    self.generics(&sig.generics)
+                        .or_else(|| sig.recv_ty.as_ref().and_then(|t| self.ty(t, false, 0)))
+                        .or_else(|| sig.params.iter().find_map(|(_, t)| self.ty(t, false, 0)))
+                        .or_else(|| sig.ret.as_ref().and_then(|t| self.ty(t, false, 0)))
+                }
+                ItemKind::Struct(_, g, fs) | ItemKind::Union(_, g, fs) => {
+                    self.tparams = tps(g);
+                    self.generics(g).or_else(|| self.fields(fs))
+                }
+                ItemKind::Enum(_, g, vs) => {
+                    self.tparams = tps(g);
+                    self.generics(g).or_else(|| vs.iter().find_map(|v| self.fields(&v.1)))
+                }
+                ItemKind::Type(_, g, bs, t) => {
+                    self.tparams = tps(g);
+                    self.generics(g).or_else(|| self.bounds(bs, 0)).or_else(|| t.as_ref().and_then(|t| self.ty(t, false, 0)))
+                }
+                ItemKind::Const(_, Some(t), _) | ItemKind::Static(_, _, t, _) => {
+                    self.tparams.clear();
+                    self.ty(t, false, 0)
+                }
+                ItemKind::Impl(g, tr, self_ty, items) => {
+                    self.tparams = tps(g);
+                    let found = self.generics(g).or_else(|| tr.as_ref().and_then(|(_, p)| self.path(p, 0))).or_else(|| self.ty(self_ty, false, 0));
+                    found.or_else(|| items.iter().find_map(|i| self.item(i, depth + 1)))
+                }
+                ItemKind::Trait(_, g, bs, items) => {
+                    self.tparams = tps(g);
+                    let found = self.generics(g).or_else(|| self.bounds(bs, 0));
+                    found.or_else(|| items.iter().find_map(|i| self.item(i, depth + 1)))
+                }
+                ItemKind::Mod(_, Some(items)) | ItemKind::Extern(items, _) => items.iter().find_map(|i| self.item(i, depth + 1)),
+                _ => None,
+            }
+        }
+    }
+    let mut w = W { ambiguous, lt_traits, tparams: vec![] };
+    let p = f.items.iter().find_map(|i| w.item(i, 0))?;
+    Some(format!("{}:{}: cannot deduce the lifetime bound for this trait object type from context (E0228)", it.line + (p.line.max(1 + shift) - shift) as usize - 1, p.col + 1))
+}
+
 pub fn trait_obls(src: &str, it: &SrcItem) -> Vec<crate::types::WfObl> {
     let text = &src[it.start..it.end];
     let text = match it.kind {
@@ -4194,6 +4343,23 @@ pub fn opaque_fn_type(ty: &PTy) -> Option<PTy> {
     })
 }
 
+/// opaque_fn_type's hint, or for `impl AsyncFn(A) -> R` (`AsyncFnMut`, `AsyncFnOnce`) a fn type of its inputs whose
+/// result is left to the body (`fn(A) -> _`): the async closure's future
+pub fn opaque_callable_hint(ty: &PTy) -> Option<PTy> {
+    opaque_fn_type(ty).or_else(|| {
+        let PTy::Impl(bounds) = ty else { return None };
+        bounds.iter().find_map(|bound| {
+            let Bound::Trait(false, path) = bound else { return None };
+            let seg = path.segs.last()?;
+            if !matches!(seg.name.as_str(), "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") {
+                return None;
+            }
+            let (params, _) = seg.fn_args.as_ref()?;
+            Some(PTy::Fn(params.clone(), Box::new(PTy::Infer), Default::default()))
+        })
+    })
+}
+
 /// (kind, arguments, return value) if it is a bound of the form `Fn(A, B) -> R`
 pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     // (one that is no Fn bound is told by its first word, before the cache)
@@ -4201,6 +4367,12 @@ pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
         return None;
     }
     memo(&FN_BOUNDS, s, read_fn_bound)
+}
+
+/// `AsyncFn(A, B) -> R` (`AsyncFnMut`, `AsyncFnOnce`): the Fn bound of its call, R being the output of the future
+/// the call gives (core's blanket impls: `impl<F: Fn(A) -> Fut, Fut: Future<Output = R>> AsyncFn(A) -> R for F`)
+pub fn parse_async_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
+    parse_fn_bound(s.strip_prefix("Async")?)
 }
 
 fn read_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
