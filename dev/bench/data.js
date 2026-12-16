@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797404096617,
+  "lastUpdate": 1797404106659,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -522499,6 +522499,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/98f5fb301186478e96cd0e1356c0ee596818b775"
         },
         "date": 1797402301603,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 91.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2209,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.22,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1690,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.81,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 128,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6555,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5aad203a9d56d7ecac5dbc4b5d569c89445fb174",
+          "message": "Survey five more portable crate APIs on Linux (#2109)\n\n* Load slice conversion for inferred UTF-8 string inputs\n\n* Survey portable binding helpers on Linux\n\n* Infer bool conversions in primitive comparison arguments\n\n* Survey r-efi data types on Linux\n\n* Resolve associated bounds after method callable inference\n\n* Survey Windows string conversion on Linux\n\n* Record Rustc outputs for the portable probe fixtures\n\n* Exercise callable inference with an owned UTF-16 iterator",
+          "timestamp": "2026-12-16T15:39:36+09:00",
+          "tree_id": "19daa533761bef6b3b8b21829bfaa56ae545af2a",
+          "url": "https://github.com/mizchi/zust/commit/5aad203a9d56d7ecac5dbc4b5d569c89445fb174"
+        },
+        "date": 1797404105557,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
