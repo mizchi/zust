@@ -4924,6 +4924,30 @@ fn syn_mangle(t: &TySyn, out: &mut String) {
     }
 }
 
+/// A wildcard may accept an annotated borrow when its written regions are
+/// elided. `Self` can inherit fixed regions from the surrounding impl.
+fn closure_annotation_has_elided_regions(ty: &PTy, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let recurse = |ty: &PTy| closure_annotation_has_elided_regions(ty, depth + 1);
+    match ty {
+        PTy::Ref(lifetime, _, pointee) => lifetime.as_deref().is_none_or(|region| region == "'_") && recurse(pointee),
+        PTy::Ptr(_, pointee) | PTy::Slice(pointee) | PTy::Array(pointee, _) => recurse(pointee),
+        PTy::Tuple(elements) => elements.iter().all(recurse),
+        PTy::Path(None, path) => path.segs.iter().all(|segment| {
+            segment.name != "Self" && segment.fn_args.is_none() && segment.args.iter().all(|arg| match arg {
+                crate::parse::GArg::Ty(ty) => recurse(ty),
+                crate::parse::GArg::Lifetime(region) => region == "'_",
+                crate::parse::GArg::Const(_) => true,
+                _ => false,
+            })
+        }),
+        PTy::Never => true,
+        _ => false,
+    }
+}
+
 fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, self_ty: Option<&TySyn>, sm: &mut Summary) -> R<()> {
     let cs = ast_closure::closures_of(body);
     if cs.is_empty() {
@@ -5034,7 +5058,15 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             })
             .collect();
         let ignored_inputs = cps.iter().take(u64::BITS as usize).enumerate().fold(0, |bits, (index, (pat, ty))| {
-            bits | (u64::from(matches!(pat, Pat::Wild) && ty.as_ref().is_none_or(|ty| matches!(ty, PTy::Infer))) << index)
+            if !matches!(pat, Pat::Wild) {
+                return bits;
+            }
+            let accepts_elision = match ty {
+                None | Some(PTy::Infer) => true,
+                Some(ty @ PTy::Ref(..)) => closure_annotation_has_elided_regions(ty, 0),
+                _ => false,
+            };
+            bits | (u64::from(accepts_elision) << index)
         });
         out.push(ClosureSyn {
             name: name,

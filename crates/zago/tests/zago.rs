@@ -232,6 +232,11 @@ fn main() {
         .map(|_| ());
     block_on(error);
     println!("done");
+
+    let annotated = future::lazy(|_: &mut std::task::Context<'_>| Err::<u8, String>("annotated".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(annotated);
 }
 "#),
     ]);
@@ -242,7 +247,7 @@ fn main() {
     assert!(ok, "cargo fetch: {err}");
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
-    assert_eq!(actual, "20\nerror: bad\ndone\n");
+    assert_eq!(actual, "20\nerror: bad\ndone\nerror: annotated\n");
 }
 
 #[test]

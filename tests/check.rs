@@ -863,6 +863,55 @@ fn invoke(f: UnsafeCallback) -> u8 { unsafe { f() } }
 }
 
 #[test]
+fn an_ignored_future_parameter_still_checks_fixed_regions() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+struct Request<'a>(&'a u8);
+struct Lazy<F>(F);
+fn lazy<F, R>(callback: F) -> Lazy<F> where F: FnOnce(&mut Request<'_>) -> R {
+    Lazy(callback)
+}
+impl<F, R> Future for Lazy<F> where F: FnOnce(&mut Request<'_>) -> R {
+    type Output = R;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<R> { unreachable!() }
+}
+
+trait Apply<Input> { type Output; }
+impl<F, Input, Output> Apply<Input> for F where F: FnOnce(Input) -> Output {
+    type Output = Output;
+}
+struct Mapped<Source, F>(Source, F);
+impl<Source: Future, F, R> Future for Mapped<Source, F>
+where F: Apply<Source::Output, Output = R>,
+{
+    type Output = R;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<R> { unreachable!() }
+}
+fn result<F: Future>(_: F) -> F::Output { unreachable!() }
+
+type Fixed = Request<'static>;
+
+impl Request<'static> {
+    fn run() {
+        let value = result(Mapped(lazy(|_: &mut PARAMETER| 2u8), |x: u8| x * 10));
+        println!("{value}");
+    }
+}
+fn main() { Request::run(); }
+"#;
+    let check = |ty| Session::new(Options { jobs: 1, ..Options::default() }).check(&source.replace("PARAMETER", ty));
+    let diagnostics = check("Request<'_>");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for ty in ["Request<'static>", "Fixed", "Self"] {
+        let diagnostics = check(ty);
+        assert!(!diagnostics.is_empty(), "accepted {ty}");
+    }
+}
+
+#[test]
 fn callable_impl_inference_requires_the_future_bounds() {
     let source = include_str!("acg/callable_impl_arguments.rs");
     let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
