@@ -1,8 +1,8 @@
 {
  "contract": "repo-retrospective/v1",
  "repo": "mizchi/zust",
- "head": "04ce6cea",
- "generated_at": "2026-12-16T06:58:58Z",
+ "head": "51ab8039",
+ "generated_at": "2026-12-16T07:04:08Z",
  "generator": "scripts/retro/extract.py",
  "phases": [
   {
