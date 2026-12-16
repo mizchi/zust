@@ -1287,9 +1287,48 @@ impl<'p> Solver<'p> {
         Some(self.known_g(assoc, &mut params))
     }
 
+    /// Preserve inference variables in the standard IntoIterator projection for an open ADT.
+    #[cold]
+    #[inline(never)]
+    fn open_into_iter_var(&mut self, v: u32, qualified: &str) -> Option<u32> {
+        let (member, tr) = crate::ast_types::split_trait_assoc(qualified);
+        if member != "IntoIter" || tr.is_some_and(|tr| tr != "IntoIterator") {
+            return None;
+        }
+        let root = self.find(v);
+        let Shape::Adt(base, start, len) = self.shape[root as usize]? else { return None };
+        let prog = self.prog;
+        if prog.user_traits.contains("IntoIterator") || self.known_in_full(v, 0) {
+            return None;
+        }
+        // Use parameter slots to keep the iterator's arguments open for callback inference.
+        let count = u8::try_from(len).ok().filter(|&count| count < crate::program::HOLE)?;
+        let parameters = (0..count).map(Ty::Param).collect();
+        let receiver = Ty::Struct(prog.instantiate(base, parameters).ok()?);
+        let iter = prog.std_into_iter_assoc(receiver, "IntoIter")?;
+        if iter == receiver {
+            let next = &prog.sigs[prog.method(base, "next")? as usize];
+            let blanket_iterator = next.impl_trait.as_deref() == Some("Iterator")
+                && !prog.user_traits.contains("Iterator")
+                && next.self_ty.is_some_and(|ty| {
+                    prog.match_ty_exact(ty, receiver, &mut vec![None; next.generics.len()])
+                });
+            return blanket_iterator.then_some(v);
+        }
+        if prog.struct_item.get(base as usize).is_none_or(|&item| item < prog.std_items_from) {
+            return None;
+        }
+        let mut vars = self.adt_vars_of(start, len).into_iter().map(Some).collect();
+        Some(self.known_g(iter, &mut vars))
+    }
+
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
-        self.assoc_var_at(v, name, 0)
+        let known = self.assoc_var_at(v, name, 0);
+        if known.is_none() && name.ends_with("IntoIter") {
+            return self.open_into_iter_var(v, name);
+        }
+        known
     }
 
     fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
@@ -1377,34 +1416,12 @@ impl<'p> Solver<'p> {
                         && matches!(a.self_ty, Ty::Struct(sid) if prog.base_of(sid) == b)
                 });
                 let Some(def) = defs.next() else {
-                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") {
-                        if self.known_in_full(v, 0) {
-                            let receiver = self.resolve(v)?;
-                            return self.prog.assoc_of(receiver, name).map(|iter| self.known(iter));
-                        }
-                        if prog.user_traits.contains("IntoIterator") {
-                            return None;
-                        }
-                        // Iterator adapters and owning collection iterators
-                        // can preserve their still-open element type.
-                        let len = u8::try_from(l).ok().filter(|&len| len < crate::program::HOLE)?;
-                        let parameters = (0..len).map(Ty::Param).collect();
-                        let receiver = Ty::Struct(prog.instantiate(b, parameters).ok()?);
-                        let iter = prog.std_into_iter_assoc(receiver, name)?;
-                        if iter == receiver {
-                            let next = &prog.sigs[prog.method(b, "next")? as usize];
-                            return (next.impl_trait.as_deref() == Some("Iterator")
-                                && !prog.user_traits.contains("Iterator")
-                                && next.self_ty.is_some_and(|ty| {
-                                    prog.match_ty_exact(ty, receiver, &mut vec![None; next.generics.len()])
-                                }))
-                                .then_some(v);
-                        }
-                        if prog.struct_item.get(b as usize).is_none_or(|&item| item < prog.std_items_from) {
-                            return None;
-                        }
-                        let mut vars = self.adt_vars_of(st, l).into_iter().map(Some).collect();
-                        return Some(self.known_g(iter, &mut vars));
+                    // The prelude's blanket IntoIterator for Iterator has no
+                    // associated type definition specific to this ADT.
+                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") && self.known_in_full(v, 0) {
+                        let receiver = self.resolve(v)?;
+                        let iter = self.prog.assoc_of(receiver, name)?;
+                        return Some(self.known(iter));
                     }
                     return None;
                 };
