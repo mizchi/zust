@@ -2297,6 +2297,95 @@ fn check_takes_serde_shapes() {
     assert!(ok && !err.contains("error"), "{err}");
 }
 
+#[test]
+fn serde_visitor_ends_the_borrow_of_its_map_access() {
+    let project = Scratch::new("serde-visitor-loans");
+    project.write(&[
+        ("Cargo.toml", r#"
+[package]
+name = "serde-visitor-loans"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+serde = "=1.0.229"
+"#),
+        ("src/main.rs", r#"
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
+use serde::de::value::{BorrowedStrDeserializer, Error};
+use std::fmt;
+
+struct Input<'de> { remaining: &'de str }
+struct Items<'access, 'de> { input: &'access mut Input<'de> }
+
+impl<'access, 'de> MapAccess<'de> for Items<'access, 'de> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
+        if self.input.remaining.is_empty() {
+            return Ok(None);
+        }
+        let (key, rest) = self.input.remaining.split_at(1);
+        self.input.remaining = rest;
+        seed.deserialize(BorrowedStrDeserializer::<Error>::new(key)).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        seed.deserialize(BorrowedStrDeserializer::<Error>::new("value"))
+    }
+}
+
+impl<'de> Input<'de> {
+    fn finish(&mut self) { self.remaining = ""; }
+
+    fn read<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let value = visitor.visit_map(Items { input: &mut *self })?;
+        self.finish();
+        Ok(value)
+    }
+
+    fn read_qualified<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let value = Visitor::visit_map(visitor, Items { input: &mut *self })?;
+        self.finish();
+        Ok(value)
+    }
+}
+
+struct First;
+impl<'de> Visitor<'de> for First {
+    type Value = &'de str;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a map with a key")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        match map.next_key::<&'de str>()? {
+            Some(key) => Ok(key),
+            None => Err(serde::de::Error::custom("missing key")),
+        }
+    }
+}
+
+fn main() {
+    let mut input = Input { remaining: "xy" };
+    println!("{:?}", input.read(First));
+    let mut input = Input { remaining: "yz" };
+    println!("{:?}", input.read_qualified(First));
+}
+"#),
+    ]);
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let manifest = project.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &project.0.join("cargo-target"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "Ok(\"x\")\nOk(\"y\")\n");
+    for args in [&["run", "--offline"][..], &["run", "--offline", "--release"][..]] {
+        let (ok, got, err) = zago(args, &manifest, &project.0.join("target"));
+        assert!(ok, "zago {args:?}: {err}");
+        assert_eq!(got, expected);
+    }
+}
+
 /// Shapes of bytes' BytesMut (#259): `**self` of a Deref to `[u8]`, `a.eq(&r)` / `a.partial_cmp(&r)` of `impl
 /// PartialEq<R> for S` beside its own, and the forwarding `impl<'a, T: ?Sized> PartialOrd<&'a T> for S where S:
 /// PartialOrd<T>`

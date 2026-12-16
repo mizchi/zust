@@ -13325,7 +13325,21 @@ impl Cx<'_> {
             }
             let exp = exp.or_else(|| self.texts.future_operand_hints.as_deref()
                 .and_then(|hints| hints.get(&(*a as *const Expr as usize)).copied()));
-            let r = self.expr(a, exp);
+            let r = if self.bk_on() && !apart && !hold
+                && !store_args.contains(&(i + skip))
+                && i + skip == 1 && sig0.params.len() == 2
+                && sig0.has_self && sig0.regions.is_some()
+                && !matches!(sig0.params[0], Ty::Ref(..) | Ty::Ptr(..))
+                && let (Ty::Param(param), Expr::Struct(_, fields, None)) = (pt, strip_paren(a))
+                && sig0.generics.get(param as usize).is_some_and(|(_, bounds)| {
+                    matches!(bounds.as_slice(), [bound] if bound.contains('\''))
+                })
+                && fields.iter().any(|(_, expr)| matches!(strip_paren(expr), Expr::Ref(..)))
+            {
+                self.generic_field_borrow_arg(a, exp, id, param, fields)
+            } else {
+                self.expr(a, exp)
+            };
             self.unsize_to = None;
             self.fn_value_bound = None;
             let filter_callback_captures = apart || fallback || callback_output || poll_context.is_some();
@@ -17577,6 +17591,29 @@ pub(crate) fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u
 }
 
 impl Cx<'_> {
+    /// Keep a consumed struct's field loans live through the call. Forward
+    /// only the sources the argument can pass into the call's result.
+    #[cold]
+    #[inline(never)]
+    fn generic_field_borrow_arg(&mut self, arg: &Expr, expected: Option<Ty>, id: u32, param: u8, fields: &[(String, Expr)]) -> R<V> {
+        let first_loan = self.bk.loans.len() as u32;
+        self.bk_frame();
+        let result = self.expr(arg, expected);
+        let sources = self.bk_frame_end_quiet();
+        let scoped = result.as_ref().ok().and_then(|&(_, actual)| {
+            self.confined_generic_argument_loans(id, param, actual, fields, first_loan)
+        });
+        if scoped.is_some() {
+            self.bk_call_temp_all(&sources);
+        }
+        for source in sources {
+            if !matches!(source, borrowck::Src::Loan(loan) if scoped.as_ref().is_some_and(|loans| loans.contains(&loan))) {
+                self.bk.src(source);
+            }
+        }
+        result
+    }
+
     /// The argument for the parameter of type pt is apart from the call's result: pt is a type parameter the result
     /// does not name, its bound an `Fn..` (fb: the bound's parameters and result) that is given no `&mut` (nor a
     /// type parameter by value, which may be one) and returns a value that holds no reference
