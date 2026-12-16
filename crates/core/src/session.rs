@@ -1263,6 +1263,8 @@ pub struct Session {
     sum_fp: FxMap<Key, u64>,
     /// 前回の check の記録
     chk: Option<ChkMemo>,
+    /// The last check took fns from chk, whose cache entries it does not look up (save_check_cache keeps them)
+    chk_took: bool,
     /// 複数のクレートのうちの 1 つをコンパイルするとき
     pub ctx: CrateCtx,
     /// the files the last build_path read (for the CLI's stamp file)
@@ -1361,6 +1363,9 @@ pub struct Session {
     /// The program the analysis built, to be written to prog_path once the analysis stands (the prediction of its
     /// preparation found right)
     prog_write: Option<(std::path::PathBuf, Key, Program)>,
+    /// The key of the program the analysis read or built at prog_path, for the record of the last two
+    /// (prog_uses_path) that tells the next build's prefetch which slot to read
+    prog_used: Option<(std::path::PathBuf, Key)>,
     /// (a workspace crate's analysis, Session::analyze) The program kept at prog_path with its key, decoded on a
     /// thread of its own while the front runs: the lookup takes it when the key is the one the build reads
     prog_prefetch: Option<std::thread::JoinHandle<Option<(Key, Program)>>>,
@@ -1407,7 +1412,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -1465,12 +1470,13 @@ impl Session {
     /// reads but leaves as they are. The build keeps in its own file only what it used, and a check's marks are not
     /// among them
     /// `all`: the earlier marks it did not use as well (a check that stopped at an error used few of them, and the
-    /// edit that fixes it wants them back)
+    /// edit that fixes it wants them back). And those of a check that took fns from the last check's record (chk_took),
+    /// which looks up none of their entries: the next check of other declarations reads them
     fn save_check_cache(&mut self, path: &std::path::Path, all: bool) -> Result<usize, String> {
         if self.opts.no_cache {
             return Ok(0);
         }
-        if all {
+        if all || std::mem::take(&mut self.chk_took) {
             for k in self.disk_check.keys() {
                 self.used.insert(k);
             }
@@ -1734,6 +1740,7 @@ impl Session {
             drop(r);
             // (the program of the prediction's analysis is not kept)
             self.prog_write = None;
+            self.prog_used = None;
             let (externs, cfg_err, cfg_checked, calls, expanded) = before;
             (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
             self.sel.prep.set_calls(calls);
@@ -1772,6 +1779,12 @@ impl Session {
                 }
                 encode_program(key, &prog)
             });
+        }
+        if let Some((path, key)) = self.prog_used.take() {
+            let uses = prog_uses_path(&path);
+            let last = std::fs::read(&uses).ok().filter(|b| b.len() == 32).map(|b| b[16..].to_vec());
+            let new = [last.unwrap_or_else(|| key.to_le_bytes().to_vec()), key.to_le_bytes().to_vec()].concat();
+            self.write_aside(uses, move || new);
         }
         let deps = &mut self.sel.deps;
         if deps.fresh || deps.kept.keys().any(|k| !deps.used.contains(k)) {
@@ -3705,9 +3718,9 @@ impl Session {
                 pre
             }
             (None, Some(p), Some(k)) => {
-                let read = decode_program(p, k).map(|p| (p, "read"));
-                // (the one before it)
-                let read = read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read (the previous)")));
+                let read = decode_program(p, k).map(|p| (p, "read here"));
+                // (the other slot)
+                let read = read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read here (the previous)")));
                 if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
                     eprintln!("program: {}", read.as_ref().map_or("built", |r| r.1));
                 }
@@ -3785,6 +3798,7 @@ impl Session {
             }
             k.last = f;
         }
+        self.prog_used = self.prog_path.clone().zip(disk_key);
         if built && let (Some(p), Some(k)) = (&self.prog_path, disk_key) {
             self.prog_write = Some((p.clone(), k, prog.clone()));
         }
@@ -10994,6 +11008,11 @@ fn program_key(path: &std::path::Path) -> Option<Key> {
 /// Where the program a build replaced at `path` is kept (one slot more: see the write at the analysis's end)
 fn prog2_path(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("prog2")
+}
+
+/// Where the keys of the programs the last two builds read or built at `path` are kept, the older first
+fn prog_uses_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("prog-uses")
 }
 
 /// The program kept at `path`, with its key, whatever the key
@@ -21274,6 +21293,7 @@ impl Session {
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
         let user_lines = crate::newlines::count(src.as_bytes()) + 1;
+        self.chk_took = false;
         // (the last build's record of this crate's check, read before the analysis: its key is the options')
         let chk_path = self.chk_path.take();
         if let Some(p) = &chk_path {
@@ -21606,6 +21626,7 @@ impl Session {
             });
             self.type_table = rec.table(&a);
         }
+        self.chk_took = n_memo > 0;
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
         collect_const_errors(&a, src, &mut errs);
         merge_const_call_errors(&a, src, &mut errs);
@@ -31316,8 +31337,24 @@ fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
 
 /// The program a workspace crate's last analysis kept at path, decoded on a thread (prog_prefetch)
 fn spawn_program_read(path: std::path::PathBuf) -> Option<std::thread::JoinHandle<Option<(Key, Program)>>> {
-    // (not the one before it (prog2_path): decoding both slows a check's front more than the second's read saves)
-    std::thread::Builder::new().name("prog".into()).spawn(move || decode_any_program(&path)).ok()
+    // (one slot of the two (prog2_path), decoding both slowing a check's front more than the other's read saves: the
+    // one of the key the last two builds read (prog_uses_path) the same twice, else the one of the build before the
+    // last (a build and a check, or an edit and its revert, taking turns))
+    std::thread::Builder::new()
+        .name("prog".into())
+        .spawn(move || {
+            let prev = prog2_path(&path);
+            let guess = std::fs::read(prog_uses_path(&path)).ok().filter(|b| b.len() == 32).and_then(|b| {
+                let (a, b) = b.split_at(16);
+                Some(Key::from_le_bytes(if a == b { b } else { a }.try_into().ok()?))
+            });
+            let at = match guess {
+                Some(g) if program_key(&path) != Some(g) && program_key(&prev) == Some(g) => prev,
+                _ => path,
+            };
+            decode_any_program(&at)
+        })
+        .ok()
 }
 
 impl Prefetch {
