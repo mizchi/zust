@@ -528,7 +528,7 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
         let start = head.next()?.parse().ok()?;
         let end = head.next()?.parse().ok()?;
         let is_use = head.next()? == "1";
-        let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
+        let hash = hex_key(head.next()?.as_bytes())?;
         let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
         let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
         let names = words(f.next()?);
@@ -564,20 +564,87 @@ pub fn decode_items(text: &str) -> Option<Vec<StubItem>> {
 /// an interface by a kept reach reads. None where decode_items gives None (a line of other than ten fields, or a
 /// head it does not read)
 pub fn decode_item_ranges(text: &str) -> Option<Vec<StubItem>> {
-    text.lines().map(|line| {
-        let (head, rest) = line.split_once('\t')?;
-        if memchr::memchr_iter(b'\t', rest.as_bytes()).count() != 8 {
+    // (the lines as str::lines gives them, each split at its first tab: the tabs and the lines' ends found in one pass,
+    // the items put in a vector of the lines' number. A `\r` str::lines takes off a line's end changes neither its
+    // head nor its tabs)
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(memchr::memchr_iter(b'\n', b).count() + 1);
+    let mut marks = memchr::memchr2_iter(b'\t', b'\n', b);
+    let mut at = 0;
+    while at < b.len() {
+        let line = at;
+        let tab = marks.next().filter(|&k| b[k] == b'\t')?;
+        let mut tabs = 0;
+        at = loop {
+            match marks.next() {
+                Some(k) if b[k] == b'\t' => tabs += 1,
+                Some(k) => break k + 1,
+                None => break b.len(),
+            }
+        };
+        if tabs != 8 {
             return None;
         }
-        let mut head = head.split(' ');
-        let start = head.next()?.parse().ok()?;
-        let end = head.next()?.parse().ok()?;
-        let is_use = head.next()? == "1";
-        let hash = crate::key::Key::from_str_radix(head.next()?, 16).ok()?;
-        let (is_impl, is_pub) = match head.next()? { "00" => (false, false), "01" => (false, true), "10" => (true, false), "11" => (true, true), _ => return None };
-        let parent = match head.next() { Some(x) => Some(x.strip_prefix('p')?.parse().ok()?), None => None };
-        head.next().is_none().then_some(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], dot_idents: vec![], sig_idents: vec![], key_paths: vec![], parent })
-    }).collect()
+        let mut head = b[line..tab].split(|&c| c == b' ');
+        let start = decimal(head.next()?)?;
+        let end = decimal(head.next()?)?;
+        let is_use = head.next()? == b"1";
+        let hash = hex_key(head.next()?)?;
+        let (is_impl, is_pub) = match head.next()? { b"00" => (false, false), b"01" => (false, true), b"10" => (true, false), b"11" => (true, true), _ => return None };
+        let parent = match head.next() { Some(x) => Some(decimal(x.strip_prefix(b"p")?)?), None => None };
+        if head.next().is_some() {
+            return None;
+        }
+        out.push(StubItem { names: vec![], hash, idents: vec![], start, end, is_use, methods: vec![], open_trait: None, keys: None, gate: None, trait_members: None, is_impl, is_pub, path_idents: vec![], dot_idents: vec![], sig_idents: vec![], key_paths: vec![], parent });
+    }
+    Some(out)
+}
+
+/// s.parse::<usize>(): at once for 1 to 19 decimal digits (no overflow)
+fn decimal(s: &[u8]) -> Option<usize> {
+    if s.is_empty() || s.len() > 19 || !s.iter().all(u8::is_ascii_digit) {
+        return std::str::from_utf8(s).ok()?.parse().ok();
+    }
+    Some(s.iter().fold(0, |v, &c| v * 10 + usize::from(c - b'0')))
+}
+
+/// Key::from_str_radix(s, 16): at once for 1 to 32 hex digits, the most a key has (no overflow), by a table of the
+/// digits' values, in two halves of 64 bits
+fn hex_key(s: &[u8]) -> Option<crate::key::Key> {
+    const fn table() -> [u8; 256] {
+        let mut t = [16u8; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = match c as u8 {
+                d @ b'0'..=b'9' => d - b'0',
+                d @ b'a'..=b'f' => d - b'a' + 10,
+                d @ b'A'..=b'F' => d - b'A' + 10,
+                _ => 16,
+            };
+            c += 1;
+        }
+        t
+    }
+    static HEX: [u8; 256] = table();
+    let slow = || crate::key::Key::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok();
+    if s.is_empty() || s.len() > 32 {
+        return slow();
+    }
+    let half = |p: &[u8]| -> Option<u64> {
+        let mut v = 0u64;
+        let mut bad = 0u8;
+        for &c in p {
+            let d = HEX[usize::from(c)];
+            bad |= d & 16;
+            v = v << 4 | u64::from(d & 15);
+        }
+        (bad == 0).then_some(v)
+    };
+    let (hi, lo) = s.split_at(s.len().saturating_sub(16));
+    match (half(hi), half(lo)) {
+        (Some(h), Some(l)) => Some(crate::key::Key::from(h) << 64 | crate::key::Key::from(l)),
+        _ => slow(),
+    }
 }
 
 pub fn items(src: &str) -> Vec<StubItem> {
@@ -1684,6 +1751,26 @@ pub fn next() {}
         let back = decode_items(&encode_items(&its).unwrap()).unwrap();
         assert_eq!(back.iter().map(|i| i.parent).collect::<Vec<_>>(), parents);
         assert_eq!(decode_item_ranges(&encode_items(&its).unwrap()).unwrap().iter().map(|i| i.parent).collect::<Vec<_>>(), parents);
+    }
+
+    #[test]
+    fn item_ranges_read_as_the_whole_items_do() {
+        // (the numbers as the standard parsers read them, also where they take the slow way)
+        for s in ["0", "7", "ff", "FF", "0123456789abcdef", "123456789abcdef0123456789abcdef0", "ffffffffffffffffffffffffffffffff", "", "+a", "-a", "g", "1ffffffffffffffffffffffffffffffff", "0000000000000000000000000000000001"] {
+            assert_eq!(hex_key(s.as_bytes()), crate::key::Key::from_str_radix(s, 16).ok(), "{s:?}");
+        }
+        for s in ["0", "42", "0042", "+42", "-1", "", "18446744073709551615", "18446744073709551616", "1x"] {
+            assert_eq!(decimal(s.as_bytes()), s.parse::<usize>().ok(), "{s:?}");
+        }
+        // (lines decode_items gives no items for, and ones it does)
+        let tabs = |n: usize| "\t".repeat(n);
+        for text in [format!("1 2 0 ab 00{}\n", tabs(9)), format!("1 2 0 ab 00{}\n\n", tabs(9)), format!("1 2 0 ab 00{}", tabs(8)), format!("1 2 0 ab 00{}", tabs(10)),
+            format!("1 2 0 +AB 11 p3{}\r\n4 5 1 c 10{}", tabs(9), tabs(9)), format!("1 2 0 zz 00{}", tabs(9)), format!("1 2 0 ab 00 p{}", tabs(9)),
+            format!("1 2 0 ab 00 p3 x{}", tabs(9)), format!("1 2 0 ab 02{}", tabs(9)), format!("1  2 0 ab 00{}", tabs(9)), String::new(), "\n".into()] {
+            let (a, b) = (decode_item_ranges(&text), decode_items(&text));
+            assert_eq!(a.as_ref().map(|v| v.iter().map(|i| (i.start, i.end, i.is_use, i.hash, i.is_impl, i.is_pub, i.parent)).collect::<Vec<_>>()),
+                b.as_ref().map(|v| v.iter().map(|i| (i.start, i.end, i.is_use, i.hash, i.is_impl, i.is_pub, i.parent)).collect::<Vec<_>>()), "{text:?}");
+        }
     }
 
     #[test]

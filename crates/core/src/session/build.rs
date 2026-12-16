@@ -3669,13 +3669,17 @@ impl Session {
                     let e = self.unhoist_analysis_err(&src, e);
                     ((bodies::err_line(&e), None), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
                 })?;
-                // (an error of the codegen: at the place of the prepared source a body left out is at, if it is at one)
-                let obj = self.compile_object(&a, &src, &mut r, None).map_err(|e| {
-                    let e = build_const_err(e, &src, &a);
-                    let nth = bodies::err_at(&e).and_then(|(l, col)| bodies::dropped_at(&a.src, l, col));
-                    ((bodies::err_line(&e), nth), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
-                })?;
-                Ok((a, obj))
+                // (an error of the codegen: at the place of the prepared source a body left out is at, if it is at one.
+                // The analysis is freed aside then too: a type error in a body is found here)
+                match self.compile_object(&a, &src, &mut r, None) {
+                    Ok(obj) => Ok((a, obj)),
+                    Err(e) => {
+                        let e = build_const_err(e, &src, &a);
+                        let nth = bodies::err_at(&e).and_then(|(l, col)| bodies::dropped_at(&a.src, l, col));
+                        crate::session::drop_aside(a);
+                        Err(((bodies::err_line(&e), nth), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src))))
+                    }
+                }
             })();
             match res {
                 Ok(x) => {
