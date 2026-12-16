@@ -1570,13 +1570,23 @@ pub fn fns_after_prune(fns: &[FnAt], src: &str, cuts: &[(usize, usize)]) -> FnBo
 
 /// drop_bodies_with_spans, with the text's bodies read (fn_bodies)
 pub fn drop_bodies_at(src: &str, bodies: &[FnAt], drop: &dyn Fn(u32, u32) -> bool, spans: Option<&mut MacroSpans>) -> (String, usize) {
+    let (out, edits) = drop_bodies_edits(src, bodies, drop);
+    let n = edits.len();
+    if let (Some(spans), false) = (spans, edits.is_empty()) {
+        spans.rewrite(edits);
+    }
+    (out, n)
+}
+
+/// drop_bodies_at's text, and its edits for the spans (MacroSpans::rewrite): none when it leaves out no body
+pub fn drop_bodies_edits(src: &str, bodies: &[FnAt], drop: &dyn Fn(u32, u32) -> bool) -> (String, Vec<(usize, usize, usize)>) {
     let s = src.as_bytes();
     let cut: Vec<(usize, usize)> = bodies.iter().filter_map(|f| match f.body {
         Some((a, z, true)) if drop(f.line, f.ord) => Some((a, z)),
         _ => None,
     }).collect();
     if cut.is_empty() {
-        return (src.to_string(), 0);
+        return (src.to_string(), vec![]);
     }
     let mut out = String::with_capacity(src.len());
     let mut last = 0;
@@ -1594,10 +1604,7 @@ pub fn drop_bodies_at(src: &str, bodies: &[FnAt], drop: &dyn Fn(u32, u32) -> boo
         last = z;
     }
     out.push_str(&src[last..]);
-    if let Some(spans) = spans {
-        spans.rewrite(edits);
-    }
-    (out, cut.len())
+    (out, edits)
 }
 
 /// Blanks out the items of src whose keep[k] is false (and that are not `use`) (newlines are kept)
@@ -1625,26 +1632,30 @@ pub fn prune_cuts(its: &[StubItem], keep: &[bool]) -> Vec<(usize, usize)> {
 
 /// src with the byte ranges `cuts` takes (prune_cuts) taken out, their newlines kept
 pub fn prune_at(src: &str, cuts: &[(usize, usize)], spans: Option<&mut MacroSpans>) -> String {
+    let (out, edits) = prune_edits(src, cuts);
+    if let Some(spans) = spans {
+        spans.rewrite(edits);
+    }
+    out
+}
+
+/// prune_at's text, and its edits for the spans (MacroSpans::rewrite)
+pub fn prune_edits(src: &str, cuts: &[(usize, usize)]) -> (String, Vec<(usize, usize, usize)>) {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut last = 0;
-    let mut edits = Vec::new();
+    let mut edits = Vec::with_capacity(cuts.len());
     for &(start, end) in cuts {
         out.push_str(&src[last..start]);
         let at = out.len();
         for _ in 0..crate::newlines::count(&b[start..end]) {
             out.push('\n');
         }
-        if spans.is_some() {
-            edits.push((start, end, out.len() - at));
-        }
+        edits.push((start, end, out.len() - at));
         last = end;
     }
     out.push_str(&src[last..]);
-    if let Some(spans) = spans {
-        spans.rewrite(edits);
-    }
-    out
+    (out, edits)
 }
 
 #[cfg(test)]

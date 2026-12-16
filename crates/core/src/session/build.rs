@@ -3193,7 +3193,17 @@ impl Session {
                 h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
             }
         }
-        inputs.hash_into(&mut h);
+        // (the files of a registry package (CrateSpec::shared) by their paths, as load_key takes them: hundreds of
+        // files (tokio's, syn's) are not looked at one by one at each build)
+        fn var<'a>(c: &'a CrateSpec, k: &str) -> Option<&'a str> {
+            c.env.iter().find(|(n, _)| n == k).map(|(_, d)| d.as_str())
+        }
+        let pkgs: Vec<&str> = crates.iter().filter(|c| c.shared).filter_map(|c| var(c, "CARGO_MANIFEST_DIR")).collect();
+        let outs: Vec<&str> = crates.iter().filter_map(|c| var(c, "OUT_DIR")).collect();
+        inputs.hash_into_with(&mut h, |f| {
+            let f = f.as_os_str().as_encoded_bytes();
+            !pkgs.iter().any(|d| path_under(f, d)) || outs.iter().any(|d| path_under(f, d))
+        });
         Some(h.finish())
     }
 
@@ -3411,7 +3421,8 @@ impl Session {
             let (t0, m) = dep_loaded[j].as_ref().unwrap();
             // (items not reachable by name are blanked out: flattening, summaries, Program and the prelude selection then get only what is used)
             let pruned;
-            let mut spans = m.macro_spans.clone();
+            // (the spans of the text as it is pruned and its bodies left out: the dependency's own, read, where it is not)
+            let mut spans: Option<crate::macro_spans::MacroSpans> = None;
             let mut cuts = vec![];
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
                 (Some(reach), Some(its)) if !no_prune && !whole(j) => {
@@ -3422,7 +3433,9 @@ impl Session {
                         }
                     }
                     cuts = crate::stub::prune_cuts(its, &keep);
-                    pruned = crate::stub::prune_at(t0, &cuts, spans.as_mut());
+                    let (p, edits) = crate::stub::prune_edits(t0, &cuts);
+                    spans = m.macro_spans.as_ref().map(|o| o.rewritten(edits));
+                    pruned = p;
                     pruned.as_str()
                 }
                 _ => t0.as_str(),
@@ -3456,7 +3469,12 @@ impl Session {
                                 }
                                 _ => None,
                             }).collect();
-                            let (out, n) = crate::stub::drop_bodies_at(t, &fns, &leave, spans.as_mut());
+                            let (out, edits) = crate::stub::drop_bodies_edits(t, &fns, &leave);
+                            let n = edits.len();
+                            if n > 0 && let Some(s) = spans.as_ref().or(m.macro_spans.as_ref()) {
+                                let new = s.rewritten(edits);
+                                spans = Some(new);
+                            }
                             bodies_dropped += n;
                             dropped = out;
                             dropped.as_str()
@@ -3479,9 +3497,9 @@ impl Session {
                 // root context of its edition: as when no crate of the build has contexts. Tens of thousands of
                 // expansions that change nothing, else carried through the preparation and its record)
                 if track_contexts {
-                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), expansion_contexts(m).and(spans.as_ref()));
+                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), expansion_contexts(m).and(spans.as_ref().or(m.macro_spans.as_ref())));
                 }
-                if let Some(spans) = &spans {
+                if let Some(spans) = spans.as_ref().or(m.macro_spans.as_ref()) {
                     joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
                 }
             }
@@ -5486,6 +5504,13 @@ fn native_libs(src: &str, items: &[SrcItem], dirs: &[std::path::PathBuf]) -> Vec
     out
 }
 
+/// Whether the path `f` is in the directory `dir` (or is it), by their bytes: a path the loading made by joining to the
+/// directory, as the crate's variables name it
+fn path_under(f: &[u8], dir: &str) -> bool {
+    let d = dir.trim_end_matches('/').as_bytes();
+    !d.is_empty() && f.starts_with(d) && f.get(d.len()).is_none_or(|&b| b == b'/')
+}
+
 /// The key of a crate's loading (`<crate>.load`): the compiler's (`cid`), the crate's, its configuration and what it
 /// read (cached_load)
 fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
@@ -5501,8 +5526,11 @@ fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &Workspac
     let var = |k: &str| c.env.iter().find(|(n, _)| n == k).map(|(_, d)| std::path::Path::new(d.as_str()));
     match (c.shared, var("CARGO_MANIFEST_DIR")) {
         (true, Some(pkg)) => {
-            let out = var("OUT_DIR");
-            inputs.hash_into_with(&mut h, |f| !f.starts_with(pkg) || out.is_some_and(|d| f.starts_with(d)));
+            let (pkg, out) = (pkg.as_os_str().to_str().unwrap_or_default(), var("OUT_DIR").and_then(|d| d.to_str()));
+            inputs.hash_into_with(&mut h, |f| {
+                let f = f.as_os_str().as_encoded_bytes();
+                !path_under(f, pkg) || out.is_some_and(|d| path_under(f, d))
+            });
         }
         _ => inputs.hash_into(&mut h),
     }

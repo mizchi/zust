@@ -261,6 +261,11 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
     if locations.is_empty() {
         return;
     }
+    *locations = rewritten_locations(locations, edits);
+}
+
+/// rewrite_locations, into a new list
+fn rewritten_locations(locations: &[(usize, u32, u32)], edits: &[(usize, usize, usize)]) -> Locations {
     let mut out = Vec::with_capacity(locations.len());
     let (mut index, mut old, mut new) = (0, 0, 0);
     for &(start, end, len) in edits {
@@ -271,7 +276,7 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
         old = end;
     }
     out.extend(locations[index..].iter().map(|&(at, line, col)| (new + at - old, line, col)));
-    *locations = out;
+    out
 }
 
 /// Locations after a round of replacements (ascending, offsets before the round), each with its tokens' locations
@@ -941,6 +946,36 @@ impl MacroSpans {
     /// Remap a stream of non-overlapping replacements in the original text.
     /// A synthesized token inherits the context at the start of its input range.
     pub(crate) fn rewrite(&mut self, edits: impl IntoIterator<Item = (usize, usize, usize)>) {
+        let (changes, seen) = self.rewritten_changes(edits);
+        self.changes = changes;
+        rewrite_locations(&mut self.proc_locations, &seen);
+        rewrite_locations(&mut self.occurrences, &seen);
+        if let Some(offsets) = &mut self.scope_offsets {
+            offsets.record(&seen);
+        }
+    }
+
+    /// The spans rewrite makes of these, as new ones: a dependency's, read for each build, are not copied to be
+    /// rewritten
+    pub fn rewritten(&self, edits: impl IntoIterator<Item = (usize, usize, usize)>) -> MacroSpans {
+        let (changes, seen) = self.rewritten_changes(edits);
+        let mut scope_offsets = self.scope_offsets.clone();
+        if let Some(offsets) = &mut scope_offsets {
+            offsets.record(&seen);
+        }
+        MacroSpans {
+            root: self.root,
+            changes,
+            next_expansion: self.next_expansion,
+            proc_locations: rewritten_locations(&self.proc_locations, &seen),
+            occurrences: rewritten_locations(&self.occurrences, &seen),
+            track_locations: self.track_locations,
+            scope_offsets,
+        }
+    }
+
+    /// rewrite's changes, and the edits its locations and scope offsets are rewritten by (none when they are not)
+    fn rewritten_changes(&self, edits: impl IntoIterator<Item = (usize, usize, usize)>) -> (Vec<(usize, TokenOrigin)>, Vec<(usize, usize, usize)>) {
         let mut changes = Vec::new();
         let mut index = 0;
         let mut old = 0;
@@ -976,12 +1011,7 @@ impl MacroSpans {
         for &(at, origin) in &self.changes[index..] {
             push(new + at - old, origin);
         }
-        self.changes = changes;
-        rewrite_locations(&mut self.proc_locations, &seen);
-        rewrite_locations(&mut self.occurrences, &seen);
-        if let Some(offsets) = &mut self.scope_offsets {
-            offsets.record(&seen);
-        }
+        (changes, seen)
     }
 
     /// Carry provenance through a replacement, retaining the context of all
