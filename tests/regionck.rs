@@ -19374,3 +19374,97 @@ fn part194_review_crate_projections_into_bounds_gat_callee_generics_and_where_cl
         ("trait Pi: Sized { type Item; }\ntrait IntoPi { type Iter: Pi; fn into_pi(self) -> Self::Iter; }\nimpl<T: Pi> IntoPi for T { type Iter = T; fn into_pi(self) -> T { self } }\ntrait RefPi<'data> { type Iter: Pi; }\nimpl<'data, I: 'data + ?Sized> RefPi<'data> for I where &'data I: IntoPi { type Iter = <&'data I as IntoPi>::Iter; }\nstruct W<B> { b: B }\nfn zip<Z: IntoPi>(z: Z) -> W<Z::Iter> {\n    W { b: z }\n}\n", Some((8, "mismatched types")), Some((8, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn part195_where_clauses_on_projections_give_into() {
+    // A where clause on a projection (`where T::Z: Into<String>`, `<T as X>::Z: Into<String>`, of a fn, of an impl or
+    // a method of it, or of a trait for its members: `trait W: X where Self::Z: Into<String>`) gives the projection's
+    // `into()`, as a bound that binds the projection to another parameter does (`T: X<Z = V>, V: Into<String>`):
+    // zustc reported `String: From<<T as X>::Z>` (E0277) before. Still E0277 where no clause gives it: a clause on
+    // another projection or another trait's, a trait's clause where only a bound `T: W` names the trait (it is not
+    // implied), `String::from(a)`, or a clause on the method beside it. Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where T::Z: Into<String> { a.into() }\n", None, None),
+        ("trait X { type Z; }\nstruct S<T>(T);\nimpl<T: X> S<T> where T::Z: Into<String> {\n    fn g(a: T::Z) -> String { a.into() }\n}\n", None, None),
+        ("trait X { type Z; }\nstruct S<T>(T);\nimpl<T: X> S<T> where T::Z: Into<String> {\n    fn h(a: T::Z) -> String { Into::into(a) }\n}\n", None, None),
+        ("trait X { type Z; }\nstruct S<T>(T);\nimpl<T: X> S<T> where T::Z: Into<String> {\n    fn k(a: T::Z) -> usize { let s: String = a.into(); s.len() }\n}\n", None, None),
+        ("trait X { type Z; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn m(a: T::Z) -> String where T::Z: Into<String> { a.into() }\n}\n", None, None),
+        ("trait X { type Z; }\ntrait W: X where Self::Z: Into<String> {\n    fn n(a: Self::Z) -> String { a.into() }\n}\n", None, None),
+        ("trait X { type Z; }\nfn k<T: X<Z = V>, V: Into<String>>(a: T::Z) -> String { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn q<T: X>(a: <T as X>::Z) -> String where <T as X>::Z: Into<String> { a.into() }\n", None, None),
+        ("trait W where Self::Z: Into<String> {\n    type Z;\n    fn n(a: Self::Z) -> String { a.into() }\n}\n", None, None),
+        ("trait X { type Z; }\nfn c<T: X>(a: T::Z) -> String where T::Z: Into<String> + Clone { let b = a.clone(); b.into() }\n", None, None),
+        ("trait X { type Z; }\nfn u<T: X>(a: T::Z) -> u64 where T::Z: Into<u64> { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn m<T: X>(a: T::Z) -> String where T::Z: Into<String> { let b = a; let s: String = b.into(); s }\n", None, None),
+        ("trait X { type Z; }\ntrait W: X where Self::Z: Into<String> {\n    fn n(&self, a: Self::Z) -> usize { let s: String = a.into(); s.len() }\n}\n", None, None),
+        ("trait X { type Z; type Y; }\nfn f<T: X>(a: T::Y) -> String where T::Y: Into<String>, T::Z: Clone { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String { a.into() }\n", Some((2, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((2, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\ntrait W: X where Self::Z: Into<String> {}\nfn f<T: W>(a: T::Z) -> String { a.into() }\n", Some((3, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((3, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where T::Z: Into<u64> { a.into() }\n", Some((2, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((2, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where T::Z: Into<String> { String::from(a) }\n", Some((2, "mismatched types: expected `&str`, found `<T as X>::Z`")), Some((2, "mismatched types: expected `&str`, found `<T as X>::Z`"))),
+        ("trait X { type Z; }\nfn k<T: X<Z = V>, V: Clone>(a: T::Z) -> String { a.into() }\n", Some((2, "the trait bound `String: From<V>` is not satisfied")), Some((2, "the trait bound `String: From<V>` is not satisfied"))),
+        ("trait X { type Z; type Y; }\nfn f<T: X>(a: T::Y) -> String where T::Z: Into<String> { a.into() }\n", Some((2, "the trait bound `String: From<<T as X>::Y>` is not satisfied")), Some((2, "the trait bound `String: From<<T as X>::Y>` is not satisfied"))),
+        ("trait X { type Z; }\ntrait Q { type Z; }\nfn f<T: X + Q>(a: <T as X>::Z) -> String where <T as Q>::Z: Into<String> { a.into() }\n", Some((3, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((3, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\ntrait W: X where Self::Z: Into<String> {}\ntrait V: X {\n    fn n(a: Self::Z) -> String { a.into() }\n}\n", Some((4, "the trait bound `String: From<<Self as X>::Z>` is not satisfied")), Some((4, "the trait bound `String: From<<Self as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\nstruct S<T, U>(T, U);\nimpl<T: X, U: X> S<T, U> where U::Z: Into<String> {\n    fn g(a: T::Z) -> String { a.into() }\n}\n", Some((4, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((4, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+        ("trait X { type Z; }\nstruct S<T>(T);\nimpl<T: X> S<T> {\n    fn m(a: T::Z) -> String where T::Z: Into<String> { a.into() }\n    fn p(a: T::Z) -> String { a.into() }\n}\n", Some((5, "the trait bound `String: From<<T as X>::Z>` is not satisfied")), Some((5, "the trait bound `String: From<<T as X>::Z>` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part195_conversions_of_projections_through_where_clauses() {
+    // The same where clauses at other conversions of a projection: in a closure (`.map(|x| x.into())`), through
+    // `Into::into` and `Into::<String>::into`, inside `Some(..)`, of a field (`self.z.into()`), and to other targets
+    // (`Into<Box<str>>`, which zustc took as the blanket `From<T> for Box<T>` before, `Into<Vec<u8>>`). Also
+    // `where String: From<T::Z>` and the other traits of a clause (`AsRef<str>`, `ToString`). All accepted by rustc
+    // 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait X { type Z; }\nfn f<T: X>(v: Vec<T::Z>) -> Vec<String> where T::Z: Into<String> { v.into_iter().map(|x| x.into()).collect() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where String: From<T::Z> { String::from(a) }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where String: From<T::Z> { a.into() }\n", None, None),
+        ("trait X { type Y<U>; }\nfn f<T: X>(a: T::Y<i32>) -> String where T::Y<i32>: Into<String> { a.into() }\n", None, None),
+        ("trait X { type Z: X; }\nfn f<T: X>(a: <T::Z as X>::Z) -> String where <T::Z as X>::Z: Into<String> { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn f<I: Iterator>(i: I) -> Vec<String> where I::Item: Into<String> { i.map(Into::into).collect() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> Box<str> where T::Z: Into<Box<str>> { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> Vec<u8> where T::Z: Into<Vec<u8>> { a.into() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> Option<String> where T::Z: Into<String> { Some(a.into()) }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where T::Z: Into<String> { let s: String = Into::<String>::into(a); s }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: T::Z) -> String where T::Z: AsRef<str> { a.as_ref().to_string() }\n", None, None),
+        ("trait X { type Z; }\nfn f<T: X>(a: &T::Z) -> String where T::Z: ToString { a.to_string() }\n", None, None),
+        ("trait X { type Z; }\nstruct S<T: X> { z: T::Z }\nimpl<T: X> S<T> where T::Z: Into<String> {\n    fn g(self) -> String { self.z.into() }\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part195_gat_deref_bounds_of_the_projections_own_trait_and_target() {
+    // (the second review of part 194) A reference to a generic associated type's projection passes for a reference to
+    // what its declaration derefs it to (`&T::A<u8>` for `&u32` with `type A<U>: Deref<Target = u32>`), and only so:
+    // where a `&bool` or a `&u64` is wanted it is E0308, and so of a `T: Plain` whose `A` has no deref bound beside
+    // another trait's `A` that has (and of `<T as Plain>::A<u8>`). Self in a trait's default method, an impl's
+    // parameter, a where clause, a supertrait declaring the GAT, a `str` or a `Vec<u8>` target and a bound whose
+    // supertrait derefs pass as before. (The review of part 195) A parameter of the trait or of the GAT named as a
+    // primitive (`trait Tr<u32>`, `type A<u32>`) is that parameter, not the primitive: `&bool` passes for a target it
+    // names (also of a trait in a module); a target `u32` beside a parameter `V` stays the primitive, and a target
+    // `V` is the trait's argument. Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn bad<T: Tr>(x: &T::A<u8>) -> &bool {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn bad<T: Tr>(x: &T::A<u8>) -> &u64 {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Plain { type A<U>; }\ntrait Ptr { type A<U>: Deref<Target = u32>; }\nfn bad<T: Plain>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Plain { type A<U>; }\ntrait Ptr { type A<U>: Deref<Target = u32>; }\nfn ok<T: Ptr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Plain { type A<U>; }\ntrait Ptr { type A<U>: Deref<Target = u32>; }\nfn ok<T: Plain + Ptr>(x: &<T as Ptr>::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Plain { type A<U>; }\ntrait Ptr { type A<U>: Deref<Target = u32>; }\nfn bad<T: Plain + Ptr>(x: &<T as Plain>::A<u8>) -> &u32 {\n    x\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Tr {\n    type A<U>: Deref<Target = u32>;\n    fn f(x: &Self::A<u8>) -> &u32 {\n        x\n    }\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nstruct S<T>(T);\nimpl<T: Tr> S<T> {\n    fn f(x: &T::A<u8>) -> &u32 {\n        x\n    }\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn ok<T>(x: &T::A<u8>) -> &u32 where T: Tr {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = str>; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &str {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = Vec<u8>>; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &[u8] {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Base: Deref<Target = u32> {}\ntrait Tr { type A<U>: Base; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Sup { type A<U>: Deref<Target = u32>; }\ntrait Sub: Sup {}\nfn ok<T: Sub>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr<u32> { type A<U>: Deref<Target = u32>; }\nfn ok<T: Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<u32>: Deref<Target = u32>; }\nfn ok<T: Tr>(x: &T::A<bool>) -> &bool {\n    x\n}\n", None, None),
+        ("mod m {\n    pub trait Tr<u32> { type A<U>: std::ops::Deref<Target = u32>; }\n}\nfn ok<T: m::Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr<V> { type A<U>: Deref<Target = u32>; }\nfn bad<T: Tr<bool>>(x: &T::A<u8>) -> &u64 {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Tr<V> { type A<U>: Deref<Target = V>; }\nfn ok<T: Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
+    ]);
+}

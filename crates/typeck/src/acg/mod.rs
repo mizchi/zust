@@ -2832,11 +2832,12 @@ impl Cx<'_> {
             {
                 return false;
             }
-            // (and so of a generic associated type's projection whose declaration is bounded so, `&T::A<u8>` with `type
-            // A<U>: Deref<Target = u32>`: zustc does not take the coercion through it, so no error of its own)
-            if inner != a && let Ty::Assoc(p) = inner
-                && let Some((member, _)) = crate::ast_types::gat_name(crate::ast_types::split_trait_assoc(&p.name).0)
-                && self.prog.assoc_bounds.iter().any(|((_, n), bs)| n == member && derefs(bs))
+            // (and so of a generic associated type's projection whose declaration in its own trait is bounded so, to
+            // the type wanted, `&T::A<u8>` with `type A<U>: Deref<Target = u32>` where a `&u32` is wanted: zustc does
+            // not take the coercion through it, so no error of its own. Not where a `&bool` is wanted, nor of a
+            // `T: Plain` whose `A` has no such bound beside another trait's that has, gat_derefs_to)
+            if inner != a && matches!(inner, Ty::Assoc(_)) && let Ty::Ref(_, want) = b
+                && self.prog.gat_derefs_to(inner, self.root, *want)
             {
                 return false;
             }

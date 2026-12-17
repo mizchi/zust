@@ -1744,7 +1744,12 @@ impl Cx<'_> {
         let sig = self.prog.sigs.get(self.root as usize)?;
         // A and B can instantiate to the same concrete type with different Into targets.
         let declared = match self.gen_ty(recv, 0) {
-            Some(Ty::Assoc(projection)) => return self.projected_bound_args(projection, trait_name),
+            // (a projection the parameter's bound binds to another parameter, `T: X<Z = V>`: V's bounds, by the
+            // placeholder the instance gives both)
+            Some(Ty::Assoc(projection)) => match self.projected_bound_args(projection, trait_name) {
+                None if matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid)) => t,
+                found => return found,
+            },
             Some(param @ Ty::Param(_)) => param,
             // (an associated type's placeholder the inference kept no projection for, a closure's parameter: `|e|
             // e.into()` of a `D::Error` with `type Error: Into<io::Error>`, the bounds its placeholder has)
@@ -1773,6 +1778,20 @@ impl Cx<'_> {
                 let u = self.parse_ty(a).ok()?;
                 if !found.contains(&u) {
                     found.push(u);
+                }
+            }
+        }
+        // (and a where clause on a projection, `where T::Z: Into<Box<str>>`: the bound of the placeholder the instance
+        // gives the projection)
+        if matches!(declared, Ty::Struct(sid) if self.prog.is_placeholder(sid)) && self.prog.fn_preds.contains_key(&self.root) {
+            let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            if let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>() {
+                let mut candidates = Vec::new();
+                self.caller_pred_targs(trait_name, t, 1, &names, &types, &mut candidates);
+                for u in candidates.into_iter().flatten() {
+                    if !found.contains(&u) {
+                        found.push(u);
+                    }
                 }
             }
         }
@@ -3884,7 +3903,9 @@ impl Cx<'_> {
                         if let Some(source) = rt
                             && (self.has_structured_bound("From", converted, &[source])
                                 || self.prog.holds_placeholder(source, 0)
-                                    && self.converts_by_bound(recv, source, "Into", converted))
+                                    && (self.converts_by_bound(recv, source, "Into", converted)
+                                        // (a where clause on a projection, `where T::Z: Into<String>`)
+                                        || self.has_structured_bound("Into", source, &[converted])))
                             && self.insts.lock().unwrap().lenient
                         {
                             let (_, ty) = self.expr(recv, Some(source))?;
@@ -9324,7 +9345,8 @@ impl Cx<'_> {
         let Some(preds) = self.prog.fn_preds.get(&self.root) else { return };
         let csig = &self.prog.sigs[self.root as usize];
         for (syn, q, bs) in preds {
-            if self.prog.pred_subject(syn, q, csig, cn, cargs) != Some(st) {
+            let subject = self.prog.pred_subject(syn, q, csig, cn, cargs).or_else(|| self.placeholder_projection(syn, q, cn, cargs));
+            if subject != Some(st) {
                 continue;
             }
             for b in bs {
@@ -9337,6 +9359,37 @@ impl Cx<'_> {
                 }
             }
         }
+    }
+
+    /// A where clause's projection of a parameter, `T::Z` of `where T::Z: Into<String>`, in a placeholder instance:
+    /// the value the parameter's bound binds it to, or the placeholder of the associated type (assoc_placeholder),
+    /// which pred_subject's normalization does not give. None for any other subject
+    fn placeholder_projection(&self, syn: &crate::types::TySyn, qtr: &str, names: &[&str], args: &[Ty]) -> Option<Ty> {
+        let crate::types::TySyn::Assoc(base, name) = syn else { return None };
+        if name.starts_with(crate::ast_types::TARGS_PREFIX) {
+            return None;
+        }
+        let (name, marked) = crate::ast_types::split_trait_assoc(name);
+        if name.starts_with(crate::ast_types::GAT_PREFIX) {
+            return None;
+        }
+        let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
+        let Ty::Struct(sid) = self.prog.subst(self.prog.resolve_g(base, names).ok()?, args) else { return None };
+        if !self.prog.is_placeholder(sid) {
+            return None;
+        }
+        // (`<T as X>::Z`: only X's, the trait the placeholder's associated type comes from)
+        let trait_name = if qtr.is_empty() { marked.unwrap_or("") } else { qtr };
+        let of_trait = |bound: &str| {
+            let head = bound.split('<').next().unwrap_or(bound).trim();
+            trait_name.is_empty() || head.path_tail().unwrap_or(head) == trait_name.path_tail().unwrap_or(trait_name)
+        };
+        if let Some(value) = self.prog.placeholder_binding(sid, name) {
+            return trait_name.is_empty().then_some(value);
+        }
+        let projection = self.prog.assoc_placeholder(sid, name)?;
+        let (_, bound, _) = self.prog.assoc_placeholder_of(projection)?;
+        of_trait(&bound).then_some(Ty::Struct(projection))
     }
 
     pub(crate) fn is_prelude_sub_declaration(&self, id: u32) -> bool {

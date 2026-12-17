@@ -226,6 +226,26 @@ pub fn bound_names(bs: &[Bound]) -> R<Vec<String>> {
     Ok(v)
 }
 
+/// The primitive types' names
+const PRIM_NAMES: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"];
+
+/// text with each whole word `from` (not after a `::`) written `to`
+fn rename_word(text: &str, from: &str, to: &str) -> String {
+    let b = text.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut last = 0;
+    for (i, _) in text.match_indices(from) {
+        if (i == 0 || !(id(b[i - 1]) || b[i - 1] == b':')) && b.get(i + from.len()).is_none_or(|&c| !id(c)) {
+            out.push_str(&text[last..i]);
+            out.push_str(to);
+            last = i + from.len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Whether the text writes the keyword `impl` (a whole word; not the raw identifier `r#impl`)
 fn impl_keyword_in(t: &str) -> bool {
     let b = t.as_bytes();
@@ -6037,7 +6057,7 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
     collect_generics(g, &mut sm.trait_generics, Some(&[]))?;
     let trait_parameters: Vec<_> = sm.trait_generics.iter().map(|(name, _)| name.clone()).collect();
     sm.adt_defaults = adt_defaults(g, &trait_parameters, Some(&TySyn::Named("Self".into())))?;
-    hdr_assoc_preds(g, &mut sm.assoc_bounds);
+    hdr_assoc_preds(g, &mut sm.assoc_bounds, true);
     // (a where clause on one of the trait's own associated types, `<Self as X<'b>>::U: Clone` (`for<'b>` too) or
     // `Self::U: Clone`: a bound each impl's definition must meet, as `type U: Clone` (Program::assoc_bounds))
     for (t, bs) in &g.preds {
@@ -6410,7 +6430,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         }
     }
     collect_generics(g, &mut sm.impl_generics, Some(&[]))?;
-    hdr_assoc_preds(g, &mut sm.assoc_bounds);
+    hdr_assoc_preds(g, &mut sm.assoc_bounds, false);
     // (and those declared `?Sized`, which an impl for `&T` of the program's covers a `&str` / `&[T]` / `&dyn Tr` by (#144))
     sm.adt_unsized = adt_unsized(g);
     if let Some(name) = unconstrained_impl_type_param(g, tr.as_ref().map(|(_, path)| path), self_ty) {
@@ -7214,10 +7234,20 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             // `type Item: Clone;` (an associated type declaration): its bounds (a binding `dyn Tr<Item = T>` must meet them)
             // (one without bounds too: a `dyn Tr` must bind every associated type the trait leaves without a
             // default (E0191))
-            ItemKind::Type(n, _, bs, None) => {
+            ItemKind::Type(n, g, bs, None) => {
                 let mut names = bound_names(bs)?;
                 if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
                     names.push("Sized".to_owned());
+                }
+                // (a generic associated type's own parameter named as a primitive (`type A<u32>: Deref<Target =
+                // u32>`): the parameter, renamed `u32_` in its bounds so that no reader takes it for the primitive;
+                // `core::primitive::u32`, after a `::`, stays the primitive)
+                for p in &g.params {
+                    if let GParam::Ty(pn, ..) = p && PRIM_NAMES.contains(&pn.as_str()) {
+                        for name in &mut names {
+                            *name = rename_word(name, pn, &format!("{pn}_"));
+                        }
+                    }
                 }
                 // (and its lifetime bounds (`type Output: 'a;`): `'static`, or the trait's lifetime parameter by its
                 // place, `'0` for the first (a placeholder's associated type outlives it, regionck))
@@ -7390,8 +7420,10 @@ fn mark_track_caller(item: &Item, sm: &mut Summary) {
 }
 
 /// Header predicates on a type other than a generic parameter.
-/// `owner_of` carries these predicates to the members of the impl or trait.
-fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
+/// `owner_of` carries these predicates to the members of the impl or trait. A trait's (`self_param`) take its `Self`
+/// as a parameter: `trait W: X where Self::Z: Into<String>` holds in W's members, though a bound `T: W` does not
+/// imply it (it is not a supertrait)
+fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, self_param: bool) {
     fn parameter_projection(t: &PTy, is_parameter: &impl Fn(&str) -> bool) -> bool {
         let PTy::Path(base, path) = t else { return false };
         match base {
@@ -7417,7 +7449,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>) {
         }
         crate::parse::ty_text(t)
     }
-    let param = |n: &str| g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
+    let param = |n: &str| (self_param && n == "Self") || g.params.iter().any(|x| matches!(x, GParam::Ty(p, ..) if p == n));
     for (t, bs) in &g.preds {
         // (`A::Item`, or `<A as Iterator>::Item` with its trait: the trait's Item, not another's)
         let tr = match t {
