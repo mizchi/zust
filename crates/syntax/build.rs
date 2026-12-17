@@ -282,6 +282,8 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             // (std::num's NonZero types: their impls only with them)
             w if w.starts_with("NonZero") => Some(w),
             "__SetHeapIter" => Some(w),
+            // (the helpers the Debug impls of OnceCell / OnceLock and ManuallyDrop write through: only with them)
+            "__DbgText" | "__MdShow" => Some(w),
             // HashMap's iterators (HmIter and so on) only when HashMap is used
             w if w.starts_with("Hm") => Some("HashMap"),
             _ => None,

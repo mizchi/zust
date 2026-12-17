@@ -8828,7 +8828,7 @@ impl Program {
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
             "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
             "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
-            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
+            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
             // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
@@ -8839,8 +8839,13 @@ impl Program {
             // (std's locks default to what they hold, a OnceCell to an empty one, a Weak to a dangling one and an atomic
             // to 0; a OnceCell compares what it holds. The prelude keeps their impls only for a program that asks a
             // default or a comparison, and has none for OnceCell's or the atomics')
-            "Mutex" | "RwLock" if tr == "Default" => first(tr),
+            "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => first(tr),
             "OnceCell" | "OnceLock" if tr == "Default" => true,
+            "OnceCell" | "OnceLock" if tr == "Debug" => first(tr),
+            // (an UnsafeCell, a channel's ends and a JoinHandle format as `UnsafeCell { .. }` whatever they hold, and an
+            // UnsafeCell defaults to what it holds)
+            "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" if tr == "Debug" => true,
+            "UnsafeCell" if tr == "Default" => first(tr),
             "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
             "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
             n if tr == "Default" && n.starts_with("Atomic") => true,
@@ -9321,13 +9326,15 @@ impl Program {
             Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
                 || self.implements(t, "Iterator")
                 || self.flat_into_iter(t).is_some(),
-            // Tuples: when every element implements it (as core's impls do)
+            // Tuples: when every element implements it (as core's impls do). core has those of the comparisons, Hash,
+            // Debug and Default for tuples of up to 12 elements only: `(u8, .., u8)` of 13 is Copy and Clone alone
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
                     tr,
                     "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default"
                 ) {
-                    self.structs[sid as usize].fields.iter().all(|f| self.implements(f.1, tr))
+                    let fields = &self.structs[sid as usize].fields;
+                    (fields.len() <= 12 || matches!(tr, "Copy" | "Clone" | "Sized")) && fields.iter().all(|f| self.implements(f.1, tr))
                 } else {
                     // The user's `impl<A, B> Tr for (A, B)`: its self type matches t, and its bounds hold (as a struct's)
                     self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr)
@@ -9391,10 +9398,13 @@ impl Program {
                 Some(holds) => holds,
                 None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
             },
-            // (arrays / slices: comparison, Debug and Hash when the element implements them)
-            Ty::Array(e, len) => {
+            // (arrays / slices: comparison, Debug and Hash when the element implements them. core's Default is for
+            // arrays of up to 32 elements, `[T; 0]` whatever T is: `[u8; 33]` has none. Lengths just under
+            // CONST_LEN_BASE stand for const parameters)
+            Ty::Array(_, 0) if tr == "Default" => true,
+            Ty::Array(_, n) if tr == "Default" && n > 32 && n < CONST_LEN_BASE - 256 => false,
+            Ty::Array(e, _) => {
                 tr == "Sized"
-                    || (tr == "Default" && len == 0)
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
                     || self.slice_impl_fits(t, tr)
@@ -9456,6 +9466,9 @@ impl Program {
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
             }
+            // (and `&T: PartialEq` / `Eq`, as core's `impl<A: PartialEq<B>, B> PartialEq<&B> for &A`: `&f64` is no Eq,
+            // `&dyn Fn()` no PartialEq. A reference to a type with parameters, or to `!`, as before)
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "Eq") && !self.has_param(*i) && *i != Ty::Never => self.implements(*i, tr),
             // (raw pointers order and format by their address, and a thin one defaults to null)
             Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
@@ -10036,7 +10049,8 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
-                    "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
+                    // (and NonNull, which is the raw pointer it holds)
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),

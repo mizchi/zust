@@ -6412,6 +6412,18 @@ impl DebugStruct {
     }
 }
 
+// (a text a Debug writes as it is, unquoted: OnceCell's `<uninit>`)
+struct __DbgText {
+    t: &'static str,
+}
+
+impl Debug for __DbgText {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str(self.t);
+        Ok(())
+    }
+}
+
 // debug_tuple / debug_list / debug_set (名前のない要素)
 pub struct DebugTuple {
     f: *mut Formatter,
@@ -16697,6 +16709,14 @@ pub struct JoinHandle<T> {
     th: Thread,
 }
 
+// (as std's: no contents)
+impl<T> Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("JoinHandle { .. }");
+        Ok(())
+    }
+}
+
 impl<T> JoinHandle<T> {
     pub fn join(self) -> Result<T, Box<dyn Any + Send>> {
         let pk = self.pk;
@@ -17768,6 +17788,14 @@ pub struct __Sndr<T> {
     c: Arc<__Chan<T>>,
 }
 
+// (as std's Sender: no contents)
+impl<T> Debug for __Sndr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("Sender { .. }");
+        Ok(())
+    }
+}
+
 // std's errors of the channels: a send's to a receiver that is gone (the value comes back; its Debug does not need
 // T's), a recv's when every sender is gone, a try_recv's
 pub struct SendError<T>(pub T);
@@ -17830,6 +17858,14 @@ pub struct __SyncSndr<T> {
 
 pub struct __Rcvr__<T> {
     c: Arc<__Chan<T>>,
+}
+
+// (as std's Receiver: no contents)
+impl<T> Debug for __Rcvr__<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("Receiver { .. }");
+        Ok(())
+    }
 }
 
 fn __exr_chan<T>(cap: usize) -> Arc<__Chan<T>> {
@@ -18149,6 +18185,23 @@ impl<T> Iterator for __RecvIter<T> {
 pub struct ManuallyDrop<T: ?Sized> {
     // (not `value`: a field of the type it derefs to may have that name, and std's field is private)
     __md_value: T,
+}
+
+// (as std's derived Debug, whose value is held in a MaybeDangling: `ManuallyDrop { value: MaybeDangling(7) }`)
+impl<T: Debug> Debug for ManuallyDrop<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4danuallyDrop").field("value", &__MdShow { p: &self.__md_value as *const T }).finish()
+    }
+}
+
+struct __MdShow<T> {
+    p: *const T,
+}
+
+impl<T: Debug> Debug for __MdShow<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x4daybeDangling").field(unsafe { &*self.p }).finish()
+    }
 }
 
 impl<T> ManuallyDrop<T> {
@@ -19012,6 +19065,20 @@ pub struct UnsafeCell<T> {
     value: T,
 }
 
+// (as std's: no contents, which another may be writing; and the default of what it holds)
+impl<T> Debug for UnsafeCell<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("UnsafeCell { .. }");
+        Ok(())
+    }
+}
+
+impl<T: Default> Default for UnsafeCell<T> {
+    fn default() -> Self {
+        UnsafeCell { value: T::default() }
+    }
+}
+
 impl<T> UnsafeCell<T> {
     pub const fn new(v: T) -> UnsafeCell<T> {
         UnsafeCell { value: v }
@@ -19351,6 +19418,22 @@ fn __exr_unlock(m: *mut u32) {
 impl<T: Default> Default for Mutex<T> {
     fn default() -> Self {
         Mutex::new(T::default())
+    }
+}
+
+// (as std's: the data, under the lock taken without waiting, or the text `"<locked>"` while another holds it)
+impl<T: Debug> Debug for Mutex<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let m = self.__m();
+        let mut d = f.debug_struct("\x4dutex");
+        if __exr_atomic_cas(m, 0, 1) == 0 {
+            d.field("data", &self.val);
+            __exr_unlock(m);
+        } else {
+            d.field("data", &"<locked>");
+        }
+        d.field("poisoned", &false);
+        d.finish_non_exhaustive()
     }
 }
 
@@ -19724,6 +19807,18 @@ pub struct OnceLock<T> {
     __ol_once: Once,
 }
 
+// (as std's: `OnceLock(3)`, or `OnceLock(<uninit>)` before it is set)
+impl<T: Debug> Debug for OnceLock<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4fnceLock");
+        match &self.val {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
+}
+
 // `std::sync::Once`: std's futex Once. The state is 0 not run, 1 running, 3 running with waiters, 2 done, 4 poisoned:
 // the thread that takes it 0 -> 1 runs the closure, the others wait on the futex until it is done. A panic does not
 // unwind, but a spawned thread that panics in the closure poisons it (its waiters wake): `call_once` then panics, as
@@ -19818,6 +19913,18 @@ impl Debug for Once {
 // `std::cell::OnceCell`: whether it is set, and the value (OnceLock's, for one thread)
 pub struct OnceCell<T> {
     val: Option<T>,
+}
+
+// (as std's: `OnceCell(3)`, or `OnceCell(<uninit>)` before it is set)
+impl<T: Debug> Debug for OnceCell<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4fnceCell");
+        match &self.val {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
 }
 
 impl<T> OnceCell<T> {
