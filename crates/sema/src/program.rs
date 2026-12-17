@@ -22489,11 +22489,13 @@ impl Program {
     }
 
     /// The self type a path to an associated item names by its segment before the last (`W::<u16>::new`, `Alias::C`
-    /// of `type Alias = W<u16>`, `Self::C`, `T::C` of a type parameter), modules before it stripped; None when that is
-    /// no type (or a type parameter still)
+    /// of `type Alias = W<u16>`, `Self::C`, `T::C` of a type parameter), modules before it stripped (std's too,
+    /// `std::collections::VecDeque::<u8>::new`); None when that is no type (or a type parameter still)
     pub fn path_self(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<Ty> {
         let n = p.segs.len();
-        if n < 2 || (n > 2 && self.strip_mods_p(&PPath::of(p)).is_none_or(|q| q.segs.len() != 2)) {
+        if n < 2 || (n > 2 && self.strip_mods_p(&PPath::of(p)).is_none_or(|q| q.segs.len() != 2)
+            && !(!p.global && std_module_prefix(p.segs[..n - 2].iter().map(|s| (s.name.as_str(), s.args.is_empty())))))
+        {
             return None;
         }
         let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
@@ -23946,6 +23948,14 @@ fn float_literal(mut expr: &crate::parse::Expr) -> Option<(String, Option<Ty>)> 
     }
     result.extend(digits.chars().filter(|&ch| ch != '_'));
     Some((result, suffix))
+}
+
+/// The segments before a type in a std path to one of its items, `std::collections` of
+/// `std::collections::HashMap::from`: `std`, `core` or `alloc`, then modules, none with type arguments (each segment is
+/// its name and whether it has none)
+pub fn std_module_prefix<'a>(mut segs: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    segs.next().is_some_and(|(s, plain)| plain && matches!(s, "std" | "core" | "alloc"))
+        && segs.all(|(s, plain)| plain && s.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
 /// Integer, bool, char and byte literals (`0x1F_u8` / `true` / `'a'` / `b'a'`)
@@ -26484,6 +26494,15 @@ impl Program {
         if n == 2 && p.segs[0].args && !p.global {
             let mut q = p.clone();
             q.segs[0].args = false;
+            return self.fn_by_p_inner(&q, self_sid);
+        }
+        // (`std::collections::VecDeque::<u8>::new`: a std type's path with the type's arguments, as `VecDeque::<u8>::new`
+        // under a `use`, which the std path below names. The caller reads them, as the path's segment before the last)
+        if n >= 3 && !p.global && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") && p.segs[n - 2].args
+            && p.segs[..n - 2].iter().all(|s| !s.args)
+        {
+            let mut q = p.clone();
+            q.segs[n - 2].args = false;
             return self.fn_by_p_inner(&q, self_sid);
         }
         // (`::std::mem::swap` is `std::mem::swap`)
