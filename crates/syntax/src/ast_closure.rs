@@ -2789,12 +2789,12 @@ fn destructuring_assignees_do_not_move_captures() {
 
 #[cfg(test)]
 #[test]
-fn identifies_direct_field_moves_in_closures() {
+fn identifies_direct_field_capture_candidates() {
     for (source, expected) in [
         ("|| Constructor { field: state.endpoint }", Some("endpoint")),
         ("move || state.1.read()", Some("1")),
         ("|| { let saved = state.endpoint; let state = saved; state.other }", Some("endpoint")),
-        ("|| state.endpoint.read()", None),
+        ("|| state.endpoint.read()", Some("endpoint")),
         ("move || (state.first, state.second)", None),
         ("move || (state.first, state)", None),
         ("move || (state.first, format!(\"{state}\"))", None),
@@ -2805,6 +2805,10 @@ fn identifies_direct_field_moves_in_closures() {
         let captures = owning_field_captures(&closure, &["state".into()]);
         assert_eq!(captures.first().map(|(_, field)| field.as_str()), expected, "{source}");
     }
+    let method_call = crate::parse::parse_expr("|| state.endpoint.read()").unwrap();
+    assert!(!moves_capture_field(&method_call, "state", "endpoint", &|_| false));
+    assert!(moves_capture_field(&method_call, "state", "endpoint", &|name| name == "read"));
+
     let closure = crate::parse::parse_expr("|| (take(state.endpoint), other, pair.right)").unwrap();
     let captures = ["state".to_owned(), "other".to_owned(), "pair".to_owned()];
     assert_eq!(owning_field_captures(&closure, &captures), [(0, "endpoint".to_owned()), (2, "right".to_owned())]);
