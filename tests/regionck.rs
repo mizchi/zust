@@ -19338,6 +19338,24 @@ fn part194_review_deref_bounds_of_gats_qualified_gat_bindings_and_supertrait_mem
 }
 
 #[test]
+fn part194_review_fn_arrows_in_gat_bindings_and_supertrait_chains_to_their_end() {
+    // (the second review of part 194) A supertrait's binding of a generic associated type whose argument is a fn type,
+    // `trait Sub: X<Y<fn() -> u8> = u32>`, binds `Y` (the arrow's `>` closes no argument list), and one of another
+    // member with such a value, `X<Z = fn() -> u8>`, leaves `T::Y<u8>` closed (E0308). A chain of supertraits is
+    // searched to its end, `L9: L8` .. `L0: Base<A = u32>`, of a free fn's bound and an impl method's (one binding
+    // another member, `L0: Base<B = u32>`, leaves `T::A` closed: E0308); a cycle of supertraits is E0391. Each as rustc
+    // 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait X { type Y<V>; }\ntrait Sub: X<Y<fn() -> u8> = u32> {}\nfn ok<T: X + Sub>(a: T::Y<fn() -> u8>) -> u32 {\n    a\n}\n", None, None),
+        ("trait X { type Y<V>; type Z; }\ntrait Sub: X<Z = fn() -> u8> {}\nfn bad<T: X + Sub>(a: T::Y<u8>) -> u32 {\n    a\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Base { type A; type B; }\ntrait L0: Base<A = u32> {}\ntrait L1: L0 {} trait L2: L1 {} trait L3: L2 {} trait L4: L3 {} trait L5: L4 {} trait L6: L5 {} trait L7: L6 {} trait L8: L7 {} trait L9: L8 {}\nfn ok<T: Base + L9>(a: T::A) -> u32 {\n    a\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait L0: Base<A = u32> {}\ntrait L1: L0 {} trait L2: L1 {} trait L3: L2 {} trait L4: L3 {} trait L5: L4 {} trait L6: L5 {} trait L7: L6 {} trait L8: L7 {} trait L9: L8 {}\nstruct S;\nimpl S {\n    fn ok<T: Base + L9>(a: T::A) -> u32 {\n        a\n    }\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait L0: Base<B = u32> {}\ntrait L1: L0 {} trait L2: L1 {} trait L3: L2 {} trait L4: L3 {} trait L5: L4 {} trait L6: L5 {} trait L7: L6 {} trait L8: L7 {} trait L9: L8 {}\nfn bad<T: Base + L9>(a: T::A) -> u32 {\n    a\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait Base { type A; }\ntrait P: Q {}\ntrait Q: P {}\nfn f<T: Base + P>(a: T::A) -> u32 {\n    a\n}\n", Some((2, "cycle detected")), Some((2, "cycle detected"))),
+    ]);
+}
+
+#[test]
 fn part194_review_crate_projections_into_bounds_gat_callee_generics_and_where_clause_projections() {
     // (the crates part 194 first failed: flate2, heapless, rayon) A closure's `e.into()` (and `Into::into`) of an
     // associated type `D::Error` with `type Error: Into<io::Error>` converts by that bound, not by another impl's `From`

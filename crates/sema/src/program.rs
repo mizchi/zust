@@ -17281,15 +17281,22 @@ impl Program {
 
     /// Whether a bound's trait has a supertrait with a binding (`#Eq` of trait_supers: `trait Sub: Sup<Z = Vec<i32>>`,
     /// `where Self: Sup<Z = ..>`), of its own or of a supertrait's: rustc elaborates the bound to it, which gives the
-    /// projection that value
-    fn bound_supers_bind(&self, bound: &str, name: &str, depth: u32) -> bool {
+    /// projection that value. seen: the traits searched, each once, to the chain's end (`L8: L7`, .., `L0: Base<A =
+    /// u32>`), not cut at a depth that would leave a binding unseen
+    fn bound_supers_bind<'a>(&'a self, bound: &str, name: &str, seen: &mut Vec<&'a str>) -> bool {
         let bound = match bound.strip_prefix("for<") {
             Some(rest) => rest.split_once('>').map_or(rest, |x| x.1),
             None => bound,
         };
         let head = bound.split('<').next().unwrap_or(bound).trim().trim_start_matches('?');
         let tail = head.rsplit("::").next().unwrap_or(head);
-        let supers = self.trait_supers.get(head).or_else(|| self.trait_supers.get(tail));
+        let Some((key, supers)) = self.trait_supers.get_key_value(head).or_else(|| self.trait_supers.get_key_value(tail)) else {
+            return false;
+        };
+        if seen.contains(&key.as_str()) {
+            return false;
+        }
+        seen.push(key);
         // (one that binds name itself, `trait Sub: Base<A = u32>` for `T::A`: not one binding another member, `trait Sub:
         // Base<B = u8>`, which leaves `T::A` as closed as it was. A binding the supertraits written do not show, a
         // where clause on Self's, binds any)
@@ -17302,7 +17309,7 @@ impl Program {
                 .peekable();
             written.peek().is_none() || written.any(|s| binds_member(s, name))
         };
-        depth < 8 && supers.is_some_and(|ss| ss.iter().any(|x| x == "#Eq" && binds_name() || !x.starts_with('#') && self.bound_supers_bind(x, name, depth + 1)))
+        supers.iter().any(|x| x == "#Eq" && binds_name() || !x.starts_with('#') && self.bound_supers_bind(x, name, seen))
     }
 
     /// The projection `name` of placeholder base, a type parameter's, is closed (assoc_placeholder_closed). bound: the
@@ -17350,7 +17357,7 @@ impl Program {
             None => {}
         }
         let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
-        if bounds.iter().any(|b| word(b) || self.bound_supers_bind(b, name, 0)) {
+        if bounds.iter().any(|b| word(b) || self.bound_supers_bind(b, name, &mut Vec::new())) {
             return false;
         }
         self.fn_preds.get(&id).is_none_or(|ps| {
@@ -27016,7 +27023,8 @@ fn tidy_type_text(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Bound text s binds associated type name: `Base<B = u8>` binds B, `X<Y<i32> = Vec<i32>>` binds Y (bound_supers_bind)
+/// Bound text s binds associated type name: `Base<B = u8>` binds B, `X<Y<i32> = Vec<i32>>` binds Y, `X<Y<fn() -> u8> =
+/// u32>` too, the `>` of a fn type's arrow closing no argument list (bound_supers_bind)
 fn binds_member(s: &str, name: &str) -> bool {
     let b = s.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -27037,7 +27045,7 @@ fn binds_member(s: &str, name: &str) -> bool {
             while j < b.len() {
                 match b[j] {
                     b'<' => d += 1,
-                    b'>' => {
+                    b'>' if b[j - 1] != b'-' => {
                         d -= 1;
                         if d == 0 {
                             break;
