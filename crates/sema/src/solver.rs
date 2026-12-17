@@ -2384,6 +2384,7 @@ impl<'p> Solver<'p> {
                 let mut markers = Vec::with_capacity(cd.owning_fields.len());
                 // SAFETY: cexpr points into the body the inference runs over.
                 let closure = unsafe { &*cexpr };
+                let edition = self.prog.edition_of_fn(cd.parent);
                 let explicit_move = matches!(closure, crate::parse::Expr::Closure(true, ..));
                 let receiver_call = (!explicit_move).then(|| crate::ast_closure::direct_self_field_call(closure)).flatten();
                 let consumes_receiver = receiver_call.is_some_and(|(field, method)|
@@ -2394,7 +2395,7 @@ impl<'p> Solver<'p> {
                         let (_, field) = fields.next().unwrap();
                         let field_call = cd.captures[i] == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                         if (!field_call || consumes_receiver)
-                            && let Some(projected) = self.prog.closure_capture_field(closure, &cd.captures[i], t, field, explicit_move || consumes_receiver && field_call)
+                            && let Some(projected) = self.prog.closure_capture_field(closure, &cd.captures[i], t, field, explicit_move || consumes_receiver && field_call, edition)
                         {
                             markers.push(Ty::Bool);
                             args.push(projected);
@@ -2406,7 +2407,7 @@ impl<'p> Solver<'p> {
                     // decides it (Program::moved_by_name))
                     let by_value = moved.get(i).copied().unwrap_or(false)
                         || consumes_receiver && cd.captures[i] == "self"
-                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t));
+                        || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t, edition));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
                 for i in free {

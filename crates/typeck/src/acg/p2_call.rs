@@ -6666,7 +6666,7 @@ impl Cx<'_> {
             && crate::ast_closure::moves_capture_places(closure, std::slice::from_ref(name), &|expr, names, _| {
                 !names.is_empty() && self.call_moves_capture(expr, name)
             })
-            || self.prog.capture_moves_by_value(closure, name, ty)
+            || self.prog.capture_moves_by_value(closure, name, ty, self.edition())
     }
 
     /// std's `AsMut<str>` of `recv.as_mut()`: `recv.as_mut_str()` of a String, `&mut *recv` of a str (through `&mut`
@@ -17960,7 +17960,7 @@ impl Cx<'_> {
             let site = crate::ast_closure::move_site_by(c, &caps, &by).or_else(|| {
                 let Expr::Closure(_, _, _, body, _) = c else { return None };
                 let mut site = None;
-                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m), &mut site);
+                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
                 site
             });
             if let Some((n, at)) = site {
