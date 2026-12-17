@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797532203127,
+  "lastUpdate": 1797532211953,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -534371,6 +534371,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/31962533bcbb2998d2645a9305b8aaa84cb0b950"
         },
         "date": 1797529871196,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6573,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "22a190197f285c5f5b20fb9edb019958d5195ff1",
+          "message": "Resolve custom BorrowMut implementations in pinned codec methods (#2133)\n\n* Resolve custom BorrowMut implementations in pinned codec methods\n\n* Exercise SinkExt::send in the Tokio codec regression test",
+          "timestamp": "2026-12-18T03:10:47+09:00",
+          "tree_id": "8ed1380d56eeceaa112b3636df1eddce2d4314d4",
+          "url": "https://github.com/mizchi/zust/commit/22a190197f285c5f5b20fb9edb019958d5195ff1"
+        },
+        "date": 1797532210575,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
