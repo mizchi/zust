@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797529863107,
+  "lastUpdate": 1797529872426,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -534000,6 +534000,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e5f747f40e989155ee0eb81f4ca5f41b8f7b3565"
         },
         "date": 1797527383613,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6573,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31962533bcbb2998d2645a9305b8aaa84cb0b950",
+          "message": "Keep inherited trait arguments in default method projections (#2132)\n\n* Keep inherited trait arguments in default method projections\n\n* Skip inherited type projection without positional supertraits\n\n* Keep inherited projection lookup out of ordinary function bodies",
+          "timestamp": "2026-12-18T02:31:49+09:00",
+          "tree_id": "81d65bfabb7971bc6436f981af58ebc9537b1360",
+          "url": "https://github.com/mizchi/zust/commit/31962533bcbb2998d2645a9305b8aaa84cb0b950"
+        },
+        "date": 1797529871196,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
