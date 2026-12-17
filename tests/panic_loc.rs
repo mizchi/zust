@@ -119,6 +119,23 @@ fn include_keeps_the_lines_after_it() {
     assert_eq!((actual.status.code(), message(&actual.stderr).as_deref()), (Some(101), Some("boom")));
 }
 
+/// A `line!` a local `mod std` exports is that macro, also where `include!` moved the lines after it and `line!()` is
+/// resolved where the code is expanded (#2167): `std::line!()` is 123
+#[test]
+fn include_keeps_a_local_std_line_macro() {
+    let dir = private_dir("panic_include_local_std");
+    let src = "tests/panic_loc/include/local_std_line.rs";
+    let native = dir.join("native");
+    let status = std::process::Command::new("rustc").args(["-Awarnings", "--edition", "2021", src, "-o"]).arg(&native).status().unwrap();
+    assert!(status.success());
+    let binary = dir.join("zust");
+    let options = zustc::session::Options { edition: 2021, ..zustc::session::Options::default() };
+    zustc::session::Session::new(options).build_path(std::path::Path::new(src), "src/main.rs", &binary).unwrap();
+    let (expected, actual) = (std::process::Command::new(&native).output().unwrap(), std::process::Command::new(&binary).output().unwrap());
+    assert_eq!(String::from_utf8_lossy(&expected.stdout), "1 123\n");
+    assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout));
+}
+
 /// The message of a panic: the line after `panicked at <location>:`
 fn message(stderr: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(stderr);

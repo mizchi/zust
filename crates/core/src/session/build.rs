@@ -4369,6 +4369,10 @@ impl Session {
         if !own_map.crate_aliases.is_empty() {
             h.add(&own_map.crate_aliases);
         }
+        // (as in the .fp: the locations after an `include!` follow the included code's lines)
+        if !own_map.included_code.is_empty() {
+            h.add(&own_map.segs);
+        }
         if let Some(spans) = expansion_contexts(own_map) {
             h.add(spans);
         }
@@ -4712,6 +4716,11 @@ impl Session {
             h.add(&cfg_keys[i]);
             let (_, map) = loaded[i].as_mut().unwrap();
             h.add(&text_keys[i]);
+            // (the lines of included code: `line!()` and the locations after an `include!` follow them, also where the
+            //  text does not change: `include!(\n"g.rs"\n)` in place of `include!("g.rs")`)
+            if !map.included_code.is_empty() {
+                h.add(&map.segs);
+            }
             // Configuration blanks root extern declarations. Their aliases still affect resolution.
             if !map.crate_aliases.is_empty() {
                 h.add(&map.crate_aliases);

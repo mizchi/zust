@@ -5080,6 +5080,7 @@ fn expand_joined(
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
     let builtin_reexports = cfg.map_or(&[][..], |cfg| &cfg.builtin_reexports);
     let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
+    let src_lines = SourceLines { source: src, newlines: std::cell::OnceCell::new() };
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
     let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
         || builtin_reexports.iter().any(|(_, builtin)| *builtin == ReexportedBuiltinMacro::ModulePath));
@@ -5465,7 +5466,7 @@ fn expand_joined(
             }
             if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some((start, filename)) = file_macro_expansion(
-                    src, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
+                    &src_lines, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
                     builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::File).map(|(start, _)| start),
                 )
             {
@@ -5476,13 +5477,14 @@ fn expand_joined(
             // (`line!()`: the line in the call's file, where the source's lines are not its files' (cfg::source_lines))
             let line_call = match builtin_reexport {
                 Some((start, ReexportedBuiltinMacro::Line)) => Some(start),
-                None if !source_lines.is_empty() && pm_bang.is_none() => {
+                // (not a `macro_rules!` a path names: `std::line!()` of a local `mod std`)
+                None if !source_lines.is_empty() && pm_bang.is_none() && rules.is_none() => {
                     location_macro_start("line", &std_aliases, b, &toks, i, rules.is_none())
                 }
                 _ => None,
             };
             if close[i + 2] == i + 3 && let Some(start) = line_call {
-                let line = location_source_line(src, &origins, toks[start].1);
+                let line = src_lines.line(&origins, toks[start].1);
                 if let Some(index) = source_lines.partition_point(|&(first, _)| first <= line).checked_sub(1) {
                     let (first, original) = source_lines[index];
                     reps.push((toks[start].1, toks[i + 3].2, format!("{}u32", original + line - first), Vec::new(), None));
@@ -5995,7 +5997,7 @@ fn builtin_reexport_call<'a>(
 /// Resolve a built-in file macro and map its expansion to the original invocation's file.
 #[cold]
 fn file_macro_expansion<'a>(
-    source: &str,
+    source: &SourceLines,
     files: &[(u32, String)],
     origins: &ExpansionOrigins,
     aliases: &MacroAliases<'a>,
@@ -6007,14 +6009,26 @@ fn file_macro_expansion<'a>(
 ) -> Option<(usize, String)> {
     let start = reexport.or_else(|| location_macro_start("file", aliases, text, tokens, call, no_rules))?;
     let offset = tokens[start].1;
-    let line = location_source_line(source, origins, offset);
+    let line = source.line(origins, offset);
     let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
     let (_, filename) = &files[index];
     Some((offset, format!("{filename:?}")))
 }
 
-fn location_source_line(source: &str, origins: &ExpansionOrigins, offset: usize) -> u32 {
-    source.as_bytes()[..origins.source_offset(offset).min(source.len())].iter().filter(|&&byte| byte == b'\n').count() as u32 + 1
+/// The source before the edits, for the line of a location macro's call: its newlines are found once, at the first call
+struct SourceLines<'a> {
+    source: &'a str,
+    newlines: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl SourceLines<'_> {
+    fn line(&self, origins: &ExpansionOrigins, offset: usize) -> u32 {
+        let at = origins.source_offset(offset).min(self.source.len());
+        let newlines = self.newlines.get_or_init(|| {
+            self.source.bytes().enumerate().filter(|&(_, byte)| byte == b'\n').map(|(i, _)| i).collect()
+        });
+        newlines.partition_point(|&newline| newline < at) as u32 + 1
+    }
 }
 
 /// The first token of a direct or imported standard location macro invocation.
