@@ -285,6 +285,11 @@ impl Cx<'_> {
         {
             return Err(self.at(sp.at, m));
         }
+        let return_frame = if self.bk.in_ret != 0 {
+            self.bk.frames.last().map(|frame| (self.bk.frames.len(), frame.len()))
+        } else {
+            None
+        };
         let r = if !self.distinguish_bound_receivers && (!self.env_rigid || self.gen_params.is_empty()) {
             self.method_call_in(e, expected)
         } else {
@@ -294,6 +299,17 @@ impl Cx<'_> {
             r
         };
         self.peek_m = pm;
+        if let (Some((depth, start)), Expr::MethodCall(_, name, ..), Some((id, _))) = (return_frame, e, self.bk.last_call)
+            && r.is_ok() && self.bk_on() && self.bk.frames.len() == depth
+            && self.prog.names[id as usize].path_tail() == Some(name.as_str())
+        {
+            let sig = &self.prog.sigs[id as usize];
+            if sig.has_self && sig.params.first().is_some_and(|&ty| self.prog.pinned_reference(ty).is_some())
+                && let Some(sources) = self.bk.frames.last().and_then(|frame| frame.get(start..))
+            {
+                self.bk.returned_pin_calls.insert(e as *const Expr as usize, sources.to_vec());
+            }
+        }
         // (a method whose result `impl Trait` captures the receiver's or an argument's borrows: the call made last is
         // the method's own when it has the method's name)
         if let (Expr::MethodCall(_, name, ..), Some((id, true))) = (e, self.bk.last_call)
@@ -17353,7 +17369,9 @@ impl Cx<'_> {
     pub(crate) fn recv_apart(&mut self, id: u32, recv_ty: Ty) -> Option<bool> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        if !sig.has_self || matches!(sig.params.first(), Some(Ty::Ref(..)) | None) || sig.ret_from & crate::types::OPAQUE_FROM != 0 {
+        if !sig.has_self || matches!(sig.params.first(), Some(Ty::Ref(..)) | None) || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || regionck::pinned_result_borrows_receiver(prog, sig)
+        {
             return None;
         }
         let pinned = matches!(sig.params[0], Ty::Struct(p) if prog.structs[prog.base_of(p) as usize].name == "Pin"

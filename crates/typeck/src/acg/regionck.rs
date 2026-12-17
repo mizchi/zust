@@ -1361,6 +1361,29 @@ fn adt_bound_regions(prog: &Program, t: Ty, depth: u32) -> bool {
     }
 }
 
+pub(super) fn pinned_result_borrows_receiver(prog: &Program, sig: &crate::program::FnSig) -> bool {
+    if !sig.has_self || sig.ret_from & crate::types::OPAQUE_FROM != 0
+        || sig.params.first().is_none_or(|&ty| prog.pinned_reference(ty).is_none())
+    {
+        return false;
+    }
+    if sig.ret_from & 1 != 0 {
+        return true;
+    }
+    // `fn get(self: Pin<&Self>) -> View` can elide View's lifetime altogether.
+    // A path marker can stand for several lifetimes or none, depending on its resolved type.
+    let codes = sig.regions.as_deref().and_then(|regions| regions.slots.get(sig.params.len()));
+    if let Some(codes) = codes {
+        if !codes.contains(&R_ELIDED_ADT) || codes.iter().any(|&code| code > R_ELIDED_ADT) {
+            return false;
+        }
+        let written = codes.iter().filter(|&&code| code != R_ELIDED_ADT).count();
+        count(prog, sig.ret, 0).is_some_and(|total| total > written)
+    } else {
+        count(prog, sig.ret, 0).is_some_and(|total| total > 0)
+    }
+}
+
 pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     if depth > 24 {
         return None;
@@ -4455,7 +4478,7 @@ impl Cx<'_> {
                 me.late_bound.push(v);
                 v
             })?;
-            if i == 0 && sig.has_self && matches!(pt, Ty::Ref(..)) {
+            if i == 0 && sig.has_self && (matches!(pt, Ty::Ref(..)) || pinned_result_borrows_receiver(prog, sig)) {
                 self_r = t.first().copied();
             }
             inputs.extend(t.iter().copied().filter(|&v| v != STATIC));
@@ -6405,6 +6428,7 @@ impl Cx<'_> {
                 // (of an impl for a primitive or `()`: `impl X for u8 { fn m(&self) -> &u8 }`)
                 || matches!((sig0.params.first(), sig0.self_ty), (Some(Ty::Ref(_, i)), Some(st)) if **i == st && !matches!(st, Ty::Struct(_) | Ty::Param(_) | Ty::Dyn(_)))
                 || matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Dyn(_)))) && prog.names[id as usize].starts_with("__dyn_")
+                || pinned_result_borrows_receiver(prog, sig0)
                 || sig0.trait_of.is_some() && sig0.impl_of.is_none() && matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) && sig0.generics.first().is_some_and(|g| g.0 == "Self"));
         let self_r = if self_ref { ptrees.first().and_then(|t| t.as_ref()).and_then(|t| t.first().copied()).filter(|v| !substituted.contains(v)) } else { None };
         let other_self = sig0.has_self && !self_ref;
