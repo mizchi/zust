@@ -65,6 +65,7 @@ jobs:
       # (a pull request: its merge commit, github.sha; a push: main's commit)
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       # The planner and measuring jobs install from refreshed indices, then compare their toolchain fingerprints.
@@ -157,23 +158,16 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.parts) }}
     name: measure ${{ matrix.side }} (${{ matrix.part }})
     steps:
-      # (the head of a pull request is its merge commit, under refs/pull/N/merge, which is not one of the branches a
-      # full fetch takes: checked out by that ref, then the commit plan saw is made sure of (the ref moves when main
-      # does))
+      # The PR merge ref can move or disappear while a measuring job waits for a runner.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ (matrix.side == 'head' && github.event_name == 'pull_request') && github.ref || matrix.sha }}
+          ref: ${{ matrix.sha }}
           # (the LSP session reads a snapshot of an older commit: git archive)
           fetch-depth: 0
       - name: Check out the planned commit
         env:
           SHA: ${{ matrix.sha }}
         run: |
-          # (each command on its own: `-e` does not stop at the left side of a `&&` that fails)
-          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
-            git fetch -q origin "$SHA"
-            git checkout -q --detach "$SHA"
-          fi
           [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not the planned $SHA"; exit 1; }
           git log -1 --format='measuring %H (%s)'
       - name: Fetch cratebench's crates
@@ -263,6 +257,8 @@ jobs:
     steps:
       # (a pull request: its merge commit, whose bench/kpi_ratchet.txt is main's with the pull request's changes)
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: kpi-*
