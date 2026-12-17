@@ -3234,3 +3234,50 @@ fn main() {
     assert!(ok, "{err}");
     assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n");
 }
+
+#[test]
+fn futures_try_collect_infers_item_and_error_types() {
+    let project = Scratch::new("futures-try-collect");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-try-collect"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::stream::{self, StreamExt, TryStreamExt};
+
+async fn request(id: u32) -> Result<String, String> {
+    Ok(format!("r{id}"))
+}
+
+fn main() {
+    let collected: Result<Vec<String>, String> = block_on(
+        stream::iter(vec![Ok::<_, String>("x".to_string()), Ok("y".to_string())]).try_collect::<Vec<_>>()
+    );
+    println!("{collected:?}");
+
+    let failed = block_on(
+        stream::iter(vec![Ok("x".to_string()), Err("broken".to_string())]).try_collect::<Vec<_>>()
+    );
+    println!("{failed:?}");
+
+    block_on(async {
+        let partial: Result<Vec<_>, _> = stream::iter(1..=2u32).then(request).try_collect().await;
+        println!("{partial:?}");
+    });
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "Ok([\"x\", \"y\"])\nErr(\"broken\")\nOk([\"r1\", \"r2\"])\n");
+}

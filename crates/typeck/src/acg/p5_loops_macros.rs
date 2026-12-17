@@ -3136,6 +3136,25 @@ impl Cx<'_> {
         })
     }
 
+    fn poll_try_match(&mut self, texpr: &Expr, optional: bool) -> R<&'static Expr> {
+        let source = if optional {
+            "match () {
+                ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled)) =>
+                    ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled?)),
+                ::core::task::Poll::Ready(::core::option::Option::None) =>
+                    ::core::task::Poll::Ready(::core::option::Option::None),
+                ::core::task::Poll::Pending => ::core::task::Poll::Pending,
+            }"
+        } else {
+            "match () {
+                ::core::task::Poll::Ready(__exr_polled) => ::core::task::Poll::Ready(__exr_polled?),
+                ::core::task::Poll::Pending => ::core::task::Poll::Pending,
+            }"
+        };
+        let Expr::Match(_, arms) = crate::parse::parse_expr_at(source, expr_start(texpr))? else { unreachable!() };
+        Ok(self.keep_expr(Expr::Match(Box::new(texpr.clone()), arms)))
+    }
+
     /// `e?`: returns None for an Option, or converts a Result's error to the enclosing return type.
     pub(crate) fn try_(&mut self, t: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Try(texpr) = t else { unreachable!() };
@@ -3143,35 +3162,33 @@ impl Cx<'_> {
         if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
             && let Some((_, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
         {
-            let source = if optional {
-                "match () {
-                    ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled)) =>
-                        ::core::task::Poll::Ready(::core::option::Option::Some(__exr_polled?)),
-                    ::core::task::Poll::Ready(::core::option::Option::None) =>
-                        ::core::task::Poll::Ready(::core::option::Option::None),
-                    ::core::task::Poll::Pending => ::core::task::Poll::Pending,
-                }"
-            } else {
-                "match () {
-                    ::core::task::Poll::Ready(__exr_polled) => ::core::task::Poll::Ready(__exr_polled?),
-                    ::core::task::Poll::Pending => ::core::task::Poll::Pending,
-                }"
-            };
-            let Expr::Match(_, arms) = crate::parse::parse_expr_at(source, expr_start(texpr))? else { unreachable!() };
-            let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
-            // The operand's inferred payload can still reflect the enclosing function's result.
-            // Use the actual match binding to infer the Ready arm's type.
+            let expression = self.poll_try_match(texpr, optional)?;
             return self.expr(expression, expected);
         }
         let operand_hint = match self.try_operand_hint(texpr, expected) {
             None => self.try_fallback_hint(texpr, expected),
             h => h,
         };
-        let place = self.scrutinee_as(texpr, operand_hint);
+        let needs_poll_type = matches!(self.ret, Ty::Struct(id) if self.std_struct_name(id) == "Poll")
+            && !is_place_expr(texpr);
+        let (place, sources) = if needs_poll_type {
+            self.bk_frame();
+            let place = self.scrut_place(texpr, operand_hint, &[]);
+            (place, self.bk_frame_end_quiet())
+        } else {
+            (self.scrutinee_as(texpr, operand_hint), vec![])
+        };
         self.try_ok_fallback = false;
         let Some(place) = place? else {
             return Ok((None, Ty::Never));
         };
+        if needs_poll_type && let Some((_, optional)) = prog.poll_try_output(place.ty()) {
+            let expression = self.poll_try_match(texpr, optional)?;
+            return self.match_with_scrutinee(expression, expected, Some((place, sources)));
+        }
+        for source in sources {
+            self.bk.src(source);
+        }
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
         let sflag = self.last_scrut;
         // (a capture held by value, or a local's field, is emptied (zeroed) by the release, which assumes what a

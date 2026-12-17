@@ -220,6 +220,15 @@ impl Cx<'_> {
     }
 
     pub(crate) fn match_(&mut self, m: &Expr, expected: Option<Ty>) -> R<V> {
+        self.match_with_scrutinee(m, expected, None)
+    }
+
+    pub(crate) fn match_with_scrutinee(
+        &mut self,
+        m: &Expr,
+        expected: Option<Ty>,
+        scrutinee: Option<(Place, Vec<borrowck::Src>)>,
+    ) -> R<V> {
         let Expr::Match(scrut, arms) = m else {
             return err(SP, "internal: match_ on a non-match expression");
         };
@@ -242,7 +251,7 @@ impl Cx<'_> {
         };
         if lubbed.is_some() {
             self.lub_fnptr += 1;
-            let r = self.match_(m, lubbed);
+            let r = self.match_with_scrutinee(m, lubbed, scrutinee);
             self.lub_fnptr -= 1;
             return r;
         }
@@ -314,7 +323,7 @@ impl Cx<'_> {
                 if self.rg_on() {
                     self.rg.alias.insert(m as *const Expr as usize, m2);
                 }
-                return self.match_(m2, expected);
+                return self.match_with_scrutinee(m2, expected, scrutinee);
             }
         }
         let mut pats: Vec<&Pat> = arms.iter().map(|a| &a.pat).collect();
@@ -379,11 +388,16 @@ impl Cx<'_> {
         // (what the scrutinee holds flows into the match's value only where an arm binds from it: `match *k { A => &[1],
         // B => &[2] }` holds nothing of k (regex-syntax's ascii_class, whose `impl Iterator` result must capture no
         // lifetime of k). A bare name that is one of the enum's variants binds nothing)
-        self.bk_frame();
-        let sp = self.scrut_place(scrut, scrut_exp, &pats);
-        let ssrcs = self.bk_frame_end_quiet();
-        let Some(place) = sp? else {
-            return Ok((None, Ty::Never));
+        let (place, ssrcs) = if let Some(scrutinee) = scrutinee {
+            scrutinee
+        } else {
+            self.bk_frame();
+            let place = self.scrut_place(scrut, scrut_exp, &pats);
+            let sources = self.bk_frame_end_quiet();
+            let Some(place) = place? else {
+                return Ok((None, Ty::Never));
+            };
+            (place, sources)
         };
         if !ssrcs.is_empty() {
             let variants: Vec<String> = match self.strip_refs(place.ty()) {

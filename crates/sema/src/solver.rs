@@ -1283,7 +1283,7 @@ impl<'p> Solver<'p> {
         }
         let r = self.find(v);
         if let (member, Some(tr)) = crate::ast_types::split_trait_assoc(name)
-            && let Some(component) = self.future_projection_component(v, tr, member, depth)
+            && let Some(component) = self.result_projection_component(v, tr, member, depth)
         {
             return Some(component);
         }
@@ -1481,9 +1481,10 @@ impl<'p> Solver<'p> {
         }
     }
 
-    /// A unique blanket impl exposes a component of its receiver's Future::Output.
-    fn future_projection_component(&mut self, subject: u32, tr: &str, member: &str, depth: u8) -> Option<u32> {
-        let (count, receiver, pattern, component) = self.prog.tdb.future_projection_pattern(tr, member)?;
+    /// A unique blanket impl exposes a component of the Result its receiver projects.
+    fn result_projection_component(&mut self, subject: u32, tr: &str, member: &str, depth: u8) -> Option<u32> {
+        let crate::traits::ResultProjection { parameters, receiver, pattern, component, source_trait, source_member } =
+            self.prog.tdb.result_projection_pattern(tr, member)?;
         let Ty::Struct(pattern_id) = pattern else { return None };
         let pattern_base = self.prog.base_of(pattern_id);
         let [Ty::Param(ok), Ty::Param(error)] = self.prog.structs[pattern_id as usize].args.as_slice() else { return None };
@@ -1493,17 +1494,20 @@ impl<'p> Solver<'p> {
         {
             return None;
         }
-        let member = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
-        let root = self.find(subject);
-        let shape = self.shape[root as usize];
-        // The receiver can contain a closure whose signature and captures are
-        // already known. Resolve such a receiver without defaulting literals.
-        let concrete = match shape {
-            Some(Shape::Known(t)) => Some(t),
-            Some(Shape::Adt(..)) if self.known_in_full_m::<true>(subject, 0, &mut Default::default()) => self.resolve(subject),
-            _ => None,
+        let member = format!("{}{source_trait}:{source_member}", crate::ast_types::TRAIT_ASSOC);
+        let normalized = if source_trait == "Future" {
+            let root = self.find(subject);
+            let shape = self.shape[root as usize];
+            // Resolve a future with known captures without defaulting literals.
+            let concrete = match shape {
+                Some(Shape::Known(t)) => Some(t),
+                Some(Shape::Adt(..)) if self.known_in_full_m::<true>(subject, 0, &mut Default::default()) => self.resolve(subject),
+                _ => None,
+            };
+            concrete.and_then(|t| self.prog.future_output(t)).map(|ty| self.known(ty))
+        } else {
+            None
         };
-        let normalized = concrete.and_then(|t| self.prog.future_output(t)).map(|ty| self.known(ty));
         let output = normalized.or_else(|| self.assoc_var_at(subject, &member, depth + 1))?;
         let root = self.find(output);
         let base = match self.shape[root as usize]? {
@@ -1514,7 +1518,7 @@ impl<'p> Solver<'p> {
         if base != pattern_base {
             return None;
         }
-        let mut vars = vec![None; count];
+        let mut vars = vec![None; parameters];
         vars[receiver as usize] = Some(subject);
         let expected = self.known_g(pattern, &mut vars);
         self.unify(expected, output);
@@ -1669,14 +1673,14 @@ impl<'p> Solver<'p> {
                             self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
                         }).collect::<Option<Vec<_>>>() else { continue };
                         for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
-                            let project_future = args.is_empty() && self.prog.tdb.future_projection_pattern(tr, &member).is_some();
-                            let wanted = if project_future {
+                            let project_result = args.is_empty() && self.prog.tdb.result_projection_pattern(tr, &member).is_some();
+                            let wanted = if project_result {
                                 self.prog.resolve_callable_bound_type(&wanted, &names, generics, None)
                             } else {
                                 self.prog.resolve_g(&wanted, &names)
                             };
                             let Ok(wanted) = wanted else { continue };
-                            let actual = project_future.then(|| self.future_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
+                            let actual = project_result.then(|| self.result_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
                                 match subject {
                                     Some(ty @ Ty::Fn(_)) => self.prog.tdb.infer_closed_fn_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
                                     Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),

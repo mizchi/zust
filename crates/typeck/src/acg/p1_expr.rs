@@ -2397,6 +2397,9 @@ impl Cx<'_> {
                     (Some(Ty::Struct(sid)), Some(output)) if self.prog.is_std_ready(sid) => {
                         self.prog.instantiate(self.prog.base_of(sid), vec![output]).ok().map(Ty::Struct)
                     }
+                    (None, _) => self.texts.await_operand_hints.as_deref()
+                        .and_then(|hints| hints.get(&(e as *const Expr as usize)).copied())
+                        .or(expected),
                     _ => expected,
                 };
                 let (value, ty) = self.expr(future, want)?;
@@ -7880,7 +7883,18 @@ impl Cx<'_> {
                                 }
                                 Some(arg)
                             }).collect::<Option<Vec<_>>>() else { continue };
-                            if let Some(actual) = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args) {
+                            let actual = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args);
+                            let actual = actual.or_else(|| {
+                                // Match a concrete iterator item with a still-open Result shape.
+                                if name != "Item" || !args.is_empty()
+                                    || !matches!(target, Ty::Struct(id) if self.std_struct_name(id) == "Result")
+                                {
+                                    return None;
+                                }
+                                let item = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
+                                (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(item)
+                            });
+                            if let Some(actual) = actual {
                                 let mut candidate = sol.to_vec();
                                 if self.prog.match_ty_exact(target, actual, &mut candidate) {
                                     sol.copy_from_slice(&candidate);
@@ -7916,7 +7930,39 @@ impl Cx<'_> {
         }
         for g in 0..sol.len() {
             let Some(t) = sol[g] else { continue };
-            if !has_hole(self.prog, t) || !sig.generics[g].1.iter().any(|b| b == "__FromIter") {
+            if !has_hole(self.prog, t) {
+                continue;
+            }
+            if !sig.generics[g].1.iter().any(|b| b == "__FromIter") {
+                let Ty::Struct(vec) = t else { continue };
+                if self.std_struct_name(vec) != "Vec" || self.prog.tdb.user.contains("Extend")
+                    || self.prog.structs[vec as usize].args != [Ty::Param(crate::program::HOLE)]
+                    || self.prog.impl_targs.get("Extend").is_some_and(|impls| {
+                        impls.iter().any(|(receiver, _, count)| {
+                            self.prog.match_ty_exact(*receiver, t, &mut vec![None; *count])
+                        })
+                    })
+                {
+                    continue;
+                }
+                let mut bounds = sig.generics[g].1.iter().filter_map(|bound| {
+                    let (tr, arguments) = crate::ast_summary::bound_args(bound)?;
+                    (tr == "Extend").then_some(arguments)
+                });
+                let Some(arguments) = bounds.next() else { continue };
+                let [input] = arguments.as_slice() else { continue };
+                if bounds.next().is_some() {
+                    continue;
+                }
+                let arguments: Vec<_> = sol.iter().map(|s| s.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
+                if let Some(item) = self.prog.signature_projection(sig, input, &names, &arguments)
+                    && !self.prog.has_param(item)
+                    && !matches!(item, Ty::Ref(false, inner) if self.prog.evaluate(*inner, "Copy") != crate::program::Certainty::No)
+                {
+                    if let Ok(vector) = self.prog.instantiate(self.prog.base_of(vec), vec![item]) {
+                        sol[g] = Some(Ty::Struct(vector));
+                    }
+                }
                 continue;
             }
             let item = sol.first().copied().flatten().filter(|&s| !self.prog.has_param(s)).and_then(|s| self.prog.assoc_of(s, "Item"));
