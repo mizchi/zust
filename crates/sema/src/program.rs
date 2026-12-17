@@ -1977,11 +1977,11 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
-fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, names: &FxSet<String>, found: &mut Vec<&'a String>) {
-    let mut collect = |ty| collect_self_projections(ty, self_ty, names, found);
+fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<&'a String>) {
+    let mut collect = |ty| collect_self_projections(ty, self_ty, include, found);
     match ty {
         TySyn::Assoc(base, name) if &**base == self_ty => {
-            if names.contains(name) && !found.contains(&name) {
+            if include(name) && !found.contains(&name) {
                 found.push(name);
             }
         }
@@ -2059,6 +2059,16 @@ fn bound_projection_owner(
         }
     }
     owner
+}
+
+/// Keep a positional supertrait's arguments on an inherited projection.
+fn inherited_trait_projection(p: &Program, trait_name: &str, bound: &str, self_ty: &TySyn, name: &str) -> Option<TySyn> {
+    let (owner, arguments) = bound_projection_owner(p, self_ty, bound, name)?;
+    if owner == trait_name || arguments.is_empty() {
+        return None;
+    }
+    let parts = std::iter::once(self_ty.clone()).chain(arguments).collect();
+    Some(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX)))
 }
 
 /// A conversion's error is selected by its other type, even when the
@@ -5848,11 +5858,24 @@ impl Program {
                     let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
                     let mut names = vec![];
                     for ty in ss.params.iter().chain([&ss.ret]) {
-                        collect_self_projections(ty, self_ty, &bound_projection_names, &mut names);
+                        collect_self_projections(ty, self_ty, &|name| bound_projection_names.contains(name), &mut names);
                     }
                     let mut args = None;
+                    let mut inherited_bound = None;
                     for name in names {
                         if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            if !p.trait_super_args.is_empty()
+                                && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
+                            {
+                                let bound = inherited_bound.get_or_insert_with(|| {
+                                    let params: Vec<_> = sums[header as usize].trait_generics.iter()
+                                        .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
+                                    if params.is_empty() { trait_name.clone() } else { format!("{trait_name}<{}>", params.join(", ")) }
+                                });
+                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, name) {
+                                    own.push((name.clone(), vec![], projection));
+                                }
+                            }
                             continue;
                         }
                         let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
@@ -22159,6 +22182,36 @@ impl Program {
 
     pub fn resolve_env(&self, t: &TySyn, env: &TyEnv) -> R<Ty> {
         self.resolve_env_edition(t, env, self.edition)
+    }
+
+    /// Resolve a type written in a default method with its supertrait's arguments.
+    pub fn resolve_trait_body_type(&self, ty: &TySyn, trait_name: &str, env: &TyEnv, edition: u16) -> R<Ty> {
+        if !self.trait_super_args.is_empty() && syn_has_assoc(ty)
+            && (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
+            && let Some(projection) = self.qualify_inherited_body_projections(ty, trait_name)
+        {
+            return self.resolve_env_edition(&projection, env, edition);
+        }
+        self.resolve_env_edition(ty, env, edition)
+    }
+
+    #[cold]
+    fn qualify_inherited_body_projections(&self, ty: &TySyn, trait_name: &str) -> Option<TySyn> {
+        let self_ty = TySyn::Named("Self".into());
+        let mut names = Vec::new();
+        collect_self_projections(ty, &self_ty, &|name| !name.contains([':', '#']), &mut names);
+        if names.is_empty() {
+            return None;
+        }
+        let bound = match self.trait_params.get(trait_name) {
+            Some(params) => format!("{trait_name}<{}>", params.join(", ")),
+            None => trait_name.to_owned(),
+        };
+        let own: Vec<_> = names.into_iter().filter_map(|name| {
+            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, name)?;
+            Some((name.clone(), vec![], projection))
+        }).collect();
+        (!own.is_empty()).then(|| own_assoc_syn(ty, &self_ty, &own, 0))
     }
 
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {
