@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797534194367,
+  "lastUpdate": 1797534205787,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -534742,6 +534742,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/22a190197f285c5f5b20fb9edb019958d5195ff1"
         },
         "date": 1797532210575,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6573,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f8fd9f76d6141580ec174c97239ffef907bba9d2",
+          "message": "site/compare: apps and libraries measured again on main ff8cb60f4 (#2216)\n\nbench/realworld.py --reps 5 --no-valgrind --tools cargo (the second of two runs) and bench/scenarios.py\n--reps 3, with the zago built from main ff8cb60f4, on the same 4-core container as 41c32e9ba. Every\nincremental scenario of the four apps and the four libraries is still faster than cargo's. The lowest\nare async test (1.05x; 1.21x in the first run), service check (1.14x; 1.04x in the first run), async\nerror (1.17x) and rand error (1.27x).\n\nThe container is slower today and its speed moves: cargo's times are 5-15% longer than on 41c32e9ba, and\nthis zago, timed alternately with another build on the same edits, took 145 ms on service check and\n155 ms on async build, and 167 ms and 164 ms an hour later. Timed alternately with bae3b73ca's zago, it\nis as fast on async build and service check and about 5% slower on async test and service build.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:47:28Z",
+          "tree_id": "2dccb87cf267893f13c743e8f74a2063301f3475",
+          "url": "https://github.com/mizchi/zust/commit/f8fd9f76d6141580ec174c97239ffef907bba9d2"
+        },
+        "date": 1797534204603,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
