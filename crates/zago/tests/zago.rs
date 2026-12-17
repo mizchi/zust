@@ -3087,3 +3087,51 @@ fn proc_macro_dependencies_renamed_to_each_others_names_run_like_cargo() {
     assert!(ok, "zago run: {err}");
     assert_eq!(got, want);
 }
+
+#[test]
+fn an_edit_of_a_reference_impls_header_in_a_library_reaches_its_callers() {
+    // (a method of `impl Raise<..> for &u32` is `u32::__ref_raise`, and its callers name `raise`: their keys hold its
+    // signature (#2198). After an edit of the impl's header in the library, the build calls the new impl, from the
+    // library's fn and from the app's main, and a check of an edit that makes the call an error finds it, after a
+    // build as after a check)
+    let sc = Scratch::new("ref-impl-header");
+    let d = sc.0.clone();
+    let lib = |ty: &str, body: &str, arg: &str| {
+        format!(
+            "pub trait Raise<R> {{\n    fn raise(self, r: R) -> u32;\n}}\n\nimpl<'a> Raise<{ty}> for &'a u32 {{\n    fn raise(self, r: {ty}) -> u32 {{\n        *self + {body}\n    }}\n}}\n\npub fn run() -> u32 {{\n    let x = 5u32;\n    (&x).raise({arg})\n}}\n"
+        )
+    };
+    let main = |arg: &str| format!("use util::Raise;\n\nfn main() {{\n    let x = 5u32;\n    println!(\"{{}} {{}}\", (&x).raise({arg}), util::run());\n}}\n");
+    sc.write(&[
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nutil = { path = \"../util\" }\n"),
+        ("app/src/main.rs", &main("Default::default()")),
+        ("util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("util/src/lib.rs", &lib("u32", "r + 1000", "Default::default()")),
+    ]);
+    let m = d.join("app/Cargo.toml");
+    let t = d.join("t");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &t);
+    assert!(ok, "{err}");
+    for release in [false, true] {
+        let args: &[&str] = if release { &["run", "-r"] } else { &["run"] };
+        sc.write(&[("util/src/lib.rs", &lib("u32", "r + 1000", "Default::default()"))]);
+        let (ok, out, err) = zago(args, &m, &t);
+        assert!(ok && out == "1005 1005\n", "{out}{err}");
+        sc.write(&[("util/src/lib.rs", &lib("String", "r.len() as u32 + 3000", "Default::default()"))]);
+        let (ok, out, err) = zago(args, &m, &t);
+        assert!(ok && out == "3005 3005\n", "{out}{err}");
+    }
+    // (rustc: E0308, `3u16` for the impl's `u8`)
+    let file = d.join("util/src/lib.rs").display().to_string();
+    let want = format!("error: crate `util`: {file}:13:16: mismatched types: expected `u8`, found `u16`");
+    for first in ["run", "check"] {
+        sc.write(&[("app/src/main.rs", &main("3u16")), ("util/src/lib.rs", &lib("u16", "r as u32 + 1000", "3u16"))]);
+        let (ok, out, err) = zago(&[first], &m, &t);
+        assert!(ok, "{out}{err}");
+        sc.write(&[("util/src/lib.rs", &lib("u8", "r as u32 + 1000", "3u16"))]);
+        let (ok, _, err) = zago(&["check"], &m, &t);
+        assert!(!ok && err.contains(&want), "{err}");
+        let (ok, _, err) = zago(&["build"], &m, &t);
+        assert!(!ok && err.contains(&want), "{err}");
+    }
+}

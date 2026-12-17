@@ -560,3 +560,57 @@ fn main() {{ println!("{{}} {{}} {{}}", is_p(&E::P), q(&E::Q {{ n: 5 }}), tag(E:
     assert!(n >= 3, "{n}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A method of an impl for a reference type is named `X::__ref_m` (`impl Raise<u32> for &u32`'s `u32::__ref_raise`),
+/// and a call names `m`: the callers' keys hold its signature (#2198). With the impl's header changed, `main`, the
+/// same, is compiled again (it called the old impl from the cache: a crash, or with -O the old output); and an edit
+/// that makes the call an error is one
+#[test]
+fn reference_impl_header_invalidates_its_callers() {
+    let dir = std::env::temp_dir().join(format!("d2cache_ref_impl_header_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let run = |src: &str, opt: bool, cached: bool| -> Result<String, String> {
+        let mut session = Session::new(Options { jobs: 1, opt, no_cache: !cached, ..Default::default() });
+        if cached {
+            session.load_cache(&cache);
+        }
+        let built = session.build(src, &out).map_err(|e| e.to_string());
+        if cached {
+            session.save_cache(&cache).unwrap();
+        }
+        built?;
+        let result = std::process::Command::new(&out).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        Ok(String::from_utf8(result.stdout).unwrap())
+    };
+    let src = |impls: &[(&str, &str)], call: &str| {
+        let mut s = String::from("trait Raise<R> { fn raise(self, r: R) -> u32; }\n");
+        for (ty, body) in impls {
+            s.push_str(&format!("impl<'a> Raise<{ty}> for &'a u32 {{ fn raise(self, r: {ty}) -> u32 {{ *self + {body} }} }}\n"));
+        }
+        s.push_str(&format!("fn main() {{ let x = 5u32; println!(\"{{}}\", {call}); }}\n"));
+        s
+    };
+    let by_default = "(&x).raise(Default::default())";
+    let p1 = src(&[("u32", "r + 1000")], by_default);
+    let p3 = src(&[("String", "r.len() as u32 + 3000")], by_default);
+    for opt in [false, true] {
+        let _ = std::fs::remove_file(&cache);
+        assert_eq!(run(&p1, opt, true).unwrap(), "1005\n");
+        assert_eq!(run(&p3, opt, true).unwrap(), "3005\n");
+        assert_eq!(run(&p1, opt, true).unwrap(), "1005\n");
+    }
+    // (rustc: E0308, `3u16` for the impl's `u8`)
+    assert_eq!(run(&src(&[("u16", "r as u32 + 1000")], "(&x).raise(3u16)"), false, true).unwrap(), "1008\n");
+    let error = run(&src(&[("u8", "r as u32 + 1000")], "(&x).raise(3u16)"), false, true).unwrap_err();
+    assert!(error.contains("mismatched types"), "{error}");
+    // (two impls the other way round: what a build without the cache makes of the program, whatever that is)
+    let call = "<&u32 as Raise<u16>>::raise(&x, 3u16)";
+    let (a, b) = (("u8", "r as u32"), ("u16", "r as u32 + 1000"));
+    assert_eq!(run(&src(&[b, a], call), false, true).unwrap(), "1008\n");
+    let ab = src(&[a, b], call);
+    assert_eq!(run(&ab, false, true), run(&ab, false, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
