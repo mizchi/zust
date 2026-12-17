@@ -365,6 +365,7 @@ check-pass	associated-types/cache/chrono-scan.rs
 check-pass	associated-types/cache/elision.rs
 compile-fail	associated-types/cache/poison-copy-via-projection.rs
 compile-fail	associated-types/constraint-on-bogus-type-param-in-where-clause.rs
+compile-fail	associated-types/dont-suggest-cyclic-constraint.rs
 compile-fail	associated-types/dont-suggest-self-referential-constraint.rs
 check-pass	associated-types/duplicate-associated-type-resolution-59326.rs
 compile-fail	associated-types/dyn-impl-missing-assoc-type-ice-152668.rs
