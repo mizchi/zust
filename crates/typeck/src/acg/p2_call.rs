@@ -10378,12 +10378,26 @@ impl Cx<'_> {
         // item: by a turbofish (`d::<fn()>(ex)`, decided's bits), the receiver (`W<fn()>`'s `w.m(ex)`) or an argument
         // before it (`d(f, ex)` with `f: fn()`), whose fn pointer type the item coerces to)
         // (a fn of std's, as the prelude has it, has no bound of the program's traits)
+        // (nor of std's that core implements for fn pointers but not for a fn item's own type: `T: Debug` given `foo`
+        // is rustc's "`fn() {foo}` doesn't implement `Debug`", as `T: PartialEq` / `Hash` / `Ord` are; and given
+        // `&foo`, whose reference has these of the item's type, so none)
+        let peel = |mut t: Ty| {
+            let mut refs = 0;
+            while let Ty::Ref(_, i) = t {
+                t = *i;
+                refs += 1;
+            }
+            (t, refs)
+        };
         if let Some((args, skip, decided)) = expressions
-            && !self.prog.tdb.user.is_empty()
+            && (!self.prog.tdb.user.is_empty() || arg_tys.iter().any(|&t| matches!(peel(t).0, Ty::Fn(_))))
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
         {
             for (index, (&pt, &at)) in sig.params.iter().zip(arg_tys).enumerate() {
-                let (Ty::Param(k), Ty::Fn(_)) = (pt, at) else { continue };
+                let (Ty::Param(k), (at, refs)) = (pt, peel(at)) else { continue };
+                if !matches!(at, Ty::Fn(_)) {
+                    continue;
+                }
                 if k < 64 && decided & 1 << k != 0 {
                     continue;
                 }
@@ -10392,12 +10406,19 @@ impl Cx<'_> {
                 // are looked up)
                 let unmet = bounds.iter().find(|b| {
                     let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                    let std_only_of_pointers = matches!(tr.rsplit("::").next().unwrap_or(tr), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug")
+                        && !self.prog.tdb.user.contains(tr);
                     !matches!(tr, "Fn" | "FnMut" | "FnOnce")
-                        && self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr)
+                        && (std_only_of_pointers
+                            || refs == 0 && self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr))
                 });
                 let Some(b) = unmet else { continue };
-                let Some(arg) = index.checked_sub(skip).and_then(|i| args.get(i)) else { continue };
-                let Some(item) = self.fn_item(strip_paren(arg)) else { continue };
+                let Some(mut arg) = index.checked_sub(skip).and_then(|i| args.get(i)).map(|&a| strip_paren(a)) else { continue };
+                for _ in 0..refs {
+                    let Expr::Ref(_, inner) = arg else { break };
+                    arg = strip_paren(inner);
+                }
+                let Some(item) = self.fn_item(arg) else { continue };
                 if self.prog.sigs[item as usize].is_generic() {
                     continue;
                 }
@@ -10413,12 +10434,21 @@ impl Cx<'_> {
                 if let Some(hint) = ret_hint && !args.iter().any(|&a| a as *const Expr as usize == self.hint_args) {
                     let mut by_ret = vec![None; sig.generics.len()];
                     self.prog.match_ty(sig.ret, hint, &mut by_ret);
-                    if matches!(by_ret[k as usize], Some(Ty::Fn(_))) {
+                    if by_ret[k as usize].is_some_and(|t| matches!(peel(t).0, Ty::Fn(_))) {
                         continue;
                     }
                 }
-                let name = self.prog.names[item as usize].path_tail().unwrap_or("");
-                return err(span, format!("the trait bound `{} {{{name}}}: {b}` is not satisfied (E0277)", self.prog.tn(at)));
+                let name = self.fn_item_shown(item);
+                let shown = format!("{} {{{name}}}", self.prog.tn(at));
+                // (std's traits in rustc's words: `T: PartialEq` given `foo` is "can't compare `fn() {foo}` with `fn()
+                // {foo}`", `T: Debug` "`fn() {foo}` doesn't implement `Debug`")
+                let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                let msg = match tr.path_tail().unwrap_or(tr) {
+                    "PartialEq" | "PartialOrd" if b == tr && !self.prog.tdb.user.contains(tr) => format!("can't compare `{shown}` with `{shown}` (E0277)"),
+                    "Debug" if !self.prog.tdb.user.contains(tr) => format!("`{shown}` doesn't implement `Debug` (E0277)"),
+                    _ => format!("the trait bound `{shown}: {b}` is not satisfied (E0277)"),
+                };
+                return err(span, msg);
             }
         }
         // 引数から決まらない型パラメータは期待される戻り値型から (`let s: S<i64> = S::new()`)

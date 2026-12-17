@@ -3468,7 +3468,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // Slice and collection accessors can produce a raw pointer for Debug formatting.
         let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
-        if inferred_pointer || sc.has("*const") || sc.has("*mut") {
+        // (and a fn pointer's `{:?}`, its address, where the program writes a fn pointer type)
+        if inferred_pointer || sc.has("*const") || sc.has("*mut") || sc.has("fn(") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -3934,6 +3935,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
+    }
+    // (a raw or fn pointer's `hash`, its own or a derived Hash's of its field, where the program writes one's type or a
+    // NonNull: the helpers that write its address to the hasher)
+    if (need.contains("hash") || sc.has("Hash")) && (sc.has("*const") || sc.has("*mut") || sc.has("fn(") || need.contains("NonNull")) {
+        need.extend(["__exr_addr_hash", "__exr_addr_meta_hash"]);
     }
     if need.contains("BuildHasher") {
         need.insert("build_hasher");
@@ -5505,6 +5511,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
+                    // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
+                    && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
                     && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
                 {

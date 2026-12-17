@@ -18987,6 +18987,33 @@ impl<T: ?Sized> Pointer for NonNull<T> {
     }
 }
 
+// (a raw or fn pointer's Hash, as std's: its address by `write_usize`, and a fat one's metadata after it. acg calls them
+// for `p.hash(state)`)
+fn __exr_addr_hash<H: Hasher>(a: usize, state: &mut H) {
+    state.write_usize(a);
+}
+fn __exr_addr_meta_hash<H: Hasher>(a: usize, m: usize, state: &mut H) {
+    state.write_usize(a);
+    state.write_usize(m);
+}
+
+// (it orders and hashes its address, as std's, whatever T is)
+impl<T: ?Sized> PartialOrd for NonNull<T> {
+    fn partial_cmp(&self, other: &NonNull<T>) -> Option<Ordering> {
+        Some((self.p as *mut u8 as usize).cmp(&(other.p as *mut u8 as usize)))
+    }
+}
+impl<T: ?Sized> Ord for NonNull<T> {
+    fn cmp(&self, other: &NonNull<T>) -> Ordering {
+        (self.p as *mut u8 as usize).cmp(&(other.p as *mut u8 as usize))
+    }
+}
+impl<T: ?Sized> Hash for NonNull<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.p as *mut u8 as usize);
+    }
+}
+
 // (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
 impl<T: ?Sized> Debug for NonNull<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
