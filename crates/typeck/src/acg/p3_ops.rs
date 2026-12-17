@@ -3398,32 +3398,51 @@ impl Cx<'_> {
                 } else {
                     ident_of(p).unwrap().to_string()
                 };
+                // (an instance of a generic impl's constant the path writes the arguments of, `<Succ<Zero>>::VALUE`
+                // with `impl<N: Nat> Nat for Succ<N> { const VALUE: usize = N::VALUE + 1; }`: the expression, as
+                // the constant's name alone leaves N unbound)
+                let written_args = match e {
+                    Expr::Path(Some(owner), _) => !matches!(&**owner, crate::parse::Ty::Path(None, q) if q.segs.iter().all(|s| s.args.is_empty())),
+                    Expr::Path(None, p) => p.segs[..p.segs.len().saturating_sub(1)].iter().any(|s| !s.args.is_empty()),
+                    _ => false,
+                };
+                // (and one of impls for several instances, `<W<(u8,)> as Len>::V` beside `impl Len for W<u8>`: the
+                // instance's)
+                if written_args && self.const_of(e).is_some_and(|ci| {
+                    self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params) || self.prog.const_group.contains_key(&ci)
+                }) {
+                    return self.array_len_expr(e);
+                }
                 let ts = crate::types::TySyn::Array(Box::new(crate::types::TySyn::Prim(Ty::U8)), crate::types::ArrLen::Const(name));
                 match self.prog.resolve(&ts) {
                     Ok(Ty::Array(_, n)) => Ok(n),
                     Ok(_) => unreachable!(),
-                    Err(er) => err(SP, er),
+                    // (a trait's default that names Self's associated types, `B::VALUE` with `const VALUE: usize =
+                    // Self::MyA::VALUE;`: the expression, of B)
+                    Err(er) => self.array_len_expr(e).or_else(|_| err(SP, er)),
                 }
             }
             e => match crate::ast_summary::const_int(e) {
                 Ok(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
-                Err(_) => {
-                    // (an expression over other consts: Program evaluates its text)
-                    // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
-                    let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
-                        t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
-                        t => crate::types::TySyn::Named(self.prog.tn(t)),
-                    });
-                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
-                        .or_else(|er| err(SP, self.item_line_err(er)))?;
-                    match self.resolve_body_ty(&ts) {
-                        Ok(Ty::Array(_, n)) => Ok(n),
-                        Ok(_) => err(SP, "array length must be a literal or a const"),
-                        Err(er) => err(SP, er),
-                    }
-                }
+                Err(_) => self.array_len_expr(e),
                 _ => err(SP, "array length must be a literal or a const"),
             },
+        }
+    }
+
+    /// An array length that is an expression over other consts: Program evaluates its text
+    fn array_len_expr(&self, e: &Expr) -> R<u32> {
+        // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
+        let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
+            t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
+            t => crate::types::TySyn::Named(self.prog.tn(t)),
+        });
+        let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
+            .or_else(|er| err(SP, self.item_line_err(er)))?;
+        match self.resolve_body_ty(&ts) {
+            Ok(Ty::Array(_, n)) => Ok(n),
+            Ok(_) => err(SP, "array length must be a literal or a const"),
+            Err(er) => err(SP, er),
         }
     }
 

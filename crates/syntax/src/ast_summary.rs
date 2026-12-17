@@ -6625,6 +6625,13 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
             || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
                 && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
                     !bound.contains(['<', '('])
+                }))
+            // (a value of a type parameter with a trait of its own, whose constants the body reads:
+            // `const fn output<T: MyTrait>(_: T) -> usize { <T as MyTrait>::ASSOC }`, given an opaque
+            // `impl MyTrait` value in an array length (impl-trait/in-ctfe))
+            || !sig.params.is_empty()
+                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
+                    !bound.starts_with(CONST_GENERIC) && !bound.contains(['<', '('])
                 })))
         && let Some(parameters) = fs.params.iter().map(|(pattern, _)| match pattern {
             Pat::Ident(false, _, name, None) => Some(name.clone()),
