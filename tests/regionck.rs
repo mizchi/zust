@@ -23367,3 +23367,44 @@ fn part217_std_trait_bounds_accepted() {
         ("#![allow(dead_code, unused)]\nfn f<T>(mut x: T, y: T) where T: Iterator + Clone {\n    let _ = x.clone().count();\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part218_std_methods_and_impls_in_instances() {
+    // std's methods and impls that the prelude lacked: `Neg::neg` and `Not::not` as methods of scalars,
+    // `Index::index` of vectors and slices, `nth_back`, `vec::IntoIter: FusedIterator`, `String: BorrowMut<str>`,
+    // `TryFrom` widenings in instances and scalar methods through `Box` were false errors. The error rows keep
+    // the gates: the trait must be imported or bound, `u8` has no `neg`, `StepBy` is not fused.
+    part118_cases(&[
+        ("#![allow(dead_code, unused)]\nfn f<T: DoubleEndedIterator>(mut x: T, y: T) {\n    let _ = x.nth_back(0);\n}\nfn call() {\n    f(vec![1u8].into_iter(), vec![1u8].into_iter());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(mut x: T, y: T) {\n    let _ = x.next();\n}\nfn call() {\n    f(vec![1u8].into_iter(), vec![1u8].into_iter());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(mut x: T, y: T) {\n    let _ = x.fuse();\n}\nfn call() {\n    f(vec![1u8].into_iter(), vec![1u8].into_iter());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(mut x: T, y: T) {\n    let _ = x.count();\n}\nfn call() {\n    f(vec![1u8].into_iter(), vec![1u8].into_iter());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: TryFrom<u8>>(mut x: T, y: T) {\n    let _ = T::try_from(1u8);\n}\nfn call() {\n    f(1u16, 1u16);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: TryFrom<u8>>(mut x: T, y: T) {\n    let _: Result<T, _> = 1u8.try_into();\n}\nfn call() {\n    f(1u16, 1u16);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::borrow::BorrowMut<str>>(mut x: T, y: T) {\n    let _: &mut str = x.borrow_mut();\n}\nfn call() {\n    f(String::new(), String::new());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::borrow::BorrowMut<str>>(mut x: T, y: T) {\n    let _: &str = x.borrow();\n}\nfn call() {\n    f(String::new(), String::new());\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::Neg<Output = T>>(mut x: T, y: T) {\n    let _: T = x.neg();\n}\nfn call() {\n    f(1i8, 1i8);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::AddAssign>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn call() {\n    f(1u8, 1u8);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::Index<usize>>(mut x: T, y: T) {\n    let _ = x.index(0);\n}\nfn call() {\n    f(vec![1u8], vec![1u8]);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::Deref<Target = u8>>(mut x: T, y: T) {\n    let _ = x.pow(2);\n}\nfn call() {\n    f(Box::new(1u8), Box::new(1u8));\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::Deref<Target = u8>>(mut x: T, y: T) {\n    let _ = x.checked_add(1);\n}\nfn call() {\n    f(Box::new(1u8), Box::new(1u8));\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nuse std::ops::Neg;\nfn g() {\n    let _ = 1i8.neg();\n    let _ = 2.5f64.neg();\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nuse std::ops::Not;\nfn g() {\n    let _ = 5u8.not();\n    let _ = true.not();\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nuse std::ops::Index;\nfn g() {\n    let v = vec![1u8, 2];\n    let _ = v.index(0);\n    let _ = [1u8, 2].index(1);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let mut it = vec![1u8, 2, 3].into_iter();\n    let _ = it.nth_back(1);\n    let _ = it.next();\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let b = Box::new(7u8);\n    let _ = b.pow(2);\n    let r = &b;\n    let _ = r.checked_add(1);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: TryFrom<u16>>(x: T) {\n    let _ = T::try_from(300u16);\n}\nfn call() {\n    f(1u8);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(x: T) {}\nfn call() {\n    let v = vec![1u8];\n    f(v.iter().map(|x| x + 1));\n    f(\"ab\".chars());\n    f(0..3u8);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::borrow::BorrowMut<[u8]>>(mut x: T) {\n    let _: &mut [u8] = x.borrow_mut();\n}\nfn call() {\n    f(vec![1u8]);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::IndexMut<usize, Output = u8>>(mut x: T) {\n    *x.index_mut(0) = 2;\n    let _ = x.index(0);\n}\nfn call() {\n    f(vec![1u8]);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::ops::Not<Output = T>>(x: T) -> T {\n    x.not()\n}\nfn call() {\n    f(true);\n    f(3u32);\n}\n", None, None),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let _ = 1i8.neg();\n}\n", Some((3, "no method")), Some((3, "no method"))),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let v = vec![1u8];\n    let _ = v.index(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
+        ("#![allow(dead_code, unused)]\nuse std::ops::Neg;\nfn g() {\n    let _ = 1u8.neg();\n}\n", Some((4, "no method")), Some((4, "no method"))),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", Some((4, "FusedIterator")), Some((4, "FusedIterator"))),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let mut it = std::iter::from_fn(|| Some(1u8));\n    let _ = it.nth_back(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
+        ("#![allow(dead_code, unused)]\nfn g() {\n    let mut x = 1u8;\n    x.add_assign(2);\n}\n", Some((4, "no method")), Some((4, "no method"))),
+        ("#![allow(dead_code, unused)]\nfn f<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn call() {\n    f(1u8, 2u8);\n}\n", Some((3, "no method")), Some((3, "no method"))),
+        ("#![allow(dead_code, unused)]\nfn f<T: std::borrow::Borrow<str>>(mut x: T) {\n    let _: &mut str = x.borrow_mut();\n}\nfn call() {\n    f(String::new());\n}\n", Some((3, "no method")), Some((3, "no method"))),
+    ]);
+}

@@ -4938,6 +4938,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("DoubleEndedIterator") {
         need.insert("Iterator");
     }
+    // (`it.nth_back(n)` of the prelude's iterators, which give next_back as their own method: acg calls
+    // `__exr_nth_back(&mut it, n)`)
+    if sc.has(".nth_back") {
+        need.extend(["__exr_nth_back", "next_back", "Iterator"]);
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")

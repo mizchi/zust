@@ -10100,8 +10100,14 @@ impl Cx<'_> {
                 }
                 // (`Self::Value::try_from(x)` / `T::A::try_from(x)`: the integer type the associated type is here,
                 // serde's `int_to_int!` visitors)
+                // (and `T::try_from(x)` of a concrete instance of a generic fn, `fn f<T: TryFrom<u8>>` with T = u16: the
+                // integer type T is here)
+                let instance_param = n == 2 && self.concrete_generic_inst && p.segs[0].args.is_empty()
+                    && self.prog.sigs.get(self.root as usize).is_some_and(|sig| sig.generics.iter().any(|(g, _)| *g == p.segs[0].name));
                 let t = if n == 2 && p.segs[0].name == "Self" && self.callee(func).is_none() {
                     self.path_self_ty(p)
+                } else if instance_param {
+                    self.env.params.iter().find(|(g, _)| *g == p.segs[0].name).map(|g| g.1)
                 } else if n == 2 {
                     Ty::from_suffix(&p.segs[0].name)
                 } else {
@@ -10119,7 +10125,7 @@ impl Cx<'_> {
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
-                    if n == 2 && p.segs[0].name == "Self"
+                    if n == 2 && (p.segs[0].name == "Self" || instance_param)
                         && self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
                         && let Some(rt) = self.result_of(t, "Infallible")
                     {

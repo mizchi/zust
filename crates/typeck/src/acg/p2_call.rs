@@ -4272,6 +4272,107 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`b.pow(2)` of a local `Box<u8>` (or a reference to one): the integer's inherent method, which rustc's lookup
+        // reaches through the Box's Deref, `(*b).pow(2)`; not a trait method a Box has too, `b.max(c)` of `Box<u8>: Ord`.
+        // Of a local only: the type of another receiver is a lookup at every method call)
+        if let Some(t) = local_ty
+            && let Ty::Box(inner) = self.strip_refs(t)
+            && inner.is_int()
+            && !matches!(&method[..], "min" | "max" | "clamp" | "try_into")
+            && super::p4_methods::INT_BUILTINS.contains(&&method[..])
+            && self.prog.prim_self_method(*inner, method).is_none()
+        {
+            let mut place = Expr::Unary("*".into(), Box::new(paren((*recv).clone())), crate::parse::Span::default());
+            let mut through = t;
+            while let Ty::Ref(_, i) = through {
+                place = Expr::Unary("*".into(), Box::new(paren(place)), crate::parse::Span::default());
+                through = *i;
+            }
+            let call: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(place)), method.to_string(), gargs.clone(), margs.clone(), msp));
+            // (the deref's type, which the inference of the body did not see)
+            if let Expr::MethodCall(r, ..) = call {
+                self.lets.insert(&**r as *const Expr as usize, *inner);
+                self.lets.insert(strip_paren(r) as *const Expr as usize, *inner);
+            }
+            return self.expr(call, expected);
+        }
+        // (`it.nth_back(n)` of a prelude iterator, whose next_back is its own method (no impl of DoubleEndedIterator):
+        // std's default method, `__exr_nth_back(&mut it, n)`, when neither the type nor a trait of the program gives one)
+        if method == "nth_back" && margs.len() == 1 && gargs.is_empty()
+            && let Some(t) = self.peek(recv)
+            && let Ty::Struct(sid) = self.strip_refs(t)
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && self.prog.method(sid, "nth_back").is_none()
+            && self.prog.method(sid, "next_back").is_some()
+            && self.prog.fns_named("__exr_nth_back").is_some()
+            && !self.prog.fns_named("nth_back").is_some_and(|fs| fs.iter().any(|&c| self.prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)))
+        {
+            let it = match t {
+                Ty::Ref(true, _) => (*recv).clone(),
+                _ => Expr::Ref(true, Box::new(paren((*recv).clone()))),
+            };
+            let mut callee = crate::acg::path_of("__exr_nth_back");
+            callee.pos = msp.at;
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![it, margs[0].clone()]));
+            return self.expr(call, expected);
+        }
+        // (`v.index(i)` / `v.index_mut(i)` of std's Vec, VecDeque, String, HashMap, BTreeMap, a slice, an array or a str:
+        // std's Index / IndexMut, `&v[i]` / `&mut v[i]`, when the type has no method of that name and the trait is in
+        // scope: imported, or, in a concrete instance of a generic fn, named by the bound of the receiver's parameter)
+        if margs.len() == 1 && gargs.is_empty() && matches!(&method[..], "index" | "index_mut") {
+            let bit = if method == "index" { 3 } else { 2 };
+            let bound_names = |b: &String| {
+                let head = b.split('<').next().and_then(|b| b.rsplit("::").next()).map(str::trim);
+                crate::program::index_trait_bit(head.unwrap_or("")) & bit != 0
+            };
+            let in_scope = self.prog.index_imports & bit != 0
+                || self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names));
+            // (std indexes a sequence by a `usize` or a range only: by another key, `[T; N]: Index<K>` is an impl of
+            // the program's or an error, which the method lookup gives)
+            let prelude_struct = |sid: u32| {
+                let base = self.prog.base_of(sid);
+                self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            };
+            let std_key = || match self.peek(&margs[0]) {
+                Some(Ty::Struct(sid)) => prelude_struct(sid),
+                Some(t) => t.is_int(),
+                None => true,
+            };
+            let indexed = in_scope && match self.peek(recv).map(|t| self.strip_refs(t)) {
+                Some(Ty::Slice(_) | Ty::Array(..) | Ty::Str) => std_key(),
+                Some(Ty::Struct(sid)) => {
+                    let name = self.prog.structs[self.prog.base_of(sid) as usize].name.as_str();
+                    prelude_struct(sid)
+                        && matches!(name, "Vec" | "VecDeque" | "String" | "HashMap" | "BTreeMap")
+                        && self.prog.method(sid, method).is_none()
+                        && (matches!(name, "HashMap" | "BTreeMap") || std_key())
+                }
+                _ => false,
+            };
+            if indexed {
+                let ix = Expr::Index(Box::new(paren((*recv).clone())), Box::new(margs[0].clone()), msp);
+                let r: &Expr = self.keep_expr(Expr::Ref(method == "index_mut", Box::new(ix)));
+                return self.expr(r, expected);
+            }
+        }
+        // (`x.neg()` / `x.not()` of a signed number, a float, an integer or a bool: std's Neg / Not, the unary operator,
+        // when no trait of the program gives the number that method and the trait is in scope: imported, or, in a
+        // concrete instance of a generic fn, named by the bound of the receiver's parameter)
+        if margs.is_empty() && gargs.is_empty() && matches!(&method[..], "neg" | "not") {
+            let tr = if method == "neg" { "Neg" } else { "Not" };
+            let bound_names = |b: &String| b.split('<').next().and_then(|b| b.rsplit("::").next()).is_some_and(|b| b.trim() == tr);
+            let in_scope = self.prog.op_imports & crate::program::op_trait_bit(tr) != 0
+                || self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names));
+            if in_scope && let Some(t) = self.peek(recv) {
+                let given = if method == "neg" { t.signed() || t.is_float() } else { t.is_int() || t == Ty::Bool };
+                if given && self.prog.prim_self_method(t, method).is_none() {
+                    let op = if method == "neg" { "-" } else { "!" };
+                    let u = Expr::Unary(op.to_string(), Box::new(paren((*recv).clone())), msp);
+                    let u: &Expr = self.keep_expr(u);
+                    return self.expr(u, expected);
+                }
+            }
+        }
         // (`15_isize.add(6)` with `use std::ops::Add`: the operator trait's method on a number is the operator, when no
         // trait of the program gives the number that method)
         if margs.len() == 1 && gargs.is_empty() {
@@ -4313,7 +4414,12 @@ impl Cx<'_> {
                 "shr_assign" => (">>", "ShrAssign"),
                 _ => ("", ""),
             };
-            if self.prog.op_assign_imports & crate::program::op_assign_trait_bit(tr) != 0 {
+            // (or, in a concrete instance of a generic fn, the receiver is a parameter whose bound names the trait:
+            // `fn f<T: AddAssign>(mut x: T, y: T) { x.add_assign(y) }` called with a u8)
+            let bound_names = |b: &String| b.split('<').next().and_then(|b| b.rsplit("::").next()).is_some_and(|b| b.trim() == tr);
+            if self.prog.op_assign_imports & crate::program::op_assign_trait_bit(tr) != 0
+                || !tr.is_empty() && self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names))
+            {
                 let place = match self.peek(recv) {
                     Some(t) if t.is_int() || t.is_float() => Some((t, (*recv).clone())),
                     Some(Ty::Ref(true, t)) if t.is_int() || t.is_float() => Some((*t, Expr::Unary("*".into(), Box::new(paren((*recv).clone())), crate::parse::Span::default()))),
@@ -6893,7 +6999,8 @@ impl Cx<'_> {
             bs.iter().find_map(|b| {
                 let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                 let (tr, rest) = b.split_once('<')?;
-                (tr.rsplit("::").next() == Some("Borrow")).then(|| rest.strip_suffix('>').map(str::to_string)).flatten()
+                // (BorrowMut<Q>'s supertrait is Borrow<Q>)
+                matches!(tr.rsplit("::").next(), Some("Borrow" | "BorrowMut")).then(|| rest.strip_suffix('>').map(str::to_string)).flatten()
             })
         });
         // (or any of the fn's parameters bounded by Borrow, written as a path (`P: core::borrow::Borrow<Properties>`),
@@ -6901,7 +7008,7 @@ impl Cx<'_> {
         // IntoIterator<Item = P>` (regex-syntax's `Properties::union`))
         let any_bound = || {
             self.prog.sigs.get(self.root as usize).is_some_and(|sg| {
-                sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().rsplit("::").next() == Some("Borrow"))))
+                sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Borrow" | "BorrowMut")))))
             })
         };
         if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
@@ -6986,7 +7093,7 @@ impl Cx<'_> {
                 bs.iter().find_map(|b| {
                     let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
                     let (tr, rest) = b.split_once('<')?;
-                    if tr.rsplit("::").next() != Some("Borrow") {
+                    if !matches!(tr.rsplit("::").next(), Some("Borrow" | "BorrowMut")) {
                         return None;
                     }
                     let x = rest.strip_suffix('>')?;

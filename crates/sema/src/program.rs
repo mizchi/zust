@@ -971,6 +971,14 @@ pub fn op_trait_bit(name: &str) -> u16 {
     TRAITS.iter().position(|&trait_name| trait_name == name).map_or(0, |index| 1 << index)
 }
 
+pub fn index_trait_bit(name: &str) -> u16 {
+    match name {
+        "Index" => 1,
+        "IndexMut" => 2,
+        _ => 0,
+    }
+}
+
 pub fn op_assign_trait_bit(name: &str) -> u16 {
     const TRAITS: [&str; 10] = [
         "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
@@ -1315,6 +1323,9 @@ pub struct Program {
     /// too; of the whole program, not each scope's): where one is, `x.add(1)` may be the trait's beside an inherent
     /// `add` (self_method_at)
     pub op_imports: u16,
+    /// Std's Index (bit 1) and IndexMut (bit 2) imported by the program (index_trait_bit; of the whole program): where
+    /// one is, `v.index(0)` of a Vec, slice, array, str or String is std's, `&v[0]`
+    pub index_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
@@ -4291,6 +4302,7 @@ impl Program {
             fmt_scopes: vec![],
             op_assign_imports: 0,
             op_imports: 0,
+            index_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
             borrow_name_scopes: vec![],
@@ -7997,7 +8009,8 @@ impl Program {
             && let Some((_, args)) = crate::ast_summary::bound_args(tr)
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
-            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other])).or_else(|| {
+            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other]))
+                .or_else(|| self.std_lossless_try_error(t, head, &[other])).or_else(|| {
                 if head == "TryInto" {
                     self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
                 } else {
@@ -8130,6 +8143,33 @@ impl Program {
             {
                 Some(true)
             }
+            // (std's FusedIterator of the prelude's iterators that std makes one, which the prelude does not write out:
+            // the collections' and strings' own iterators, ranges, Empty / Once; Fuse always; and the adapters std makes
+            // one over an iterator that is one (their first argument). `vec.into_iter()` for a `T: FusedIterator`)
+            (Ty::Struct(sid), "FusedIterator")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "next").is_some() =>
+            {
+                const LEAVES: &[&str] = &[
+                    "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
+                    "IntoKeys", "IntoValues", "Range", "RangeInclusive", "RangeFrom", "Empty", "Once", "OptIter", "Lines",
+                    "SplitWhitespace", "Windows", "Chunks", "Fuse",
+                ];
+                const ADAPTERS: &[&str] = &[
+                    "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
+                    "Inspect", "SkipWhile", "TakeWhile",
+                ];
+                let name = base_name(t)?;
+                if LEAVES.contains(&name) {
+                    Some(true)
+                } else if ADAPTERS.contains(&name) {
+                    self.structs[sid as usize].args.first().map(|&inner| self.implements(inner, tr))
+                } else {
+                    None
+                }
+            }
+            (Ty::Ref(true, i), "FusedIterator") => Some(self.implements(*i, tr)),
             // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
             // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
             // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
@@ -20216,6 +20256,26 @@ impl Program {
         }
         let &id = self.struct_index.get("TryFromIntError")?;
         self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
+    }
+
+    /// Std's lossless conversions between primitives (`u16: From<u8>`) give `TryFrom` / `TryInto` by its blanket
+    /// `impl<T, U: Into<T>> TryFrom<U> for T`, whose error is `Infallible`.
+    fn std_lossless_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let [other] = args else { return None };
+        if self.user_traits.contains(tr) {
+            return None;
+        }
+        let (source, target) = match tr {
+            "TryFrom" => (*other, ty),
+            "TryInto" => (ty, *other),
+            _ => return None,
+        };
+        let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
+        if !prim(source) || !prim(target) || source == target || !prim_from(source, target) {
+            return None;
+        }
+        let &sid = self.struct_index.get("Infallible")?;
+        self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
     }
 
     /// The concrete `TryFrom<Source> for Target` used by the standard blanket `TryInto` impl.

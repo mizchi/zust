@@ -5308,6 +5308,19 @@ impl<I: Iterator> Rev<I> {
     }
 }
 
+// (`it.nth_back(n)` of an iterator whose next_back is its own method, as the prelude's are (acg's rewrite): std's
+// default, n items off the back and then the next one)
+pub fn __exr_nth_back<I: Iterator>(it: &mut I, n: usize) -> Option<I::Item> {
+    let mut n = n;
+    while let Some(x) = it.next_back() {
+        if n == 0 {
+            return Some(x);
+        }
+        n -= 1;
+    }
+    None
+}
+
 pub struct StepBy<I> {
     iter: I,
     step: usize,

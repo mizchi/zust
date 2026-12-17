@@ -4704,7 +4704,10 @@ impl Session {
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
         if src[..user_end].contains("ops") {
-            prog.op_imports = use_imports(&src, decls(), "ops", crate::program::op_trait_bit);
+            // (one pass for both: the operators' bits, and Index / IndexMut's above them)
+            let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
+            prog.op_imports = bits & 0x0fff;
+            prog.index_imports = bits >> 12 & 3;
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
