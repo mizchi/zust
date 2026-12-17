@@ -1326,15 +1326,7 @@ fn compiler_id() -> Key {
     {
         let mut buf = [0u8; 256];
         // SAFETY: the path is NUL-terminated and the buffer fits Linux's struct stat.
-        // (ZUSTC_ID_EXE: another binary's, for a profiler that runs this one under its own (valgrind's /proc/self/exe is
-        // valgrind's), so that the caches of builds made without it are read)
-        let exe = std::env::var_os("ZUSTC_ID_EXE").map(|p| {
-            let mut v = std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec();
-            v.push(0);
-            v
-        });
-        let path = exe.as_deref().unwrap_or(b"/proc/self/exe\0");
-        if unsafe { c_stat(path.as_ptr(), buf.as_mut_ptr()) } == 0 {
+        if unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) } == 0 {
             // (x86-64: st_size は 48、st_mtim は 88 / 96)
             h.add(&buf[48..56]);
             h.add(&buf[88..104]);
@@ -14443,10 +14435,6 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
     }
 }
 
-/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash
-/// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
-/// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
-/// `unbounded_blankets`); and the build's options
 /// The refs memo (analyze_once) as bytes: the items' hashes and their three lists, in the hashes' order
 fn encode_refs_memo(first_of: &FxMap<Key, u32>, lists: [&[Vec<u32>]; 3]) -> Vec<u8> {
     fn var(out: &mut Vec<u8>, mut v: u64) {
@@ -14630,6 +14618,10 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     read_program(&b, key).map(|p| (key, p))
 }
 
+/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash
+/// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
+/// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
+/// `unbounded_blankets`); and the build's options
 fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
@@ -19624,7 +19616,9 @@ impl Session {
     /// 関数がクレートごとに違うキーになり、どのクレートでもコンパイルし直していた)
     /// `check`: the key of a check's result (CHECK_SALT), which a body inlined into the fn does not change by moving:
     /// its lines are the places of the code's panics, which a check makes no code for
-    fn fn_key_r(&self, a: &Analysis, id: usize, closed: Option<&[bool]>, check: bool) -> Key {
+    /// (Returns the key and, with `check`, the check's key, made in one pass: they differ only in the inlined bodies'
+    /// lines, so the rest is hashed once; without `check`, or when nothing inlined is in the key, the two are the same)
+    fn fn_key_r(&self, a: &Analysis, id: usize, closed: Option<&[bool]>, check: bool) -> (Key, Key) {
         // (the program's non-generic type aliases: a constant's cast through one (`257u32 as Lane`) changes its
         // value, and a function that uses the constant, when the alias does. Order-independent)
         let aliases = || *a.aliases_key.get_or_init(|| {
@@ -19890,7 +19884,8 @@ impl Session {
                 Some(p) => h.add(&a.prog.names[p as usize]),
                 None => h.add(&0u8),
             }
-            return h.finish();
+            let k = h.finish();
+            return (k, k);
         }
         let closed = closed.is_some();
         // 閉じた prelude の関数: prelude の本体とシグネチャはコンパイラ (cid) に入っているので、本体と自分のシグネチャと
@@ -19912,7 +19907,8 @@ impl Session {
                 Some(p) => h.add(&a.prog.names[p as usize]),
                 None => h.add(&0u8),
             }
-            return h.finish();
+            let k = h.finish();
+            return (k, k);
         }
         let mut h = KeyHasher::new();
         h.add(&self.cid);
@@ -19949,7 +19945,7 @@ impl Session {
             member_parts(ii, &mut h, &|_| true);
             const_member_parts(id, &mut h, &|_| true);
         }
-        let each = |r: u32, h: &mut KeyHasher| -> bool {
+        let each = |r: u32, h: &mut KeyHasher, check: bool| -> bool {
             if closed && a.prog.item_of[r as usize].is_some_and(|ri| (ri as usize) < pf) {
                 return false;
             }
@@ -20013,29 +20009,50 @@ impl Session {
             }
             true
         };
+        // (the check's key: a copy of the hasher from here, kept only while a group's part differs from the key's)
+        let mut hc = check.then(|| h.clone());
+        let mut differs = false;
         for &g in &a.refs[id] {
-            if let Some(k) = self.group_key(a, g, closed as u64 + 2 * check as u64, &each) {
+            let k = self.group_key(a, g, closed as u64, &|r, h| each(r, h, false));
+            if let Some(k) = k {
                 h.add(&k);
             }
-        }
-        for &st in &a.srefs[id] {
-            if closed && !a.prog.is_prelude_ty(Ty::Struct(st)) {
-                continue;
+            if let Some(hc) = &mut hc {
+                let kc = self.group_key(a, g, closed as u64 + 2, &|r, h| each(r, h, true));
+                differs |= kc != k;
+                if let Some(kc) = kc {
+                    hc.add(&kc);
+                }
             }
-            h.add(&a.prog.structs[st as usize].deep);
         }
-        for &c in &a.crefs[id] {
-            let cd = &a.prog.consts[c as usize];
-            h.add(&cd.name);
-            h.add(&a.items[cd.item as usize].hash);
-            a.prog.hash_ty(cd.ty, &mut h);
+        let tail = |h: &mut KeyHasher| {
+            for &st in &a.srefs[id] {
+                if closed && !a.prog.is_prelude_ty(Ty::Struct(st)) {
+                    continue;
+                }
+                h.add(&a.prog.structs[st as usize].deep);
+            }
+            for &c in &a.crefs[id] {
+                let cd = &a.prog.consts[c as usize];
+                h.add(&cd.name);
+                h.add(&a.items[cd.item as usize].hash);
+                a.prog.hash_ty(cd.ty, h);
+            }
+            // (and a cast in the body's own constants: `::<{ 257u32 as Lane }>`)
+            h.add(&aliases());
+            // (and the program's associated types: `type Out = u32;` changed to `u64`, or `&'a u32` to `&'static u32`,
+            // changes what `<() as Foo>::Out` is with the body the same)
+            h.add(&a.assoc_keys.0);
+        };
+        tail(&mut h);
+        let k = h.finish();
+        match hc {
+            Some(mut hc) if differs => {
+                tail(&mut hc);
+                (k, hc.finish())
+            }
+            _ => (k, k),
         }
-        // (and a cast in the body's own constants: `::<{ 257u32 as Lane }>`)
-        h.add(&aliases());
-        // (and the program's associated types: `type Out = u32;` changed to `u64`, or `&'a u32` to `&'static u32`,
-        // changes what `<() as Foo>::Out` is with the body the same)
-        h.add(&a.assoc_keys.0);
-        h.finish()
     }
 
     /// A group's part of a fn's cache key (fn_key_r): what `each` adds of each of its fns, in their order, or None when
@@ -20073,25 +20090,29 @@ impl Session {
 
     /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
     fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
-        self.key_of_for(a, insts, id, false)
+        self.key_of_for(a, insts, id, false).0
     }
 
-    /// key_of, or (`check`) the key of the fn's check (fn_key_r)
-    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool) -> Key {
+    /// key_of and, with `check`, the key of the fn's check (fn_key_r; key_of's without)
+    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool) -> (Key, Key) {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        let k = self.fn_key_r(a, body, closed.as_ref().map(|v| v.as_slice()), check);
+        let (k, kc) = self.fn_key_r(a, body, closed.as_ref().map(|v| v.as_slice()), check);
         match g.get(id) {
-            None => k,
+            None => (k, kc),
             Some(inst) => {
-                let mut h = KeyHasher::new();
-                h.add(&k);
-                h.add(&if inst.once { 8u8 } else { 7u8 });
-                for &t in &inst.args {
-                    a.prog.hash_ty(t, &mut h);
-                }
-                h.finish()
+                let of = |k: Key| {
+                    let mut h = KeyHasher::new();
+                    h.add(&k);
+                    h.add(&if inst.once { 8u8 } else { 7u8 });
+                    for &t in &inst.args {
+                        a.prog.hash_ty(t, &mut h);
+                    }
+                    h.finish()
+                };
+                let ik = of(k);
+                (ik, if kc == k { ik } else { of(kc) })
             }
         }
     }
@@ -25332,8 +25353,8 @@ impl Session {
                             }
                         }
                     }
-                    let k = self.key_of(&a, &insts, id);
-                    let kc = self.key_of_for(&a, &insts, id, true) ^ CHECK_SALT;
+                    let (k, kc) = self.key_of_for(&a, &insts, id, true);
+                    let kc = kc ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)
                     let hit = match self.get(k).and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)) {
@@ -35470,4 +35491,23 @@ fn spawn_record_read(path: std::path::PathBuf) -> std::thread::JoinHandle<Option
 /// the caller need not wait for (a process that exits first does not free it at all)
 pub(crate) fn drop_aside<T: Send + 'static>(v: T) {
     let _ = std::thread::Builder::new().name("drop".into()).spawn(move || drop(v));
+}
+
+impl CrateCtx {
+    /// Whether it holds next to nothing: the default one, which a workspace build leaves when it builds no crate (a
+    /// no-op one). Dropped where it is: a thread of its own (drop_aside) costs more than the drop (its creation, and
+    /// the dynamic loader's and the environment's lookups it makes)
+    pub(crate) fn holds_little(&self) -> bool {
+        self.map.segs.is_empty() && self.map.files.is_empty() && self.map.macro_spans.is_none() && self.deps.is_empty()
+            && self.dep_ranges.is_empty() && self.dep_fns.is_empty() && self.body_record.is_none()
+    }
+}
+
+/// drop_aside of a crate's context, or a drop where it is of one that holds little (CrateCtx::holds_little)
+pub(crate) fn drop_ctx_aside(ctx: CrateCtx) {
+    if ctx.holds_little() {
+        drop(ctx);
+    } else {
+        drop_aside(ctx);
+    }
 }
