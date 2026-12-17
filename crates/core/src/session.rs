@@ -2465,7 +2465,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
                 return Err(e);
             }
         }
@@ -4151,7 +4151,7 @@ impl Session {
                 })
         }) {
             let tokens = crate::lexer::tokenize(own.as_bytes());
-            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods);
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None);
         }
         // Deref to a sequence cannot expose a replacement field. Skip the combined
         // source scan when all tuple wrappers dereference only to these targets.
@@ -4169,8 +4169,9 @@ impl Session {
                     })
             })
         {
-            let _ = private_path(src0, src0_all_toks(), &externs, self.edition() < 2018, false,
-                &mut prog.tuple_field_priv, &mut None, None, None, PrivacyScan::TupleFields);
+            if let Some(fp) = self.tuple_field_priv_by_part(src0, src0_all_toks(), &externs, self.edition() < 2018, dep_part_of()) {
+                prog.tuple_field_priv = Some(fp);
+            }
             if prog.tuple_field_priv.is_some() {
                 prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
                     crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
@@ -11380,7 +11381,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full, None);
     ambiguous
 }
 
@@ -11413,6 +11414,7 @@ fn private_path(
     entry: Option<&mut bool>,
     unused: Option<&mut Option<String>>,
     scan: PrivacyScan,
+    parts: Option<&mut TupleParts>,
 ) -> Option<String> {
     let methods_only = scan == PrivacyScan::Methods;
     let tuples_only = scan == PrivacyScan::TupleFields;
@@ -11660,7 +11662,14 @@ fn private_path(
         opaque.push(opq);
     }
     if tuples_only {
-        let fields = field_priv(b, toks, &close, &mods, &items, injected, true, true);
+        if let Some(parts) = parts {
+            parts.fp = field_priv(b, toks, &close, &mods, &items, injected, true, true, Some(parts));
+            let lossy = |n: &[u8]| String::from_utf8_lossy(n).into_owned();
+            parts.names = items.iter().flatten().map(|it| lossy(it.name)).collect();
+            parts.root_mods = items[0].iter().filter(|it| it.child != usize::MAX).map(|it| lossy(it.name)).collect();
+            return None;
+        }
+        let fields = field_priv(b, toks, &close, &mods, &items, injected, true, true, None);
         if !fields.fields.is_empty() {
             *fpriv = Some(Box::new(fields));
         }
@@ -12001,7 +12010,7 @@ fn private_path(
         }
     }
     if (!methods_only && priv_on) || !methods.is_empty() {
-        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only, false);
+        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only, false, None);
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
@@ -12634,7 +12643,8 @@ fn impl_members<'a>(b: &'a [u8], toks: &[(u8, usize, usize)], close: &[usize], m
 /// For E0616: the modules by their lines, and the fields of the structs and unions of modules other than the crate
 /// root that are not `pub`, with the module each is visible within. Only a name no other item of the program has: the
 /// type check knows a struct by its name, which the flattening of modules keeps where it is the only one
-fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool, include_fields: bool, tuples_only: bool) -> crate::program::FieldPriv {
+/// (parts: for a scan of a part of a source, what tuple_field_priv_by_part needs to put it with the other part's)
+fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(usize, usize, usize)], items: &[Vec<PItem>], injected: bool, include_fields: bool, tuples_only: bool, mut parts: Option<&mut TupleParts>) -> crate::program::FieldPriv {
     // (the lines of the modules' braces, counted in one pass over the text up to the last)
     let mut offs: Vec<usize> = mods.iter().skip(1).flat_map(|&(lo, hi, _)| [lo.saturating_sub(1), hi]).map(|k| toks.get(k).map_or(b.len(), |x| x.1)).collect();
     offs.sort_unstable();
@@ -12698,6 +12708,13 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
                             cur = parent(cur);
                             s += 1;
                         }
+                        // (a path looked for from the crate root: in a part's scan, a module of the other part's
+                        // root could be the one it names)
+                        if cur == 0
+                            && let (Some(parts), Some(first)) = (parts.as_deref_mut(), p.get(s))
+                        {
+                            parts.root_firsts.push(String::from_utf8_lossy(first).into_owned());
+                        }
                         let found = p[s..].iter().try_fold(cur, |c, seg| items[c].iter().find(|x| x.name == *seg && x.child != usize::MAX).map(|x| x.child));
                         match found {
                             Some(x) => x,
@@ -12715,6 +12732,9 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
                     fp.fields.insert(format!("{}{name}", prefixes[m]), (kind, hidden.clone()));
                 }
                 if unique_name {
+                    if let Some(parts) = parts.as_deref_mut() {
+                        parts.plain.push(name.to_string());
+                    }
                     fp.fields.insert(name.into_owned(), (kind, hidden));
                 }
             }
@@ -17176,6 +17196,135 @@ impl Session {
         }
         out
     }
+
+    /// private_path's tuple fields scan (PrivacyScan::TupleFields) of src0, the own part's and the dependencies'
+    /// (DepPart) put together, the dependencies' kept by their key; the whole source's scan where the two could
+    /// read otherwise put together (join_tuple_parts). None as the scan gives it: no field hidden anywhere
+    fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<DepPart>) -> Option<Box<crate::program::FieldPriv>> {
+        let whole = || {
+            let mut fp = None;
+            let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None);
+            fp
+        };
+        let Some(dep) = dep else { return whole() };
+        let split = toks.partition_point(|x| x.2 <= dep.at);
+        let mut own = TupleParts::default();
+        let _ = private_path(&src0[..dep.at], &toks[..split], externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut own));
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency tuple fields");
+        h.add(&injected);
+        h.add(&dep.key);
+        let k = h.finish();
+        let kept: Option<KeptTupleParts> = self.get(k).and_then(|b| {
+            let mut r = crate::penc::PRd::new(&b);
+            <KeptTupleParts as crate::penc::PEnc>::pdec(&mut r).filter(|_| r.at_end())
+        });
+        let deps = match kept {
+            Some(d) => d,
+            None => {
+                let shifted: Vec<(u8, usize, usize)> = toks[split..].iter().map(|&(t, a, e)| (t, a - dep.at, e - dep.at)).collect();
+                let mut d = TupleParts::default();
+                let _ = private_path(&src0[dep.at..], &shifted, externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut d));
+                let d: KeptTupleParts = (d.fp, d.plain, d.root_firsts, d.root_mods);
+                let mut b = vec![];
+                crate::penc::PEnc::penc(&d, &mut b);
+                self.put(k, b);
+                d
+            }
+        };
+        let joined = match join_tuple_parts(own, deps, dep.lines) {
+            Some(fp) => (!fp.fields.is_empty()).then(|| Box::new(fp)),
+            None => return whole(),
+        };
+        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() {
+            let rows = |fp: &Option<Box<crate::program::FieldPriv>>| fp.as_ref().map(|fp| {
+                let mut fields: Vec<_> = fp.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                fields.sort();
+                (fp.mods.clone(), fields)
+            });
+            if rows(&joined) != rows(&whole()) {
+                panic!("internal: the tuple fields' privacy by part differs from the whole source's");
+            }
+        }
+        joined
+    }
+}
+
+/// What the tuple fields scan of a part of a source finds (private_path, field_priv), to put it with the other
+/// part's (Session::tuple_field_priv_by_part): the fields hidden; the keys put in by a struct's name alone (as the
+/// part's only item of that name, which the other part's items may not leave it); the first segments of the
+/// `pub(in ..)` paths looked for from the crate root; the names of the part's items, and of its root's modules
+#[derive(Default)]
+struct TupleParts {
+    fp: crate::program::FieldPriv,
+    plain: Vec<String>,
+    root_firsts: Vec<String>,
+    names: FxSet<String>,
+    root_mods: Vec<String>,
+}
+
+/// The dependencies' part's TupleParts as it is kept: (fp, plain, root_firsts, root_mods)
+type KeptTupleParts = (crate::program::FieldPriv, Vec<String>, Vec<String>, Vec<String>);
+
+/// The own part's and the dependencies' part's tuple fields scans (the dependencies' `lines` down) as the whole
+/// source's scan reads them: its modules are found breadth first, so at each depth the own part's (found first, as
+/// their parents are) and then the dependencies'. None where the two could read otherwise together: a key the own
+/// part put in by a name alone (the dependencies' items may have that name too), a name-alone key with `__` (a
+/// module path's key could be it), or a path from the crate root whose first segment is a module of the other
+/// part's root
+fn join_tuple_parts(own: TupleParts, (dfp, dplain, dfirsts, droots): KeptTupleParts, lines: u32) -> Option<crate::program::FieldPriv> {
+    if !own.plain.is_empty() || dplain.iter().any(|k| k.contains("__")) || !own.fp.methods.is_empty() || !dfp.methods.is_empty() {
+        return None;
+    }
+    if own.root_firsts.iter().any(|f| droots.contains(f)) || dfirsts.iter().any(|f| own.root_mods.contains(f)) {
+        return None;
+    }
+    let depths = |m: &[(u32, u32, u32)]| {
+        let mut d = vec![0u32; m.len()];
+        for i in 1..m.len() {
+            d[i] = d[m[i].2 as usize] + 1;
+        }
+        d
+    };
+    let (od, dd) = (depths(&own.fp.mods), depths(&dfp.mods));
+    let deepest = od.iter().chain(&dd).copied().max().unwrap_or(0);
+    let (mut to_own, mut to_dep) = (vec![0u32; od.len()], vec![0u32; dd.len()]);
+    let mut next = 1u32;
+    for depth in 1..=deepest {
+        for (i, &d) in od.iter().enumerate().skip(1) {
+            if d == depth {
+                to_own[i] = next;
+                next += 1;
+            }
+        }
+        for (j, &d) in dd.iter().enumerate().skip(1) {
+            if d == depth {
+                to_dep[j] = next;
+                next += 1;
+            }
+        }
+    }
+    let mut fp = crate::program::FieldPriv::default();
+    fp.mods = vec![(0, u32::MAX, 0); next as usize];
+    for (i, &(a, e, parent)) in own.fp.mods.iter().enumerate().skip(1) {
+        fp.mods[to_own[i] as usize] = (a, e, to_own[parent as usize]);
+    }
+    for (j, &(a, e, parent)) in dfp.mods.iter().enumerate().skip(1) {
+        fp.mods[to_dep[j] as usize] = (a + lines, e + lines, to_dep[parent as usize]);
+    }
+    let moved = |fields: Vec<(String, u32)>, to: &[u32]| fields.into_iter().map(|(name, scope)| (name, to[scope as usize])).collect::<Vec<_>>();
+    for (k, (kind, fields)) in own.fp.fields {
+        fp.fields.insert(k, (kind, moved(fields, &to_own)));
+    }
+    // (a struct's name alone: the whole source's only item of that name, when the own part has none)
+    let dropped: FxSet<&str> = dplain.iter().filter(|k| own.names.contains(k.as_str())).map(String::as_str).collect();
+    for (k, (kind, fields)) in dfp.fields {
+        if !dropped.contains(k.as_str()) {
+            fp.fields.insert(k, (kind, moved(fields, &to_dep)));
+        }
+    }
+    Some(fp)
 }
 
 /// Whether no lint attribute of src can name one of the names: each place one is written is on a line a line comment

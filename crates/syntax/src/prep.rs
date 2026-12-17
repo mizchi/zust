@@ -813,7 +813,14 @@ pub fn hoist_marks(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// With hoist_marks: the line a line of a hoisted item was written on (None before every mark)
+#[inline]
 pub fn hoisted_at(marks: &[(usize, usize)], line: usize) -> Option<usize> {
+    // (the hoisted items are a tail of a few hundred lines: most lines asked of are before every mark, told by the
+    // first, with no search)
+    let &(first, _) = marks.first()?;
+    if line < first {
+        return None;
+    }
     let k = marks.partition_point(|&(at, _)| at <= line);
     let &(at, orig) = marks.get(k.checked_sub(1)?)?;
     Some(orig + (line - at))
