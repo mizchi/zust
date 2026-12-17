@@ -7672,11 +7672,14 @@ fn top_level_semi(text: &str) -> bool {
 /// those of the calls the program's own items make
 fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool], moved: &mut Option<String>) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
-    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
+    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") && prog.opaque_shown.is_empty() {
         return None;
     }
     // (the results, by the fn's name: the written result, its bounds)
     let mut ops: FxMap<&str, (u32, String, Vec<String>)> = FxMap::default();
+    // (the results of the methods of inherent impls, by the method's name, where no other fn has that name: `s.make()`
+    // is that method's whatever `s` is)
+    let mut methods: FxMap<&str, u32> = FxMap::default();
     // (and the futures of `async fn`s and of fns written `-> impl Future<Output = T>`, which zustc gives one type,
     // `__AsyncFut<T>`)
     let futures = (0..prog.sigs.len() as u32).filter(|&id| matches!(prog.sigs[id as usize].ret, crate::types::Ty::Struct(s) if prog.is_async_fut(s)));
@@ -7686,16 +7689,40 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
     let own_words: FxSet<&str> = items.iter().take(prog.prelude_from as usize).enumerate().filter(|&(ii, _)| own(ii))
         .flat_map(|(_, it)| it.idents.iter().filter_map(|&(a, b)| src.get(a as usize..b as usize)))
         .collect();
-    for id in prog.opaque.iter().copied().chain(futures) {
+    // (and the fns whose result is the closure their body ends in, which zustc gives the closure's type: `-> impl Fn()
+    // -> u8 { || 1 }`)
+    let mut lifted: Vec<u32> = prog.opaque_shown.keys().copied()
+        .filter(|&id| matches!(prog.sigs.get(id as usize).map(|s| s.ret), Some(crate::types::Ty::Struct(s)) if prog.is_closure(prog.base_of(s))))
+        .collect();
+    lifted.sort_unstable();
+    for id in prog.opaque.iter().copied().chain(futures).chain(lifted) {
         let Some(sig) = prog.sigs.get(id as usize) else { continue };
+        // (not a trait's method nor an impl's of a trait, whose result the trait declares)
         let name = prog.names[id as usize].as_str();
-        if sig.impl_of.is_some() || sig.self_ty.is_some() || ops.contains_key(name) || !own_words.contains(name.rsplit("::").next().unwrap_or(name)) {
+        if sig.trait_of.is_some() || ops.contains_key(name) || sig.impl_of.is_some() != sig.self_ty.is_some() {
+            continue;
+        }
+        let method = sig.has_self && sig.self_ty.is_some();
+        let last = name.rsplit("::").next().unwrap_or(name);
+        if !own_words.contains(last) || method && (methods.contains_key(last) || prog.fns_named(last).is_none_or(|fs| fs != [id])) {
             continue;
         }
         let Some(ii) = prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
         let Some(f) = items.get(ii as usize).and_then(|it| parse_fn(src, it).ok().flatten()) else { continue };
-        if f.sig.generics.params.iter().any(|g| !matches!(g, GParam::Lifetime(_))) {
+        // (a generic fn's result only where its bounds name none of the fn's type parameters (`-> impl Debug` of `fn
+        // make<T: Debug>(t: T)`), whose instances' results all have those bounds, and not of a generic impl)
+        let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+            GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
+            GParam::Lifetime(_) => None,
+        }).collect();
+        if sig.self_ty.is_some() && sig.generics.len() > tps.len() {
             continue;
+        }
+        if let Some(r) = &f.sig.ret && !tps.is_empty() {
+            let text = crate::parse::ty_text(r);
+            if text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| tps.contains(&w) || w == "Self") {
+                continue;
+            }
         }
         let (text, bounds) = match &f.sig.ret {
             Some(t @ P::Impl(bs)) => (crate::parse::ty_text(t), crate::ast_summary::bound_names(bs).unwrap_or_default().iter().map(|b| {
@@ -7711,7 +7738,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             }
             _ => continue,
         };
-        ops.insert(prog.names[id as usize].as_str(), (id, text, bounds));
+        if method {
+            methods.insert(last, id);
+        }
+        ops.insert(name, (id, text, bounds));
     }
     // (an item that writes `async`: its `async` blocks are each a type of their own too. Only where the prelude has
     // `async`'s items, which it takes for a program that writes the word, and then the program's text once)
@@ -7751,6 +7781,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         src: &'a str,
         items: &'a [SrcItem],
         ops: &'a FxMap<&'a str, (u32, String, Vec<String>)>,
+        methods: &'a FxMap<&'a str, u32>,
         // (the fn whose body this is, and the results' names a pattern of it binds)
         me: u32,
         f: &'a ItemFn,
@@ -7828,6 +7859,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     K::Opaque(id) if self.ops.values().any(|o| o.0 == id && o.2.iter().any(|b| b == "Clone")) => Some(K::Opaque(id)),
                     _ => None,
                 },
+                // (a method of an inherent impl that no other fn's name is: `s.make()`)
+                Expr::MethodCall(_, m, g, _, _) if g.is_empty() && let Some(&id) = self.methods.get(m.as_str()) => (id != self.me).then_some(K::Opaque(id)),
                 Expr::Paren(x) => self.kind_with(x, depth + 1, env),
                 Expr::Unary(op, x, _) if op == "*" => match self.kind_with(x, depth + 1, env)? {
                     K::Ref(k) => Some(*k),
@@ -7958,6 +7991,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 if b.starts_with(['\'', '?']) || b == "use" {
                     continue;
                 }
+                // (a trait of the program's of that name is not std's)
+                if self.prog.tdb.user.contains(b.as_str()) {
+                    return None;
+                }
                 let (t, m): (&[&'static str], &[&'static str]) = match b.as_str() {
                     "Clone" => (&["Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
                     "Copy" => (&["Copy", "Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
@@ -7984,6 +8021,16 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     "Error" => (&["Error", "Debug", "Display"], &["source", "description", "cause", "provide", "fmt", "to_string"]),
                     "Future" => (&["Future", "IntoFuture"], &["poll", "into_future"]),
                     "IntoFuture" => (&["IntoFuture"], &["into_future"]),
+                    // (the conversions, whose methods every type has, `into` / `try_into` / `borrow`, and `Any`'s
+                    // `type_id`: `downcast_ref` and `is` are `dyn Any`'s)
+                    "Into" => (&["Into"], &[]),
+                    "TryInto" => (&["TryInto"], &[]),
+                    "From" => (&["From"], &[]),
+                    "TryFrom" => (&["TryFrom"], &[]),
+                    "Borrow" => (&["Borrow"], &[]),
+                    "BorrowMut" => (&["BorrowMut", "Borrow"], &[]),
+                    "ToOwned" => (&["ToOwned"], &["to_owned", "clone_into"]),
+                    "Any" => (&["Any"], &[]),
                     _ => return None,
                 };
                 traits.extend_from_slice(t);
@@ -7995,6 +8042,72 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 }
             }
             Some((traits, methods))
+        }
+        // (a written type std converts to only from the types it names: a scalar or `String`, whose `From` / `TryFrom`
+        // impls no impl of the program's can add to for a result)
+        fn conversion_target(t: &P) -> Option<&str> {
+            let P::Path(None, p) = t else { return None };
+            let [seg] = p.segs.as_slice() else { return None };
+            Self::conversion_name(seg).filter(|_| !p.global)
+        }
+        fn conversion_name(seg: &crate::parse::Seg) -> Option<&str> {
+            (seg.args.is_empty() && matches!(seg.name.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "char" | "String"))
+                .then_some(seg.name.as_str())
+        }
+        // (the types a result's bounds write `Into<T>` (or `TryInto<T>`) for, `impl Into<u32>`'s `u32`)
+        fn conversions(&self, id: u32, tr: &str) -> Vec<String> {
+            let Some(o) = self.ops.values().find(|o| o.0 == id) else { return vec![] };
+            let text = trim_std_paths(&o.1);
+            let open = format!("{tr}<");
+            text.strip_prefix("impl ").unwrap_or(&text).split('+').filter_map(|b| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                b.strip_prefix(open.as_str()).and_then(|r| r.strip_suffix('>')).map(str::to_string)
+            }).collect()
+        }
+        fn gives_conversion(&self, id: u32, tr: &str, target: &str) -> bool {
+            self.conversions(id, tr).iter().any(|t| t == target)
+        }
+        // (`let y: u32 = x.into();` / `let y: Result<u8, _> = x.try_into();` of a result whose bounds write no
+        // `Into<u32>` / `Into<u8>` or `TryInto<u8>`: E0277, `u32: From<impl Debug>`, at the method; E0308 where they
+        // write the one conversion to another type, `impl Into<u16>`)
+        fn conversion_into(&self, e: &Expr, t: &P) -> Option<(crate::parse::Pos, String)> {
+            let Expr::MethodCall(x, m, g, a, sp) = e else { return None };
+            if !g.is_empty() || !a.is_empty() || !matches!(m.as_str(), "into" | "try_into") || self.extern_crates || self.user.contains(&format!("fn {m}")) {
+                return None;
+            }
+            let target = if m == "into" {
+                Self::conversion_target(t)?
+            } else {
+                let P::Path(None, p) = t else { return None };
+                let [seg] = p.segs.as_slice() else { return None };
+                match (seg.name.as_str(), seg.args.as_slice()) {
+                    ("Result", [crate::parse::GArg::Ty(t), _]) => Self::conversion_target(t)?,
+                    _ => return None,
+                }
+            };
+            let (id, ..) = self.hidden_by(x)?;
+            let (intos, tries) = (self.conversions(id, "Into"), self.conversions(id, "TryInto"));
+            if intos.iter().any(|t| t == target) || m == "try_into" && tries.iter().any(|t| t == target) {
+                return None;
+            }
+            let shown = self.shown(&K::Opaque(id));
+            // (one `Into<u16>` (or for `try_into`, one `TryInto<u8>` and no `Into`): the method's result is that
+            // type's, and the annotation another, E0308)
+            match (m.as_str(), intos.as_slice(), tries.as_slice()) {
+                ("into", [only], _) => {
+                    return Some((crate::parse::expr_pos(e), format!("mismatched types: expected `{target}`, found `{only}` (E0308)")));
+                }
+                ("try_into", [], [only]) => {
+                    let found = format!("Result<{only}, <{shown} as TryInto<{only}>>::Error>");
+                    return Some((crate::parse::expr_pos(e), format!("mismatched types: expected `Result<{target}, _>`, found `{found}` (E0308)")));
+                }
+                ("try_into", _, [_, ..]) => return None,
+                _ => {}
+            }
+            let tr = if m == "into" { "From" } else { "TryFrom" };
+            let at = if sp.at.line != 0 { sp.at } else { crate::parse::expr_pos(e) };
+            Some((at, format!("the trait bound `{target}: {tr}<{shown}>` is not satisfied (E0277)")))
         }
         // (the traits a method of `Iterator` asks of the iterator besides: `rev`'s `Self: DoubleEndedIterator`)
         fn method_needs(name: &str) -> &'static [&'static str] {
@@ -8102,6 +8215,25 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 Stmt::Expr(Expr::Call(c, args), _) if matches!(&**c, Expr::Path(..)) => args.iter().find_map(path_name),
                 _ => None,
             };
+            // (`x.max(x)` of a result Ord gives and Copy does not: `max(self, ..)` moves the receiver, and the argument
+            // uses it after, E0382 there; `min` and `clamp` the same)
+            let call = match &b.stmts[j] {
+                Stmt::Let(_, _, Some(e), _, _) | Stmt::Expr(e, _) => Some(e),
+                _ => None,
+            };
+            if let Some(Expr::MethodCall(v, m, g, args, _)) = call
+                && g.is_empty()
+                && matches!(m.as_str(), "max" | "min" | "clamp")
+                && let Some(x) = path_name(v)
+                && let Some(a) = args.iter().find(|a| path_name(a).as_deref() == Some(x.as_str()))
+                && let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned()
+                && let Some((traits, _)) = self.known(id)
+                && traits.contains(&"Ord")
+                && !traits.contains(&"Copy")
+            {
+                self.moved.get_or_insert((crate::parse::expr_pos(a), format!("use of moved value: `{x}` (E0382)")));
+                return;
+            }
             let Some(x) = moved else { return };
             let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned() else { return };
             let Some((traits, _)) = self.known(id) else { return };
@@ -8261,6 +8393,9 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         // result is its own type, not the pointer's)
                         if let (Some(t), Some(e)) = (ty, init) && let Some(m) = self.fn_item_as_pointer(e, t) {
                             self.report(e, m);
+                        }
+                        if let (Some(t), Some(e)) = (ty, init) && self.found.is_none() && let Some(found) = self.conversion_into(e, t) {
+                            self.found = Some(found);
                         }
                         if let Some(b) = els {
                             self.block(b, false, depth + 1);
@@ -8475,12 +8610,15 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         let t = self.shown(&K::Opaque(id));
                         let m = if !methods.contains(&name.as_str()) {
                             // (std's words for an iterator's method of a value that is not one, and for `to_string`
-                            // without Display)
-                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "max" | "min");
+                            // without Display; `cmp` without Ord is Iterator's to rustc, `max` / `min` and `to_owned`
+                            // blanket impls' whose bounds the value does not meet (`&mut I: Iterator`, `T: Clone`))
+                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "partial_cmp" | "max" | "min");
                             Some(if !shared && ITERATOR_METHODS.contains(&name.as_str()) && !traits.contains(&"Iterator") {
                                 format!("`{t}` is not an iterator (E0599)")
                             } else if name == "to_string" && !traits.contains(&"Display") {
                                 format!("`{t}` doesn't implement `std::fmt::Display` (E0599)")
+                            } else if matches!(name.as_str(), "max" | "min" | "to_owned" | "clone_into") && !traits.contains(&"Iterator") {
+                                format!("the method `{name}` exists for opaque type `{t}`, but its trait bounds were not satisfied (E0599)")
                             } else {
                                 format!("no method named `{name}` found for opaque type `{t}` in the current scope (E0599)")
                             })
@@ -8586,6 +8724,39 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     }
                 }
                 Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
+                    // (`u32::from(x)` / `String::from(x)` / `u8::try_from(x)` of a result: E0277, `u32: From<impl
+                    // Debug>`, std's impls to these being from the types it names; `try_from` holds by `Into<u8>`)
+                    if let ([a], [ty_seg, f]) = (args.as_slice(), p.segs.as_slice())
+                        && !p.global && f.args.is_empty()
+                        && matches!(f.name.as_str(), "from" | "try_from")
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("fn {}", f.name))
+                        && let Some(target) = Self::conversion_name(ty_seg)
+                        && let Some((id, ..)) = self.hidden_by(a)
+                        && !(f.name == "try_from" && self.gives_conversion(id, "Into", target))
+                    {
+                        let tr = if f.name == "from" { "From" } else { "TryFrom" };
+                        let m = format!("the trait bound `{target}: {tr}<{}>` is not satisfied (E0277)", self.shown(&K::Opaque(id)));
+                        self.report(a, m);
+                    }
+                    // (`HashSet::from([x])` / `HashMap::from([(x, v)])` and the BTree ones of a result as the key: E0277 at
+                    // the call for the first of Eq and Hash (Ord for a BTree one) its bounds do not give)
+                    if let ([Expr::Array(xs)], [.., coll, f]) = (args.as_slice(), p.segs.as_slice())
+                        && f.name == "from" && f.args.is_empty() && coll.args.is_empty() && !p.global
+                        && matches!(coll.name.as_str(), "HashSet" | "HashMap" | "BTreeSet" | "BTreeMap")
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("struct {}", coll.name))
+                        && let Some(k) = xs.first().and_then(|x| match x {
+                            Expr::Tuple(kv) if coll.name.ends_with("Map") => kv.first(),
+                            _ if coll.name.ends_with("Set") => Some(x),
+                            _ => None,
+                        })
+                        && let Some((id, traits, _)) = self.hidden_by(k)
+                        && let Some(tr) = (if coll.name.starts_with("Hash") { &["Eq", "Hash"][..] } else { &["Ord"][..] }).iter().find(|t| !traits.contains(t))
+                    {
+                        let m = format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.shown(&K::Opaque(id)));
+                        self.report(c, m);
+                    }
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
                     if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
                         && !pattern_shadows(self.f, &name)
@@ -8710,7 +8881,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             !words.iter().any(|w| matches!(*w, "impl" | "Self" | "_" | "__AsyncFut") || tps.contains(w))
         });
         let shadow = ops.keys().copied().filter(|n| pattern_shadows(&f, n)).collect();
-        let mut w = W { prog, src, items, ops: &ops, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
+        let mut w = W { prog, src, items, ops: &ops, methods: &methods, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
         w.block(&f.block, true, 0);
         // (an item hoisted out of a fn body: at the line it was written on)
         let at = |p: crate::parse::Pos, m: String| {

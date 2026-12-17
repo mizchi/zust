@@ -8050,6 +8050,11 @@ impl Program {
             }
         }
         match (t, tr) {
+            // (std's `impl<T: Clone> ToOwned for T` and `impl<T: Clone> ToOwned for [T]`, and its `str`'s: `T: ToOwned`
+            // of a `u8`; the program's own impls below)
+            (Ty::Str, "ToOwned") if !self.user_traits.contains("ToOwned") => Some(true),
+            (Ty::Slice(e), "ToOwned") if !self.user_traits.contains("ToOwned") && self.implements(*e, "Clone") => Some(true),
+            (_, "ToOwned") if !self.user_traits.contains("ToOwned") && !matches!(t, Ty::Slice(_) | Ty::Dyn(_)) && self.implements(t, "Clone") => Some(true),
             // (`&str: ToString`, `&T: ToString` for T: Display)
             (Ty::Ref(_, i), "ToString") => Some(*i == Ty::Str || self.implements(*i, "Display") || self.implements(*i, "ToString")),
             // alloc implements ToString for every Display, including owned user types.

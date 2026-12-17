@@ -4421,6 +4421,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str") || sc.has(" str {")) {
         need.insert("as_str");
     }
+    // (`let t: &str = s.borrow();` of a String: acg writes std's `String: Borrow<str>` as `s.as_str()`)
+    if need.contains("String") && sc.has("Borrow") && sc.has(".borrow()") {
+        need.insert("as_str");
+    }
     // A collect into String uses push_str when the elements are &str / String
     if need.contains("collect") && need.contains("String") {
         need.extend(["push_str", "as_str"]);
@@ -4928,6 +4932,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.extend(methods.iter().copied());
             }
         }
+    }
+    // (a subtrait of Iterator named alone, `-> impl DoubleEndedIterator<Item = u8> { 0..3 }`: its values are
+    // iterators, which the impls of Iterator give `next` and the rest)
+    if need.contains("DoubleEndedIterator") {
+        need.insert("Iterator");
     }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
