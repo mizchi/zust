@@ -8374,6 +8374,9 @@ impl Cx<'_> {
                 let outer_only = directly_passed && independent(self.prog, sig, &result, false);
                 (outer_only || independent(self.prog, sig, &result, true)).then_some((bound, parameters, outer_only))
             })?;
+            if !parameters.iter().any(|ty| matches!(ty, crate::types::TySyn::Ref(..))) {
+                return None;
+            }
             let mut access = Vec::new();
             let mut contents = Vec::new();
             for (index, anonymous) in crate::ast_summary::fn_bound_elided_inputs(bound)? {
