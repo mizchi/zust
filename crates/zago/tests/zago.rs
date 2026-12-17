@@ -1065,6 +1065,54 @@ fn main() {
 }
 
 #[test]
+fn tokio_select_uses_into_future_with_stream_ext_in_scope() {
+    let project = Scratch::new("tokio-select-stream-ext");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-select-stream-ext"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["macros", "sync"] }
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::stream::StreamExt;
+use tokio::sync::{oneshot, watch};
+
+async fn choose(rx: oneshot::Receiver<u32>, mut stop: watch::Receiver<bool>) -> u32 {
+    tokio::select! {
+        value = rx => value.unwrap(),
+        _ = stop.changed() => 0,
+    }
+}
+
+fn main() {
+    futures::executor::block_on(async {
+        let (send, recv) = oneshot::channel();
+        let (stop, watch) = watch::channel(false);
+        send.send(42).unwrap();
+        println!("{}", choose(recv, watch).await);
+        drop(stop);
+        println!("{}", futures::stream::iter([1, 2, 3]).count().await);
+    });
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+
+    let (ok, output, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "zago run: {err}");
+    assert_eq!(output, "42\n3\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_half_zerocopy_derives() {
     let sc = Scratch::new("proc-macro-worker-half-zerocopy");
     sc.write(&[
