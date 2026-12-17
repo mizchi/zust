@@ -3239,6 +3239,53 @@ fn no_main_at_the_end_of_the_file_as_written() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Positions after and inside the code `include!` puts in (#2167), as rustc gives them: after it, the including
+/// file's own (`zustc check` and a build); in it, the included file's and its lines (a build, which names a file
+/// other than the root as it names a module's file: `src/<path>`). `include_str!` does not move them
+#[test]
+fn include_positions_like_rustc() {
+    let dir = std::env::temp_dir().join(format!("zust-include-positions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in [
+        ("consts.rs", "pub const A: u32 = 1;\n// two\n// three\n"),
+        ("bad_fn.rs", "// first\npub fn g() -> u32 {\n    \"s\"\n}\n"),
+        ("bad_expr.rs", "{\n    let y: u32 = \"s\";\n    y\n}\n"),
+        ("arr.rs", "[\n    1u32,\n    2,\n    3,\n]\n"),
+        ("text.txt", "one\ntwo\nthree\nfour\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    // (the program, and where rustc reports its error: in it (checked by `zustc check` too), or in an included file)
+    let cases = [
+        ("after", "include!(\"consts.rs\");\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", A, x);\n}\n", None, "4:18"),
+        ("before", "fn f() -> u32 {\n    \"s\"\n}\n\ninclude!(\"consts.rs\");\n\nfn main() {\n    println!(\"{} {}\", A, f());\n}\n", None, "2:5"),
+        ("inside", "// line 1\n// line 2\ninclude!(\"bad_fn.rs\");\n\nfn main() {\n    println!(\"{}\", g());\n}\n", Some("bad_fn.rs"), "3:5"),
+        ("expr", "fn main() {\n    let v: [u32; 3] = include!(\"arr.rs\");\n    let x: u32 = \"s\";\n    println!(\"{:?} {}\", v, x);\n}\n", None, "3:18"),
+        ("inside_expr", "// one\nfn main() {\n    let v: u32 = include!(\"bad_expr.rs\");\n    println!(\"{}\", v);\n}\n", Some("bad_expr.rs"), "2:18"),
+        ("str", "const S: &str = include_str!(\"text.txt\");\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", S.len(), x);\n}\n", None, "4:18"),
+        ("in_mod", "mod m {\n    include!(\"consts.rs\");\n}\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", m::A, x);\n}\n", None, "6:18"),
+    ];
+    let message = "mismatched types: expected `u32`, found `&str`";
+    for (name, text, included, at) in cases {
+        let f = dir.join(format!("{name}.rs"));
+        std::fs::write(&f, text).unwrap();
+        let run = |command: &mut std::process::Command| String::from_utf8_lossy(&command.output().unwrap().stderr).into_owned();
+        let zustc = || std::process::Command::new(env!("CARGO_BIN_EXE_zustc"));
+        let build = run(zustc().arg("--edition=2021").arg(&f).arg("-o").arg(dir.join(name)));
+        let want = match included {
+            Some(file) => format!("error: {}: src/{file}:{at}: {message}\n", f.display()),
+            None => format!("error: {}: {at}: {message}\n", f.display()),
+        };
+        assert_eq!(build, want, "build {name}");
+        if included.is_none() {
+            let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
+            assert_eq!(check, format!("error: {}:{at}: {message}\n", f.display()), "check {name}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `#![deny(unreachable_code)]` inside expressions: an argument after one that diverges, a call whose last argument
 /// diverges, an operation whose operand diverges, and the statement after a `match` on an empty enum or an
 /// `if`/`else` whose branches both diverge; not the right of `||`, which may not run

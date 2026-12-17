@@ -99,6 +99,26 @@ fn custom_handler_location_matches_rustc() {
     }
 }
 
+/// After `include!("consts.rs")` (tests/panic_loc/include), `line!()` and a panic's location are the including file's
+/// lines, not those of the source with the included code in it (#2167): built as `zustc run_line.rs` builds it
+#[test]
+fn include_keeps_the_lines_after_it() {
+    let dir = private_dir("panic_include");
+    let src = "tests/panic_loc/include/run_line.rs";
+    let native = dir.join("native");
+    let status = std::process::Command::new("rustc").args(["-Awarnings", "--edition", "2021", src, "-o"]).arg(&native).status().unwrap();
+    assert!(status.success());
+    let binary = dir.join("zust");
+    let options = zustc::session::Options { edition: 2021, ..zustc::session::Options::default() };
+    zustc::session::Session::new(options).build_path(std::path::Path::new(src), "src/main.rs", &binary).unwrap();
+    let (expected, actual) = (std::process::Command::new(&native).output().unwrap(), std::process::Command::new(&binary).output().unwrap());
+    assert_eq!(String::from_utf8_lossy(&expected.stdout), format!("1 {src} 4\n"));
+    assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout));
+    assert_eq!(location(&expected.stderr).as_deref(), Some("6:9"));
+    assert_eq!(location(&actual.stderr), location(&expected.stderr), "{}", String::from_utf8_lossy(&actual.stderr));
+    assert_eq!((actual.status.code(), message(&actual.stderr).as_deref()), (Some(101), Some("boom")));
+}
+
 /// The message of a panic: the line after `panicked at <location>:`
 fn message(stderr: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(stderr);
