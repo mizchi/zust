@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797534169659,
+  "lastUpdate": 1797534181905,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -328936,6 +328936,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 373.703,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f8fd9f76d6141580ec174c97239ffef907bba9d2",
+          "message": "site/compare: apps and libraries measured again on main ff8cb60f4 (#2216)\n\nbench/realworld.py --reps 5 --no-valgrind --tools cargo (the second of two runs) and bench/scenarios.py\n--reps 3, with the zago built from main ff8cb60f4, on the same 4-core container as 41c32e9ba. Every\nincremental scenario of the four apps and the four libraries is still faster than cargo's. The lowest\nare async test (1.05x; 1.21x in the first run), service check (1.14x; 1.04x in the first run), async\nerror (1.17x) and rand error (1.27x).\n\nThe container is slower today and its speed moves: cargo's times are 5-15% longer than on 41c32e9ba, and\nthis zago, timed alternately with another build on the same edits, took 145 ms on service check and\n155 ms on async build, and 167 ms and 164 ms an hour later. Timed alternately with bae3b73ca's zago, it\nis as fast on async build and service check and about 5% slower on async test and service build.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:47:28Z",
+          "tree_id": "2dccb87cf267893f13c743e8f74a2063301f3475",
+          "url": "https://github.com/mizchi/zust/commit/f8fd9f76d6141580ec174c97239ffef907bba9d2"
+        },
+        "date": 1797534180698,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.581,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.007,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.252,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 84.577,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.834,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.07,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 17.599,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 584.921,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 373.883,
             "unit": "MiB"
           }
         ]
