@@ -11767,7 +11767,12 @@ impl Program {
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();
         sig.has_self && self.implements(receiver, tr)
-            && self.trait_supers.get(tr).is_none_or(|bounds| bounds.iter().all(|bound| self.implements(receiver, bound)))
+            && self.trait_supers.get(tr).into_iter().flatten()
+                // The summary marker records that Clone may be implied.
+                // Its actual Clone or Copy requirement is stored separately.
+                .filter(|bound| bound.as_str() != "#Clone")
+                .chain(self.trait_marker_supers.get(tr).into_iter().flatten())
+                .all(|bound| self.implements(receiver, bound))
             && self.impl_bounds_hold(id, receiver)
     }
 
