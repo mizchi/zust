@@ -6349,8 +6349,24 @@ impl Cx<'_> {
                         *slot = Some(*a);
                     }
                 }
+                // (nor one whose where clauses of std's comparison traits these arguments surely do not meet: `fn
+                // bar(&self, x: &Option<T>) -> bool where Option<T>: Ord` of `impl Foo<X> for ()` with X no Ord, whose
+                // body is never checked for X (where-clauses/obligation-error-propagation.rs))
+                let args = std::iter::once(Some(t)).chain(sol.iter().skip(1).copied()).collect::<Option<Vec<Ty>>>();
+                if self.prog.fn_preds.contains_key(&d)
+                    && let Some(args) = &args
+                    && self.dyn_cmp_pred_lacking(d, args, false).is_some()
+                {
+                    fns.push(u32::MAX);
+                    continue;
+                }
                 let (mut fid, selected) = match self.resolve_call(d, &recv, sol, None, span) {
                     Ok(x) => x,
+                    // (or a bound of the method's own on its trait's parameter, `where T: PartialOrd`)
+                    Err(_) if args.as_ref().is_some_and(|args| self.dyn_param_cmp_lacking(d, args).is_some()) => {
+                        fns.push(u32::MAX);
+                        continue;
+                    }
                     // (a method whose where clauses this type does not meet has no entry, as in rustc: `fn m(&self)
                     // where Self::A: Foo` of `impl<T> Tr for T { type A = (); }`)
                     Err(_) if self.impl_method_preds_fail(tr, d, t) => {
@@ -7170,6 +7186,22 @@ impl Cx<'_> {
         }
         // (a supertrait's method: the arguments the supertrait is written with)
         let mut targs = self.dyn_decl_targs(decls[idx], tr, tr_full, &targs);
+        // (E0277: a where clause of std's comparison traits the object's arguments surely do not meet, `where Option<T>:
+        // PartialEq` through a `dyn Foo<X>`: the vtable has no entry for it either)
+        // (and of a bound of its own on its trait's parameter, `where T: PartialOrd`)
+        if self.user_code && (self.prog.fn_preds.contains_key(&decls[idx]) || self.prog.sigs[decls[idx] as usize].generics.len() > 1) {
+            let args: Vec<Ty> = std::iter::once(Ty::Dyn(crate::types::intern_str(tr_full))).chain(targs.iter().copied()).collect();
+            let lacking = if self.prog.fn_preds.contains_key(&decls[idx]) { self.dyn_cmp_pred_lacking(decls[idx], &args, true) } else { None };
+            if let Some((st, tr)) = lacking.or_else(|| self.dyn_param_cmp_lacking(decls[idx], &args)) {
+                let k = self.key_lacking(st, &tr, 0).unwrap_or(st);
+                let kn = self.prog.tn(k);
+                return err(SP, if tr.starts_with("Partial") {
+                    format!("can't compare `{kn}` with `{kn}` (E0277)")
+                } else {
+                    format!("the trait bound `{kn}: {tr}` is not satisfied (E0277)")
+                });
+            }
+        }
         // (a supertrait written twice with other arguments (`trait CompareToInts: CompareTo<i64> + CompareTo<u64>`):
         // the one whose method takes the arguments' types, through its own table)
         let mut fat = fat;
@@ -11321,6 +11353,51 @@ impl Cx<'_> {
             }
         }
         None
+    }
+
+    /// A where clause of std's comparison traits on other than a parameter, of the method d with these for Self and
+    /// its trait's generics, that the types surely do not meet (Cx::lacks_cmp): the type and the trait. With the Self
+    /// of an object, `self_free`, one that names Self is left out
+    #[cold]
+    fn dyn_cmp_pred_lacking(&self, d: u32, args: &[Ty], self_free: bool) -> Option<(Ty, String)> {
+        let preds = self.prog.fn_preds.get(&d)?;
+        let s = &self.prog.sigs[d as usize];
+        let names: Vec<&str> = s.generics.iter().map(|g| g.0.as_str()).collect();
+        let other: Vec<Ty> = std::iter::once(Ty::Unit).chain(args.iter().skip(1).copied()).collect();
+        preds.iter().find_map(|(syn, qtr, bounds)| {
+            let st = self.prog.pred_subject(syn, qtr, s, &names, args)?;
+            if self.prog.has_param(st) || self.prog.holds_placeholder(st, 0)
+                || self_free && self.prog.pred_subject(syn, qtr, s, &names, &other) != Some(st)
+            {
+                return None;
+            }
+            bounds.iter().find_map(|b| {
+                let tr = b.split('<').next().unwrap_or(b).trim();
+                (matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord") && !b.contains('<')
+                    && !self.prog.user_traits.iter().any(|u| u.rsplit("::").next() == Some(tr))
+                    && self.lacks_cmp(st, &|| Some(st), tr, 0))
+                .then(|| (st, tr.to_string()))
+            })
+        })
+    }
+
+    /// A bound of std's comparison traits on a generic of the method d past Self, for these arguments, that its
+    /// argument surely does not meet (Cx::lacks_cmp): the type and the trait
+    #[cold]
+    fn dyn_param_cmp_lacking(&self, d: u32, args: &[Ty]) -> Option<(Ty, String)> {
+        let s = &self.prog.sigs[d as usize];
+        s.generics.iter().zip(args).skip(1).find_map(|((_, bounds), &a)| {
+            if self.prog.has_param(a) || self.prog.holds_placeholder(a, 0) {
+                return None;
+            }
+            bounds.iter().find_map(|b| {
+                let tr = b.split('<').next().unwrap_or(b).trim();
+                (matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord") && !b.contains('<')
+                    && !self.prog.user_traits.iter().any(|u| u.rsplit("::").next() == Some(tr))
+                    && self.lacks_cmp(a, &|| Some(a), tr, 0))
+                .then(|| (a, tr.to_string()))
+            })
+        })
     }
 
     fn impl_method_preds_fail(&self, tr: &str, d: u32, t: Ty) -> bool {

@@ -2961,8 +2961,8 @@ fn __exr_join_string<G>(s: &[String], sep: &str) -> String {
 
 // 安定なマージソート (下から上へ)。16 個ずつ挿入ソートしてから、作業領域と交互にマージする。
 // 要素は read / write でビット移動するので、Drop を持つ型でも二重解放しない
-fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
-    let mut lt = lt;
+fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: F) {
+    let mut less = less;
     let sz = core::mem::size_of::<T>();
     if n < 2 || sz == 0 {
         return;
@@ -2976,7 +2976,7 @@ fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
             unsafe {
                 let x = p.add(i).read();
                 let mut j = i;
-                while j > s && lt(&x, &*p.add(j - 1)) {
+                while j > s && less(&x, &*p.add(j - 1)) {
                     p.add(j).write(p.add(j - 1).read());
                     j -= 1;
                 }
@@ -3004,7 +3004,7 @@ fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
             unsafe {
                 while i < mid && j < hi {
                     // 右が真に小さいときだけ右を先に出す (安定)
-                    if lt(&*src.add(j), &*src.add(i)) {
+                    if less(&*src.add(j), &*src.add(i)) {
                         dst.add(k).write(src.add(j).read());
                         j += 1;
                     } else {
@@ -4489,6 +4489,87 @@ pub trait Iterator {
     // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
     fn ne<I: Iterator>(self, other: I) -> bool {
         !self.eq(other)
+    }
+    // (std's lexicographic lt / le / gt / ge of two sequences: by partial_cmp, false where it is None)
+    fn lt<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Less) => true,
+            _ => false,
+        }
+    }
+    fn le<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Less) | Some(Ordering::Equal) => true,
+            _ => false,
+        }
+    }
+    fn gt<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Greater) => true,
+            _ => false,
+        }
+    }
+    fn ge<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Greater) | Some(Ordering::Equal) => true,
+            _ => false,
+        }
+    }
+    // (std's is_sorted and its _by / _by_key: each item against the next, `a <= b`, so a NaN in it is unsorted)
+    fn is_sorted(self) -> bool
+    where Self::Item: PartialOrd,
+    {
+        let mut it = self;
+        let mut last = match it.next() {
+            Some(x) => x,
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            if !(last <= x) {
+                return false;
+            }
+            last = x;
+        }
+        true
+    }
+    fn is_sorted_by<F: FnMut(&Self::Item, &Self::Item) -> bool>(self, compare: F) -> bool {
+        let mut it = self;
+        let mut compare = compare;
+        let mut last = match it.next() {
+            Some(x) => x,
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            if !compare(&last, &x) {
+                return false;
+            }
+            last = x;
+        }
+        true
+    }
+    fn is_sorted_by_key<K: PartialOrd, F: FnMut(Self::Item) -> K>(self, f: F) -> bool {
+        let mut it = self;
+        let mut f = f;
+        let mut last = match it.next() {
+            Some(x) => f(x),
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            let k = f(x);
+            if !(last <= k) {
+                return false;
+            }
+            last = k;
+        }
+        true
     }
     // 終わったら最初から (元のイテレータを複製しておく)
     fn cycle(self) -> Cycle<Self> {
@@ -21459,12 +21540,12 @@ pub struct PhantomData<T>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PhantomPinned;
 
-impl<T> PartialOrd for Reverse<T> {
+impl<T: PartialOrd> PartialOrd for Reverse<T> {
     fn partial_cmp(&self, o: &Reverse<T>) -> Option<Ordering> {
         Some(__exr_cmp_m::<T>(&o.0, &self.0))
     }
 }
-impl<T> Ord for Reverse<T> {
+impl<T: Ord> Ord for Reverse<T> {
     fn cmp(&self, o: &Reverse<T>) -> Ordering {
         __exr_cmp_m::<T>(&o.0, &self.0)
     }

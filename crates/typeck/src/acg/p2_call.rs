@@ -4306,6 +4306,15 @@ impl Cx<'_> {
                 // (型が分からない: 自分の型に clamp があるときだけ普通のメソッド呼び出しにする)
                 None => self.prog.names.iter().any(|n| n.ends_with("::clamp")),
             };
+            // (E0599: a struct, an enum or a tuple that surely lacks Ord, `Some(1.5).clamp(a, b)`)
+            if !own && self.explicit_trait.is_none()
+                && let Some(rt) = self.peek(recv)
+                && matches!(self.strip_refs(rt), Ty::Struct(_))
+                && !user_trait_method(self, "clamp")
+                && let Some(m) = self.unmet_cmp_method(rt, "clamp", "Ord")
+            {
+                return Err(self.at(msp.at, m));
+            }
             if !own {
                 let e = Expr::Call(Box::new(path_expr("__exr_clamp")), vec![recv.clone(), margs[0].clone(), margs[1].clone()]);
                 return self.expr(&e, expected);
@@ -4325,6 +4334,13 @@ impl Cx<'_> {
                 if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
                 {
+                    // (E0599: one that surely lacks Ord, `Reverse(1.5).max(r)` or `S(1).max(S(2))` of an S with
+                    // PartialOrd alone)
+                    if gargs.is_empty() && self.explicit_trait.is_none() && !user_trait_method(self, method)
+                        && let Some(m) = self.unmet_cmp_method(Ty::Struct(sid), method, "Ord")
+                    {
+                        return Err(self.at(msp.at, m));
+                    }
                     let f = if method == "max" { "__exr_max" } else { "__exr_min" };
                     let e = Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]);
                     return self.expr(&e, expected);
@@ -4336,6 +4352,23 @@ impl Cx<'_> {
                 && let Some(Ty::Box(inner)) = self.peek(recv)
                 && !inner.is_float()
                 && !user_trait_method(self, method)
+            {
+                let f = if method == "max" { "__exr_max" } else { "__exr_min" };
+                let e = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]));
+                return self.expr(e, expected);
+            }
+            // (a `&str`'s or an array's, std's `impl Ord for str` through `impl<A: Ord> Ord for &A`, and `impl<T: Ord, const
+            // N: usize> Ord for [T; N]`: `"b".max("a")`, `[3, 1].min([2, 9])`. Not an array of an element that lacks Ord,
+            // `[1.5].max([2.0])`, which is E0599 as rustc has it. Also as `Ord::min("a", "b")` names std's Ord, where the
+            // prelude keeps that trait for an impl of its (Reverse's))
+            if gargs.is_empty() && !user_trait_method(self, method)
+                && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m == method && tr == "Ord" && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Ord")))
+                && let Some(t) = self.peek(recv)
+                && match t {
+                    Ty::Ref(false, i) => matches!(*i, Ty::Str),
+                    Ty::Array(..) => !self.lacks_cmp(t, &|| Some(t), "Ord", 0),
+                    _ => false,
+                }
             {
                 let f = if method == "max" { "__exr_max" } else { "__exr_min" };
                 let e = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]));
@@ -11250,6 +11283,15 @@ impl Cx<'_> {
         if self.user_code && matches!(sig.self_ty, Some(Ty::Struct(_))) && let Some(e) = self.unmet_key_bound(id, &sig, &args) {
             return err(span, e);
         }
+        // (std's Iterator::max / min / cmp of an item, and its collect into a set, a map or a heap of a key, that surely
+        // lacks Ord / Eq / Hash: unmet_item_bound)
+        if self.user_code && sig.trait_of.as_deref() == Some("Iterator")
+            && matches!(self.prog.names[id as usize].path_tail(), Some("max" | "min" | "cmp" | "collect"))
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
+            && let Some(e) = self.unmet_item_bound(id, &sig, &args)
+        {
+            return err(span, e);
+        }
         let mut g = self.insts.lock().unwrap();
         // The placeholder check can prove a mutable reference lacks Copy or
         // Clone only when the caller has no where predicate that could supply it.
@@ -17238,6 +17280,24 @@ impl Cx<'_> {
         if let Some(k) = self.prog.std_trait_path_skip(p) {
             let tail = crate::parse::Path { call_origin: None, global: false, segs: p.segs[k..].to_vec(), pos: p.pos };
             return self.prim_method_call(&Expr::Call(Box::new(Expr::Path(None, tail)), cargs.clone()));
+        }
+        // (`Ord::clamp(x, lo, hi)`: the method call, as `Ord::cmp(&a, &b)` below is (std's Ord: not a trait of the
+        // program's of the name). Before the path is kept for a scalar's `Trait::m(x, ..)`, as `5.clamp(1, 3)` is not)
+        let std_ord = p.segs.len() == 2 && p.segs[0].name == "Ord" && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Ord"));
+        if std_ord && p.segs[1].name == "clamp" && cargs.len() == 3 && p.segs[1].args.is_empty() {
+            return Some(Expr::MethodCall(Box::new(paren(cargs[0].clone())), "clamp".into(), vec![], vec![cargs[1].clone(), cargs[2].clone()], crate::parse::Span { start: p.pos, at: p.pos }));
+        }
+        // (`Ord::max(1.5, 2.0)`: a float is not Ord, and its own `max` is not Ord's. core's max, whose `T: Ord` it does
+        // not meet, E0277 at the path)
+        if std_ord && matches!(p.segs[1].name.as_str(), "max" | "min") && cargs.len() == 2
+            && self.peek(&cargs[0]).is_some_and(|t| t.is_float())
+        {
+            let helper = if p.segs[1].name == "max" { "__core_max" } else { "__core_min" };
+            if self.prog.index.contains_key(helper) {
+                let mut path = path_of(helper);
+                path.pos = p.pos;
+                return Some(Expr::Call(Box::new(Expr::Path(None, path)), vec![cargs[0].clone(), cargs[1].clone()]));
+            }
         }
         // `Trait::m(&x, a)` / `crate::m::Trait::m(..)` (self を取るユーザ trait のメソッド): `x.m(a)` に
         {

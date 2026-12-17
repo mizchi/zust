@@ -23482,6 +23482,13 @@ impl Program {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
+    /// Whether the struct base is one of std's that has Ord, Eq, Hash, PartialOrd and PartialEq by its type
+    /// arguments' (`impl<T: Ord> Ord for Option<T>`), not a program's own of the name
+    pub fn compares_by_args(&self, base: u32) -> bool {
+        matches!(self.structs[base as usize].name.as_str(), "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" | "Reverse" | "BTreeMap" | "BTreeSet")
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
     /// The standard Rc or Arc base and pointee of a receiver.
     pub fn rc_receiver(&self, ty: Ty) -> Option<(u32, Ty)> {
         let Ty::Struct(id) = ty else { return None };

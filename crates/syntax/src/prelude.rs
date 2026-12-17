@@ -3114,8 +3114,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
                 continue;
             }
-            // (the program's own function `clamp(v, lo, hi)` does not add it)
-            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+            // (the program's own function `clamp(v, lo, hi)` does not add it; Ord's `Ord::clamp(x, lo, hi)` does)
+            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) && !(a >= 5 && &bytes[a as usize - 5..a as usize] == b"Ord::") {
                 continue;
             }
             // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
@@ -5176,6 +5176,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
         || (need.contains("max") || need.contains("min"))
             && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
+        // (or a string's, `"b".max("a")` / `s.as_str().min(t)`, which is Ord's. Not `v[i].max(x)`, mostly a number's)
+        || (need.contains("max") || need.contains("min"))
+            && (sc.has("\".max(") || sc.has("\".min(") || sc.has("str().max(") || sc.has("str().min("))
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)

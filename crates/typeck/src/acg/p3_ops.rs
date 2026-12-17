@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::PathTail;
 use crate::parse::{Expr, GArg};
 use crate::types::{Ty, intern};
 use crate::acg::clif::MemFlagsData;
@@ -248,7 +249,8 @@ impl Cx<'_> {
         // rustc's probe goes on to)
         match self.strip_refs(rt) {
             Ty::Dyn(_) => return None,
-            Ty::Struct(sid) if self.prog.method(sid, name).is_some() || self.prog.self_default_method(sid, name).is_some() || self.prog.has_deref(sid) || self.prog.has_deref(self.prog.base_of(sid)) => return None,
+            Ty::Struct(sid) if self.prog.method(sid, name).is_some() || self.prog.self_default_method(sid, name).is_some()
+                || !self.prog.compares_by_args(self.prog.base_of(sid)) && (self.prog.has_deref(sid) || self.prog.has_deref(self.prog.base_of(sid))) => return None,
             _ => {}
         }
         if !self.lacks_cmp(rt, &|| Some(rt), tr, 0) {
@@ -262,11 +264,20 @@ impl Cx<'_> {
             Ty::Ref(..) => exists("reference"),
             Ty::Array(..) => exists("array"),
             Ty::Slice(_) => exists("slice"),
+            // (a float's `cmp`: Iterator's, which rustc's probe finds for a type with no Ord)
+            Ty::F32 | Ty::F64 => format!("`{tn}` is not an iterator"),
             Ty::Struct(sid) => {
                 let b = self.prog.base_of(sid);
                 let sd = &self.prog.structs[b as usize];
                 if self.prog.is_tuple(b) {
                     exists("tuple")
+                } else if self.prog.compares_by_args(b) {
+                    // (rustc's words: Option's, Result's and Vec's impls are not reported, Reverse's and the B-trees' are)
+                    if matches!(sd.name.as_str(), "Reverse" | "BTreeMap" | "BTreeSet") {
+                        exists("struct")
+                    } else {
+                        format!("no method named `{name}` found for {} `{tn}` in the current scope", if sd.is_enum { "enum" } else { "struct" })
+                    }
                 } else if self.prog.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == tr)) {
                     exists(if sd.is_enum { "enum" } else { "struct" })
                 } else if self.prog.is_placeholder(sid) {
@@ -330,6 +341,8 @@ impl Cx<'_> {
             "HashSet" => ("T", &["Eq", "Hash"], true),
             "BTreeMap" => ("K", &["Ord"], false),
             "BTreeSet" => ("T", &["Ord"], false),
+            // (std's `impl<T: Ord, A: Allocator> BinaryHeap<T, A>` of push, pop, ..: E0599 as a HashMap's)
+            "BinaryHeap" => ("T", &["Ord"], true),
             _ => return None,
         };
         if self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
@@ -339,12 +352,16 @@ impl Cx<'_> {
         let name = name.rsplit(':').next().unwrap_or(name);
         // (std's methods that ask the key's traits: the rest (`len`, `iter`, `clear`, a HashMap's `retain`, ..) ask
         // nothing. The prelude's `__.._by_borrow` are its lookups by a borrowed key)
-        let asks = (name.starts_with("__") && name.ends_with("_by_borrow")) || match self.prog.structs[base as usize].name.as_str() {
+        // (`HashSet::from([1.5])`, `BinaryHeap::from_iter(v)`: std's impls of From and FromIterator ask the key's
+        // traits as where clauses, E0277 at the call)
+        let made = matches!(name, "from" | "from_iter");
+        let asks = made || (name.starts_with("__") && name.ends_with("_by_borrow")) || match self.prog.structs[base as usize].name.as_str() {
             "HashMap" => matches!(name, "reserve" | "try_reserve" | "shrink_to_fit" | "shrink_to" | "entry" | "get" | "get_key_value"
                 | "get_many_mut" | "contains_key" | "get_mut" | "insert" | "try_insert" | "remove" | "remove_entry" | "extend" | "__extend_pair_refs"),
             "HashSet" => matches!(name, "reserve" | "try_reserve" | "shrink_to_fit" | "shrink_to" | "difference" | "symmetric_difference"
                 | "intersection" | "union" | "contains" | "get" | "get_or_insert" | "get_or_insert_with" | "is_disjoint" | "is_subset"
                 | "is_superset" | "insert" | "replace" | "remove" | "take" | "extend" | "__extend_ref"),
+            "BinaryHeap" => matches!(name, "push" | "pop" | "peek_mut" | "into_sorted_vec" | "append" | "retain" | "extend"),
             "BTreeMap" => matches!(name, "get" | "get_key_value" | "first_key_value" | "pop_first" | "last_key_value" | "pop_last"
                 | "contains_key" | "get_mut" | "insert" | "try_insert" | "remove" | "remove_entry" | "retain" | "append" | "range"
                 | "range_mut" | "entry" | "split_off" | "first_entry" | "last_entry" | "extend" | "__extend_pair_refs" | "__bt_find_borrowed"),
@@ -358,6 +375,10 @@ impl Cx<'_> {
         let k = *args.get(sig.generics.iter().position(|(g, _)| g == key)?)?;
         let tr = traits.iter().find(|tr| self.key_lacks(k, tr, 0))?;
         let shown = crate::traits::display_ty(self.prog, k);
+        if made {
+            let part = self.key_lacking(k, tr, 0).unwrap_or(k);
+            return Some(format!("the trait bound `{}: {tr}` is not satisfied {}", crate::traits::display_ty(self.prog, part), crate::traits::SOLVED_NO));
+        }
         Some(if hashed {
             let map = crate::traits::hide_default_hasher(&crate::traits::display_ty(self.prog, self.prog.subst(owner, args)));
             format!("the method `{name}` exists for `{map}`, but its trait bounds were not satisfied: `{shown}: {tr}` {RIGID_METHOD_BOUND}")
@@ -371,30 +392,70 @@ impl Cx<'_> {
     /// none (placeholder_lacks) in an instance whose environment is its bounds alone (env_rigid); a reference, Box,
     /// array or tuple of one
     fn key_lacks(&self, t: Ty, tr: &str, depth: u32) -> bool {
+        self.key_lacking(t, tr, depth).is_some()
+    }
+
+    /// The part of t that surely lacks std's trait tr (key_lacks): t itself, or the element, field or type argument
+    /// that does (`f64` of an `Option<f64>` or a `&(f64, u8)`), as rustc names the nested obligation that fails
+    pub(crate) fn key_lacking(&self, t: Ty, tr: &str, depth: u32) -> Option<Ty> {
         if depth > 8 {
-            return false;
+            return None;
         }
         match t {
-            Ty::F32 | Ty::F64 => true,
-            Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) => self.key_lacks(*i, tr, depth + 1),
+            Ty::F32 | Ty::F64 => Some(t),
+            Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.key_lacking(*i, tr, depth + 1),
             Ty::Struct(s) => {
                 let b = self.prog.base_of(s);
                 if self.prog.is_tuple(b) {
-                    return self.prog.structs[s as usize].fields.iter().any(|f| self.key_lacks(f.1, tr, depth + 1));
+                    return self.prog.structs[s as usize].fields.iter().find_map(|f| self.key_lacking(f.1, tr, depth + 1));
                 }
                 if self.prog.structs[s as usize].placeholder.is_some() {
                     // (a type parameter's, not an associated type's, whose trait's where clauses may give it more)
-                    return self.env_rigid && self.prog.is_placeholder(s) && self.prog.assoc_placeholder_of(s).is_none()
-                        && self.prog.tdb.placeholder_lacks(self.prog, t, tr);
+                    return (self.env_rigid && self.prog.is_placeholder(s) && self.prog.assoc_placeholder_of(s).is_none()
+                        && self.prog.tdb.placeholder_lacks(self.prog, t, tr)).then_some(t);
                 }
-                self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                // (std's Option, Vec, Reverse, ..: by their type arguments, `impl<T: Ord> Ord for Option<T>`)
+                if self.prog.compares_by_args(b) {
+                    return self.prog.structs[s as usize].args.iter().find_map(|&a| self.key_lacking(a, tr, depth + 1));
+                }
+                (self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from)
                     && !self.prog.closure_of_struct.contains_key(&b)
                     && !self.prog.has_param(t)
                     && !self.prog.holds_placeholder(t, 0)
-                    && !self.prog.implements(t, tr)
+                    && !self.prog.implements(t, tr)).then_some(t)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// std's Iterator::max / min / cmp ask `Self::Item: Ord`, and its collect into a set, a map or a heap asks what
+    /// the key's impl of FromIterator does (`impl<T: Eq + Hash, S: BuildHasher + Default> FromIterator<T> for
+    /// HashSet<T, S>`, `T: Ord` of a BTreeSet's or a BinaryHeap's). The prelude's ask nothing (they compare and hash
+    /// by builtins), so a call of one (id, with its instance's type arguments args) whose item or key surely lacks the
+    /// trait (key_lacking) is E0277 here, named by the part that lacks it. None for any other call
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unmet_item_bound(&self, id: u32, sig: &FnSig, args: &[Ty]) -> Option<String> {
+        let (t, traits): (Ty, &[&str]) = match self.prog.names[id as usize].path_tail()? {
+            "max" | "min" | "cmp" => (self.prog.assoc_of(*args.first()?, "Item")?, &["Ord"]),
+            "collect" => {
+                let c = *args.get(sig.generics.iter().position(|(g, _)| g == "C")?)?;
+                let Ty::Struct(sid) = c else { return None };
+                let base = self.prog.base_of(sid);
+                if !self.prog.is_prelude_struct(base) {
+                    return None;
+                }
+                let traits: &[&str] = match self.prog.structs[base as usize].name.as_str() {
+                    "HashMap" | "HashSet" => &["Eq", "Hash"],
+                    "BTreeMap" | "BTreeSet" | "BinaryHeap" => &["Ord"],
+                    _ => return None,
+                };
+                (*self.prog.structs[sid as usize].args.first()?, traits)
+            }
+            _ => return None,
+        };
+        let (tr, part) = traits.iter().find_map(|tr| self.key_lacking(t, tr, 0).map(|p| (tr, p)))?;
+        Some(format!("the trait bound `{}: {tr}` is not satisfied {}", crate::traits::display_ty(self.prog, part), crate::traits::SOLVED_NO))
     }
 
     /// A struct of the program's (behind references) with a Deref impl and no impl of tr (Ord / PartialOrd), nor a
@@ -454,6 +515,8 @@ impl Cx<'_> {
                     || self.prog.prim_method(t, if tr == "PartialEq" { "eq" } else { "partial_cmp" }).is_some_and(|f| own(f) && fits(f));
                 !whole
             }
+            // (a float has neither Ord nor Eq: `1.5f64.cmp(&b)`, `(1.5, 2).cmp(&c)`)
+            Ty::F32 | Ty::F64 => matches!(tr, "Ord" | "Eq"),
             // (std's Box, Rc and Arc compare by their targets, `impl<T: ?Sized + PartialOrd> PartialOrd for Box<T>`)
             Ty::Box(i) => self.lacks_cmp(*i, &|| match rt() { Some(Ty::Box(r)) => Some(*r), _ => None }, tr, depth + 1),
             Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
@@ -475,6 +538,10 @@ impl Cx<'_> {
                     // (a tuple compares with its own type only, `impl<A: PartialEq, ..> PartialEq for (A, ..)`: each field
                     // against its own type)
                     return self.prog.structs[sid as usize].fields.iter().any(|f| self.lacks_cmp(f.1, &|| Some(f.1), tr, depth + 1));
+                }
+                // (std's Option, Result, Vec, Reverse, ..: by their type arguments, `impl<T: Ord> Ord for Option<T>`)
+                if self.prog.compares_by_args(b) {
+                    return self.prog.structs[sid as usize].args.iter().any(|&a| self.lacks_cmp(a, &|| Some(a), tr, depth + 1));
                 }
                 let user = self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from);
                 // (`impl PartialEq<i32> for S`: an impl for another right-hand side counts, looked for only when the
