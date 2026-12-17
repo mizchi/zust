@@ -204,17 +204,26 @@ impl PEnc for &'static str {
     }
 }
 
+/// A path's bytes as the platform keeps them: a Unix path's own; elsewhere (the playground's wasm32) its encoding,
+/// read back as UTF-8
 impl PEnc for std::path::PathBuf {
     fn penc(&self, w: &mut Vec<u8>) {
-        use std::os::unix::ffi::OsStrExt;
-        let b = self.as_os_str().as_bytes();
+        let b = self.as_os_str().as_encoded_bytes();
         put_var(w, b.len() as u64);
         w.extend_from_slice(b);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        use std::os::unix::ffi::OsStrExt;
         let n = r.len()?;
-        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(r.take(n)?)))
+        let b = r.take(n)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+        }
+        #[cfg(not(unix))]
+        {
+            Some(std::path::PathBuf::from(std::str::from_utf8(b).ok()?))
+        }
     }
 }
 
