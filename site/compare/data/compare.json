@@ -48,6 +48,32 @@
  ],
  "runs": [
   {
+   "id": "libs-2026-12-17",
+   "date": "2026-12-17",
+   "commit": "d8bb57526",
+   "machine": "4 CPUs, Intel(R) Xeon(R) Processor @ 2.10GHz; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
+   "source": "bench/scenarios.py --reps 3 on claude/inspiring-sagan-oxhv1y",
+   "url": "https://github.com/mizchi/zust/blob/claude/inspiring-sagan-oxhv1y/bench/scenarios.py",
+   "times": {
+    "base64": {
+     "zust": {"cold": 223.4, "no-op": 6.7, "body": 63.1, "generic": 83.5, "add-fn": 70.4, "comment": 43.8, "sig": 63.6, "field": 103.2, "app": 41.0, "error": 45.6, "fix": 19.8, "check": 45.8, "test": 95.2, "revert": 129.9},
+     "cargo": {"cold": 600.7, "no-op": 56.4, "body": 271.9, "generic": 268.5, "add-fn": 260.5, "comment": 243.4, "sig": 274.8, "field": 320.5, "app": 173.2, "error": 167.1, "fix": 250.6, "check": 190.4, "test": 328.6, "revert": 334.8}
+    },
+    "hashbrown": {
+     "zust": {"cold": 748.9, "no-op": 10.5, "body": 127.6, "generic": 228.6, "add-fn": 206.5, "comment": 122.8, "sig": 276.3, "field": 130.2, "app": 76.4, "error": 229.9, "fix": 77.2, "check": 131.6, "test": 156.3, "revert": 231.5},
+     "cargo": {"cold": 1347.8, "no-op": 59.8, "body": 417.3, "generic": 534.6, "add-fn": 489.0, "comment": 407.3, "sig": 517.8, "field": 490.9, "app": 248.0, "error": 300.0, "fix": 407.4, "check": 370.7, "test": 426.6, "revert": 585.1}
+    },
+    "rand": {
+     "zust": {"cold": 2306.9, "no-op": 9.7, "body": 124.9, "generic": 214.4, "add-fn": 243.3, "comment": 139.8, "sig": 227.3, "field": 155.8, "app": 69.7, "error": 172.7, "fix": 79.7, "check": 108.9, "test": 130.1, "revert": 222.8},
+     "cargo": {"cold": 2070.6, "no-op": 60.2, "body": 419.2, "generic": 421.8, "add-fn": 444.8, "comment": 381.7, "sig": 435.7, "field": 401.5, "app": 196.0, "error": 214.1, "fix": 339.2, "check": 258.8, "test": 422.6, "revert": 410.7}
+    },
+    "syn": {
+     "zust": {"cold": 4634.1, "no-op": 9.5, "body": 344.0, "generic": 455.4, "add-fn": 503.6, "comment": 313.0, "sig": 516.4, "field": 353.9, "app": 94.8, "error": 420.9, "fix": 112.1, "check": 354.0, "test": 382.9, "revert": 647.9},
+     "cargo": {"cold": 4160.9, "no-op": 55.9, "body": 961.5, "generic": 890.6, "add-fn": 939.3, "comment": 795.4, "sig": 975.0, "field": 1059.0, "app": 227.9, "error": 540.1, "fix": 814.9, "check": 624.0, "test": 935.3, "revert": 1132.1}
+    }
+   }
+  },
+  {
    "id": "libs-2026-12-16",
    "date": "2026-12-16",
    "commit": "d82277465",
