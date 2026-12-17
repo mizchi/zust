@@ -2150,6 +2150,17 @@ impl<'p> Solver<'p> {
                 }
                 continue;
             }
+            // (or an instance of an ADT with one among its arguments, `indirect(vec![10, 20])` with `fn indirect<T:
+            // to_str>` and `impl<T: to_str> to_str for Vec<T>`: the impl of the bound's trait for it asks its own
+            // parameters' bounds, as rustc selects `Vec<{integer}>: to_str` (traits/to-str))
+            if let Some(Shape::Adt(_, _, len)) = self.shape[root as usize] {
+                if len > 0 {
+                    for b in bounds {
+                        self.int_lit_by_impl(v, crate::traits::trait_name(b), 0);
+                    }
+                }
+                continue;
+            }
             if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false) {
                 continue;
             }
@@ -2586,7 +2597,35 @@ impl<'p> Solver<'p> {
         if n == 0 {
             self.known(Ty::Struct(base))
         } else {
+            // (an integer literal for a parameter that the struct bounds by a trait of the program's, `Thing { a: 1, b:
+            // 2 }` with `struct Thing<F: Foo>` and `impl Foo for isize` only: the one integer type that implements it,
+            // as rustc selects `{integer}: Foo` for the type's well-formedness (associated-types-ref-in-struct-literal))
+            if !self.prog.adt_trait_bounds.is_empty() {
+                self.int_lit_by_adt_bounds(base, &vars);
+            }
             self.adt(base, vars)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn int_lit_by_adt_bounds(&mut self, base: u32, vars: &[u32]) {
+        let prog = self.prog;
+        let Some(bounds) = prog.adt_trait_bounds.get(&base) else { return };
+        for (k, tr) in bounds {
+            let Some(&v) = vars.get(*k) else { continue };
+            let root = self.find(v);
+            match self.shape[root as usize] {
+                None if self.int_lit.get(root as usize).copied().unwrap_or(false) => {
+                    self.int_by_traits(v, std::slice::from_ref(tr), None);
+                }
+                // (or an instance of an ADT with one among its arguments, by the impl of the trait for it, as
+                // int_lit_by_bounds)
+                Some(Shape::Adt(_, _, len)) if len > 0 => {
+                    self.int_lit_by_impl(v, tr, 0);
+                }
+                _ => {}
+            }
         }
     }
 
