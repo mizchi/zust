@@ -100,6 +100,11 @@ fn tune_malloc() {
         if std::env::var_os("ZAGO_NO_MALLOC_TUNING").is_some() {
             return;
         }
+        // (not under valgrind: its client's /proc/self/exe is valgrind's tool, which refuses to be started so, and the
+        //  process it would start runs without it. The client's environment preloads valgrind's core library)
+        if std::env::var_os("LD_PRELOAD").is_some_and(|p| p.to_string_lossy().contains("vgpreload")) {
+            return;
+        }
         let given = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
         let mut tunables = std::ffi::OsString::from(MALLOC_TUNABLES);
         if !given.is_empty() {
