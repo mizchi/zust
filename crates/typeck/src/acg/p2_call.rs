@@ -318,6 +318,7 @@ impl Cx<'_> {
         {
             self.bk.opaque_mcalls.push((e as *const Expr as usize, id));
         }
+        if let Ok((_, ty)) = r { self.bk_record_call_fields(e, ty); }
         r
     }
 
