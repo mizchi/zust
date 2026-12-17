@@ -219,6 +219,8 @@ pub struct Bk {
     pub frames: Vec<Vec<Src>>,
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
+    /// Returned pinned calls use the sources produced by call lowering, including an empty result.
+    pub(crate) returned_pin_calls: HashMap<usize, Vec<Src>>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -5182,6 +5184,9 @@ impl Cx<'_> {
     /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
+        if i == 0 && super::regionck::pinned_result_borrows_receiver(self.prog, sig) {
+            return true;
+        }
         // (a method of a prelude view (`chunks.remainder()`): the result borrows what the view borrows, which the view's
         // local passes on, not the view. Not a RefCell guard's or a `PeekMut`'s `deref` / `deref_mut`: `&mut *g` and
         // `&g[0]` borrow the guard g, which must outlive them (a `PeekMut` dropped while what `deref_mut` gave is
@@ -7448,6 +7453,10 @@ impl Cx<'_> {
                 }
             }
             Expr::MethodCall(recv, name, _, args, _) => {
+                if let Some(sources) = self.bk.returned_pin_calls.get(&(e as *const Expr as usize)) {
+                    out.extend_from_slice(sources);
+                    return;
+                }
                 let n0 = out.len();
                 if let Some(&ln) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
