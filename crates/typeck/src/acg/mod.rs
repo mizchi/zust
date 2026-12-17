@@ -1488,7 +1488,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let parameter = cx.rg.inst_args.iter().copied().find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)));
         // (or a projection's that no bound or where clause gives a value or a trait, `T::Z` of `T: X`: its bounds are
         // the trait's on Z)
-        let receiver = parameter.or_else(|| prog.closed_assoc_placeholder_named(t).map(Ty::Struct))?;
+        let receiver = parameter.or_else(|| prog.closed_assoc_placeholder_named(t, root).map(Ty::Struct))?;
         let kind = if parameter.is_some() { "type parameter" } else { "associated type" };
         let Ty::Struct(sid) = receiver else { return None };
         let unbounded = prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker));
@@ -1552,7 +1552,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let placeholder = |t: &str| {
             cx.rg.inst_args.iter().copied()
                 .find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)))
-                .or_else(|| prog.closed_assoc_placeholder_named(t).map(Ty::Struct))
+                .or_else(|| prog.closed_assoc_placeholder_named(t, root).map(Ty::Struct))
         };
         let lacks = |t: &str, traits: &[&str]| placeholder(t).is_some_and(|p| traits.iter().all(|tr| prog.tdb.placeholder_lacks_op(prog, p, tr)));
         // (a placeholder's name between backquotes, `U#`)

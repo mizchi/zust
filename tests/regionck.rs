@@ -19670,5 +19670,16 @@ fn part196_trait_object_coercions_and_where_clauses_on_generic_associated_types(
         ("trait Foo { type Gat<'a>; }\npub fn test<T: Foo>(x: T::Gat<'static>) { let _ = -x; }\n", Some((2, "cannot apply unary operator `-` to type `<T as Foo>::Gat`")), Some((2, "cannot apply unary operator `-` to type `<T as Foo>::Gat`"))),
         ("trait Foo { type Gat<'a>: std::fmt::Debug; }\npub fn test<T: Foo>(x: T::Gat<'static>) { println!(\"{:?}\", x); }\n", None, None),
         ("trait Foo { type A; type Gat<'a>; }\ntrait Bar where for<'a> <Self as Bar>::Gat<'a>: std::fmt::Debug { type Gat<'a>; }\npub fn test<T: Foo>(x: T::A) { println!(\"{:?}\", x); }\n", Some((3, "`<T as Foo>::A` doesn't implement `Debug`")), Some((3, "`<T as Foo>::A` doesn't implement `Debug`"))),
+        // (a where clause on a generic associated type is the declaring trait's: not another trait's of the same name,
+        // nor a subtrait's on its supertrait's; and a projection's placeholder is of this fn's own parameters, not of
+        // another fn's of the same name, whatever order they are in)
+        ("use std::fmt::Debug;\ntrait Foo where for<'a> Self::Item<'a>: Debug { type Item<'a>; }\ntrait Plain { type Item; }\nfn bad<T: Plain>(x: T::Item) -> (T::Item, T::Item) { (x, x) }\n", Some((4, "use of moved value: `x`")), Some((4, "use of moved value: `x`"))),
+        ("trait Base { type Gat<'a>; }\ntrait Sub: Base where for<'a> Self::Gat<'a>: Copy {}\nfn f<T: Base>(x: T::Gat<'static>) -> (T::Gat<'static>, T::Gat<'static>) { (x, x) }\n", Some((3, "use of moved value: `x`")), Some((3, "use of moved value: `x`"))),
+        ("trait Foo where for<'a> Self::Gat<'a>: Copy { type Gat<'a>; }\ntrait Sub: Foo {}\nfn f<T: Sub>(x: T::Gat<'static>) -> (T::Gat<'static>, T::Gat<'static>) { (x, x) }\n", None, None),
+        ("mod m { pub trait Foo where for<'a> Self::Gat<'a>: Copy { type Gat<'a>; } }\nfn f<T: m::Foo>(x: T::Gat<'static>) -> (T::Gat<'static>, T::Gat<'static>) { (x, x) }\n", None, None),
+        ("use std::fmt::Debug;\ntrait Tr { type A; }\nfn bad<T: Tr>(x: &T::A) -> &dyn Debug { x }\nfn bounded<T: Tr>(x: &T::A) -> &dyn Debug where T::A: Debug { x }\n", Some((3, "`<T as Tr>::A` doesn't implement `Debug`")), Some((3, "`<T as Tr>::A` doesn't implement `Debug`"))),
+        ("use std::fmt::Debug;\ntrait Tr { type A; }\nfn bounded<T: Tr>(x: &T::A) -> &dyn Debug where T::A: Debug { x }\nfn bad<T: Tr>(x: &T::A) -> &dyn Debug { x }\n", Some((4, "`<T as Tr>::A` doesn't implement `Debug`")), Some((4, "`<T as Tr>::A` doesn't implement `Debug`"))),
+        ("trait Tr { type A; }\ntrait Go { fn go(&self); }\nfn bad<T: Tr>(x: &T::A) { x.go() }\nfn bounded<T: Tr>(x: &T::A) where T::A: Go { x.go() }\n", Some((3, "no method named `go` found for")), Some((3, "no method named `go` found for"))),
+        ("trait Tr { type A; }\nfn bad<T: Tr>(x: T::A) { let _ = -x; }\nfn bounded<T: Tr>(x: T::A) where T::A: std::ops::Neg { let _ = -x; }\n", Some((2, "cannot apply unary operator `-` to type `<T as Tr>::A`")), Some((2, "cannot apply unary operator `-` to type `<T as Tr>::A`"))),
     ]);
 }
