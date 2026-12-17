@@ -1444,6 +1444,9 @@ pub struct Program {
     /// default method of the name taking self (`impl Tr for &u8 {}` with Tr's `fn f(&self) -> u8 { 1 }`), made the
     /// first time ref_impl_defaults asks: whether the impl leaves the method out is the caller's to see
     pub ref_impl_defaults: std::sync::OnceLock<FxMap<String, Vec<(Ty, String)>>>,
+    /// The names of the methods that the program's trait impls give a reference of two levels or more (`impl Tr for
+    /// &&X`'s `X::__ref___ref_m`), made the first time has_deep_ref_impl asks; None where no impl is for one
+    pub deep_ref_methods: std::sync::OnceLock<Option<FxSet<String>>>,
     /// The traits that bound an associated type of theirs (assoc_bounds' keys), by full name and by last segment, made
     /// the first time has_assoc_bounds asks
     pub assoc_bound_traits: std::sync::OnceLock<(FxSet<String>, FxSet<String>)>,
@@ -4199,6 +4202,7 @@ impl Program {
             user_methods: Default::default(),
             deref_types: Default::default(),
             ref_impl_defaults: Default::default(),
+            deep_ref_methods: Default::default(),
             assoc_bound_traits: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
@@ -18672,10 +18676,12 @@ impl Program {
 
     /// rustc's method probe over a receiver `&..&X` (X a struct, known in full) where trait impls of the method's name
     /// are for X's references at two levels or more, one with bounds (autoref specialization, clap's
-    /// `(&&&&&&auto).value_parser()`): each step k (the receiver under k references), by value a `&self` method of
-    /// level k - 1 or a `self` one of level k, then autoref'd a `&self` / `&mut self` one of level k; the first whose
+    /// `(&&&&&&auto).value_parser()`), or for a reference of two levels or more (`impl Tr for &&&X`, `x.m()` with `x:
+    /// &&&X` beside X's own `fn m(self)`: inherent-method-order): each step k (the receiver under k references), by
+    /// value a `&self` method of level k - 1 or a `self` one of level k, then autoref'd a `self` one of level k + 1
+    /// or a `&self` / `&mut self` one of level k; X's own methods first at the step their self is; the first whose
     /// impl's bounds hold of its Self. Some((method, its level j, the step k, the receiver's levels n, the autoref's
-    /// mutability)); None where no such impls are there or none fits
+    /// mutability)), j 0 for X's own level (the lookup's); None where no such impls are there or none fits
     pub fn ref_level_probe(&self, t: Ty, method: &str) -> Option<(u32, usize, usize, usize, Option<bool>)> {
         if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
             return None;
@@ -18694,6 +18700,12 @@ impl Program {
         if n > 8 || self.has_param(t) {
             return None;
         }
+        // (one more where an impl of the name is for `&&X` or deeper, the receiver autoref'd: a `self` method of an
+        // impl for `&R`)
+        let deep_names = self.has_deep_ref_impl(method);
+        if deep_names {
+            levels.push(Ty::Ref(false, intern(t)));
+        }
         // (the trait impl methods of the name for X under j references, `X::__ref_..m`: each overload)
         let of_level = |j: usize| -> Vec<u32> {
             let name = format!("{}{method}", "__ref_".repeat(j));
@@ -18701,13 +18713,27 @@ impl Program {
             let group = self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
             group.into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_some() && self.sigs[c as usize].has_self).collect()
         };
-        let by_level: Vec<Vec<u32>> = (0..=n).map(of_level).collect();
-        let with_refs = by_level.iter().skip(1).any(|l| !l.is_empty());
-        let levels_with = by_level.iter().filter(|l| !l.is_empty()).count();
-        let bounded = by_level.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
-        if !with_refs || levels_with < 2 || !bounded {
+        let by_level: Vec<Vec<u32>> = (0..=n + usize::from(deep_names)).map(of_level).collect();
+        let upto = &by_level[..=n];
+        let with_refs = upto.iter().skip(1).any(|l| !l.is_empty());
+        let levels_with = upto.iter().filter(|l| !l.is_empty()).count();
+        let bounded = upto.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
+        // (an impl for `&&X` or deeper: the lookups of X's methods and of `impl Tr for &X`'s know of none)
+        let deep = deep_names && by_level.iter().skip(2).any(|l| !l.is_empty());
+        if !deep && (!with_refs || levels_with < 2 || !bounded) {
             return None;
         }
+        // (X's own methods of the name, by the self type each takes)
+        let own: Vec<u32> = if deep {
+            self.method(sid, method).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
+                .into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_none() && self.sigs[c as usize].has_self).collect()
+        } else {
+            vec![]
+        };
+        let own_at = |want: Ty| own.iter().copied().find(|&c| self.sigs[c as usize].params.first().is_some_and(|&p0| {
+            let mut sol = vec![None; self.sigs[c as usize].generics.len().max(1)];
+            self.match_ty(p0, want, &mut sol)
+        }));
         let pick = |j: usize, want: Ty| -> Option<u32> {
             by_level.get(j)?.iter().copied().find(|&c| {
                 let sig = &self.sigs[c as usize];
@@ -18716,6 +18742,23 @@ impl Program {
                 self.match_ty(p0, want, &mut sol) && self.impl_bounds_hold(c, levels[j])
             })
         };
+        // (a blanket impl's method of the name, `impl<T: B> Tr for T`, that applies at a try: wasm-bindgen's
+        // `r.into_maybe_abi()` of `r: &S` takes it for `&S` by value before `impl Tr for &&S`'s autoref'd; the
+        // lookups know of it, so the probe leaves the call to them there)
+        let blanket = if deep { self.blanket_method(method) } else { None };
+        let blanket_at = |want: Ty| blanket.is_some_and(|b| {
+            let sig = &self.sigs[b as usize];
+            let (Some(&p0), Some(st)) = (sig.params.first(), sig.self_ty) else { return false };
+            let me = if p0 == st {
+                Some(want)
+            } else {
+                match (p0, want) {
+                    (Ty::Ref(m, i), Ty::Ref(m2, w)) if m == m2 && *i == st => Some(*w),
+                    _ => None,
+                }
+            };
+            me.is_some_and(|me| self.blanket_applies(b, me))
+        });
         for k in (0..=n).rev() {
             let tk = levels[k];
             let mut tries: Vec<(usize, Ty, Option<bool>)> = vec![];
@@ -18723,9 +18766,18 @@ impl Program {
                 tries.push((k - 1, tk, None));
             }
             tries.push((k, tk, None));
+            tries.push((k + 1, Ty::Ref(false, intern(tk)), Some(false)));
             tries.push((k, Ty::Ref(false, intern(tk)), Some(false)));
             tries.push((k, Ty::Ref(true, intern(tk)), Some(true)));
-            for (j, want, autoref) in tries {
+            for (i, &(j, want, autoref)) in tries.iter().enumerate() {
+                // (X's own method of this self type, before the trait impls' at the step and autoref)
+                let first_of_kind = i == 0 || tries[i - 1].2 != autoref;
+                if first_of_kind && !own.is_empty() && let Some(c) = own_at(want) {
+                    return Some((c, 0, k, n, autoref));
+                }
+                if blanket_at(want) {
+                    return None;
+                }
                 if let Some(c) = pick(j, want) {
                     return Some((c, j, k, n, autoref));
                 }
@@ -23475,6 +23527,30 @@ impl Program {
         *self.scalar_ref_impls_cell.get_or_init(|| {
             self.ref_impls.iter().any(|(r, _)| matches!(r, Ty::Ref(false, p) if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)))
         })
+    }
+
+    /// Whether a trait impl of the program for a reference of two levels or more has a method named m
+    /// (Program::deep_ref_methods)
+    pub fn has_deep_ref_impl(&self, m: &str) -> bool {
+        if self.ref_impls.is_empty() && self.ref_impl_pats.is_empty() {
+            return false;
+        }
+        self.deep_ref_methods.get_or_init(|| {
+            // (most programs have no impl for `&&X`: the names are looked for only where one is)
+            let deep = |t: Ty| matches!(t, Ty::Ref(_, i) if matches!(*i, Ty::Ref(..)));
+            if !self.ref_impls.iter().any(|(t, _)| deep(*t)) && !self.ref_impl_pats.iter().any(|p| deep(p.0)) {
+                return None;
+            }
+            Some(self.index.keys().filter_map(|k| {
+                let mut bare = k.rsplit("::").next()?;
+                let mut levels = 0;
+                while let Some(b) = bare.strip_prefix("__ref_") {
+                    bare = b;
+                    levels += 1;
+                }
+                (levels >= 2).then(|| bare.to_string())
+            }).collect())
+        }).as_ref().is_some_and(|names| names.contains(m))
     }
 
     /// The impls for a reference whose trait, one of the program's, has a default method m taking self (see

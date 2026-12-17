@@ -2125,6 +2125,16 @@ impl Cx<'_> {
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
         }
+        // (a method of an impl for a reference of two levels or more, `x.foo()` of `x: &&&Foo` with `impl Tr for &&&Foo`
+        // beside Foo's own `fn foo(self)`: rustc's probe takes the step whose self type the receiver is first
+        // (inherent-method-order), before the lookup of Foo's methods)
+        if self.prog.has_deep_ref_impl(method)
+            && let Some(t @ Ty::Ref(..)) = self.peek(recv)
+            && let Some(r) = self.ref_level_probe_call(recv, t, method, gargs, margs, expected, msp.at)?
+        {
+            self.rg_took_call(e);
+            return Ok(r);
+        }
         if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
             && !self.texts.os_string_calls.is_empty()
             && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
