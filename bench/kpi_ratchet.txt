@@ -5,7 +5,7 @@
 # another one nothing is checked, and the next push to main measures them anew.
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
-no-op build	0.607	2	cbb49bf7
+no-op build	0.367	2	3dd2cb28
 edit one fn	582.4	0.5	cbb49bf7
 check	4032.962	0.5	aeeea8eb
 cache	1902.0	0.5	61c86dbe
