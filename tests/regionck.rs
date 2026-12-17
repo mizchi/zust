@@ -18946,3 +18946,116 @@ fn part191_review_constants_of_trait_impls_and_written_instances() {
         ("pub struct Foo<const M: usize>;\nimpl<const M: usize> Foo<M> { const N: usize = 3; }\npub fn f(_: [u8; Foo::<3>::N]) {}\npub fn g() { f([0; 2]) }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn part192_bindings_of_std_iterator_bounds_and_closed_gats() {
+    // A bound that binds std's Iterator / IntoIterator Item (`impl<T: Iterator<Item = i32>> M for T`) asked of a type
+    // whose Item zustc knows to be another (`IntoIter<u8>`, a program's `impl Iterator for C { type Item = u8; }`,
+    // `Vec<u8>`, `[u8; 2]`): the impl is not the type's, and neither are its methods (E0599 to rustc). A GAT binding
+    // (`T: X<Y<i32> = i32>`) of an impl whose value names none of the GAT's own parameters (`type Y<T> = U;` of
+    // `impl<U> X for W<U>`): its value, for the impl's arguments. Accepted where the Item fits, also through a
+    // reference (`&Vec<u8>` for `IntoIterator<Item = &u8>`), adapters and closures. Each as rustc 1.97, in editions
+    // 2021 and 2024
+    part118_cases(&[
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub struct C;\nimpl Iterator for C { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\npub fn g(a: C) { a.f(); }\n", Some((5, "not satisfied")), Some((5, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub struct C;\nimpl Iterator for C { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\npub fn g(a: C) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub fn g(a: std::vec::IntoIter<u8>) { a.f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(a: std::vec::IntoIter<u8>) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(s: &str) { s.chars().f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = char>> M for T {}\npub fn g(s: &str) { s.chars().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(s: &str) { s.bytes().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = &'static u8>> M for T {}\npub fn g(v: &'static [u8]) { v.iter().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(v: &[u8]) { v.iter().f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = u8>> M for T {}\npub fn g(v: Vec<u8>) { v.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = u16>> M for T {}\npub fn g(v: Vec<u8>) { v.f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = u16>> M for T {}\npub fn g(v: [u8; 2]) { v.f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = U>, U: Copy> M for T {}\npub fn g(a: std::vec::IntoIter<u8>) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub fn g<I: Iterator<Item = i32>>(a: I) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T> M for T where T: Iterator<Item = i32> {}\npub struct C;\nimpl Iterator for C { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\npub fn g(a: C) { a.f(); }\n", Some((5, "not satisfied")), Some((5, "not satisfied"))),
+        ("pub trait Sum2 { fn sum2(self) -> i32; }\nimpl<T: Iterator<Item = i32>> Sum2 for T { fn sum2(self) -> i32 { self.sum() } }\npub fn g(v: Vec<i32>) -> i32 { v.into_iter().sum2() }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct S;\nimpl X for S { type Y<T> = bool; }\npub fn g(a: S) { a.f(); }\n", Some((6, "not satisfied")), Some((6, "not satisfied"))),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct S;\nimpl X for S { type Y<T> = i32; }\npub fn g(a: S) { a.f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct S;\nimpl X for S { type Y<T> = T; }\npub fn g(a: S) { a.f(); }\n", None, None),
+        ("pub trait X { type Y; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y = i32>> M for T {}\npub struct S;\nimpl X for S { type Y = bool; }\npub fn g(a: S) { a.f(); }\n", Some((6, "not satisfied")), Some((6, "not satisfied"))),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T> M for T where T: X<Y<u8> = bool> {}\npub struct S;\nimpl X for S { type Y<T> = bool; }\npub fn g(a: S) { a.f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T> M for T where T: X<Y<u8> = u8> {}\npub struct S;\nimpl X for S { type Y<T> = bool; }\npub fn g(a: S) { a.f(); }\n", Some((6, "not satisfied")), Some((6, "not satisfied"))),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct T;\npub struct S;\nimpl X for S { type Y<T> = T; }\npub fn g(a: S) { a.f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct W<U>(U);\nimpl<U> X for W<U> { type Y<T> = U; }\npub fn g(a: W<i32>) { a.f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = i32>> M for T {}\npub struct W<U>(U);\nimpl<U> X for W<U> { type Y<T> = U; }\npub fn g(a: W<u8>) { a.f(); }\n", Some((6, "not satisfied")), Some((6, "not satisfied"))),
+        ("pub trait X { type Y<T, V>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32, u8> = i32>> M for T {}\npub struct S;\nimpl X for S { type Y<T, V> = (); }\npub fn g(a: S) { a.f(); }\n", Some((6, "not satisfied")), Some((6, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub fn mk() -> impl Iterator<Item = u8> { vec![1u8].into_iter() }\npub fn g() { mk().f(); }\n", Some((4, "not satisfied")), Some((4, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn mk() -> impl Iterator<Item = u8> { vec![1u8].into_iter() }\npub fn g() { mk().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(v: Vec<u8>) { v.iter().map(|x| *x).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u16>> M for T {}\npub fn g(v: Vec<u8>) { v.iter().map(|x| *x).f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = (usize, char)>> M for T {}\npub fn g(s: &str) { s.chars().enumerate().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g() { (0..3u8).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g() { (0..3u16).f(); }\n", Some((3, "not satisfied")), Some((3, "not satisfied"))),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub fn g() { (0..3).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(s: &str) { s.bytes().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = u8>> M for T {}\npub fn g(v: Vec<u8>) { v.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<'a, T: IntoIterator<Item = &'a u8>> M for T {}\npub fn g(v: &Vec<u8>) { v.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<'a, T: IntoIterator<Item = &'a u8>> M for T {}\npub fn g(v: &[u8]) { v.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = (u8, i32)>> M for T {}\npub fn g(m: std::collections::HashMap<u8, i32>) { m.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<'a, T: IntoIterator<Item = (&'a u8, &'a i32)>> M for T {}\npub fn g(m: &std::collections::HashMap<u8, i32>) { m.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = char>> M for T {}\npub fn g(s: &str) { s.chars().f(); s.chars().peekable().f(); s.chars().rev().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = i32>> M for T {}\npub fn g() { (0..3).f(); (0..3).rev().f(); (0..3).map(|x| x + 1).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub struct W<T>(T);\nimpl<T> Iterator for W<T> { type Item = T; fn next(&mut self) -> Option<T> { None } }\npub fn g(w: W<u8>) { w.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = u8>> M for T {}\npub fn g(o: Option<u8>) { o.f(); [1u8, 2].f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<'a, T: IntoIterator<Item = &'a u8>> M for T {}\npub fn g(a: &[u8; 2]) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<'a, T: Iterator<Item = &'a u8>> M for T {}\npub fn g(v: &[u8]) { v.iter().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(mut v: std::vec::IntoIter<u8>) { (&mut v).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u16>> M for T {}\npub fn g() { (0u16..3).f(); std::iter::once(1u16).f(); std::iter::empty::<u16>().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = String>> M for T {}\npub fn g(v: Vec<String>, s: std::collections::BTreeSet<String>, d: std::collections::VecDeque<String>) { v.f(); s.f(); d.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = (usize, char)>> M for T {}\npub fn g(s: &str) { s.chars().enumerate().f(); s.char_indices().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(v: Vec<u8>) { v.clone().into_iter().filter(|x| *x > 0).f(); v.iter().copied().f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = u8>> M for T {}\npub struct W<U>(U);\nimpl<U> X for W<U> { type Y<T> = U; }\npub fn g(a: W<u8>) { a.f(); }\n", None, None),
+        ("pub trait X { type Y<T>; }\npub trait M { fn f(&self) {} }\nimpl<T: X<Y<i32> = bool>> M for T {}\npub struct S;\nimpl X for S { type Y<T> = bool; }\npub fn g(a: S) { a.f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(v: Vec<u8>) { v.clone().into_iter().chain(std::iter::once(1)).f(); v.iter().cloned().take(2).skip(1).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: IntoIterator<Item = i32>> M for T {}\npub fn g() { (0..3).f(); vec![1, 2].f(); }\n", None, None),
+        ("pub trait Sum2 { fn sum2(self) -> i32; }\nimpl<T: Iterator<Item = i32>> Sum2 for T { fn sum2(self) -> i32 { self.sum() } }\npub fn g(v: Vec<i32>) -> i32 { v.clone().into_iter().map(|x| x * 2).sum2() + v.iter().copied().sum2() }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u8>> M for T {}\npub fn g(s: &[u8]) { s.chunks(2).map(|c| c[0]).f(); s.windows(2).map(|w| w[0]).f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = Vec<u8>>> M for T {}\npub fn g(v: Vec<Vec<u8>>) { v.into_iter().f(); }\n", None, None),
+        ("pub trait M { fn f(&self) {} }\nimpl<T: Iterator<Item = u32>> M for T {}\npub fn g(s: &str) { s.chars().map(|c| c as u32).f(); s.split(\",\").map(|x| x.len() as u32).f(); }\n", None, None),
+        ("fn need<I: Iterator<Item = u32>>(_: I) {}\npub fn g(s: &str) { need(s.chars().map(|c| c as u32)); need(s.bytes().map(u32::from)); need((0..3u32).filter(|x| *x > 1)); }\n", None, None),
+        ("fn need<'a, I: IntoIterator<Item = &'a u8>>(_: I) {}\npub fn g(v: Vec<u8>, a: [u8; 2]) { need(&v); need(&a); need(v.iter()); need(&v[..]); }\n", None, None),
+        ("fn need<I: IntoIterator<Item = u8>>(_: I) {}\npub fn g(v: Vec<u8>) { need(v.clone()); need([1u8]); need(Some(1u8)); need(v.into_iter().rev()); }\n", None, None),
+        ("fn need<I: Iterator<Item = (usize, u8)>>(_: I) {}\npub fn g(v: Vec<u8>) { need(v.iter().copied().enumerate()); need(v.into_iter().enumerate()); }\n", None, None),
+        ("fn need<I: IntoIterator<Item = (String, u8)>>(_: I) {}\npub fn g(m: std::collections::BTreeMap<String, u8>, h: std::collections::HashMap<String, u8>) { need(m); need(h); }\n", None, None),
+        ("fn need<I: Iterator<Item = String>>(_: I) {}\npub fn g(s: &str) { need(s.split(',').map(String::from)); need(s.lines().map(|l| l.to_string())); need(std::iter::repeat(String::new()).take(2)); }\n", None, None),
+        ("fn need<I: Iterator<Item = char>>(_: I) {}\npub fn g(s: String) { need(s.chars().filter(|c| c.is_alphabetic())); need(s.chars().skip_while(|c| *c == ' ')); need(\"ab\".chars().chain(\"cd\".chars())); }\n", None, None),
+        ("fn need<I: Iterator<Item = Vec<u8>>>(_: I) {}\npub fn g(v: Vec<Vec<u8>>) { need(v.iter().cloned()); need(v.into_iter().map(|mut x| { x.push(1); x })); }\n", None, None),
+        ("fn need<I: Iterator<Item = u8>>(_: I) {}\npub fn g(v: &mut Vec<u8>) { need(v.drain(..)); need(v.iter().map(|x| x + 1)); }\n", None, None),
+        ("fn need<I: Iterator<Item = i64>>(_: I) {}\npub fn g(v: Vec<i32>) { need(v.iter().map(|&x| x as i64)); need(v.into_iter().map(i64::from)); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part192_primitive_constants_std_does_not_have() {
+    // `usize::BYTES` (E0599: no associated function or constant named `BYTES` found for type `usize`) in an impl
+    // header's array length, an unused constant's value and an associated constant's value; std's own (`u32::MAX`,
+    // `f64::EPSILON`, `char::REPLACEMENT_CHARACTER`) and a trait's impl for the primitive are accepted. Each as rustc
+    // 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("pub trait Foo {}\nimpl Foo for [u8; usize::BYTES] {}\n", Some((2, "no associated function or constant named `BYTES` found for type `usize` in the current scope")), Some((2, "no associated function or constant named `BYTES` found for type `usize` in the current scope"))),
+        ("pub trait Foo {}\nimpl Foo for [u8; usize::BITS as usize] {}\n", None, None),
+        ("pub trait Foo {}\nimpl Foo for [u8; u8::MAX as usize] {}\n", None, None),
+        ("pub trait Foo<T> {}\nimpl Foo<[u8; u32::NOPE]> for u8 {}\n", Some((2, "no associated function or constant named `NOPE` found for type `u32` in the current scope")), Some((2, "no associated function or constant named `NOPE` found for type `u32` in the current scope"))),
+        ("pub trait Foo {}\npub struct W<T>(T);\nimpl Foo for W<[u8; usize::BYTES]> {}\n", Some((3, "no associated function or constant named `BYTES` found for type `usize` in the current scope")), Some((3, "no associated function or constant named `BYTES` found for type `usize` in the current scope"))),
+        ("pub trait Bytes { const BYTES: usize; }\nimpl Bytes for usize { const BYTES: usize = 8; }\npub trait Foo {}\nimpl Foo for [u8; usize::BYTES] {}\n", None, None),
+        ("pub trait Foo {}\nimpl<const N: usize> Foo for [u8; N] {}\n", None, None),
+        ("pub const N: usize = usize::BYTES;\n", Some((1, "no associated function or constant named `BYTES` found for type `usize` in the current scope")), Some((1, "no associated function or constant named `BYTES` found for type `usize` in the current scope"))),
+        ("pub const N: u32 = u32::NOPE + 1;\n", Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope"))),
+        ("pub static N: u32 = u32::NOPE;\n", Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope"))),
+        ("const N: u32 = u32::MAX - 1;\n", None, None),
+        ("const N: f64 = f64::EPSILON * 2.0;\n", None, None),
+        ("const N: char = char::REPLACEMENT_CHARACTER;\n", None, None),
+        ("pub const N: usize = usize::BYTES;\npub fn f() -> usize { N }\n", Some((1, "no associated function or constant named `BYTES` found for type `usize` in the current scope")), Some((1, "no associated function or constant named `BYTES` found for type `usize` in the current scope"))),
+        ("pub trait Bytes { const BYTES: usize; }\nimpl Bytes for usize { const BYTES: usize = 8; }\npub const N: usize = usize::BYTES;\n", None, None),
+        ("pub const N: [u8; 2] = [u8::MAX, u8::NOPE];\n", Some((1, "no associated function or constant named `NOPE` found for type `u8` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `u8` in the current scope"))),
+        ("pub const N: u32 = { let x = u32::NOPE; x };\n", Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `u32` in the current scope"))),
+        ("pub const N: u32 = if true { 1 } else { i32::NOPE as u32 };\n", Some((1, "no associated function or constant named `NOPE` found for type `i32` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `i32` in the current scope"))),
+        ("pub const N: bool = bool::NOPE;\n", Some((1, "no associated function or constant named `NOPE` found for type `bool` in the current scope")), Some((1, "no associated function or constant named `NOPE` found for type `bool` in the current scope"))),
+        ("pub const N: i64 = i64::MIN;\npub const M: u128 = u128::BITS as u128;\n", None, None),
+        ("pub struct S;\nimpl S { pub const N: u32 = u32::NOPE; }\n", Some((2, "no associated function or constant named `NOPE` found for type `u32` in the current scope")), Some((2, "no associated function or constant named `NOPE` found for type `u32` in the current scope"))),
+    ]);
+}

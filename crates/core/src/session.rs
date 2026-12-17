@@ -23663,7 +23663,17 @@ impl Session {
 fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     for c in named.chain(&a.prog.anonymous_consts) {
-        if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
+        if a.ext_items.get(c.item as usize) == Some(&true) { continue; }
+        // (an associated constant's value too, `impl S { const N: u32 = u32::NOPE; }`: rustc checks each body. Not one
+        // a fn's use reported already (`in constant `X`: ..`), which rustc reports once)
+        if c.expr.contains("::")
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| missing_prim_const(&a.prog, expr))
+        {
+            let used = format!("in constant `{}`: ", c.name);
+            if !errors.iter().any(|e| e == &error || e.contains(&used)) { errors.push(error); }
+            continue;
+        }
+        if c.name.contains("::") { continue; }
         if let Some(error) = static_initializer_error(a, src, c) {
             errors.push(error);
             continue;
@@ -23713,6 +23723,32 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let diagnostic = place_const_error(a, src, root, msg);
         if !errors.contains(&diagnostic) { errors.push(diagnostic); }
     }
+}
+
+/// `const N: usize = usize::BYTES;` (E0599 at `BYTES`): a primitive's constant std does not have, in a constant's
+/// value that no fn uses (a used one is checked where it is compiled)
+#[cold]
+fn missing_prim_const(prog: &Program, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::parse::Expr;
+    if let Expr::Path(None, p) = expr
+        && !p.global
+        && let [prim, name] = p.segs.as_slice()
+        && prim.args.is_empty() && name.args.is_empty()
+        && prog.prim_lacks_const(&prim.name, &name.name)
+    {
+        let col = p.pos.col as usize + prim.name.len() + 3;
+        return Some(format!(
+            "{}:{col}: no associated function or constant named `{}` found for type `{}` in the current scope (E0599)",
+            p.pos.line, name.name, prim.name
+        ));
+    }
+    let mut found = None;
+    crate::ast_closure::each_child_pub(expr, &mut |x| {
+        if found.is_none() {
+            found = missing_prim_const(prog, x);
+        }
+    });
+    found
 }
 
 fn const_path_def<'a>(prog: &'a Program, path: &crate::parse::Path) -> Option<&'a crate::program::ConstDef> {

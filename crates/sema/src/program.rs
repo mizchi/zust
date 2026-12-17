@@ -865,6 +865,12 @@ pub fn const_eval_err(e: &str) -> bool {
     e.contains("overflow in constant") || e.ends_with("(E0080)")
 }
 
+/// The E0599 of a primitive's constant that std does not have (`[u8; usize::BYTES]`), as const_usize gives it
+pub fn missing_prim_const_err(e: &str) -> bool {
+    e.starts_with("no associated function or constant named `") && e.ends_with("in the current scope (E0599)")
+        && e.contains("` found for type `")
+}
+
 /// An E0080 without the place of its operation (`1:14:1:22: attempt to ..`, It::arith_err), which is in the text the
 /// expression was parsed from: for one parsed from other text than the caller's (another constant's initializer, a
 /// const fn's body), and for the callers that place the error themselves
@@ -6305,6 +6311,15 @@ impl Program {
                     }
                 }
             }
+            // (`impl Foo for [u8; usize::BYTES]`: a primitive's constant std does not have, E0599 at the header)
+            if ii < user && sn == "__array" {
+                let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
+                    if let Err(e) = p.resolve_g(a, &gn) && missing_prim_const_err(&e) {
+                        return Err(format!("{}:1: {e}", it.line));
+                    }
+                }
+            }
             if tr.starts_with("PartialEq<") || tr.starts_with("PartialOrd<") || sn == "__array" || sn == "__slice" || sn.starts_with("__dyn_") {
                 // (`impl BufRead for &[u8]`: remembered for whether bounds hold)
                 if sn == "__slice" && matches!(sm.impl_self_ty, Some(TySyn::Ref(false, _))) && !tr.contains('<')
@@ -6372,7 +6387,7 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
                     if let Err(e) = p.resolve_g(a, &gn) {
-                        if e.starts_with("cannot find type") || const_eval_err(&e) {
+                        if e.starts_with("cannot find type") || const_eval_err(&e) || ii < user && missing_prim_const_err(&e) {
                             return Err(format!("{}:1: {e}", it.line));
                         }
                     }
@@ -12181,6 +12196,33 @@ impl Program {
             self.check_const_type(constant, Ty::Usize)?;
         }
         self.const_usize(name)
+    }
+
+    /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have
+    /// and no constant of the program (an impl's, a trait's default) is named, of a primitive type the program does
+    /// not shadow. Not a method's name: zustc's prelude does not have each of std's
+    pub fn prim_lacks_const(&self, prim: &str, name: &str) -> bool {
+        let Some(t) = Ty::prim(prim) else { return false };
+        if !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || self.const_by_last.get(name).is_some_and(|v| !v.is_empty())
+            || self.struct_index.contains_key(prim)
+            || self.aliases.contains_key(prim)
+            || self.traits.contains_key(prim)
+        {
+            return false;
+        }
+        let std_has = match t {
+            Ty::F32 | Ty::F64 => matches!(
+                name,
+                "RADIX" | "MANTISSA_DIGITS" | "DIGITS" | "EPSILON" | "MIN" | "MIN_POSITIVE" | "MAX" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" | "NAN" | "INFINITY" | "NEG_INFINITY"
+            ),
+            Ty::Char => matches!(name, "MIN" | "MAX" | "REPLACEMENT_CHARACTER" | "UNICODE_VERSION"),
+            t if t.is_int() => matches!(name, "MIN" | "MAX" | "BITS"),
+            Ty::Bool | Ty::Str => false,
+            _ => return false,
+        };
+        !std_has
     }
 
     pub fn const_usize(&self, name: &str) -> R<u64> {
