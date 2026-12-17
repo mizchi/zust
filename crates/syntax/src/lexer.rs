@@ -7922,6 +7922,7 @@ pub(crate) fn use_walk_leaves(
 ) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
+    // (path is prefix and what follows it: put back to prefix by its length, not copied again)
     let mut absolute = absolute_prefix;
     while j < end {
         let t = tk(j);
@@ -7936,7 +7937,7 @@ pub(crate) fn use_walk_leaves(
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
                     leaf(out.len(), true, absolute);
                     out.push((prefix.clone(), local));
-                    path = prefix.clone();
+                    path.truncate(prefix.len());
                     absolute = absolute_prefix;
                     j += if as_x { 3 } else { 1 };
                     continue;
@@ -7948,7 +7949,7 @@ pub(crate) fn use_walk_leaves(
                     let alias = tk(j + 1).to_vec();
                     leaf(out.len(), false, absolute);
                     out.push((path.clone(), alias));
-                    path = prefix.clone();
+                    path.truncate(prefix.len());
                     absolute = absolute_prefix;
                     j += 2;
                     continue;
@@ -7962,7 +7963,7 @@ pub(crate) fn use_walk_leaves(
                 let last = path.last().cloned().unwrap_or_default();
                 leaf(out.len(), false, absolute);
                 out.push((path.clone(), last));
-                path = prefix.clone();
+                path.truncate(prefix.len());
                 absolute = absolute_prefix;
             }
         } else if t == b":" {
@@ -7970,7 +7971,7 @@ pub(crate) fn use_walk_leaves(
             j += 1;
         } else if t == b"{" {
             j = use_walk_leaves(toks, s, j + 1, end, path.clone(), absolute, out, leaf);
-            path = prefix.clone();
+            path.truncate(prefix.len());
             absolute = absolute_prefix;
         } else if t == b"}" {
             return j + 1;
@@ -7981,11 +7982,11 @@ pub(crate) fn use_walk_leaves(
                 out.push((path.clone(), b"*".to_vec()));
             }
             if t != b"," {
-                path = prefix.clone();
+                path.truncate(prefix.len());
             }
             j += 1;
             if t == b"," {
-                path = prefix.clone();
+                path.truncate(prefix.len());
                 absolute = absolute_prefix;
             }
         }
@@ -8393,6 +8394,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     rename_module_collisions_pass(src, crates, fix, true, None)
 }
 
+/// A token's kind, length (to 255) and first two bytes in one word: tokens of one kind and text have the same, and
+/// tokens with the same are of one kind and, but for the length's limit and the bytes past the second, one text
+#[inline(always)]
+const fn tok_tag(kind: u8, t: &[u8]) -> u32 {
+    let len = if t.len() > 255 { 255 } else { t.len() as u32 };
+    let b0 = if !t.is_empty() { t[0] as u32 } else { 0 };
+    let b1 = if t.len() > 1 { t[1] as u32 } else { 0 };
+    (kind as u32) << 24 | len << 16 | b0 << 8 | b1
+}
+
 fn rename_module_collisions_pass(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
@@ -8426,8 +8437,11 @@ fn rename_module_collisions_pass(
     // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
     let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
-    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
-    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    // (each token's kind, length and first bytes in a word (tok_tag): the scans below compare it, not the token and its
+    // text, a word read per token where most are not the one looked for)
+    let tags: Vec<u32> = toks.iter().map(|t| tok_tag(t.0, &s[t.1..t.2])).collect();
+    let is_sym = |k: usize, c: u8| tags[k] == tok_tag(1, &[c]);
+    let is_id = |k: usize, w: &[u8]| tags[k] == tok_tag(0, w) && tok(k) == w;
     // モジュール: (名前の列 (パス), 開き `{`, 閉じ `}`)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![]; // (mods の番号, 開いたときの深さ)
@@ -9994,6 +10008,12 @@ fn rename_module_collisions_pass(
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
     }
+    // (block_imports of each name, in their order: the scans below for a name read only the name's)
+    let mut imports_by_name: LMap<&[u8], Vec<usize>> = LMap::default();
+    for (i, b) in block_imports.iter().enumerate() {
+        imports_by_name.entry(b.2.as_slice()).or_default().push(i);
+    }
+    let block_imports_of = |n: &[u8]| imports_by_name.get(n).map_or(&[][..], |v| v.as_slice()).iter().map(|&i| &block_imports[i]);
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
     let local_tok;
@@ -10018,7 +10038,7 @@ fn rename_module_collisions_pass(
             let sc = scope_of(k);
             let n = tok(k);
             matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
-                && !block_imports.iter().any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
+                && !block_imports_of(n).any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
         };
         local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
     }
@@ -10123,7 +10143,7 @@ fn rename_module_collisions_pass(
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
                         let local = local_value_block(name, k, sc);
-                        let blk = block_imports.iter().filter(|b| {
+                        let blk = block_imports_of(name).filter(|b| {
                             b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
                                 && local.is_none_or(|start| start < b.0)
                         }).max_by_key(|b| b.0).map(|b| b.3.clone());
@@ -10233,7 +10253,7 @@ fn rename_module_collisions_pass(
             let nearest = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max();
             nearest.is_some_and(|at| {
                 !block_alias.iter().chain(&block_mods).any(|&(start, end, ref name, _, module)| at < start && start < k && k < end && module == sc && name.as_slice() == tok(k))
-                    && !block_imports.iter().any(|&(start, end, ref name, _, module, ns)| at < start && start < k && k < end && module == sc && ns & NS_TYPE != 0 && name.as_slice() == tok(k))
+                    && !block_imports_of(tok(k)).any(|&(start, end, ref name, _, module, ns)| at < start && start < k && k < end && module == sc && ns & NS_TYPE != 0 && name.as_slice() == tok(k))
             })
         });
         if block_type && j > k {
@@ -10275,7 +10295,7 @@ fn rename_module_collisions_pass(
             || segs[0] == b"path" && segs[1] == b"Iter")
         {
             let first = segs[0].as_slice();
-            let binding = block_imports.iter().filter(|b| {
+            let binding = block_imports_of(first).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
             }).max_by_key(|b| b.0);
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
@@ -10508,7 +10528,7 @@ fn rename_module_collisions_pass(
             };
             if !leading && j == k && w != NS_TYPE && !block_values.is_empty()
                 && let Some(at) = local_value_block(n, k, sc)
-                && !block_imports.iter().any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
+                && !block_imports_of(n).any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
             {
                 k += 1;
                 continue;
@@ -10521,10 +10541,10 @@ fn rename_module_collisions_pass(
                     return None;
                 }
                 let of = |b: &&(usize, usize, Vec<u8>, Vec<u8>, usize, u8)| b.0 < k && k < b.1 && b.2 == n && b.4 == sc;
-                if !block_imports.iter().any(|b| of(&b)) {
+                if !block_imports_of(n).any(|b| of(&b)) {
                     return None;
                 }
-                let find = |ns: u8| block_imports.iter().filter(|b| of(b) && b.5 & ns != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
+                let find = |ns: u8| block_imports_of(n).filter(|b| of(b) && b.5 & ns != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
                 if prim || w == NS_TYPE && matches!(n, b"atomic" | b"spin_loop_hint") {
                     find(NS_TYPE)
                 } else if w == NS_TYPE {
@@ -10644,7 +10664,7 @@ fn rename_module_collisions_pass(
                 if record_variant_paths.is_empty() || !record_variant_paths.contains(name) { return true; }
                 // A block-local unit variant can have the same written path as a record
                 // variant in another scope. Use the namespace of the visible alias.
-                let local_ns = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
+                let local_ns = block_imports_of(n).filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
                     .max_by_key(|b| b.0).map(|b| b.5);
                 if local_ns.or_else(|| import_ns.get(&(sc, n.to_vec())).copied()) == Some(NS_VALUE) { return true; }
                 let Some(&end) = close_at.get(&after) else { return false };
@@ -10876,6 +10896,9 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     if declared_in.is_empty() {
         return None;
     }
+    // (the names declared, and with the block each is declared in: asked for each name a `use` imports)
+    let declared_names: LSet<&[u8]> = declared_in.iter().map(|&(n, _)| n).collect();
+    let declared_at: LSet<(&[u8], Option<usize>)> = declared_in.iter().copied().collect();
     // (the innermost block around token k: a module's body, or a function's for a `use` in it. The `{`s still open
     // before k, read forward as k grows (the `use`s are asked in order): the innermost of them that a `}` closes.
     // Looking through every block for each `use` was quadratic in a program of many modules)
@@ -10969,7 +10992,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
-            let declared = declared_in.iter().any(|&(n, _)| n == last.as_slice());
+            let declared = declared_names.contains(last.as_slice());
             let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;
@@ -10980,7 +11003,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             //  use parse::{parse, ..};` beside `mod parse;`, whose `parse` in `use parse::parse_rfc3339;` stays the
             //  module. Where the scope declares none, it is the module imported: `use std::error;` in the program's `mod
             //  error` makes `error::Error` there std's)
-            if declared_in.iter().any(|&(n, o)| n == alias.as_slice() && o == sc.map(|s| s.0)) {
+            if declared_at.contains(&(alias.as_slice(), sc.map(|s| s.0))) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)
