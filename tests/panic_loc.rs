@@ -120,17 +120,21 @@ fn include_keeps_the_lines_after_it() {
 }
 
 /// A `line!` a local `mod std` exports is that macro, also where `include!` moved the lines after it and `line!()` is
-/// resolved where the code is expanded (#2167): `std::line!()` is 123
+/// resolved where the code is expanded (#2167): `std::line!()` is 123. (The source is written here, not kept in
+/// tests/: macros_expand compares the expansion with expand_reference, which does not resolve a local `mod std`)
 #[test]
 fn include_keeps_a_local_std_line_macro() {
     let dir = private_dir("panic_include_local_std");
-    let src = "tests/panic_loc/include/local_std_line.rs";
+    std::fs::copy("tests/panic_loc/include/consts.rs", dir.join("consts.rs")).unwrap();
+    let source = "include!(\"consts.rs\");\n\nmod std {\n    macro_rules! line { () => { 123u32 } }\n    pub(crate) use line;\n}\n\nfn main() {\n    println!(\"{} {}\", A, std::line!());\n}\n";
+    let src = dir.join("local_std_line.rs");
+    std::fs::write(&src, source).unwrap();
     let native = dir.join("native");
-    let status = std::process::Command::new("rustc").args(["-Awarnings", "--edition", "2021", src, "-o"]).arg(&native).status().unwrap();
+    let status = std::process::Command::new("rustc").args(["-Awarnings", "--edition", "2021"]).arg(&src).arg("-o").arg(&native).status().unwrap();
     assert!(status.success());
     let binary = dir.join("zust");
     let options = zustc::session::Options { edition: 2021, ..zustc::session::Options::default() };
-    zustc::session::Session::new(options).build_path(std::path::Path::new(src), "src/main.rs", &binary).unwrap();
+    zustc::session::Session::new(options).build_path(&src, "src/main.rs", &binary).unwrap();
     let (expected, actual) = (std::process::Command::new(&native).output().unwrap(), std::process::Command::new(&binary).output().unwrap());
     assert_eq!(String::from_utf8_lossy(&expected.stdout), "1 123\n");
     assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout));
