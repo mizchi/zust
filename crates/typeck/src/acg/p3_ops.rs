@@ -485,10 +485,15 @@ impl Cx<'_> {
                 return self.binary(ne, expected, receiver_first);
             }
         }
-        // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`)
-        if !assign && self.user_code && is_cmp(op) && self.fn_item(strip_paren(left)).is_some() {
+        // (a fn item has no `==`: only fn pointers compare, `f as fn() == g as fn()`; nor has a local that a `let`
+        // with no type written bound to one, `let p = foo;`, or a clone of one, whose type is the item's own, `fn()
+        // {foo}`, E0369 in rustc's words)
+        if !assign && self.user_code && is_cmp(op) && let Some(item) = self.fn_item_value(left) {
             let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
-            return err(pos, format!("binary operation `{op}` cannot be applied to a fn item (cast it to a fn pointer)"));
+            if self.prog.sigs[item as usize].is_generic() {
+                return err(pos, format!("binary operation `{op}` cannot be applied to a fn item (cast it to a fn pointer)"));
+            }
+            return err(pos, format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.fn_item_ty_shown(item)));
         }
         // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
         // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion). Not in

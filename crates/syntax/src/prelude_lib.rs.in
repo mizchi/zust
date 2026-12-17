@@ -6676,7 +6676,9 @@ fn __exr_fmt_lit<G>(f: &mut Formatter, s: &str) {
     f.buf.push_str(s);
 }
 
-// `{:?}` of a raw pointer: its address in hex (`0x7ffd..`), padded as a string
+// `{:?}` of a raw pointer: its address in hex (`0x7ffd..`), padded as a string. (Pushed a char at a time: a
+// `String::from` or a `&s[..]` here would take every `from` (HashMap's, HashSet's, with their sorting) and str
+// indexing into each program that prints with `{:?}`, which takes this)
 fn __exr_fmt_ptr<G>(f: &mut Formatter, a: usize) {
     let mut d: Vec<u8> = Vec::new();
     let mut v = a;
@@ -6688,7 +6690,12 @@ fn __exr_fmt_ptr<G>(f: &mut Formatter, a: usize) {
             break;
         }
     }
-    let mut s = String::from(if f.plus { "+0x" } else { "0x" });
+    let mut s = String::new();
+    if f.plus {
+        s.push('+');
+    }
+    s.push('0');
+    s.push('x');
     let lead = s.len();
     let mut i = d.len();
     while i > 0 {
@@ -6719,13 +6726,20 @@ fn __exr_pad_lead<G>(f: &mut Formatter, s: &str, lead: usize) {
         __exr_pad::<()>(f, s, 2);
         return;
     }
-    f.buf.push_str(&s[..lead]);
+    let mut i = 0;
+    while i < lead {
+        f.buf.push(sb[i] as char);
+        i += 1;
+    }
     let mut z = f.width - sb.len();
     while z > 0 {
         f.buf.push('0');
         z -= 1;
     }
-    f.buf.push_str(&s[lead..]);
+    while i < sb.len() {
+        f.buf.push(sb[i] as char);
+        i += 1;
+    }
 }
 
 // `{:p}` of a pointer to a `dyn`: `Pointer { addr: 0x.., metadata: DynMetadata(0x..) }`, the address and the vtable's
@@ -16169,6 +16183,19 @@ pub struct AtomicPtr<T> {
     v: *mut T,
 }
 
+// (std's Debug and Pointer of an AtomicPtr: the pointer it holds, its address)
+impl<T> Debug for AtomicPtr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.v, f);
+        Ok(())
+    }
+}
+impl<T> Pointer for AtomicPtr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.v, f)
+    }
+}
+
 impl<T> AtomicPtr<T> {
     pub const fn new(v: *mut T) -> AtomicPtr<T> {
         AtomicPtr { v }
@@ -18241,6 +18268,12 @@ impl<P: Display> Display for Pin<P> {
         Ok(())
     }
 }
+// (and `{:p}`: the pointer's address, as std's `impl<P: Pointer> Pointer for Pin<P>`)
+impl<P: Pointer> Pointer for Pin<P> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.pointer, f)
+    }
+}
 
 // (std::task: futures run at once (see `async`), so nothing here is polled by zustc itself; these let a program
 // implement Future and poll by hand)
@@ -19825,7 +19858,8 @@ pub struct OnceLock<T> {
 impl<T: Debug> Debug for OnceLock<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let mut d = f.debug_tuple("\x4fnceLock");
-        match &self.val {
+        // (through get, which reads the value only once its Once is complete: not while another thread writes it)
+        match self.get() {
             Some(v) => d.field(v),
             None => d.field(&__DbgText { t: "<uninit>" }),
         };
@@ -20622,6 +20656,47 @@ impl<T: Display> Display for Saturating<T> {
         Ok(())
     }
 }
+// (and their `{:x}` / `{:X}` / `{:o}` / `{:b}`: the value's, as std's)
+impl<T: LowerHex> LowerHex for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: UpperHex> UpperHex for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: Octal> Octal for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: Binary> Binary for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
+impl<T: LowerHex> LowerHex for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: UpperHex> UpperHex for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: Octal> Octal for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: Binary> Binary for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
 
 // (their arithmetic: wrapping / saturating, through the integers' own methods; `q += 1` too, std's
 // `AddAssign<u8> for Saturating<u8>` (toml_writer, #304))
@@ -20894,6 +20969,37 @@ impl<T: __ZeroablePrimitive + Debug> Debug for NonZero<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(&self.0, f);
         Ok(())
+    }
+}
+// (and its radix and exponent formats: the number's, as std's)
+impl<T: __ZeroablePrimitive + LowerHex> LowerHex for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + UpperHex> UpperHex for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + Octal> Octal for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + Binary> Binary for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + LowerExp> LowerExp for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerExp::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + UpperExp> UpperExp for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperExp::fmt(&self.0, f)
     }
 }
 

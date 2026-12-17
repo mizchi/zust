@@ -7974,6 +7974,16 @@ impl Program {
         Some(wanted.is_none_or(|(_, want_params, want_result)| params == want_params && result == want_result))
     }
 
+    /// Whether tr is std's LowerHex, UpperHex, Octal, Binary, LowerExp or UpperExp (`__p_LowerHex` where the program
+    /// has a trait of that name)
+    fn std_radix_trait(&self, tr: &str) -> bool {
+        const RADIX: [&str; 6] = ["LowerHex", "UpperHex", "Octal", "Binary", "LowerExp", "UpperExp"];
+        match tr.strip_prefix("__p_") {
+            Some(n) => RADIX.contains(&n),
+            None => RADIX.contains(&tr) && !self.user_traits.contains(tr),
+        }
+    }
+
     fn implements_std(&self, t: Ty, tr: &str) -> Option<bool> {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
@@ -8912,8 +8922,9 @@ impl Program {
         }
         // (std's Pointer of references, raw pointers and Box, whose address the compiler writes itself; `__p_Pointer`
         // where the program has a Pointer of its own, which this is not)
+        // (and of fn pointers, whose address core's `impl<F: FnPtr> Pointer for F` writes)
         let std_pointer = if self.traits.contains_key("__p_Pointer") { tr == "__p_Pointer" } else { tr == "Pointer" };
-        if std_pointer && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_)) {
+        if std_pointer && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_)) {
             return true;
         }
         if matches!(t, Ty::Ref(..)) && !self.ref_impls.is_empty() && self.ref_impls.contains(&(t, tr.to_string())) {
@@ -9479,6 +9490,9 @@ impl Program {
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
             Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
+            // (`&T` / `&mut T` write a number in a radix or as an exponent as T does: core's `impl<T: ?Sized + LowerHex>
+            // LowerHex for &T` and the five others, `__p_LowerHex` where the program has a LowerHex of its own)
+            Ty::Ref(_, i) if self.std_radix_trait(tr) => self.implements(*i, tr),
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop") || self.prim_has(t, tr),

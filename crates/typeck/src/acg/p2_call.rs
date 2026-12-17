@@ -1520,6 +1520,7 @@ impl Cx<'_> {
         let ptr_like = |p: Ty| match p {
             Ty::Ref(_, i) | Ty::Box(i) => !i.is_unsized() || matches!(*i, Ty::Slice(_) | Ty::Str),
             Ty::Ptr(..) => !p.is_fat(),
+            Ty::Fn(_) => true,
             _ => false,
         };
         // (not `&E` of a type with its own Pointer impl, `Pointer::fmt(e_ref, f)`: E's impl, the ordinary lookup)
@@ -10418,7 +10419,8 @@ impl Cx<'_> {
                     let Expr::Ref(_, inner) = arg else { break };
                     arg = strip_paren(inner);
                 }
-                let Some(item) = self.fn_item(arg) else { continue };
+                // (also a local that a `let` with no type written bound to one, `let p = foo; need(p)`)
+                let Some(item) = self.fn_item_value(arg) else { continue };
                 if self.prog.sigs[item as usize].is_generic() {
                     continue;
                 }

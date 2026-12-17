@@ -2426,6 +2426,12 @@ impl Cx<'_> {
                 }
                 // Compare as `a == b` / `a != b` (structural comparison, a hand-written eq, String and &str too)
                 let (a, b) = (&args[0], &args[1]);
+                // (`assert_eq!(foo, foo)` of a fn item, whose own type, `fn() {foo}`, has no PartialEq: E0369 at the
+                // macro, as std's `*left_val == *right_val`)
+                if self.user_code && let Some(item) = self.fn_item_value(a).filter(|&f| !self.prog.sigs[f as usize].is_generic()) {
+                    let op = if name.ends_with("_eq") { "==" } else { "!=" };
+                    return Err(self.at(self.mstart, format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.fn_item_ty_shown(item))));
+                }
                 // (a range index, `mockdata[..n]`, as it is: `&(mockdata[..n])` would take the unsized slice by value; `&mockdata[..n]`
                 // borrows it, as std's `match (&$left, &$right)` does)
                 let paren = |x: &Expr| match strip_paren(x) {
@@ -4480,6 +4486,89 @@ impl Cx<'_> {
         }
         let s = &self.prog.sigs[id as usize];
         (s.has_body || s.is_extern).then_some(id)
+    }
+
+    /// The fn item whose own type, `fn() {foo}`, a value has: a path to it (fn_item), a local that a `let` with no
+    /// type written bound to one (`let p = foo;`, fn_item_locals), or a clone of either (`foo.clone()`), as rustc's
+    /// inference keeps the item's type there and coerces it to a fn pointer only where one is expected
+    pub(crate) fn fn_item_value(&self, e: &Expr) -> Option<u32> {
+        let e = strip_paren(e);
+        match e {
+            Expr::Path(None, p) => self.fn_item(e).or_else(|| self.fn_item_local(p, true)),
+            Expr::MethodCall(recv, m, targs, args, _) if m == "clone" && targs.is_empty() && args.is_empty() => {
+                self.fn_item_value(recv).filter(|&f| !self.prog.sigs[f as usize].is_generic())
+            }
+            _ => None,
+        }
+    }
+
+    fn fn_item_local(&self, p: &Path, direct: bool) -> Option<u32> {
+        if self.rg.fn_item_locals.is_empty() {
+            return None;
+        }
+        let (loc, _) = self.lookup(ident_of(p)?)?;
+        self.rg.fn_item_locals.iter().find(|&&(l, _, d)| l == loc && (d || !direct)).map(|&(_, f, _)| f)
+    }
+
+    /// The fn item whose own type is in a value's type, which has no Debug, PartialEq and so on where the item has
+    /// none: the value's own (fn_item_value), or that of what it refers to, of `Some` / `Ok` / `Err` / `Box::new` of
+    /// it, of an array or `vec!` of that item alone (`[foo, foo]`; `[foo, bar]` is of the fn pointer both coerce to),
+    /// of a tuple with it, or of a local that a `let` with no type written bound to one of those
+    pub(crate) fn fn_item_within(&self, e: &Expr, depth: u32) -> Option<u32> {
+        let e = strip_paren(e);
+        let item = match e {
+            Expr::Path(None, p) => self.fn_item(e).or_else(|| self.fn_item_local(p, false)),
+            Expr::MethodCall(..) => self.fn_item_value(e),
+            _ if depth > 4 => None,
+            Expr::Ref(_, x) => self.fn_item_within(x, depth + 1),
+            Expr::Call(f, args) if args.len() == 1 && matches!(strip_paren(f), Expr::Path(None, p) if {
+                let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                // (not with type arguments written, `Some::<fn()>(foo)`, which coerce the item to them)
+                matches!(names.as_slice(), ["Some" | "Ok" | "Err"] | ["Option", "Some"] | ["Result", "Ok" | "Err"] | ["Box", "new"])
+                    && p.segs.iter().all(|s| s.args.is_empty())
+                    && self.lookup(names[0]).is_none()
+            }) => self.fn_item_within(&args[0], depth + 1),
+            Expr::Array(es) => self.fn_items_alone(es),
+            Expr::Repeat(x, _) => self.fn_item_value(x),
+            Expr::Tuple(es) => es.iter().find_map(|x| self.fn_item_within(x, depth + 1)),
+            Expr::Macro(p, g, _) if p.segs.len() == 1 && p.segs[0].name == "vec" => {
+                let es = crate::ast_closure::macro_args(g)?;
+                self.fn_items_alone(&es)
+            }
+            _ => None,
+        };
+        item
+    }
+
+    /// The fn item each element of an array is, the same one
+    fn fn_items_alone(&self, es: &[Expr]) -> Option<u32> {
+        let first = self.fn_item_value(es.first()?)?;
+        es[1..].iter().all(|x| self.fn_item_value(x) == Some(first)).then_some(first)
+    }
+
+    /// Whether a type has a fn pointer in it where a fn item's own type may stand (`fn()`, `Option<fn()>`,
+    /// `Vec<fn()>`, `(fn(), u8)`, `[fn(); 2]`)
+    pub(crate) fn ty_holds_fn(&self, t: Ty) -> bool {
+        self.ty_holds_fn_within(t, 0)
+    }
+
+    /// (only a few levels down, as far as fn_item_within looks: a type made by wrapping closures in closures can hold
+    /// the same type twice at each level, and walking all of it doubles with each, issue-72408)
+    fn ty_holds_fn_within(&self, t: Ty, depth: u32) -> bool {
+        match t {
+            Ty::Fn(_) => true,
+            _ if depth > 6 => false,
+            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Box(i) => self.ty_holds_fn_within(*i, depth + 1),
+            Ty::Struct(sid) => self.prog.structs[sid as usize].args.iter().any(|&a| self.ty_holds_fn_within(a, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// `fn() {foo}`, the type of a fn item as rustc writes it
+    pub(crate) fn fn_item_ty_shown(&self, item: u32) -> String {
+        let sig = &self.prog.sigs[item as usize];
+        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+        format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
     /// `Vec::from(x)` as what std's `From` impl for x's type does: an array's elements moved in (`vec![..]` of a

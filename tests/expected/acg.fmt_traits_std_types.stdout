@@ -1,0 +1,14 @@
+ff FF 377 11111111 00000101
+ff FF 377 11111111
+c8 0xc8 C8 310 11001000 2e2 2E2
+ab ab 1010 12
+1.5e3 1.5E3
+ab ff c8
+1.5e3 2e2 2e2
+true
+true
+true true
+true true
+true 2
+true true
+true

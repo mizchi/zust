@@ -34346,7 +34346,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             // reference: icu_provider's `impl Default for &DataMarkerAttributes`)
             Ty::Ref(_, i) if tr == "Default" => (!matches!(*i, Ty::Str | Ty::Slice(_)) && !p.has_param(*i) && !p.implements(t, tr)
                 && !matches!(*i, Ty::Struct(s) if crate::prelude::unrenamed(&p.structs[s as usize].name) == "CStr")).then_some((t, None)),
-            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => missing_in_field(p, *i, tr, user, cmp, depth + 1),
+            // (unless the program implements the trait for the reference itself: `impl Debug for &X` of an X with none)
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => {
+                if !p.ref_impls.is_empty() && p.ref_impls.contains(&(t, tr.to_string())) || p.ref_impl_pat_holds(t, tr) {
+                    return None;
+                }
+                missing_in_field(p, *i, tr, user, cmp, depth + 1)
+            }
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),

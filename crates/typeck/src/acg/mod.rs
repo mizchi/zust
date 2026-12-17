@@ -1936,11 +1936,12 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                 let es = crate::ast_closure::macro_exprs(g);
                 if es.is_empty() {
                     if let Some(es) = crate::ast_closure::macro_args(g) {
-                        // (a formatting macro's `&x` is read for its value; another's takes x's address (`vec![&mut x]`))
+                        // (a formatting macro's `&x` is read for its value; another's takes x's address (`vec![&mut x]`),
+                        // and so does a formatting macro's `&mut x`, which `println!("{}", &mut x)` lowers as a borrow)
                         let fmt = matches!(name, "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "write" | "writeln" | "panic" | "assert" | "debug_assert" | "unreachable" | "todo" | "unimplemented");
                         for e in &es {
                             match e {
-                                Expr::Ref(_, x) if fmt => visit(x, out, mm),
+                                Expr::Ref(false, x) if fmt => visit(x, out, mm),
                                 Expr::Path(..) | Expr::Lit(_, _) => {}
                                 e => visit(e, out, mm),
                             }
@@ -6129,7 +6130,19 @@ impl Cx<'_> {
                     } else { None };
                     let const_drop = self.const_fn && self.bk_on();
                     let const_source = if const_drop { self.bk_const_move_source(init) } else { None };
+                    // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
+                    // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
+                    let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
+                        match self.fn_item_value(init) {
+                            Some(f) => Some((f, true)),
+                            None => self.fn_item_within(init, 0).map(|f| (f, false)),
+                        }
+                        .filter(|&(f, _)| !self.prog.sigs[f as usize].is_generic())
+                    } else { None };
                     self.bind(name.clone(), ty, v);
+                    if let Some((f, direct)) = fn_item_init && let Some((loc, _)) = self.lookup(&name) {
+                        self.rg.fn_item_locals.push((loc, f, direct));
+                    }
                     if const_drop {
                         self.bk_const_variant(&name, init, const_source);
                     }
