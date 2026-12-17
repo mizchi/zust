@@ -26710,6 +26710,25 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
+        if let [prefix @ .., owner, method] = p.segs.as_slice()
+            && matches!(method.name.as_str(), "min_value" | "max_value")
+            && !owner.args && !method.args
+        {
+            let primitive = match prefix {
+                [] if !p.global && !self.struct_index.contains_key(&owner.name) => {
+                    Some(self.prim_of_name(&owner.name))
+                }
+                [root, module] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "primitive" && !root.args && !module.args => Some(owner.name.clone()),
+                _ => None,
+            };
+            if let Some(primitive) = primitive
+                && Ty::prim(&primitive).is_some_and(|ty| ty.is_int())
+                && let Some(&id) = self.index.get(&format!("__exr_{primitive}_{}", method.name))
+            {
+                return Some(id);
+            }
+        }
         if let Some(r) = self.fn_by_p_inner(p, self_sid) {
             return Some(r);
         }
