@@ -10468,21 +10468,31 @@ impl Cx<'_> {
                 }
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
-                // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this
-                // reference (`impl A for &S` and `impl B for &S` share the name))
+                // The referent's `__ref_m` group can contain several impls of the same trait.
+                // Match Self and the trait arguments before choosing an overload.
                 t @ Ty::Ref(_, inner) => {
-                    let owner = match *inner {
-                        Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].name.clone(),
+                    let mut referent = *inner;
+                    let mut refs = 1;
+                    while let Ty::Ref(_, inner) = referent {
+                        refs += 1;
+                        referent = *inner;
+                    }
+                    let owner = match referent {
                         Ty::Slice(_) => "__slice".into(),
                         Ty::Array(..) => "__array".into(),
-                        it => self.prog.tn(it),
+                        ty => self.ty_key(ty),
                     };
-                    let f = format!("{owner}::__ref_{m}");
-                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, t))
-                        .filter(|&i| {
-                            let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                            it == tr0
-                        })
+                    let prefix = "__ref_";
+                    let mut f = String::with_capacity(owner.len() + 2 + refs * prefix.len() + m.len());
+                    f.push_str(&owner);
+                    f.push_str("::");
+                    for _ in 0..refs {
+                        f.push_str(prefix);
+                    }
+                    f.push_str(&m);
+                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| {
+                        self.self_fits(i, t) && !self.impl_targs_differ(i, &args)
+                    })
                         // (or an impl for references to a type parameter, `impl<T: Tr> Tr for &T`'s `T::__ref_m` (#144):
                         // a `dyn Tr` made of a `&S`, `Tr::m(&&s)`)
                         .or_else(|| tr0.filter(|tr| self.prog.ref_impls_of.contains_key(*tr)).and_then(|tr| self.ref_blanket_fn(t, &m, Some(tr))))
