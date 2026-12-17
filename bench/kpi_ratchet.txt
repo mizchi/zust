@@ -6,22 +6,22 @@
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
 no-op build	0.367	2	3dd2cb28
-edit one fn	582.4	0.5	cbb49bf7
-check	4032.962	0.5	aeeea8eb
+edit one fn	518.452	0.5	f70ba546
+check	3867.527	0.5	f70ba546
 cache	2015.0	0.5	405e422d
 LSP session	10.091	1	cbb49bf7
-traits check	1181.597	0.5	fb4bab09
-traits edit	302.209	0.5	9d6b9fed
+traits check	1173.561	0.5	f70ba546
+traits edit	280.528	0.5	f70ba546
 crates no-op	2.992	2	cbb49bf7
-crates edit	325.996	0.5	8d1e0151
-patterns check	802.249	0.5	09f8c6db
-patterns edit	267.336	0.5	9d6b9fed
-rw errors no-op	10.972	2	cbb49bf7
-rw errors edit-app	479.94	0.5	cbb49bf7
-rw errors edit-type	617.44	0.5	fb4bab09
-rw derive no-op	13.895	2	cbb49bf7
-rw derive edit-app	11205.177	0.5	09f8c6db
-rw derive edit-type	9811.128	0.5	e722bff7
+crates edit	238.507	0.5	f70ba546
+patterns check	757.271	0.5	f70ba546
+patterns edit	218.956	0.5	f70ba546
+rw errors no-op	6.185	2	f70ba546
+rw errors edit-app	257.164	0.5	f70ba546
+rw errors edit-type	324.082	0.5	f70ba546
+rw derive no-op	9.318	2	f70ba546
+rw derive edit-app	8421.018	0.5	f70ba546
+rw derive edit-type	2112.577	0.5	f70ba546
 rw async no-op	20.301	2	06c37db6
 rw async edit-app	14949.386	0.5	dee139df
 rw async edit-type	14263.779	0.5	b16ec188
