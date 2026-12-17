@@ -7832,6 +7832,8 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     let at_cache: Vec<std::cell::OnceCell<Option<usize>>> = items.iter().map(|_| Default::default()).collect();
     let orig_at_i = |i: usize| *at_cache[i].get_or_init(|| orig_at(&items[i]));
     let has_fn: Vec<std::cell::OnceCell<bool>> = items.iter().map(|_| Default::default()).collect();
+    // (the fns around hoisted items, each parsed once: a fn holds many, `fn main` with a derive's)
+    let mut around_fns: FxMap<usize, std::rc::Rc<Option<ItemFn>>> = FxMap::default();
     for (q, &h) in hoisted.iter().enumerate() {
         let it = &items[h];
         // (the locals of the fns it is written in, before it is read: most hoisted items are in none, as a derive's
@@ -7855,7 +7857,8 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                     _ => continue,
                 }
             }
-            let Ok(Some(gf)) = parse_fn(src, gi) else { continue };
+            let parsed = around_fns.entry(g).or_insert_with(|| std::rc::Rc::new(parse_fn(src, gi).ok().flatten())).clone();
+            let Some(gf) = parsed.as_ref() else { continue };
             match orig_at_i(g).zip(orig_at_i(h)).filter(|(x, y)| x < y).and_then(|(x, y)| scoped_lets(x, y)) {
                 Some(lets) => {
                     let start = outer.len();
