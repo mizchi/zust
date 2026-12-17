@@ -1067,28 +1067,48 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
     })
 }
 
-/// Whether closure c's body gives its capture n away by its name alone, of a type the caller knows is moved so
-/// (Program::moved_by_name): what moves_capture finds (a plain call's argument, a `let`'s value, the body's value),
-/// and uses where only the types tell a move from a read: assignment, method arguments, by-value receivers,
-/// and a `for` loop's iterable. The summary's `moved` leaves syntactic moves out where the closure also assigns a
+/// Whether the closure moves a capture by name, through a by-value method on
+/// a direct field, or by moving the contents of a Box. The caller supplies the
+/// type information needed to distinguish moves from reads. The summary's `moved` leaves syntactic moves out where the closure also assigns a
 /// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
 /// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
-pub fn gives_away(c: &Expr, n: &str, moves_by_name: bool, moves_on_await: bool, by_value: &dyn Fn(&str) -> bool) -> bool {
+pub fn gives_away(
+    c: &Expr,
+    n: &str,
+    moves_by_name: bool,
+    moves_on_await: bool,
+    moves_box_contents: bool,
+    by_value: &dyn Fn(Option<&str>, &str) -> bool,
+) -> bool {
     if !moves_by_name && !moves_on_await {
         return false;
     }
     let caps = [n.to_string()];
+    let box_contents = |expr: &Expr, names: &[String]| {
+        moves_box_contents && matches!(unparen(expr), Expr::Unary(op, inner, _)
+            if op == "*" && is_cap(unparen(inner), names))
+    };
     moves_by_name && moves_capture(c, &caps)
-        || moves_capture_places(c, &caps, &|e, names, _| {
-            !names.is_empty()
-                && match e {
-                    Expr::Unary(op, future, _) if op == "await" => moves_on_await && is_cap(unparen(future), names),
-                    _ if !moves_by_name => false,
-                    Expr::Assign(_, v, _) => is_cap(unparen(v), names),
-                    Expr::MethodCall(recv, m, _, args, _) => args.iter().any(|a| is_cap(unparen(a), names)) || is_cap(unparen(recv), names) && by_value(m),
-                    Expr::For(_, _, iterable, _) => is_cap(unparen(iterable), names),
-                    _ => false,
+        || moves_capture_places(c, &caps, &|e, names, pat| {
+            if names.is_empty() {
+                return false;
+            }
+            if box_contents(e, names) && pat.is_none_or(binds_by_value) {
+                return true;
+            }
+            let named_or_boxed = |expr: &Expr| is_cap(unparen(expr), names) || box_contents(expr, names);
+            match unparen(e) {
+                Expr::Unary(op, future, _) if op == "await" => moves_on_await && named_or_boxed(future),
+                _ if !moves_by_name => false,
+                Expr::Assign(_, v, _) => named_or_boxed(v),
+                Expr::MethodCall(recv, m, _, args, _) => {
+                    args.iter().any(named_or_boxed)
+                        || named_or_boxed(recv) && by_value(None, m)
+                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), m))
                 }
+                Expr::For(_, _, iterable, _) => named_or_boxed(iterable),
+                _ => false,
+            }
         })
 }
 
@@ -1134,6 +1154,27 @@ fn direct_capture_field<'a, 'n>(expr: &'a Expr, names: &'n [String]) -> Option<(
     }
 }
 
+fn captured_field_use<'a, 'n>(
+    expr: &'a Expr,
+    names: &'n [String],
+    pat: Option<&Pat>,
+    method_moves: &dyn Fn(&str) -> bool,
+) -> Option<(&'n str, &'a str)> {
+    let place = match unparen(expr) {
+        Expr::MethodCall(receiver, method, ..) if method_moves(method) => receiver,
+        expr if pat.is_none_or(binds_by_value) => expr,
+        _ => return None,
+    };
+    direct_capture_field(place, names).map(|(name, field, _)| (name, field))
+}
+
+/// Whether the closure moves a direct field through a value use or a method receiver.
+pub fn moves_capture_field(closure: &Expr, name: &str, field: &str, method_moves: &dyn Fn(&str) -> bool) -> bool {
+    moves_capture_places(closure, &[name.to_owned()], &|expr, names, pat| {
+        captured_field_use(expr, names, pat, method_moves).is_some_and(|(_, actual)| actual == field)
+    })
+}
+
 /// Visit the direct fields or an unsplittable use of each captured binding.
 fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Option<(&str, Pos)>)) {
     if names.is_empty() {
@@ -1173,7 +1214,7 @@ pub fn direct_self_field_call(closure: &Expr) -> Option<(&str, &str)> {
 }
 
 /// Direct fields that account for every use of their respective bindings and
-/// are used by value. The caller decides which types are actually moved.
+/// could be used by value. The caller decides which uses move the field.
 pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<(u64, String)> {
     let Expr::Closure(by_move, params, _, body, _) = closure else { return Vec::new() };
     if captures.is_empty() {
@@ -1208,9 +1249,7 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
             !excluded[i] && candidates[i].is_some()
         });
         moves_capture_places(closure, &names, &|expr, names, pat| {
-            if let Some((name, field, _)) = direct_capture_field(expr, names)
-                && pat.is_none_or(binds_by_value)
-            {
+            if let Some((name, field)) = captured_field_use(expr, names, pat, &|_| true) {
                 let i = indexes[name];
                 if candidates[i].as_deref() == Some(field) {
                     moved[i].set(true);
