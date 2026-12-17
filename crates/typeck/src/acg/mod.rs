@@ -1074,10 +1074,24 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     Some(item)
 }
 
+/// Iterator's items, stable or not (an unstable one is rustc's E0658, not E0599), and IntoIterator's of std's blanket
+/// impl for every iterator
+const ITERATOR_ITEMS: &[&str] = &[
+    "Item", "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip",
+    "intersperse", "intersperse_with", "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while",
+    "take_while", "map_while", "skip", "take", "scan", "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref",
+    "collect", "try_collect", "collect_into", "partition", "partition_in_place", "is_partitioned", "try_fold",
+    "try_for_each", "fold", "reduce", "try_reduce", "all", "any", "find", "find_map", "try_find", "position", "rposition",
+    "max", "min", "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned", "cycle",
+    "array_chunks", "sum", "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le",
+    "gt", "ge", "is_sorted", "is_sorted_by", "is_sorted_by_key", "__iterator_get_unchecked", "into_iter", "IntoIter",
+];
+
 /// The methods and associated fns a bound of std's trait gives a type parameter: the trait's, its supertraits', and
-/// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`). None for
-/// another trait, or one of the program's of the name
-fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str]> {
+/// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`,
+/// `IntoIterator` of an `Iterator`), with its associated types' names. None for another trait, one of the program's
+/// of the name, or one whose `Target` the method lookup goes on to (`Deref`, `DerefMut`)
+fn std_bound_items(prog: &Program, bound: &str) -> Option<Vec<&'static str>> {
     // (a closure trait's, `Fn() -> dyn Debug`: its call methods only, whatever its signature names)
     let head = bound.trim();
     if let Some(k) = head.find('(')
@@ -1086,21 +1100,68 @@ fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str
         && matches!(name.rsplit("::").next(), Some("Fn" | "FnMut" | "FnOnce"))
         && !["Fn", "FnMut", "FnOnce"].iter().any(|n| prog.tdb.user.contains(*n))
     {
-        return Some(&["call", "call_mut", "call_once"]);
+        return Some(vec!["call", "call_mut", "call_once", "Output"]);
     }
     let tr = bound.split('<').next().unwrap_or(bound).trim();
     if prog.tdb.user.contains(tr) {
         return None;
     }
-    Some(match tr.rsplit("::").next().unwrap_or(tr) {
-        "Copy" | "Clone" => &["clone", "clone_from", "to_owned", "clone_into"],
-        "PartialEq" | "Eq" => &["eq", "ne", "assert_receiver_is_total_eq"],
-        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge", "eq", "ne"],
-        "Ord" => &["cmp", "max", "min", "clamp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "assert_receiver_is_total_eq"],
-        "Hash" => &["hash", "hash_slice"],
-        "Default" => &["default"],
-        "Debug" => &["fmt"],
-        "Display" => &["fmt", "to_string"],
+    let short = tr.rsplit("::").next().unwrap_or(tr);
+    // (of std's iterator traits: Iterator's, and the subtrait's own)
+    let iterator = |own: &[&'static str]| ITERATOR_ITEMS.iter().chain(own).copied().collect::<Vec<_>>();
+    Some(match short {
+        // (an operator's: its method and `Output`; the assigning one's method)
+        "Add" => vec!["add", "Output"],
+        "Sub" => vec!["sub", "Output"],
+        "Mul" => vec!["mul", "Output"],
+        "Div" => vec!["div", "Output"],
+        "Rem" => vec!["rem", "Output"],
+        "BitAnd" => vec!["bitand", "Output"],
+        "BitOr" => vec!["bitor", "Output"],
+        "BitXor" => vec!["bitxor", "Output"],
+        "Shl" => vec!["shl", "Output"],
+        "Shr" => vec!["shr", "Output"],
+        "Neg" => vec!["neg", "Output"],
+        "Not" => vec!["not", "Output"],
+        "AddAssign" => vec!["add_assign"],
+        "SubAssign" => vec!["sub_assign"],
+        "MulAssign" => vec!["mul_assign"],
+        "DivAssign" => vec!["div_assign"],
+        "RemAssign" => vec!["rem_assign"],
+        "BitAndAssign" => vec!["bitand_assign"],
+        "BitOrAssign" => vec!["bitor_assign"],
+        "BitXorAssign" => vec!["bitxor_assign"],
+        "ShlAssign" => vec!["shl_assign"],
+        "ShrAssign" => vec!["shr_assign"],
+        "Copy" | "Clone" => vec!["clone", "clone_from", "to_owned", "clone_into"],
+        "PartialEq" | "Eq" => vec!["eq", "ne", "assert_receiver_is_total_eq"],
+        "PartialOrd" => vec!["partial_cmp", "lt", "le", "gt", "ge", "eq", "ne"],
+        "Ord" => vec!["cmp", "max", "min", "clamp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "assert_receiver_is_total_eq"],
+        "Hash" => vec!["hash", "hash_slice"],
+        "Default" => vec!["default"],
+        "Debug" => vec!["fmt"],
+        "Display" => vec!["fmt", "to_string"],
+        "Iterator" | "FusedIterator" | "TrustedLen" => iterator(&[]),
+        "DoubleEndedIterator" => iterator(&["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"]),
+        "ExactSizeIterator" => iterator(&["len", "is_empty"]),
+        "IntoIterator" => vec!["into_iter", "Item", "IntoIter"],
+        "FromIterator" => vec!["from_iter"],
+        "Extend" => vec!["extend", "extend_one", "extend_reserve"],
+        "Sum" => vec!["sum"],
+        "Product" => vec!["product"],
+        "Into" => vec!["into"],
+        "From" => vec!["from"],
+        "TryInto" => vec!["try_into", "Error"],
+        "TryFrom" => vec!["try_from", "Error"],
+        "AsRef" => vec!["as_ref"],
+        "AsMut" => vec!["as_mut"],
+        "Borrow" => vec!["borrow"],
+        "BorrowMut" => vec!["borrow_mut", "borrow"],
+        "ToString" => vec!["to_string"],
+        "FromStr" => vec!["from_str", "Err"],
+        "Index" => vec!["index", "Output"],
+        "IndexMut" => vec!["index_mut", "index", "Output"],
+        "Error" => vec!["source", "description", "cause", "provide", "type_id", "fmt", "to_string"],
         _ => return None,
     })
 }

@@ -1015,6 +1015,18 @@ impl Cx<'_> {
         {
             return Err(self.at(path.pos, format!("the trait bound `{}: Default` is not satisfied (E0277)", self.prog.tn(t))));
         }
+        // (a type parameter's `T::default()` in a placeholder instance, whose bounds give no `default`
+        // (param_lacks_item): read as the path zustc does not resolve, which the error filter of compile_once reports as
+        // rustc's E0599 where no where clause may give it)
+        if self.user_code && qself.is_none() && let [s, _] = path.segs.as_slice() && s.name != "Default"
+            && let Ty::Struct(sid) = t && self.prog.is_placeholder(sid)
+            && self.prog.structs[sid as usize].name.strip_suffix('#') == Some(s.name.as_str())
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| super::param_lacks_item(self.prog, bs, "default", false, self.edition()))
+        {
+            // (at the `default`, as rustc's: past the parameter's segment and its `::`)
+            let at = crate::parse::Pos { col: path.pos.col + s.name.len() as u32 + 2, ..path.pos };
+            return Err(self.at(at, format!("cannot find value `{}::default` (unsupported path)", s.name)));
+        }
         // (a type of the program's without Default: `X::default()` names no item of X (E0599), `Default::default()`
         // as an X needs the impl (E0277))
         if self.user_code && let Some(x) = self.default_lacking(t, 0) {

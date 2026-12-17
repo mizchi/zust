@@ -27670,6 +27670,18 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
                     return (called || compares) && made.contains_key(&(id as u32));
                 }
+                // (std's other traits whose items the error filter knows (`I: IntoIterator`, `T: Borrow<str>`,
+                // `T: FromStr`, the assigning operators'): a fn of which no instance is made is checked whatever its
+                // body calls, as for those above. rustc's E0599 for `x.len()` of an `I: IntoIterator` in a fn nothing
+                // calls)
+                if !made.contains_key(&(id as u32))
+                    && matches!(short, "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator" | "TrustedLen" | "IntoIterator" | "FromIterator" | "Extend" | "Sum" | "Product" | "TryInto" | "TryFrom"
+                        | "Borrow" | "BorrowMut" | "FromStr" | "Index" | "IndexMut" | "Error" | "AddAssign" | "SubAssign"
+                        | "MulAssign" | "DivAssign" | "RemAssign" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign"
+                        | "ShlAssign" | "ShrAssign")
+                {
+                    return false;
+                }
             }
             // (one of which no instance is made, whatever its body calls of a trait's of the program's: no instance
             // checks its body either. rustc's E0277 for `t.run()?` into an error type with no `From` of the bound's
