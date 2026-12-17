@@ -75,6 +75,28 @@ pub struct Pred {
     pub hr: Option<Box<(Vec<u8>, Vec<String>)>>,
 }
 
+impl Pred {
+    /// Keep only equality bounds whose outer reference lifetime is universally quantified.
+    pub fn universal_ref_eq(&self, prog: &Program, outer: usize) -> Option<(Ty, Ty)> {
+        let (codes, binder) = self.hr.as_deref()?;
+        let [code] = codes.as_slice() else { return None };
+        if *code >= crate::types::R_STATIC || !(outer..outer + binder.len()).contains(&(*code as usize)) || self.tr != "PartialEq" {
+            return None;
+        }
+        let trait_path = self.raw.split('<').next()?.trim().trim_start_matches("::");
+        if !matches!(trait_path, "std::cmp::PartialEq" | "core::cmp::PartialEq")
+            && (trait_path != "PartialEq" || prog.user_traits.contains("PartialEq"))
+        {
+            return None;
+        }
+        let Ty::Ref(_, inner) = self.ty else { return None };
+        let [rhs] = self.args.as_deref()? else { return None };
+        (!self.raw.contains('\'') && self.eqs_read && self.eqs.is_empty()
+            && region_free_impl_pattern(prog, *inner, 0) && region_free_impl_pattern(prog, *rhs, 0))
+            .then_some((self.ty, *rhs))
+    }
+}
+
 /// An impl of one of the program's traits
 #[derive(Clone, Debug)]
 pub struct Clause {

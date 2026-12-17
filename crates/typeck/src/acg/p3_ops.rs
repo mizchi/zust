@@ -1033,6 +1033,19 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
 
+        // A placeholder check can assume a comparison from its where clause. Compare the full operand types
+        // before the built-in string comparison follows any references or dereferences.
+        if matches!(op, "==" | "!=")
+            && let Some(bounds) = self.prog.fn_ref_eq_hr.get(&self.root)
+            && (self.prog.holds_placeholder(lt, 0) || self.prog.holds_placeholder(rt, 0))
+            && bounds.iter().any(|&(left, right)| {
+                let arguments = &self.rg.inst_args;
+                self.prog.subst(left, arguments) == lt && self.prog.subst(right, arguments) == rt
+            })
+        {
+            return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
+        }
+
         // An unsized place has the representation of its address, but its trait
         // impl is selected for the place's type. In particular, a forwarding
         // PartialEq<&str> impl can compare against *other to call PartialEq<str>.
