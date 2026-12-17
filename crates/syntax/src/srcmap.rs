@@ -327,6 +327,20 @@ impl SrcMap {
         (name, line - best.1 + best.2)
     }
 
+    /// A line of the combined source in code an `include!` of the root file put in, nested ones too → (the line of
+    /// that call in the root file, the included file, the line there). The root's range after the code starts at the
+    /// call's line (what follows the call: expand_include_code). None in other code, and in code a module's file includes
+    pub fn include_call(&self, line: u32) -> Option<(u32, &str, u32)> {
+        let included = self.files.len().checked_sub(self.included_code.len())? as u32;
+        let k = self.segs.iter().rposition(|s| s.0 <= line)?;
+        let (start, file, first) = self.segs[k];
+        if file < included {
+            return None;
+        }
+        let after = self.segs[k + 1..].iter().find(|s| s.1 < included)?;
+        (after.1 == 0).then(|| (after.2, self.files[file as usize].as_str(), first + (line - start)))
+    }
+
     /// A line of the root file → the line of the combined source (locate's inverse for the root file)
     pub fn root_to_combined(&self, line: u32) -> u32 {
         let mut best = None;

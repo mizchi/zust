@@ -3241,7 +3241,8 @@ fn no_main_at_the_end_of_the_file_as_written() {
 
 /// Positions after and inside the code `include!` puts in (#2167), as rustc gives them: after it, the including
 /// file's own (`zustc check` and a build); in it, the included file's and its lines (a build, which names a file
-/// other than the root as it names a module's file: `src/<path>`). `include_str!` does not move them
+/// other than the root as it names a module's file: `src/<path>`; `zustc check`, which reports the root's lines, at
+/// the `include!`, as rustc's test harness places it, with the included file's place). `include_str!` does not move them
 #[test]
 fn include_positions_like_rustc() {
     let dir = std::env::temp_dir().join(format!("zust-include-positions-{}", std::process::id()));
@@ -3256,13 +3257,13 @@ fn include_positions_like_rustc() {
     ] {
         std::fs::write(dir.join(name), text).unwrap();
     }
-    // (the program, and where rustc reports its error: in it (checked by `zustc check` too), or in an included file)
+    // (the program, and where rustc reports its error: in it, or in an included file (and the `include!` call))
     let cases = [
         ("after", "include!(\"consts.rs\");\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", A, x);\n}\n", None, "4:18"),
         ("before", "fn f() -> u32 {\n    \"s\"\n}\n\ninclude!(\"consts.rs\");\n\nfn main() {\n    println!(\"{} {}\", A, f());\n}\n", None, "2:5"),
-        ("inside", "// line 1\n// line 2\ninclude!(\"bad_fn.rs\");\n\nfn main() {\n    println!(\"{}\", g());\n}\n", Some("bad_fn.rs"), "3:5"),
+        ("inside", "// line 1\n// line 2\ninclude!(\"bad_fn.rs\");\n\nfn main() {\n    println!(\"{}\", g());\n}\n", Some(("bad_fn.rs", "3:1")), "3:5"),
         ("expr", "fn main() {\n    let v: [u32; 3] = include!(\"arr.rs\");\n    let x: u32 = \"s\";\n    println!(\"{:?} {}\", v, x);\n}\n", None, "3:18"),
-        ("inside_expr", "// one\nfn main() {\n    let v: u32 = include!(\"bad_expr.rs\");\n    println!(\"{}\", v);\n}\n", Some("bad_expr.rs"), "2:18"),
+        ("inside_expr", "// one\nfn main() {\n    let v: u32 = include!(\"bad_expr.rs\");\n    println!(\"{}\", v);\n}\n", Some(("bad_expr.rs", "3:18")), "2:18"),
         ("str", "const S: &str = include_str!(\"text.txt\");\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", S.len(), x);\n}\n", None, "4:18"),
         ("in_mod", "mod m {\n    include!(\"consts.rs\");\n}\n\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{} {}\", m::A, x);\n}\n", None, "6:18"),
     ];
@@ -3274,15 +3275,33 @@ fn include_positions_like_rustc() {
         let zustc = || std::process::Command::new(env!("CARGO_BIN_EXE_zustc"));
         let build = run(zustc().arg("--edition=2021").arg(&f).arg("-o").arg(dir.join(name)));
         let want = match included {
-            Some(file) => format!("error: {}: src/{file}:{at}: {message}\n", f.display()),
+            Some((file, _)) => format!("error: {}: src/{file}:{at}: {message}\n", f.display()),
             None => format!("error: {}: {at}: {message}\n", f.display()),
         };
         assert_eq!(build, want, "build {name}");
-        if included.is_none() {
-            let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
-            assert_eq!(check, format!("error: {}:{at}: {message}\n", f.display()), "check {name}");
-        }
+        let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
+        let want = match included {
+            Some((file, call)) => format!("error: {}:{call}: {message} (in src/{file}:{at})\n", f.display()),
+            None => format!("error: {}:{at}: {message}\n", f.display()),
+        };
+        assert_eq!(check, want, "check {name}");
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A parse error in the code an expression's `include!` puts in (rustc's ui test include-macros/shebang-in-expr-ctxt.rs:
+/// a shebang is not taken out of it): `zustc check` reports it at the call, with where it is in the included file (#2167)
+#[test]
+fn include_parse_error_is_at_the_call() {
+    let dir = std::env::temp_dir().join(format!("zust-include-parse-error-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("auxiliary")).unwrap();
+    std::fs::write(dir.join("auxiliary/shebang-expr.rs"), "#!/usr/bin/env my-rust-expr-evaluator\n\n2 * (1 + 3)\n").unwrap();
+    let f = dir.join("main.rs");
+    std::fs::write(&f, "fn main() {\n    let _ = include!(\"auxiliary/shebang-expr.rs\");\n}\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--edition=2021"]).arg(&f).output().unwrap();
+    let want = format!("error: {}:2:13: expected an expression (found `#`) (in src/auxiliary/shebang-expr.rs:1:1)\n", f.display());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), want);
     std::fs::remove_dir_all(&dir).ok();
 }
 
