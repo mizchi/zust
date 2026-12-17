@@ -2306,6 +2306,7 @@ fn serde_visitor_ends_the_borrow_of_its_map_access() {
 name = "serde-visitor-loans"
 version = "0.1.0"
 edition = "2024"
+[workspace]
 [dependencies]
 serde = "=1.0.229"
 "#),
