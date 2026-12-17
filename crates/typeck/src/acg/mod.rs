@@ -2810,8 +2810,17 @@ impl Cx<'_> {
             while let Ty::Ref(_, i) = inner {
                 inner = *i;
             }
+            let derefs = |bs: &[String]| bs.iter().any(|x| self.prog.bound_implies(x, &["Deref", "DerefMut"], false, 0));
             if inner != a && matches!(inner, Ty::Struct(sid) if self.prog.is_placeholder(sid)
-                && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|x| self.prog.bound_implies(x, &["Deref", "DerefMut"], false, 0))))
+                && self.prog.structs[sid as usize].placeholder.as_deref().is_some_and(derefs))
+            {
+                return false;
+            }
+            // (and so of a generic associated type's projection whose declaration is bounded so, `&T::A<u8>` with `type
+            // A<U>: Deref<Target = u32>`: zustc does not take the coercion through it, so no error of its own)
+            if inner != a && let Ty::Assoc(p) = inner
+                && let Some((member, _)) = crate::ast_types::gat_name(crate::ast_types::split_trait_assoc(&p.name).0)
+                && self.prog.assoc_bounds.iter().any(|((_, n), bs)| n == member && derefs(bs))
             {
                 return false;
             }

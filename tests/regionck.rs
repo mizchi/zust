@@ -19307,3 +19307,52 @@ fn part194_deref_bounds_of_projections_and_trait_defaults_of_qualified_paths() {
         ("trait B {\n    const K: usize = 4;\n    const N: usize = Self::K + 1;\n}\nstruct S;\nimpl B for S { const K: usize = 6; }\nfn f(_: [u8; <S as B>::N]) {}\nfn g() { f([0; 7]); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part194_review_deref_bounds_of_gats_qualified_gat_bindings_and_supertrait_members() {
+    // (the review of part 194) A reference to a generic associated type's projection whose declaration derefs it is no
+    // mismatch of zustc's own (`&T::A<u8>` where `&u32` is wanted, with `type A<U>: Deref<Target = u32>`); one without
+    // such a bound is E0308. A qualified projection `<T as X>::Y<i32>` is open where a bound binds `Y<i32>`, as the
+    // unqualified one is. A supertrait's binding opens the member it binds only (`trait Sub: Base<A = u32>` for
+    // `T::A`, through a chain of supertraits or a where clause on Self too), not another (`Base<B = u8>` leaves `T::A`
+    // closed: E0308, and a moved `a: T::A` is not used again: E0382). Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait Tr { type A<U>: std::ops::Deref<Target = u32>; }\nfn f<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("trait Tr { type A<U>; }\nfn f<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Tr { type A: std::ops::Deref<Target = u32>; }\nfn f<T: Tr>(x: &T::A) -> &u32 {\n    x\n}\n", None, None),
+        ("trait X { type Y<U>; }\nfn f<T: X<Y<i32> = Vec<i32>>>(v: <T as X>::Y<i32>) -> Vec<i32> {\n    v\n}\n", None, None),
+        ("trait X { type Y<U>; }\nfn f<T: X<Y<i32> = Vec<i32>>>(v: T::Y<i32>) -> Vec<i32> {\n    v\n}\n", None, None),
+        ("trait X { type Y<U>; }\nfn f<T: X>(v: <T as X>::Y<i32>) -> Vec<i32> where T: X<Y<i32> = Vec<i32>> {\n    v\n}\n", None, None),
+        ("trait X { type Y<U>; }\nfn f<T: X>(v: <T as X>::Y<i32>) -> Vec<i32> {\n    v\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Base { type A; type B; }\ntrait Sub: Base<B = u8> {}\nfn bad<T: Base + Sub>(a: T::A) -> u32 {\n    a\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Base { type A; type B; }\ntrait Sub: Base<A = u32> {}\nfn ok<T: Base + Sub>(a: T::A) -> u32 {\n    a\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait Sub: Base<B = u8> {}\nfn ok<T: Base + Sub>(a: T::B) -> u8 {\n    a\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait Sub: Base<B = u8> {}\nfn bad<T: Sub>(a: T::A) -> u32 {\n    a\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait X { type Y<U>; }\ntrait Sub2: X<Y<i32> = Vec<i32>> {}\nfn ok<T: X + Sub2>(a: T::Y<i32>) -> Vec<i32> {\n    a\n}\n", None, None),
+        ("trait X { type Y<U>; type Z; }\ntrait Sub2: X<Z = u8> {}\nfn bad<T: X + Sub2>(a: T::Y<i32>) -> Vec<i32> {\n    a\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Base { type A; type B; }\ntrait Mid: Base<A = u32> {}\ntrait Top: Mid {}\nfn ok<T: Top>(a: T::A) -> u32 {\n    a\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait Mid: Base<B = u32> {}\ntrait Top: Mid {}\nfn bad<T: Top>(a: T::A) -> u32 {\n    a\n}\n", Some((5, "mismatched types")), Some((5, "mismatched types"))),
+        ("trait Base { type A; type B; }\ntrait Sub where Self: Base<A = u32> {}\nfn ok<T: Base + Sub>(a: T::A) -> u32 {\n    a\n}\n", None, None),
+        ("trait Base { type A; type B; }\ntrait Sub: Base<B = u8> {}\nfn f<T: Sub>(a: T::A) {\n    let x = a;\n    let y = a;\n}\n", Some((5, "use of moved value")), Some((5, "use of moved value"))),
+    ]);
+}
+
+#[test]
+fn part194_review_crate_projections_into_bounds_gat_callee_generics_and_where_clause_projections() {
+    // (the crates part 194 first failed: flate2, heapless, rayon) A closure's `e.into()` (and `Into::into`) of an
+    // associated type `D::Error` with `type Error: Into<io::Error>` converts by that bound, not by another impl's `From`
+    // (an identity closure where `DecompressError` is wanted stays E0308). A path call `S::as_ptr(b)` of a method with
+    // generics of its own, `fn as_ptr<T>(this: *mut Self::Buffer<T>)`, is no mismatch with the callee's generics left in
+    // the projection (a GAT's projection against u8 stays E0308). `Z::Iter` of `Z: IntoPi` is the where clause's
+    // projection, not Z by `impl<T: Pi> IntoPi for T` (with another trait's `Iter` beside it): so `z.into_pi()` is it,
+    // and `z` is not (E0308). Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait Ops { type Error: Into<std::io::Error>; fn run(&mut self) -> Result<u32, Self::Error>; }\nstruct DecompressError;\nimpl From<DecompressError> for std::io::Error {\n    fn from(_: DecompressError) -> std::io::Error { std::io::Error::other(\"x\") }\n}\nstruct Writer<D: Ops> { data: D }\nimpl<D: Ops> Writer<D> {\n    fn finish(&mut self) -> std::io::Result<u32> {\n        self.data.run().map_err(|e| e.into())\n    }\n}\n", None, None),
+        ("trait Ops { type Error: Into<std::io::Error>; fn run(&mut self) -> Result<u32, Self::Error>; }\nstruct DecompressError;\nimpl From<DecompressError> for std::io::Error {\n    fn from(_: DecompressError) -> std::io::Error { std::io::Error::other(\"x\") }\n}\nstruct Writer<D: Ops> { data: D }\nimpl<D: Ops> Writer<D> {\n    fn finish(&mut self) -> std::io::Result<u32> {\n        self.data.run().map_err(Into::into)\n    }\n}\n", None, None),
+        ("trait Ops { type Error: Into<std::io::Error>; fn run(&mut self) -> Result<u32, Self::Error>; }\nstruct DecompressError;\nimpl From<DecompressError> for std::io::Error {\n    fn from(_: DecompressError) -> std::io::Error { std::io::Error::other(\"x\") }\n}\nfn h<D: Ops>(r: Result<u32, D::Error>) -> Result<u32, DecompressError> {\n    r.map_err(|e| e)\n}\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+        ("trait St { type Buffer<T>: ?Sized; fn as_ptr<T>(this: *mut Self::Buffer<T>) -> *mut T; }\nfn f<T, S: St>(b: *mut S::Buffer<T>) -> *mut T {\n    S::as_ptr(b)\n}\n", None, None),
+        ("trait St { type Buffer<T>; }\nfn f<T, S: St>(b: S::Buffer<T>) -> u8 {\n    b\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Pi: Sized { type Item; }\ntrait IntoPi { type Iter: Pi; fn into_pi(self) -> Self::Iter; }\nimpl<T: Pi> IntoPi for T { type Iter = T; fn into_pi(self) -> T { self } }\ntrait RefPi<'data> { type Iter: Pi; }\nimpl<'data, I: 'data + ?Sized> RefPi<'data> for I where &'data I: IntoPi { type Iter = <&'data I as IntoPi>::Iter; }\nstruct W<B> { b: B }\nfn zip<Z: IntoPi>(z: Z) -> W<Z::Iter> {\n    W { b: z.into_pi() }\n}\n", None, None),
+        ("trait Pi: Sized { type Item; }\ntrait IntoPi { type Iter: Pi; fn into_pi(self) -> Self::Iter; }\nimpl<T: Pi> IntoPi for T { type Iter = T; fn into_pi(self) -> T { self } }\ntrait RefPi<'data> { type Iter: Pi; }\nimpl<'data, I: 'data + ?Sized> RefPi<'data> for I where &'data I: IntoPi { type Iter = <&'data I as IntoPi>::Iter; }\nstruct W<B> { b: B }\nfn zip<Z: IntoPi>(z: Z) -> W<Z::Iter> {\n    W { b: z }\n}\n", Some((8, "mismatched types")), Some((8, "mismatched types"))),
+    ]);
+}
