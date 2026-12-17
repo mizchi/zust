@@ -1294,7 +1294,8 @@ pub struct Program {
     /// `impl<T: A> A for &T`): a method of one on a value of a type parameter is its bound's trait's
     /// (Cx::bound_method_call), and only programs with one follow a body's generic types for it (gen_params_of)
     pub multi_blanket_methods: FxSet<String>,
-    /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for
+    /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for;
+    /// `Ty::Param(HOLE)` for every type, where two of them have blanket impls for any type (ambiguous_for)
     pub ambiguous_methods: FxMap<String, Vec<Ty>>,
     /// the consts two impls of two of the program's traits give one type, with no inherent one of the name (`S::ID`
     /// with `impl Foo for S { const ID }` and `impl Bar for S { const ID }`): a path to one that names no trait,
@@ -1437,6 +1438,9 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// The names of the default methods taking self of the program's own traits, with a mask of their lengths and
+    /// first bytes (name_bit), made the first time earlier_step_default asks: most method calls name none
+    pub user_default_names: std::sync::OnceLock<(FxSet<String>, u64)>,
     /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
     /// has_deref asks: a method probe asks it of most calls
     pub deref_types: std::sync::OnceLock<FxSet<String>>,
@@ -3655,31 +3659,57 @@ impl Program {
                 && line <= self.own_last_line
                 && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            let Some(position) = SCOPE_ITEM.with(|item| item.get())
-                .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
-            if position.0 == 0 || position.0 > self.own_last_line {
-                return false;
-            }
-            const NAMES_PER_SCOPE: usize = 63;
-            let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
-                let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
-                let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
-                    .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
-                names.sort_unstable();
-                names.dedup();
-                let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
-                (names, chunks)
-            });
-            let Ok(index) = names.binary_search_by(|name| name.as_str().cmp(short)) else { return false };
-            let bit = index % NAMES_PER_SCOPE;
-            let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
-                let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
-                crate::lexer::trait_name_position_scopes(source, &refs)
-            });
-            scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-                .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
+            self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
         hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
+    }
+
+    /// Whether the module of the item being compiled names the program's trait tr (declares, imports, renames or
+    /// implements it, as struct_trait_hidden reads the scopes), not only through a glob: true where that is not known,
+    /// as struct_trait_hidden is false there. A method call's probe takes the trait's default at an earlier step than
+    /// an inherent method only where it is so in scope (earlier_step_default's callers)
+    pub fn struct_trait_named(&self, tr: &str) -> bool {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        if source.is_empty() {
+            return true;
+        }
+        let short = trait_short_name_bytes(tr);
+        let named = if self.trait_scopes.iter().any(|(_, _, names)| names.iter().any(|n| n == tr)) {
+            let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return true };
+            let line = self.item_lines.get(ii as usize).copied().unwrap_or(0);
+            line == 0
+                || line > self.own_last_line
+                || self.traits_at_item(ii).is_none_or(|names| names.iter().any(|n| trait_short_name_bytes(n) == short))
+        } else {
+            self.struct_trait_scope_bits(source, short).is_none_or(|(bits, bit)| bits & (1 << bit) != 0)
+        };
+        named || renamed_in(source, short) || macro_bodies_name(&self.own_src, short)
+    }
+
+    /// The scope bits (lexer::trait_name_position_scopes) of the module of the item being compiled, with the bit of the
+    /// program's trait of the short name: None where the item or the name is not known
+    fn struct_trait_scope_bits(&self, source: &str, short: &str) -> Option<(u64, usize)> {
+        let position = SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
+        if position.0 == 0 || position.0 > self.own_last_line {
+            return None;
+        }
+        const NAMES_PER_SCOPE: usize = 63;
+        let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
+            let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+            let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
+            names.sort_unstable();
+            names.dedup();
+            let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
+            (names, chunks)
+        });
+        let index = names.binary_search_by(|name| name.as_str().cmp(short)).ok()?;
+        let bit = index % NAMES_PER_SCOPE;
+        let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
+            let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
+            crate::lexer::trait_name_position_scopes(source, &refs)
+        });
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi).map(|&(_, _, bits)| (bits, bit))
     }
 
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
@@ -4200,6 +4230,7 @@ impl Program {
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            user_default_names: Default::default(),
             deref_types: Default::default(),
             ref_impl_defaults: Default::default(),
             deep_ref_methods: Default::default(),
@@ -7618,7 +7649,12 @@ impl Program {
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
                 let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _, _)| u == *tr)).count() as u32;
-                let ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
+                let mut ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
+                // (with two, `impl<T> A for T {}` and `impl<T> B for T {}`: every type's, `S.foo()` of any S
+                // (ambiguous_for))
+                if ub >= 2 {
+                    ts.push(Ty::Param(HOLE));
+                }
                 if !ts.is_empty() {
                     amb.insert(n.to_string(), ts);
                 }
@@ -11709,6 +11745,82 @@ impl Program {
     /// without it (`fn val() -> i32 { 5 }`) is no method candidate: `w.val()` goes on to what w derefs to
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_default_method_matching(sid, name, |_| true)
+    }
+
+    /// Whether two of the program's traits give the method `name` to the type t (a struct's base, a primitive):
+    /// impls of both for it, or blanket impls of both for any type (ambiguous_methods)
+    #[inline]
+    pub fn ambiguous_for(&self, name: &str, t: Ty) -> bool {
+        self.ambiguous_methods.get(name).is_some_and(|ts| ts.contains(&t) || ts.contains(&Ty::Param(HOLE)))
+    }
+
+    /// The step of rustc's probe at which a method whose first parameter is `first` takes a receiver that reaches the
+    /// type through wrap (as self_method_at ranks them): by value `self`, `&self`, `&mut self`; through a `&` `&self`,
+    /// `self`, `&mut self`; through a `&mut` `&mut self`, `self`, `&self`
+    #[inline]
+    pub fn receiver_step(first: Option<&Ty>, wrap: Option<bool>) -> u8 {
+        match (first, wrap) {
+            (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
+            (Some(Ty::Struct(_) | Ty::Param(_)), None) => 0,
+            (Some(Ty::Struct(_) | Ty::Param(_)), Some(_)) | (Some(Ty::Ref(false, _)), None) => 1,
+            (Some(Ty::Ref(..)), _) => 2,
+            _ => 3,
+        }
+    }
+
+    /// The default method named name of a trait of the program's that sid's type implements, with `self`, that rustc's
+    /// probe reaches at an earlier step than the inherent method `inherent` (receiver_step): `a.h()` of an `a: A` with
+    /// `impl A { fn h(&mut self) }` beside `trait T { fn h(&self) {} } impl T for A {}` is T's, the `&` autoref coming
+    /// before the `&mut` one (an inherent method comes first only at one step). None when there is none
+    #[inline]
+    pub fn earlier_step_default(&self, sid: u32, name: &str, inherent: u32, wrap: Option<bool>) -> Option<u32> {
+        // (the names once the build has inserted every impl, as impls_by_type)
+        self.impls_by_type.as_ref()?;
+        let (names, mask) = self.user_default_names.get_or_init(|| {
+            let names: FxSet<String> = self.tdb.user.iter().filter_map(|tr| self.traits.get(tr)).flatten().copied()
+                .filter(|&d| self.sigs[d as usize].has_body && self.sigs[d as usize].has_self)
+                .filter_map(|d| self.names[d as usize].path_tail().map(str::to_string)).collect();
+            let mask = names.iter().fold(0, |m, n| m | Self::name_bit(n));
+            (names, mask)
+        });
+        if mask & Self::name_bit(name) == 0 {
+            return None;
+        }
+        self.earlier_step_default_of(sid, name, inherent, wrap, names)
+    }
+
+    /// A bit of a method's name by its length and first byte, for a mask of names (user_default_names)
+    #[inline]
+    fn name_bit(name: &str) -> u64 {
+        1 << ((name.len() as u64 * 7 + name.bytes().next().unwrap_or(0) as u64) & 63)
+    }
+
+    fn earlier_step_default_of(&self, sid: u32, name: &str, inherent: u32, wrap: Option<bool>, names: &FxSet<String>) -> Option<u32> {
+        // (only `self`, `&self` and `&mut self` of the type itself, a trait's Self: a `self: Box<Self>` is taken at
+        // the step of the Box, which receiver_step does not tell)
+        let base = self.base_of(sid);
+        let plain = |first: Option<&Ty>| match first {
+            Some(Ty::Ref(_, Ty::Struct(s)) | Ty::Struct(s)) => self.base_of(*s) == base,
+            Some(Ty::Ref(_, Ty::Param(_)) | Ty::Param(_)) => true,
+            _ => false,
+        };
+        let first = self.sigs[inherent as usize].params.first();
+        let step = Self::receiver_step(first, wrap);
+        if step == 0 || self.tdb.user.is_empty() || !plain(first) {
+            return None;
+        }
+        if !names.contains(name) {
+            return None;
+        }
+        let by_type = self.impls_by_type.as_ref()?;
+        // (of several, the one at the earliest step, the first declared of a step: not by the order of the set)
+        by_type.get(&base)?.iter().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
+            self.traits.get(tr)?.iter().copied().find(|&d| {
+                let sig = &self.sigs[d as usize];
+                sig.has_body && sig.has_self && self.names[d as usize].path_tail() == Some(name)
+                    && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
+            })
+        }).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
     }
 
     /// During inference, an inapplicable blanket method leaves the deref target available.

@@ -10990,7 +10990,7 @@ impl Cx<'_> {
         let Some(&sid) = self.prog.struct_index.get(&owner.name) else { return false };
         let adt = &self.prog.structs[sid as usize];
         if !owner.args.is_empty() || !adt.generics.is_empty()
-            || !self.prog.ambiguous_methods.get(&function.name).is_some_and(|types| types.contains(&Ty::Struct(sid)))
+            || !self.prog.ambiguous_for(&function.name, Ty::Struct(sid))
         {
             return false;
         }

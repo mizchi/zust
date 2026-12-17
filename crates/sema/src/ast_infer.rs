@@ -8284,7 +8284,31 @@ impl Inf<'_> {
         let mut callee = sid.and_then(|sid| {
             prog.self_method_at(sid, n, wrap).map(|id| {
                 io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
-            }).or_else(|| default_method(sid))
+            }).map(|id| {
+                // (an inherent method, or a trait impl's, is first only at its own step of the probe: a default method
+                // of a trait of the program's in scope at an earlier one is the call's, as the lowering takes it
+                // (method_call_inner))
+                if prog.sigs[id as usize].trait_of.is_some() || self.named_trait.is_some() {
+                    return id;
+                }
+                prog.earlier_step_default(sid, n, id, wrap).filter(|&d| {
+                    prog.sigs[d as usize].trait_of.as_deref().is_none_or(|tr| prog.struct_trait_named(tr.split('<').next().unwrap_or(tr).trim()))
+                }).unwrap_or(id)
+            }).or_else(|| {
+                // (of two traits' default methods of the name, the one at the earlier step, as for an inherent one
+                // above: T's `fn h(&self)` beside U's `fn h(&mut self)`, whichever the lookup met last)
+                // (the other trait named in the module, or both only through globs)
+                let id = default_method(sid)?;
+                if self.named_trait.is_some() || prog.sigs[id as usize].trait_of.is_none() {
+                    return Some(id);
+                }
+                let short = |d: u32| prog.sigs[d as usize].trait_of.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim());
+                prog.earlier_step_default(sid, n, id, wrap).filter(|&d| {
+                    short(d).is_none_or(|tr| {
+                        !prog.struct_trait_hidden(tr) && (prog.struct_trait_named(tr) || short(id).is_some_and(|tr| !prog.struct_trait_named(tr)))
+                    })
+                }).or(Some(id))
+            })
         });
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer

@@ -1184,11 +1184,24 @@ impl Cx<'_> {
         })
     }
 
-    /// Whether id, the method a call on a value of sid's type found, is a trait's of the program that the module of
-    /// the item being compiled surely does not have in scope, with no inherent method of the name for the type
+    /// Whether the call's module names the trait of id, a default method of a trait of the program's, so that it is in
+    /// scope there for sure (Program::struct_trait_named); a placeholder's bounds name theirs
+    fn struct_trait_named_at(&self, id: u32, sid: u32) -> bool {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let Some(tr) = sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) else { return true };
+        let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
+        if !prog.tdb.user.contains(tr) || prog.structs[sid as usize].placeholder.is_some() || prog.holds_placeholder(Ty::Struct(sid), 0) {
+            return true;
+        }
+        prog.struct_trait_named(tr) || self.bound_names_trait(tr, sid)
+    }
+
+    /// Whether id, a method of a trait of the program's for sid's type, is of a trait the module of the item being
+    /// compiled surely does not have in scope (struct_trait_out_of_scope without its inherent methods)
     #[cold]
     #[inline(never)]
-    fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
+    fn struct_trait_hidden_at(&self, id: u32, sid: u32) -> bool {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
         let Some(tr) = sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) else { return false };
@@ -1196,8 +1209,17 @@ impl Cx<'_> {
         if !prog.tdb.user.contains(tr) || prog.structs[sid as usize].placeholder.is_some() || prog.holds_placeholder(Ty::Struct(sid), 0) {
             return false;
         }
+        prog.struct_trait_hidden(tr) && !self.bound_names_trait(tr, sid)
+    }
+
+    /// Whether id, the method a call on a value of sid's type found, is a trait's of the program that the module of
+    /// the item being compiled surely does not have in scope, with no inherent method of the name for the type
+    #[cold]
+    #[inline(never)]
+    fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
+        let prog = self.prog;
         // (the trait's scope first: it is in scope at most calls, and the inherent methods are looked up only then)
-        if !prog.struct_trait_hidden(tr) || self.bound_names_trait(tr, sid) {
+        if !self.struct_trait_hidden_at(id, sid) {
             return false;
         }
         let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
@@ -2625,14 +2647,14 @@ impl Cx<'_> {
         // (E0034: `x.foo()` that two traits of the program's give x's type, with no inherent `foo`. Not in a generic fn's
         // instance: there `s.scaled()` of `S: Shape0` is Shape0's, by the bound, whatever else S's instance implements)
         if self.user_code && self.explicit_trait.is_none() && !self.prog.has_mods && self.env.params.is_empty() && !self.prog.ambiguous_methods.is_empty() {
-            let maybe = self.prog.ambiguous_methods.get(method.as_str()).and_then(|ts| {
+            let maybe = self.prog.ambiguous_methods.contains_key(method.as_str()).then(|| {
                 let t = self.peek(recv).filter(|&t| !self.prog.has_param(t))?;
                 let k = match self.strip_refs(t) {
                     Ty::Struct(sid) => Ty::Struct(self.prog.base_of(sid)),
                     k => k,
                 };
-                ts.contains(&k).then_some(t)
-            });
+                self.prog.ambiguous_for(method, k).then_some(t)
+            }).flatten();
             if let Some(t) = maybe {
                 match self.method_pick(t, method, None) {
                     Err(()) => return err(SP, "multiple applicable items in scope (E0034)"),
@@ -5475,6 +5497,19 @@ impl Cx<'_> {
                 }
                 own => own,
             };
+            // (an inherent method, or a trait impl's, is first only at its own step of the probe: a default method of
+            // a trait of the program's at an earlier one is the call's, `a.h()` of `impl A { fn h(&mut self) }` beside
+            // T's default `fn h(&self)`, as rustc's probe takes `&a` before `&mut a`. Not one of a trait out of the
+            // call's scope)
+            let own = match own {
+                Some(id) if !explicit && self.user_code && self.prog.sigs[id as usize].trait_of.is_none() => {
+                    match prog.earlier_step_default(sid, &name, id, wrap) {
+                        Some(d) if fits_pin(d, sid) && self.struct_trait_named_at(d, sid) => Some(d),
+                        _ => Some(id),
+                    }
+                }
+                own => own,
+            };
             let receiver = Ty::Struct(sid);
             let check_bound = rigid && prog.holds_placeholder(receiver, 0);
             let mut allowed = |id: u32| {
@@ -5497,6 +5532,19 @@ impl Cx<'_> {
                 })
             } else {
                 own.or_else(|| prog.self_default_method(sid, &name).filter(|&id| fits_pin(id, sid)))
+            };
+            // (and of two traits' default methods of the name, the one at the earlier step: `a.h()` of T's `fn
+            // h(&self)` beside U's `fn h(&mut self)` is T's, whichever the lookup met last; T named in the module, or
+            // both only through globs)
+            let found = match found {
+                Some(d) if own.is_none() && !explicit && self.user_code && prog.sigs[d as usize].trait_of.is_some() => {
+                    match prog.earlier_step_default(sid, &name, d, wrap) {
+                        Some(e) if fits_pin(e, sid) && !self.struct_trait_hidden_at(e, sid) && allowed(e)
+                            && (self.struct_trait_named_at(e, sid) || !self.struct_trait_named_at(d, sid)) => Some(e),
+                        _ => Some(d),
+                    }
+                }
+                found => found,
             };
             // (not a method of a trait of the program's that the call's module surely does not have in scope, where no
             // inherent method of the name is: rustc's probe passes over it (E0599, coherence_inherent). Not of a
@@ -11911,6 +11959,24 @@ impl Cx<'_> {
                 None => Some(first),
                 Some(second) => {
                     let mut all: Vec<u32> = [first, second].into_iter().chain(fit).collect();
+                    // (of a method call, those that take the receiver as the method found takes it: self_method_at chose
+                    // that one by the receiver's step, and the receiver is passed so. `a.h()` with a trait's `h(&self)`
+                    // beside the inherent `h(&mut self)` is the trait's, at the `&` step before the `&mut` one, whose
+                    // inherent method rustc's probe does not reach; `r.h()` of an `r: &mut A` with the trait's `h(&mut
+                    // self)` beside the inherent `h(&self)` is the trait's too)
+                    let ref_kind = |c: u32| match self.prog.sigs[c as usize].params.first() {
+                        Some(Ty::Ref(m, _)) => Some(*m),
+                        _ => None,
+                    };
+                    if recv.is_some() && own.has_self && all.contains(&id)
+                        && let Ty::Ref(m, _) = at
+                        && ref_kind(id) == Some(m)
+                    {
+                        all.retain(|&c| ref_kind(c) == Some(m));
+                        if let [one] = all[..] {
+                            return Some(one);
+                        }
+                    }
                     // (an inherent method that fits before the traits' methods, also when a trait's takes the arguments'
                     // types and the inherent one does not: `s.run(7u16)` is `S::run(&self, u8)`'s E0308, as in rustc's
                     // method lookup)
@@ -12621,8 +12687,15 @@ impl Cx<'_> {
         let named = sig0.params.len().saturating_sub(skip);
         let (args, va_args) = if sig0.variadic && args.len() > named { args.split_at(named) } else { (args, &[][..]) };
         if sig0.params.len() != args.len() + skip {
+            // (rustc's E0061: "method" of a method call, "function" of a path's, whose count has the `self` parameter;
+            // a closure's call, whose receiver is the closure, is E0057's "function")
             let at_least = if sig0.variadic { "at least " } else { "" };
-            return err(span, format!("expected {at_least}{} arguments, found {}", named, args.len()));
+            let w = |k: usize| if k == 1 { "argument" } else { "arguments" };
+            // (the closure's environment, passed by a pointer)
+            let closure = recv.as_ref().is_some_and(|&(_, t)| matches!(match t { Ty::Ptr(_, i) => *i, t => self.strip_refs(t) }, Ty::Struct(b) if self.prog.is_closure(self.prog.base_of(b))));
+            let (what, code) = if closure { ("function", "E0057") } else if recv.is_some() { ("method", "E0061") } else { ("function", "E0061") };
+            let n = args.len();
+            return err(span, format!("this {what} takes {at_least}{named} {} but {n} {} {} supplied ({code})", w(named), w(n), if n == 1 { "was" } else { "were" }));
         }
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
