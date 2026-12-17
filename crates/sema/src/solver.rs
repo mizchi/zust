@@ -2375,7 +2375,7 @@ impl<'p> Solver<'p> {
                         let (_, field) = fields.next().unwrap();
                         let field_call = cd.captures[i] == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                         if (!field_call || consumes_receiver)
-                            && let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move || consumes_receiver && field_call)
+                            && let Some(projected) = self.prog.closure_capture_field(closure, &cd.captures[i], t, field, explicit_move || consumes_receiver && field_call)
                         {
                             markers.push(Ty::Bool);
                             args.push(projected);

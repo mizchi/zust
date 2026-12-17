@@ -5626,6 +5626,7 @@ impl Cx<'_> {
         // may be `FnOnce` and for the one that surely is)
         let prog = self.prog;
         if (by_move || move_kw) && !self.bk_ty(t).0 {
+            let owned = |place: &BPlace| place.proj.iter().all(|p| matches!(p, Proj::Field(_) | Proj::Deref(true)));
             let takes = |e: &Expr, names: &[String], pat: Option<&crate::parse::Pat>| {
                 if names.is_empty() { return false; }
                 let (place, method) = match strip_paren(e) {
@@ -5634,20 +5635,20 @@ impl Cx<'_> {
                         // Method arguments, unlike the receiver, consume owned
                         // non-Copy values without an implicit borrow.
                         if args.iter().any(|arg| self.bk_rooted_at(arg, n).is_some_and(|(place, ty)| {
-                            place.proj.iter().all(|p| matches!(p, Proj::Field(_)))
-                                && ty.is_some_and(|ty| prog.moved_by_name(ty))
+                            owned(&place) && ty.is_some_and(|ty| prog.moved_by_name(ty))
                         })) {
                             return true;
                         }
                         (&**recv, Some(m))
                     }
                     place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
-                    // (`for x in v`: the loop's `into_iter(v)` takes the iterable by value)
-                    Expr::For(_, _, it, _) if matches!(strip_paren(it), Expr::Path(..) | Expr::Field(..)) => (strip_paren(it), None),
+                    place @ Expr::Unary(op, _, _) if op == "*" => (place, None),
+                    // A for loop takes its iterable by value through IntoIterator.
+                    Expr::For(_, _, it, _) => (strip_paren(it), None),
                     _ => return false,
                 };
                 let Some((p, Some(pt))) = self.bk_rooted_at(place, n) else { return false };
-                if p.proj.iter().any(|p| !matches!(p, Proj::Field(_))) { return false; }
+                if !owned(&p) { return false; }
                 if let Some(m) = method {
                     let Ty::Struct(sid) = pt else { return false };
                     let by_value = |id: u32| {

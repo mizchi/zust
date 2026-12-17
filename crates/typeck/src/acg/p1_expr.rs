@@ -4983,7 +4983,8 @@ impl Cx<'_> {
                 let (marker, (_, field)) = projected.next().unwrap();
                 let field_call = n == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                 let capture = if !field_call || consumes_receiver {
-                    prog.owning_capture_field(t, field, *by_move || consumes_receiver && field_call).map(|ty| (field.as_str(), ty))
+                    prog.closure_capture_field(c, n, t, field, *by_move || consumes_receiver && field_call)
+                        .map(|ty| (field.as_str(), ty))
                 } else {
                     None
                 };
