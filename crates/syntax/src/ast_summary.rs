@@ -1430,7 +1430,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         self_ty: owner.filter(|_| !is_trait).map(|o| o.self_ty.clone()),
         export: false,
         panic_handler: false,
-        ret_from: ret_from(sig),
+        ret_from: ret_from(sig, self_ty),
         opaque_static: match &sig.ret {
             Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
             // (`-> &'a impl Trait` with no lifetime bound: Program::opaque_ref_captures, which its callers' region
@@ -4137,7 +4137,7 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 
 /// SigSyn::ret_from: the elision rules (`&self` methods return borrows of self, else the only argument with
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
-fn ret_from(sig: &PSig) -> u64 {
+fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
     const KNOWN: u64 = 1 << 63;
     // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
     // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
@@ -4180,8 +4180,20 @@ fn ret_from(sig: &PSig) -> u64 {
     if inputs.len() > 62 {
         return 0;
     }
+    // `self: Pin<&Self>` and `self: Pin<&mut Self>` use the reference inside the receiver.
+    // The wrapper's path can use an import alias, so look for the reference to Self in its type argument.
+    let receiver_ref = sig.recv_ty.as_ref().and_then(|receiver| match receiver {
+        receiver @ PTy::Ref(..) => Some(receiver),
+        PTy::Path(None, path) => {
+            let self_ty = self_ty?;
+            let [crate::parse::GArg::Ty(reference @ PTy::Ref(_, _, target))] = path.segs.last()?.args.as_slice() else { return None };
+            (tysyn(target, Some(self_ty)).ok().as_ref() == Some(self_ty)).then_some(reference)
+        }
+        _ => None,
+    });
     let mut mask = 0u64;
     for (i, t) in inputs.iter().enumerate() {
+        let t = if i == 0 { receiver_ref.unwrap_or(t) } else { t };
         if let PTy::Ref(Some(l), _, _) = t {
             if rl.contains(l) && l != "'static" {
                 mask |= 1 << i;
@@ -4189,8 +4201,7 @@ fn ret_from(sig: &PSig) -> u64 {
         }
     }
     if relided {
-        let recv_ref = matches!(sig.recv_ty, Some(PTy::Ref(..)));
-        if recv_ref {
+        if receiver_ref.is_some() {
             mask |= 1;
         } else {
             let with: Vec<usize> = (0..inputs.len())
