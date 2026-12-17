@@ -1196,7 +1196,12 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     }
     let opts = session_opts(o)?;
     let wasm = opts.module_writer.is_some();
-    Session::new(opts).build_workspace(&crates, &out)?;
+    // (its writes finished, and, for a process that exits after it (BuildOpts::exits_after), what it holds left to the
+    // exit, the error's too)
+    let mut s = Session::new(opts);
+    let r = s.build_workspace(&crates, &out);
+    s.finish();
+    r?;
     // (wasm32: a bin is the module `<name>.wasm`)
     let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
     let bins = crates

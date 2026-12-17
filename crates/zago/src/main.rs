@@ -196,6 +196,7 @@ fn main() {
     match cmd.as_str() {
         "build" | "b" => {
             let t0 = std::time::Instant::now();
+            o.exits_after = true;
             compile::build(&g, &o).unwrap_or_else(|e| die(&e));
             eprintln!("    Finished `{}` profile in {:.2}s (zustc)", if o.release { "release" } else { "dev" }, t0.elapsed().as_secs_f64());
         }

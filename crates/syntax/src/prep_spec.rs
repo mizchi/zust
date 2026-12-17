@@ -336,6 +336,25 @@ struct Verdict {
     /// preparation read something of the process's own that the analysis reads after it)
     real: Option<Real>,
     record: Option<PrepRecord>,
+    /// The thread writing the record, when the session gave where it keeps it (written_early)
+    record_write: Option<std::thread::JoinHandle<()>>,
+}
+
+/// v, its record written to write_to (the session's place for it, PrepMemo::spec_record_path) on a thread of its own
+/// as soon as it is made: whole, to a temporary file then renamed, as the session's own writes are. A check that waits
+/// for nothing else then does not wait for it after its analysis. (ZUSTC_SYNC_WRITES: here)
+fn written_early(mut v: Verdict, write_to: Option<std::path::PathBuf>) -> Verdict {
+    let (Some(path), Some(rec)) = (write_to, v.record.take()) else { return v };
+    let write = move || {
+        let tmp = std::path::PathBuf::from(format!("{}.{}", path.display(), std::process::id()));
+        let _ = crate::fsw::replace(tmp.as_path(), path.as_path(), rec.to_bytes());
+    };
+    if std::env::var_os("ZUSTC_SYNC_WRITES").is_some() {
+        write();
+    } else {
+        v.record_write = Some(std::thread::spawn(write));
+    }
+    v
 }
 
 /// The offset of line `line` (0-based) of text, or None past its last line
@@ -1049,21 +1068,21 @@ fn verdict(same: bool, clear: bool, key: u64, src: String, spans_in: Option<Macr
     let same = same && forced.is_none();
     let clear = clear && forced.as_deref() != Some("full");
     let record = record_of(key, src, spans_in, &real, mids, clear, renames);
-    Verdict { same, real: (!same && clear).then_some(real), record }
+    Verdict { same, real: (!same && clear).then_some(real), record, record_write: None }
 }
 
 /// Starts the full preparation of src on a thread, to compare with `predicted`
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     predicted: Arc<Predicted>, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>, spans_in: Option<MacroSpans>,
-    scope_lines: Option<usize>, expanded: bool, renames: Renames,
+    scope_lines: Option<usize>, expanded: bool, renames: Renames, write_to: Option<std::path::PathBuf>,
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
     let flag = status.clone();
     let (given, stage0) = start_stage0(renames);
     // (src's tokens, if this thread read them (prep::std_renames): the thread's first pass reads them, not again)
     let toks = crate::lexer::kept_tokens(src.as_bytes());
-    let handle = std::thread::spawn(move || {
+    let body = move || {
         behind();
         let t0 = std::env::var_os("ZUSTC_PREP_PROF").map(|_| std::time::Instant::now());
         if let Some(toks) = toks {
@@ -1086,7 +1105,8 @@ pub(crate) fn start(
         };
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
-    });
+    };
+    let handle = std::thread::spawn(move || written_early(body(), write_to));
     Speculation { handle, status }
 }
 
@@ -1101,7 +1121,7 @@ pub(crate) fn start(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_split(
     predicted: Arc<Predicted>, rec: Arc<PrepRecord>, key: u64, src: String, crates: Vec<String>, cfg: Option<crate::cfg::CfgSet>,
-    spans_in: Option<MacroSpans>, scope_lines: Option<usize>, expanded: bool, renames: Renames,
+    spans_in: Option<MacroSpans>, scope_lines: Option<usize>, expanded: bool, renames: Renames, write_to: Option<std::path::PathBuf>,
 ) -> Speculation {
     let status = Arc::new(AtomicU8::new(0));
     let (given, stage0) = start_stage0(renames);
@@ -1167,7 +1187,7 @@ pub(crate) fn start_split(
     drop(rec);
     let flag = status.clone();
     let toks = crate::lexer::kept_tokens(src.as_bytes());
-    let handle = std::thread::spawn(move || {
+    let body = move || {
         behind();
         let t0 = prof.then(std::time::Instant::now);
         if let Some(toks) = toks {
@@ -1281,7 +1301,8 @@ pub(crate) fn start_split(
         let v = verdict(same, clear, key, src, spans_in, real, Mids { before: made0, flattened: made }, renames);
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
-    });
+    };
+    let handle = std::thread::spawn(move || written_early(body(), write_to));
     Speculation { handle, status }
 }
 
@@ -1292,10 +1313,10 @@ impl Speculation {
 
     /// Whether the full preparation is the prediction; else the real result, when it can be used, and the record to
     /// keep either way
-    pub(crate) fn finish(self) -> (bool, Option<Real>, Option<PrepRecord>) {
+    pub(crate) fn finish(self) -> (bool, Option<Real>, Option<PrepRecord>, Option<std::thread::JoinHandle<()>>) {
         match self.handle.join() {
-            Ok(v) => (v.same, v.real, v.record),
-            Err(_) => (false, None, None),
+            Ok(v) => (v.same, v.real, v.record, v.record_write),
+            Err(_) => (false, None, None, None),
         }
     }
 }

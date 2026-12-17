@@ -3979,7 +3979,10 @@ impl Session {
         let previous_ctx = std::mem::take(&mut self.ctx);
         let r = self.build_workspace_in(crates, out_dir, module_writer);
         self.opts.module_writer = module_writer;
-        self.ctx = previous_ctx;
+        // (the crate's context a failed build left: freed aside, or by the exit (drop_later), not before its error is
+        // shown)
+        let ctx = std::mem::replace(&mut self.ctx, previous_ctx);
+        self.drop_later(ctx);
         r
     }
 

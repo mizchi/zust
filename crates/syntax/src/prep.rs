@@ -884,6 +884,12 @@ pub struct PrepMemo {
     pub spec_keep: bool,
     /// The record to keep, of the last preparation
     pub spec_new: Option<crate::prep_spec::PrepRecord>,
+    /// Where the session keeps the record (with spec_keep): the full preparation running beside the analysis writes
+    /// its record there itself, on a thread of its own once it is made (spec_write), not the session after the analysis
+    pub spec_record_path: Option<std::path::PathBuf>,
+    /// The thread writing the record of the last full preparation beside an analysis (spec_record_path): the session
+    /// waits for it before it exits
+    pub spec_write: Option<std::thread::JoinHandle<()>>,
     /// The full preparation running beside an analysis of the prediction
     spec: Option<crate::prep_spec::Speculation>,
     /// The full preparation's result, for the analysis done again after a prediction it is not
@@ -916,10 +922,11 @@ impl PrepMemo {
         let (spec_record, spec_new, spec, spec_real) = (self.spec_record.take(), self.spec_new.take(), self.spec.take(), self.spec_real.take());
         let (spec_record_load, spec_renames, spec_guess) = (self.spec_record_load.take(), self.spec_renames.take(), self.spec_guess.take());
         let raw_tokens = self.raw_tokens.take();
+        let (spec_record_path, spec_write) = (self.spec_record_path.take(), self.spec_write.take());
         *self = PrepMemo {
             calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
             spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, spec_renames, spec_guess,
-            raw_tokens, ..PrepMemo::default()
+            raw_tokens, spec_record_path, spec_write, ..PrepMemo::default()
         };
     }
 
@@ -932,8 +939,11 @@ impl PrepMemo {
     /// the prediction, Some(false) when not (the next preparation then takes its result, or prepares in full). The
     /// record to keep is spec_new after it
     pub fn finish_speculation(&mut self) -> Option<bool> {
-        let (same, real, record) = self.spec.take()?.finish();
+        let (same, real, record, write) = self.spec.take()?.finish();
         self.spec_new = record;
+        if let Some(w) = write {
+            self.spec_write = Some(w);
+        }
         if !same {
             self.spec_real = real;
         }
@@ -1017,8 +1027,8 @@ fn spec_prep(
         let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(match rec.filter(|_| splits(&predicted)) {
-            Some(rec) => crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
-            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0)),
+            Some(rec) => crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
+            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
         });
         return Ok(text);
     }
@@ -1039,9 +1049,9 @@ fn spec_prep(
         let text = predicted.text.clone();
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(if splits(&predicted) {
-            crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames))
+            crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
         } else {
-            crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames))
+            crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
         });
         return Ok(text);
     }

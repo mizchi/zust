@@ -1754,6 +1754,7 @@ impl Session {
             memo.spec_record_load = Some(pre_record.unwrap_or_else(|| spawn_record_read(path.clone())));
         }
         memo.spec_keep = true;
+        memo.spec_record_path = Some(path.clone());
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
         let mut r = self.analyze_once(src0);
         self.spec_open = true;
@@ -1783,9 +1784,15 @@ impl Session {
             r = self.analyze_once(src0);
             t = r.as_ref().ok().map(|a| then(self, a));
         } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
-            eprintln!("prep: {}", if self.sel.prep.spec_new.is_some() { "recorded" } else { "not recorded" });
+            let recorded = self.sel.prep.spec_new.is_some() || self.sel.prep.spec_write.is_some();
+            eprintln!("prep: {}", if recorded { "recorded" } else { "not recorded" });
         }
         self.sel.prep.spec_keep = false;
+        self.sel.prep.spec_record_path = None;
+        // (the record the full preparation is writing itself: waited for as the session's own writes)
+        if let Some(h) = self.sel.prep.spec_write.take() {
+            self.writes.push(h);
+        }
         self.sel.prep.spec_record = None;
         // (one the preparation did not take: waited for, as the fork of a later analysis counts the threads)
         if let Some(h) = self.sel.prep.spec_record_load.take()
