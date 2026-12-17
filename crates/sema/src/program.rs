@@ -18076,7 +18076,15 @@ impl Program {
         // IntoFuture::into_future takes its argument by value. In particular,
         // awaiting a named mutable reference consumes that reference.
         let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));
-        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
+        let moves_box_contents = matches!(ty, Ty::Box(inner)
+            if self.moved_by_name(*inner) || matches!(*inner, Ty::Array(..)) && !self.implements(*inner, "Copy"));
+        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, moves_box_contents, &|field, method| {
+            let receiver = match field {
+                Some(field) => self.owning_capture_field(ty, field, false),
+                None => Some(ty),
+            };
+            receiver.is_some_and(|receiver| self.method_takes_self(receiver, method))
+        })
     }
 
     /// The declared type parameter of an owned receiver's field.
@@ -18127,6 +18135,21 @@ impl Program {
         }
         let (ty, _) = self.field(sid, field)?;
         (!self.maybe_unsized(ty) && (explicit_move || self.moved_by_name(ty))).then_some(ty)
+    }
+
+    /// Resolve a selected capture's field in both the inference and lowering passes.
+    pub fn closure_capture_field(
+        &self,
+        closure: &crate::parse::Expr,
+        name: &str,
+        owner: Ty,
+        field: &str,
+        explicit_move: bool,
+    ) -> Option<Ty> {
+        let ty = self.owning_capture_field(owner, field, explicit_move)?;
+        (explicit_move || crate::ast_closure::moves_capture_field(closure, name, field, &|method| {
+            self.method_takes_self(ty, method)
+        })).then_some(ty)
     }
 
     pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {

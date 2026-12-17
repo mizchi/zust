@@ -11822,6 +11822,29 @@ fn main() { let _ = (get(&[1], 0), field(&[1])); }
     assert!(rejected[0].msg.contains("E0373") && rejected[0].line == 11, "{rejected:?}");
 }
 
+
+#[test]
+fn a_field_receiver_moves_the_whole_capture_in_edition_2018() {
+    let source = r#"
+struct Pair { first: String, second: String }
+fn main() {
+    let pair = Pair { first: "abc".into(), second: "d".into() };
+    let consume = || pair.first.into_bytes().len();
+    println!("{}", consume());
+    println!("{}", pair.second);
+}
+"#;
+    for edition in [2018, 2021, 2024] {
+        let diagnostics = Session::new(Options { edition, jobs: 1, no_cache: true, ..Options::default() }).check(source);
+        if edition == 2018 {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert!(diagnostics[0].msg.contains("use of moved value: `pair.second`"), "{diagnostics:?}");
+        } else {
+            assert!(diagnostics.is_empty(), "edition {edition}: {diagnostics:?}");
+        }
+    }
+}
+
 #[test]
 fn borrowed_key_lookups_of_an_uncalled_generic_fn_are_not_reported() {
     // (serde_json's `Map::contains_key<Q>(&self, key: &Q) where String: Borrow<Q>, Q: Ord` of a `BTreeMap<String, _>`,
