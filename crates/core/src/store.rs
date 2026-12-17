@@ -173,8 +173,7 @@ impl Store {
             let mut tmp = p.as_os_str().to_owned();
             tmp.push(".store-tmp");
             let tmp = PathBuf::from(tmp);
-            if std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, p)).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            if crate::fsw::replace(&tmp, p, b).is_err() {
                 return false;
             }
         }

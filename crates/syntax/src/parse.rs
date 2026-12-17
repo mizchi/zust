@@ -5908,6 +5908,42 @@ impl Counts {
             self.expr(e);
         }
     }
+    fn destructuring_assignment(&mut self, b: &Block) {
+        let [Stmt::Let(p, _, Some(r), _, _), assigns @ ..] = b.stmts.as_slice() else { return self.block(b) };
+        let places: Vec<(&str, &Expr)> = assigns.iter().filter_map(|s| match s {
+            Stmt::Expr(Expr::Assign(place, v, _), _) => match &**v {
+                Expr::Path(None, path) if path.segs.len() == 1 => Some((path.segs[0].name.as_str(), &**place)),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        if places.len() != assigns.len() {
+            return self.block(b);
+        }
+        self.assigned_pattern(p, &places);
+        self.expr(r);
+    }
+    /// The left side of a destructuring assignment, as the expression it was written as
+    fn assigned_pattern(&mut self, p: &Pat, places: &[(&str, &Expr)]) {
+        match p {
+            Pat::Tuple(ps) | Pat::Slice(ps) => ps.iter().for_each(|p| self.assigned_pattern(p, places)),
+            Pat::TupleStruct(_, ps) => {
+                self.calls += 1;
+                self.paths += 1;
+                ps.iter().for_each(|p| self.assigned_pattern(p, places));
+            }
+            Pat::Struct(_, fs, _) => {
+                self.struct_lits += 1;
+                fs.iter().for_each(|(_, p)| self.assigned_pattern(p, places));
+            }
+            Pat::Ident(_, _, t, None) => {
+                if let Some((_, place)) = places.iter().find(|(name, _)| name == t) {
+                    self.expr(place);
+                }
+            }
+            _ => {}
+        }
+    }
     pub fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Lit(_, _) => self.lits += 1,
@@ -5974,6 +6010,9 @@ impl Counts {
                 self.casts += 1;
                 self.expr(x);
             }
+            // (a destructuring assignment's desugar `{ let (t0, ..) = r; a = t0; .. }`: the assignment as written,
+            // `(a, ..) = r`, which syn reads as an assignment of the left side's expression)
+            Expr::Block(_, _, b) if b.spos.assignment_index() == Some(0) => self.destructuring_assignment(b),
             Expr::Block(_, _, b) | Expr::Const(b) => self.block(b),
             Expr::If(c, t, e) => {
                 self.ifs += 1;
@@ -6260,3 +6299,6 @@ fn future_output_bound(bs: &[Bound]) -> Option<Ty> {
         _ => None,
     })
 }
+
+#[path = "parse_penc.rs"]
+mod penc_impl;

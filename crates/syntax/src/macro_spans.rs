@@ -37,6 +37,18 @@ mod tests {
         assert!(MacroSpans::from_text("x").is_none());
         assert!(MacroSpans::from_text("1 2021.0.2").is_none());
         assert!(MacroSpans::from_text("0 2024.0.0").is_none());
+        // (the byte form: the same spans, an edition with no code among them)
+        let mut odd = spans.clone();
+        let e = odd.expansion(2099, false);
+        odd.replace(60, 1, 1, [(0, TokenOrigin { context: e, metavariable: Some(other) })]);
+        for s in [&spans, &odd, &MacroSpans::new(2018)] {
+            let bytes = s.to_bytes();
+            let back = MacroSpans::from_bytes(&bytes).unwrap();
+            assert_eq!(back.to_text(), s.to_text());
+            assert_eq!(back.key(), s.key());
+            assert!(MacroSpans::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        }
+        assert_ne!(spans.key(), odd.key());
     }
 
     /// The places of tokens follow a round of replacements (each with its own tokens' places), read back from the text
@@ -54,6 +66,8 @@ mod tests {
         let back = MacroSpans::from_text(&text).unwrap();
         assert_eq!(back.to_text(), text);
         assert_eq!((back.proc_location(14), back.occurrence(10)), (Some((2, 9)), Some((5, 1))));
+        let back = MacroSpans::from_bytes(&spans.to_bytes()).unwrap();
+        assert_eq!(back.to_text(), text);
         spans.truncate(12);
         assert_eq!((spans.proc_location(14), spans.occurrence(10)), (None, Some((5, 1))));
     }
@@ -142,7 +156,7 @@ impl TokenOrigin {
 
 /// A sidecar indexed by byte offsets in the expanded source. Offsets and
 /// contexts are kept out of the source text passed to the lexer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MacroSpans {
     root: TokenOrigin,
     changes: Vec<(usize, TokenOrigin)>,
@@ -159,7 +173,7 @@ pub struct MacroSpans {
 }
 
 /// Reverses the length changes made by successive preprocessing passes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ScopeOffsets(Vec<Vec<(usize, isize)>>);
 
 impl ScopeOffsets {
@@ -178,6 +192,30 @@ impl ScopeOffsets {
         }
     }
 
+    pub(crate) fn rounds(&self) -> &[Vec<(usize, isize)>] {
+        &self.0
+    }
+
+    pub(crate) fn from_rounds(rounds: Vec<Vec<(usize, isize)>>) -> Self {
+        Self(rounds)
+    }
+
+    /// The offsets after `grow` bytes are added to the text the rounds started from at `at`, a place none of their
+    /// edits is in or at: each round's ends past it (in that round's text) moved by them
+    pub(crate) fn moved_past(&self, mut at: usize, grow: isize) -> Self {
+        Self(self.0.iter().map(|edits| {
+            // (`at` in this round's text: past the edits that end before it, by their shift)
+            let before = edits.partition_point(|&(end, shift)| end.wrapping_add_signed(-shift) <= at);
+            let out = edits.iter().enumerate()
+                .map(|(i, &(end, shift))| if i < before { (end, shift) } else { (end.wrapping_add_signed(grow), shift) })
+                .collect();
+            if before > 0 {
+                at = at.wrapping_add_signed(edits[before - 1].1);
+            }
+            out
+        }).collect())
+    }
+
     pub(crate) fn original(&self, mut offset: usize) -> usize {
         for edits in self.0.iter().rev() {
             let at = edits.partition_point(|&(end, _)| end <= offset);
@@ -190,6 +228,15 @@ impl ScopeOffsets {
 }
 
 type Locations = Vec<(usize, u32, u32)>;
+
+/// The spans of a piece of a source (MacroSpans::frag), by offset from its start: (offset, origin) with the origin at
+/// 0 first, and the locations and occurrences as (offset, line, column)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpanFrag {
+    pub changes: Vec<(u32, TokenOrigin)>,
+    pub locs: Vec<(u32, u32, u32)>,
+    pub occs: Vec<(u32, u32, u32)>,
+}
 
 /// One of a round's disjoint replacements, with the locations of its tokens: (start, old length, new length, the
 /// locations and the occurrences, by offset in the new text)
@@ -214,6 +261,11 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
     if locations.is_empty() {
         return;
     }
+    *locations = rewritten_locations(locations, edits);
+}
+
+/// rewrite_locations, into a new list
+fn rewritten_locations(locations: &[(usize, u32, u32)], edits: &[(usize, usize, usize)]) -> Locations {
     let mut out = Vec::with_capacity(locations.len());
     let (mut index, mut old, mut new) = (0, 0, 0);
     for &(start, end, len) in edits {
@@ -224,7 +276,7 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
         old = end;
     }
     out.extend(locations[index..].iter().map(|&(at, line, col)| (new + at - old, line, col)));
-    *locations = out;
+    out
 }
 
 /// Locations after a round of replacements (ascending, offsets before the round), each with its tokens' locations
@@ -254,11 +306,81 @@ fn location_at(locations: &Locations, offset: usize) -> Option<(u32, u32)> {
     Some((line, col))
 }
 
+/// A context in a word: the edition, the expansion and whether it is external (key_words)
+fn context_word(c: Context) -> u64 {
+    c.edition as u64 | (c.expansion as u64) << 16 | (c.external as u64) << 48
+}
+
+/// An origin's words for a hash: its context with whether a metavariable follows, and the metavariable's (0 for none)
+fn origin_words(o: TokenOrigin) -> (u64, u64) {
+    (context_word(o.context) | (o.metavariable.is_some() as u64) << 49, o.metavariable.map_or(0, context_word))
+}
+
 impl Hash for MacroSpans {
+    /// The root, the changes and the next expansion's id, as one 128-bit key (key): a dependency's spans have hundreds of
+    /// thousands of changes, which a field-by-field hash of their bytes takes many times as long over
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.root.hash(h);
-        self.changes.hash(h);
-        self.next_expansion.hash(h);
+        h.write_u128(self.key());
+    }
+}
+
+/// The edition of a context in the byte form (MacroSpans::to_bytes): its code in the flags (bits 3..6), 7 for one
+/// written after them in full
+const EDITIONS: [u16; 4] = [2015, 2018, 2021, 2024];
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn zigzag(d: i64) -> u64 {
+    ((d << 1) ^ (d >> 63)) as u64
+}
+
+fn unzigzag(v: u64) -> i64 {
+    (v >> 1) as i64 ^ -((v & 1) as i64)
+}
+
+/// The byte form's reader (MacroSpans::from_bytes): its bytes and where it is
+struct Bytes<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Bytes<'_> {
+    #[inline]
+    fn byte(&mut self) -> Option<u8> {
+        let c = *self.b.get(self.at)?;
+        self.at += 1;
+        Some(c)
+    }
+
+    #[inline]
+    fn varint(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let c = self.byte()?;
+            v |= ((c & 0x7f) as u64) << shift;
+            if c < 0x80 {
+                return Some(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+    }
+
+    fn edition(&mut self, code: u8) -> Option<u16> {
+        match code {
+            0..=3 => Some(EDITIONS[code as usize]),
+            7 => Some(u16::from_le_bytes([self.byte()?, self.byte()?])),
+            _ => None,
+        }
     }
 }
 
@@ -290,9 +412,28 @@ impl MacroSpans {
     /// The text form kept with a crate's cached expansion (`<crate>.prep`), on one line: the next expansion's id, the
     /// root's origin, then each change as its offset and origin. from_text reads it back
     pub fn to_text(&self) -> String {
-        use std::fmt::Write;
+        // (numbers written by hand: a dependency's expansion has hundreds of thousands of changes)
+        let num = |out: &mut String, n: u64| {
+            let mut digits = [0u8; 20];
+            let (mut i, mut n) = (digits.len(), n);
+            loop {
+                i -= 1;
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            for &d in &digits[i..] {
+                out.push(d as char);
+            }
+        };
         let context = |out: &mut String, c: Context| {
-            let _ = write!(out, "{}.{}.{}", c.edition, c.expansion, c.external as u8);
+            num(out, c.edition as u64);
+            out.push('.');
+            num(out, c.expansion as u64);
+            out.push('.');
+            out.push(if c.external { '1' } else { '0' });
         };
         let origin = |out: &mut String, o: TokenOrigin| {
             context(out, o.context);
@@ -301,63 +442,270 @@ impl MacroSpans {
                 context(out, m);
             }
         };
-        let mut out = format!("{} ", self.next_expansion);
+        let mut out = String::with_capacity(16 + 16 * (self.changes.len() + self.proc_locations.len() + self.occurrences.len()));
+        num(&mut out, self.next_expansion as u64);
+        out.push(' ');
         origin(&mut out, self.root);
         for &(at, o) in &self.changes {
-            let _ = write!(out, " {at}:");
+            out.push(' ');
+            num(&mut out, at as u64);
+            out.push(':');
             origin(&mut out, o);
         }
-        for &(at, line, col) in &self.proc_locations {
-            let _ = write!(out, " {at}:@{line}.{col}");
-        }
-        for &(at, line, col) in &self.occurrences {
-            let _ = write!(out, " {at}:${line}.{col}");
+        for (mark, locations) in [('@', &self.proc_locations), ('$', &self.occurrences)] {
+            for &(at, line, col) in locations {
+                out.push(' ');
+                num(&mut out, at as u64);
+                out.push(':');
+                out.push(mark);
+                num(&mut out, line as u64);
+                out.push('.');
+                num(&mut out, col as u64);
+            }
         }
         out
     }
 
+    /// The root, the changes and the next expansion's id as one key (what Hash writes): their words through four
+    /// multiply-rotate lanes (as base's text_key), then the lanes and the count through KeyHasher
+    pub fn key(&self) -> u128 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut lanes: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+        let mix = |x: &mut u64, w: u64| *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+        for &(at, o) in &self.changes {
+            let (w0, w1) = origin_words(o);
+            mix(&mut lanes[0], at as u64);
+            mix(&mut lanes[1], w0);
+            mix(&mut lanes[2], w1);
+            mix(&mut lanes[3], at as u64 ^ w0.rotate_left(17));
+        }
+        let mut h = crate::key::KeyHasher::new();
+        h.add(&lanes);
+        h.add(&origin_words(self.root));
+        h.add(&self.next_expansion);
+        h.add(&(self.changes.len() as u64));
+        h.finish()
+    }
+
+    /// A key of the contexts the ranges of the text have (its items, in order and apart), which moving a range leaves
+    /// as it is: for each range with an origin other than the root's in it, its index, its origin at its start and its
+    /// changes by their offsets from its start. None when the ranges are not in order and apart
+    pub fn ranges_key(&self, ranges: impl Iterator<Item = (usize, usize)>) -> Option<u128> {
+        let mut h = crate::key::KeyHasher::new();
+        h.add(&origin_words(self.root));
+        h.add(&self.next_expansion);
+        let (mut ci, mut last_end) = (0, 0);
+        for (i, (start, end)) in ranges.enumerate() {
+            if start < last_end || end < start {
+                return None;
+            }
+            last_end = end;
+            while self.changes.get(ci).is_some_and(|&(at, _)| at <= start) {
+                ci += 1;
+            }
+            let first = ci.checked_sub(1).map_or(self.root, |k| self.changes[k].1);
+            let from = ci;
+            while self.changes.get(ci).is_some_and(|&(at, _)| at < end) {
+                ci += 1;
+            }
+            if first != self.root || from < ci {
+                h.add(&(i as u64));
+                h.add(&origin_words(first));
+                for &(at, o) in &self.changes[from..ci] {
+                    h.add(&((at - start) as u64));
+                    h.add(&origin_words(o));
+                }
+            }
+        }
+        Some(h.finish())
+    }
+
+    /// The byte form kept in the expansion cache (`<crate>.prep`) and the speculation's record (`<crate>.pspec`), all
+    /// that to_text writes, in a fraction of its bytes and of the time to read it back (from_bytes): varints, each change
+    /// as its offset and its expansion from the last change's, and its edition by a code in its flags
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 5 * self.changes.len() + 6 * (self.proc_locations.len() + self.occurrences.len()));
+        // (a context's flags: bit 0 external, bits 3..6 its edition's code; and an origin's, bit 1 with a metavariable
+        // and bit 2 the metavariable's external)
+        let code = |e: u16| EDITIONS.iter().position(|&x| x == e).map_or(7, |i| i as u8);
+        let explicit = |out: &mut Vec<u8>, e: u16| {
+            if code(e) == 7 {
+                out.extend_from_slice(&e.to_le_bytes());
+            }
+        };
+        let origin = |out: &mut Vec<u8>, o: TokenOrigin, last: &mut u32| {
+            let c = o.context;
+            let m = o.metavariable;
+            out.push(c.external as u8 | (m.is_some() as u8) << 1 | (m.is_some_and(|m| m.external) as u8) << 2 | code(c.edition) << 3);
+            explicit(out, c.edition);
+            put_varint(out, zigzag(c.expansion as i64 - *last as i64));
+            *last = c.expansion;
+            if let Some(m) = m {
+                out.push(code(m.edition));
+                explicit(out, m.edition);
+                put_varint(out, zigzag(m.expansion as i64 - c.expansion as i64));
+            }
+        };
+        let mut last = 0u32;
+        put_varint(&mut out, self.next_expansion as u64);
+        origin(&mut out, self.root, &mut last);
+        put_varint(&mut out, self.changes.len() as u64);
+        let mut prev = 0u64;
+        for &(at, o) in &self.changes {
+            put_varint(&mut out, zigzag(at as i64 - prev as i64));
+            prev = at as u64;
+            origin(&mut out, o, &mut last);
+        }
+        for locations in [&self.proc_locations, &self.occurrences] {
+            put_varint(&mut out, locations.len() as u64);
+            let mut prev = 0u64;
+            for &(at, line, col) in locations {
+                put_varint(&mut out, zigzag(at as i64 - prev as i64));
+                prev = at as u64;
+                put_varint(&mut out, line as u64);
+                put_varint(&mut out, col as u64);
+            }
+        }
+        out
+    }
+
+    /// The spans to_bytes wrote, or None if the bytes are not such
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Bytes { b, at: 0 };
+        let origin = |r: &mut Bytes<'_>, last: &mut u32| -> Option<TokenOrigin> {
+            let f = r.byte()?;
+            let edition = r.edition(f >> 3)?;
+            let expansion = u32::try_from(*last as i64 + unzigzag(r.varint()?)).ok()?;
+            *last = expansion;
+            let context = Context { edition, expansion, external: f & 1 != 0 };
+            let metavariable = if f & 2 != 0 {
+                let code = r.byte()?;
+                let edition = r.edition(code)?;
+                let m = u32::try_from(expansion as i64 + unzigzag(r.varint()?)).ok()?;
+                Some(Context { edition, expansion: m, external: f & 4 != 0 })
+            } else {
+                None
+            };
+            Some(TokenOrigin { context, metavariable })
+        };
+        let mut last = 0u32;
+        let next_expansion = u32::try_from(r.varint()?).ok().filter(|&n| n > 0)?;
+        let root = origin(&mut r, &mut last)?;
+        let n = usize::try_from(r.varint()?).ok()?;
+        let mut changes = Vec::with_capacity(n.min(b.len()));
+        let mut at = 0u64;
+        for _ in 0..n {
+            at = u64::try_from(at as i64 + unzigzag(r.varint()?)).ok()?;
+            changes.push((usize::try_from(at).ok()?, origin(&mut r, &mut last)?));
+        }
+        let mut located = || -> Option<Locations> {
+            let n = usize::try_from(r.varint()?).ok()?;
+            let mut out = Vec::with_capacity(n.min(b.len()));
+            let mut at = 0u64;
+            for _ in 0..n {
+                let next = u64::try_from(at as i64 + unzigzag(r.varint()?)).ok()?;
+                if !out.is_empty() && next <= at {
+                    return None;
+                }
+                at = next;
+                let line = u32::try_from(r.varint()?).ok().filter(|&line| line > 0)?;
+                let col = u32::try_from(r.varint()?).ok()?;
+                out.push((usize::try_from(at).ok()?, line, col));
+            }
+            Some(out)
+        };
+        let proc_locations = located()?;
+        let occurrences = located()?;
+        (r.at == b.len()).then_some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false, scope_offsets: None })
+    }
+
     /// The spans to_text wrote, or None if the text is not such
     pub fn from_text(s: &str) -> Option<Self> {
-        let context = |t: &str| -> Option<Context> {
-            let mut p = t.split('.');
-            let c = Context { edition: p.next()?.parse().ok()?, expansion: p.next()?.parse().ok()?, external: match p.next()? {
-                "0" => false,
-                "1" => true,
+        // (read byte by byte: a dependency's expansion cache holds hundreds of thousands of changes, read in every
+        // build of its dependents. Each number is ASCII digits; each word ends at a space or the text's end)
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        let num = |i: &mut usize| -> Option<u64> {
+            let start = *i;
+            let mut v: u64 = 0;
+            while *i < b.len() && b[*i].is_ascii_digit() {
+                v = v.checked_mul(10)?.checked_add((b[*i] - b'0') as u64)?;
+                *i += 1;
+            }
+            (*i > start).then_some(v)
+        };
+        let byte = |i: &mut usize, c: u8| -> Option<()> {
+            if b.get(*i) == Some(&c) {
+                *i += 1;
+                Some(())
+            } else {
+                None
+            }
+        };
+        let context = |i: &mut usize| -> Option<Context> {
+            let edition = u16::try_from(num(i)?).ok()?;
+            byte(i, b'.')?;
+            let expansion = u32::try_from(num(i)?).ok()?;
+            byte(i, b'.')?;
+            let external = match b.get(*i) {
+                Some(b'0') => false,
+                Some(b'1') => true,
                 _ => return None,
-            } };
-            p.next().is_none().then_some(c)
+            };
+            *i += 1;
+            Some(Context { edition, expansion, external })
         };
-        let origin = |t: &str| -> Option<TokenOrigin> {
-            Some(match t.split_once('/') {
-                Some((c, m)) => TokenOrigin { context: context(c)?, metavariable: Some(context(m)?) },
-                None => context(t)?.into(),
-            })
+        let origin = |i: &mut usize| -> Option<TokenOrigin> {
+            let c = context(i)?;
+            if b.get(*i) == Some(&b'/') {
+                *i += 1;
+                Some(TokenOrigin { context: c, metavariable: Some(context(i)?) })
+            } else {
+                Some(c.into())
+            }
         };
-        let mut words = s.split(' ');
+        // (the end of a word: a space, which another word follows, or the end)
+        let word_end = |i: &mut usize| -> Option<bool> {
+            match b.get(*i) {
+                None => Some(false),
+                Some(b' ') => {
+                    *i += 1;
+                    Some(true)
+                }
+                _ => None,
+            }
+        };
         // (ids start at 1: append counts the ones already given from it)
-        let next_expansion = words.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
-        let root = origin(words.next()?)?;
-        let mut changes = vec![];
+        let next_expansion = u32::try_from(num(&mut i)?).ok().filter(|&n| n > 0)?;
+        if !word_end(&mut i)? {
+            return None;
+        }
+        let root = origin(&mut i)?;
+        let mut more = word_end(&mut i)?;
+        let mut changes = Vec::with_capacity(b.iter().filter(|&&c| c == b' ').count());
         let mut proc_locations: Locations = vec![];
         let mut occurrences: Locations = vec![];
-        for w in words {
-            let (at, o) = w.split_once(':')?;
-            let at = at.parse().ok()?;
-            let located = match o.as_bytes().first() {
+        while more {
+            let at = usize::try_from(num(&mut i)?).ok()?;
+            byte(&mut i, b':')?;
+            let located = match b.get(i) {
                 Some(b'@') => Some(&mut proc_locations),
                 Some(b'$') => Some(&mut occurrences),
                 _ => None,
             };
             if let Some(locations) = located {
-                let (line, col) = o[1..].split_once('.')?;
-                let line = line.parse().ok().filter(|&line| line > 0)?;
+                i += 1;
+                let line = u32::try_from(num(&mut i)?).ok().filter(|&line| line > 0)?;
+                byte(&mut i, b'.')?;
+                let col = u32::try_from(num(&mut i)?).ok()?;
                 if locations.last().is_some_and(|&(previous, _, _)| previous >= at) {
                     return None;
                 }
-                locations.push((at, line, col.parse().ok()?));
+                locations.push((at, line, col));
             } else {
-                changes.push((at, origin(o)?));
+                changes.push((at, origin(&mut i)?));
             }
+            more = word_end(&mut i)?;
         }
         Some(Self { root, changes, next_expansion, proc_locations, occurrences, track_locations: false, scope_offsets: None })
     }
@@ -512,6 +860,77 @@ impl MacroSpans {
         }
     }
 
+    /// The same root, expansion count and location tracking, with no changes or locations: spans built piece by piece
+    /// (push_frag), or a source made of some of this one's pieces (copy_into_tail)
+    pub(crate) fn empty_like(&self) -> Self {
+        Self { root: self.root, next_expansion: self.next_expansion, track_locations: self.track_locations, ..Self::new(0) }
+    }
+
+    /// The origin of the text no change covers
+    pub(crate) fn root_origin(&self) -> TokenOrigin {
+        self.root
+    }
+
+    /// The spans of start..end, by offset from start: the origin at start, then each change in the range; the
+    /// locations in it, their lines as they are
+    pub(crate) fn frag(&self, start: usize, end: usize) -> SpanFrag {
+        self.frag_with(start, end, self.locations_sorted())
+    }
+
+    /// frag, told whether the locations and the occurrences are in order (locations_sorted, asked once for many)
+    pub(crate) fn frag_with(&self, start: usize, end: usize, sorted: (bool, bool)) -> SpanFrag {
+        let from = self.changes.partition_point(|&(at, _)| at <= start);
+        let to = self.changes.partition_point(|&(at, _)| at < end).max(from);
+        let mut changes = Vec::with_capacity(to - from + 1);
+        changes.push((0u32, self.at(start)));
+        changes.extend(self.changes[from..to].iter().map(|&(at, o)| ((at - start) as u32, o)));
+        let located = |l: &Locations, sorted: bool| -> Vec<(u32, u32, u32)> {
+            if sorted {
+                let a = l.partition_point(|&(at, _, _)| at < start);
+                let b = l.partition_point(|&(at, _, _)| at < end).max(a);
+                l[a..b].iter().map(|&(at, line, col)| ((at - start) as u32, line, col)).collect()
+            } else {
+                // (out of order: a hoisted item's, which the full preparation lists after the text's, in its order)
+                l.iter().filter(|&&(at, _, _)| start <= at && at < end).map(|&(at, line, col)| ((at - start) as u32, line, col)).collect()
+            }
+        };
+        let (a, b) = sorted;
+        SpanFrag { changes, locs: located(&self.proc_locations, a), occs: located(&self.occurrences, b) }
+    }
+
+    /// Whether the locations and the occurrences are each in the order of their offsets
+    pub(crate) fn locations_sorted(&self) -> (bool, bool) {
+        let sorted = |l: &Locations| l.windows(2).all(|w| w[0].0 <= w[1].0);
+        (sorted(&self.proc_locations), sorted(&self.occurrences))
+    }
+
+    /// A fragment (frag) put at dest, past everything already here
+    pub(crate) fn push_frag(&mut self, dest: usize, f: &SpanFrag) {
+        self.changes.extend(f.changes.iter().map(|&(at, o)| (dest + at as usize, o)));
+        self.proc_locations.extend(f.locs.iter().map(|&(at, line, col)| (dest + at as usize, line, col)));
+        self.occurrences.extend(f.occs.iter().map(|&(at, line, col)| (dest + at as usize, line, col)));
+    }
+
+    /// An origin from `at` on, past everything already here
+    pub(crate) fn push_origin(&mut self, at: usize, origin: TokenOrigin) {
+        self.changes.push((at, origin));
+    }
+
+    /// The same spans with no change that repeats the origin before it, and of several changes at one offset only the
+    /// last (the one `at` reads): the form every preparation gives, whichever way it was made
+    pub(crate) fn normalize(&mut self) {
+        let mut out: Vec<(usize, TokenOrigin)> = Vec::with_capacity(self.changes.len());
+        for &(at, o) in &self.changes {
+            while out.last().is_some_and(|&(a, _)| a == at) {
+                out.pop();
+            }
+            if out.last().map_or(self.root, |&(_, p)| p) != o {
+                out.push((at, o));
+            }
+        }
+        self.changes = out;
+    }
+
     pub(crate) fn reconstructed(&self, len: usize, tokens: Vec<(usize, TokenOrigin)>) -> Self {
         let mut result = Self { root: self.root, next_expansion: self.next_expansion, ..Self::new(0) };
         result.replace(0, 0, len, tokens);
@@ -527,6 +946,36 @@ impl MacroSpans {
     /// Remap a stream of non-overlapping replacements in the original text.
     /// A synthesized token inherits the context at the start of its input range.
     pub(crate) fn rewrite(&mut self, edits: impl IntoIterator<Item = (usize, usize, usize)>) {
+        let (changes, seen) = self.rewritten_changes(edits);
+        self.changes = changes;
+        rewrite_locations(&mut self.proc_locations, &seen);
+        rewrite_locations(&mut self.occurrences, &seen);
+        if let Some(offsets) = &mut self.scope_offsets {
+            offsets.record(&seen);
+        }
+    }
+
+    /// The spans rewrite makes of these, as new ones: a dependency's, read for each build, are not copied to be
+    /// rewritten
+    pub fn rewritten(&self, edits: impl IntoIterator<Item = (usize, usize, usize)>) -> MacroSpans {
+        let (changes, seen) = self.rewritten_changes(edits);
+        let mut scope_offsets = self.scope_offsets.clone();
+        if let Some(offsets) = &mut scope_offsets {
+            offsets.record(&seen);
+        }
+        MacroSpans {
+            root: self.root,
+            changes,
+            next_expansion: self.next_expansion,
+            proc_locations: rewritten_locations(&self.proc_locations, &seen),
+            occurrences: rewritten_locations(&self.occurrences, &seen),
+            track_locations: self.track_locations,
+            scope_offsets,
+        }
+    }
+
+    /// rewrite's changes, and the edits its locations and scope offsets are rewritten by (none when they are not)
+    fn rewritten_changes(&self, edits: impl IntoIterator<Item = (usize, usize, usize)>) -> (Vec<(usize, TokenOrigin)>, Vec<(usize, usize, usize)>) {
         let mut changes = Vec::new();
         let mut index = 0;
         let mut old = 0;
@@ -562,16 +1011,26 @@ impl MacroSpans {
         for &(at, origin) in &self.changes[index..] {
             push(new + at - old, origin);
         }
-        self.changes = changes;
-        rewrite_locations(&mut self.proc_locations, &seen);
-        rewrite_locations(&mut self.occurrences, &seen);
-        if let Some(offsets) = &mut self.scope_offsets {
-            offsets.record(&seen);
-        }
+        (changes, seen)
     }
 
     /// Carry provenance through a replacement, retaining the context of all
     /// following text. The replacement's offsets are relative to its first byte.
+    /// The spans after an edit spliced into the expansion they are of (macros::splice_expansion): `old_len` bytes at
+    /// `start` are `new_len` bytes, written as the byte at `like` is, and the locations on the source's lines past
+    /// `line` (1-based) moved by `lines`
+    pub fn splice_edit(&mut self, start: usize, old_len: usize, new_len: usize, like: usize, line: u32, lines: i64) {
+        let origin = self.at(like);
+        self.replace(start, old_len, new_len, [(0, origin)]);
+        if lines != 0 {
+            for location in self.proc_locations.iter_mut().chain(self.occurrences.iter_mut()) {
+                if location.1 > line {
+                    location.1 = (location.1 as i64 + lines) as u32;
+                }
+            }
+        }
+    }
+
     pub(crate) fn replace(
         &mut self,
         start: usize,
@@ -600,3 +1059,6 @@ impl MacroSpans {
         }));
     }
 }
+
+#[path = "macro_spans_penc.rs"]
+mod penc_impl;

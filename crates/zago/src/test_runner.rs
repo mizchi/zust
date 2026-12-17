@@ -218,7 +218,7 @@ fn write_times(p: &Path, m: &BTreeMap<(String, String), u64>) {
             s.push_str(&format!("{a}\t{b}\t{t}\n"));
         }
     }
-    let _ = std::fs::write(p, s);
+    let _ = zust_core::fsw::write(p, s);
 }
 
 /// Runs one test: its process, its output, its time; stopped at `timeout`. (`harness`: false runs the executable as

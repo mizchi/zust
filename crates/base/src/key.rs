@@ -31,6 +31,26 @@ impl KeyState {
         self.a = (self.a ^ w).wrapping_mul(K1).rotate_left(29);
         self.b = (self.b.rotate_left(23) ^ w.wrapping_mul(K3)).wrapping_mul(K2);
     }
+    /// The `n` (1..=8) low bytes of x, little-endian, as `write` of them adds them: in a word or two, not a byte at a
+    /// time (the integers a key adds are most of its writes, and after a string's odd length every one of them fell
+    /// to the byte loop: a key's hashing was most of a check's that reused its bodies' results)
+    #[inline]
+    fn put(&mut self, x: u64, n: u32) {
+        self.len = self.len.wrapping_add(n as u64);
+        let x = if n == 8 { x } else { x & ((1u64 << (8 * n)) - 1) };
+        let nb = self.nb;
+        self.buf |= x << (8 * nb);
+        if nb + n >= 8 {
+            let w = self.buf;
+            self.word(w);
+            // (the bytes of x past the word: none when it took all of them)
+            let used = 8 - nb;
+            self.buf = if used >= n { 0 } else { x >> (8 * used) };
+            self.nb = nb + n - 8;
+        } else {
+            self.nb = nb + n;
+        }
+    }
     /// The state with the remaining bytes and the length mixed in
     fn done(&self) -> (u64, u64) {
         let mut s = *self;
@@ -79,6 +99,39 @@ impl Hasher for KeyState {
         let (a, b) = self.done();
         fmix(a ^ fmix(b))
     }
+    // (the integers as `write` of their bytes (to_ne_bytes), by `put`: the same on a little-endian target, where the
+    // bytes are little-endian. Elsewhere the defaults, which write the bytes)
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u8(&mut self, x: u8) {
+        self.put(x as u64, 1);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u16(&mut self, x: u16) {
+        self.put(x as u64, 2);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.put(x as u64, 4);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.put(x, 8);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u128(&mut self, x: u128) {
+        self.put(x as u64, 8);
+        self.put((x >> 64) as u64, 8);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.put(x as u64, std::mem::size_of::<usize>() as u32);
+    }
 }
 
 #[derive(Clone)]
@@ -96,5 +149,66 @@ impl KeyHasher {
         let hi = fmix(a ^ fmix(b));
         let lo = fmix(b.wrapping_add(K1) ^ fmix(a.rotate_left(17)));
         ((hi as u128) << 64) | lo as u128
+    }
+}
+
+/// The key of a large text or byte string: four independent multiply-rotate lanes of 8 bytes each (about half the
+/// instructions of KeyHasher's two mixes per word), then the lanes, the tail and the length through KeyHasher. For
+/// what is hashed whole and often (an object, a crate's source): not to be mixed with KeyHasher's of the same bytes
+pub fn text_key(b: &[u8]) -> Key {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+    let mut i = 0;
+    while i + 32 <= b.len() {
+        for (l, x) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(b[i + 8 * l..i + 8 * l + 8].try_into().unwrap());
+            *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+        }
+        i += 32;
+    }
+    let mut k = KeyHasher::new();
+    k.add(&h);
+    k.add(&b[i..]);
+    k.add(&(b.len() as u64));
+    k.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The integers' writes give the state their bytes' write gives, at every offset into a word
+    #[test]
+    fn integer_writes_match_their_bytes() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for lead in 0..17usize {
+            let pre: Vec<u8> = (0..lead).map(|i| i as u8 * 37 + 1).collect();
+            for _ in 0..50 {
+                let (x, kind) = (next(), next() % 6);
+                let (mut a, mut b) = (KeyState { a: 1, b: 2, buf: 0, nb: 0, len: 0 }, KeyState { a: 1, b: 2, buf: 0, nb: 0, len: 0 });
+                a.write(&pre);
+                b.write(&pre);
+                let bytes: Vec<u8> = match kind {
+                    0 => { a.write_u8(x as u8); (x as u8).to_ne_bytes().to_vec() }
+                    1 => { a.write_u16(x as u16); (x as u16).to_ne_bytes().to_vec() }
+                    2 => { a.write_u32(x as u32); (x as u32).to_ne_bytes().to_vec() }
+                    3 => { a.write_u64(x); x.to_ne_bytes().to_vec() }
+                    4 => { let y = (x as u128) << 64 | next() as u128; a.write_u128(y); y.to_ne_bytes().to_vec() }
+                    _ => { a.write_usize(x as usize); (x as usize).to_ne_bytes().to_vec() }
+                };
+                b.write(&bytes);
+                // (and a write after it, of an odd length: the leftover bytes are the same)
+                a.write(b"xyz");
+                b.write(b"xyz");
+                assert_eq!((a.a, a.b, a.buf, a.nb, a.len), (b.a, b.b, b.buf, b.nb, b.len), "lead {lead} kind {kind}");
+                assert_eq!(a.finish(), b.finish());
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@
 
 use crate::key::{Key, KeyHasher};
 use crate::macro_spans::MacroSpans;
+use std::sync::Arc;
 
 /// モジュールの名前の付け替えの表用の速いハッシュ (fxhash.rs と同じ方式。lexer は単独でもコンパイルされるので自前で持つ)
 #[derive(Default, Clone, Copy)]
@@ -45,6 +46,14 @@ pub struct SrcItem {
     pub line: usize,
     /// 正規化トークン列のハッシュ。impl のメンバはヘッダのハッシュも含む
     pub hash: Key,
+    /// The hash of the definition: `hash` without the item's doc attributes (`#[doc = ".."]`, which a derive's
+    /// input has for its doc comments), for what a type's definition decides (the layout's deep hash). `hash` where
+    /// it has none
+    pub def_hash: Key,
+    /// For a struct, union or enum definition whose member names the split found (Members): (def_hash with those
+    /// names left out, the hash of the names in order (`&str`s: a struct's fields; an enum's variants, each followed
+    /// by its named fields)). A layout's hash, which a field renamed leaves as it was (Program's deep hashes)
+    pub shape: Option<Box<(Key, Key)>>,
     /// アイテム内の識別子トークン (byte range)。参照関係の構文的な過大近似に使う
     pub idents: Vec<(u32, u32)>,
     /// Whether the item contains a decimal floating-point literal.
@@ -87,11 +96,21 @@ fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
     }
 }
 
+/// The bytes an identifier starts with (letters, `_`, and every byte from 0x80 on) and goes on with (those and the
+/// digits), a bit for each byte value: one look instead of the range checks, which the tokenizer asks of every byte
+const IDENT_START: [u64; 4] = [0, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
+const IDENT_CONT: [u64; 4] = [0x03ff_0000_0000_0000, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
+
 fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+    (IDENT_START[(c >> 6) as usize] >> (c & 63)) & 1 != 0
 }
 fn is_ident_cont(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+    (IDENT_CONT[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+}
+
+/// The number of `\n` in b (newlines::count: 32 bytes at a time)
+pub fn count_newlines(b: &[u8]) -> usize {
+    crate::newlines::count(b)
 }
 
 type Cur = Option<(usize, usize, Vec<(u32, u32)>)>;
@@ -110,6 +129,105 @@ struct St<'a> {
     /// アイテムの先頭の (pub などを除いた) 識別子 (最大 2 個、byte range)
     head: [(u32, u32); 2],
     n_head: usize,
+    /// Where in buf the last `#` token starts; the start of a doc attribute whose `]` is to come; the current
+    /// item's doc attributes in buf (def_hash)
+    hash_at: usize,
+    doc_open: Option<usize>,
+    doc_cuts: Vec<(usize, usize)>,
+    /// The last token's range in buf
+    last_tok: (usize, usize),
+}
+
+/// The member names of a struct, union or enum definition the split is in (SrcItem::shape): a field's name (an
+/// identifier where a member starts (after the body's `{`, a `,`, attributes and a `pub (..)`) with a `:` that is not
+/// `::` after it) and an enum's variant names (an identifier where a member starts), at their places
+#[derive(Default)]
+struct Members {
+    /// 0: not in a definition's body; 1: a struct's or union's, its fields at depth `at`; 2: an enum's, its variants
+    /// at `at` and a variant's fields at `at + 1`
+    mode: u8,
+    at: i32,
+    /// Inside a variant's `{ .. }`
+    in_fields: bool,
+    /// At the place a member starts, at `at` and at `at + 1`
+    start: [bool; 2],
+    /// The `#` of an attribute / `pub` just before, there (whose `[` / `(` keeps the place)
+    after: [u8; 2],
+    /// A field's name, its source range and buf range, if a `:` comes next
+    cand: Option<(usize, usize, usize, usize)>,
+    /// An enum with a discriminant (`A = ..`): none of its names are left out
+    off: bool,
+    /// The names' source ranges and buf ranges
+    names: Vec<(usize, usize)>,
+    cuts: Vec<(usize, usize)>,
+}
+
+impl Members {
+    /// The token s[a..b] of `kind` (St::tok_text's) just put at `buf` in buf, at `depth` (a closing delimiter's: the
+    /// depth inside it)
+    #[inline(never)]
+    fn step(&mut self, s: &[u8], buf: (usize, usize), kind: u8, a: usize, b: usize, depth: i32) {
+        let c = s[a];
+        let closer = kind == 5 && matches!(c, b')' | b']' | b'}');
+        let rel = if closer { depth - 1 } else { depth } - self.at;
+        if rel < 0 {
+            // (the body's `}`)
+            self.mode = 0;
+            return;
+        }
+        // (deeper ones: an attribute's, a type's, a discriminant's tokens)
+        let i = match (self.mode, rel) {
+            (1 | 2, 0) => 0,
+            (2, 1) if self.in_fields => 1,
+            _ => return,
+        };
+        let variant = self.mode == 2 && i == 0;
+        if closer {
+            // (an attribute's `]` and a visibility's `)` leave the place as it was)
+            if variant && c == b'}' {
+                self.in_fields = false;
+            }
+            return;
+        }
+        let at_start = self.start[i];
+        let after = std::mem::take(&mut self.after[i]);
+        let cand = self.cand.take();
+        self.start[i] = false;
+        if kind == 5 {
+            match c {
+                b',' => self.start[i] = true,
+                b'#' if at_start => {
+                    self.start[i] = true;
+                    self.after[i] = b'#';
+                }
+                b'[' if at_start && after == b'#' => self.start[i] = true,
+                b'(' if at_start && after == b'p' => self.start[i] = true,
+                b':' if !variant && s.get(a + 1) != Some(&b':') && (a == 0 || s[a - 1] != b':') => {
+                    if let Some((na, nb, ba, bb)) = cand {
+                        self.names.push((na, nb));
+                        self.cuts.push((ba, bb));
+                    }
+                }
+                b'=' if variant => self.off = true,
+                b'{' if variant => {
+                    self.in_fields = true;
+                    self.start[1] = true;
+                    self.after[1] = 0;
+                }
+                _ => {}
+            }
+        } else if kind == 2 && at_start {
+            if !variant && &s[a..b] == b"pub" {
+                self.start[i] = true;
+                self.after[i] = b'p';
+            } else if variant {
+                self.names.push((a, b));
+                self.cuts.push(buf);
+            } else {
+                self.cand = Some((a, b, buf.0, buf.1));
+            }
+        }
+    }
 }
 
 impl St<'_> {
@@ -120,6 +238,11 @@ impl St<'_> {
         l
     }
     fn tok(&mut self, st: usize, en: usize, kind: u8) {
+        self.tok_text(st, en, kind, &[]);
+    }
+
+    /// tok, the token's text in the hash `text` (when not empty) for what the source writes
+    fn tok_text(&mut self, st: usize, en: usize, kind: u8, text: &[u8]) {
         if self.cur.is_none() {
             let ln = self.line_at(st);
             self.cur = Some((st, ln, vec![]));
@@ -152,16 +275,28 @@ impl St<'_> {
                     | b'$'
             );
         let joint = op && self.prev_punct && !self.prev_ws;
+        let at = self.buf.len();
+        if op && self.s[st] == b'#' {
+            self.hash_at = at;
+        }
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
         self.buf.push(kind << 1 | joint as u8);
-        self.buf
-            .extend_from_slice(&((en - st) as u32).to_le_bytes());
-        self.buf.extend_from_slice(&self.s[st..en]);
+        let text = if text.is_empty() { &self.s[st..en] } else { text };
+        self.buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(text);
+        self.last_tok = (at, self.buf.len());
         self.prev_punct = op;
         if kind == 2 {
             item.2.push((st as u32, en as u32));
         }
         self.prev_ws = false;
+        // (a doc attribute's `]`, which doc_attr_text saw next after its text)
+        if let Some(from) = self.doc_open
+            && self.s[st] == b']'
+        {
+            self.doc_cuts.push((from, self.buf.len()));
+            self.doc_open = None;
+        }
     }
 }
 
@@ -258,7 +393,12 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         seen_ident: false,
         head: [(0, 0); 2],
         n_head: 0,
+        hash_at: 0,
+        doc_open: None,
+        doc_cuts: vec![],
+        last_tok: (0, 0),
     };
+    let mut mem = Members::default();
     // `use` / `const` / `static` / `type` は `}` ではなく `;` で終わる (`use a::{b, c};` / `const P: T = T { .. };`)
     let mut semi_only = false;
     // impl ブロックの中にいるときは、メンバの区切りを depth 1 で判定する
@@ -271,9 +411,12 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
     // `#![...]` (クレート属性) の途中か
     let mut inner_attr = false;
     macro_rules! tok {
-        ($a:expr, $b:expr, $k:expr) => {
-            st.tok($a, $b, $k)
-        };
+        ($a:expr, $b:expr, $k:expr) => {{
+            st.tok($a, $b, $k);
+            if mem.mode != 0 {
+                mem.step(s, st.last_tok, $k, $a, $b, depth);
+            }
+        }};
     }
 
     // Collect doc comment spans for out-of-line validation after splitting.
@@ -336,7 +479,15 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         // (looked for only where one can start: most tokens start with another byte)
         if let Some(end) = string_lit_at(s, i) {
             i = end;
-            tok!(start, i, 1u8);
+            if doc_attr_text(s, start, end) {
+                st.tok_text(start, end, 1u8, b"\"\"");
+                if mem.mode != 0 {
+                    mem.step(s, st.last_tok, 1, start, end, depth);
+                }
+                st.doc_open = Some(st.hash_at);
+            } else {
+                tok!(start, i, 1u8);
+            }
             continue;
         }
         if is_ident_start(c) {
@@ -447,6 +598,15 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             inner_attr = j < n && s[j] == b'!';
         }
         tok!(start, i, 5u8);
+        // (a struct's, union's or enum's body: its member names (Members))
+        if c == b'{' && depth == base && angle <= 0 && mem.mode == 0 && mem.at == 0 && st.n_head >= 2 {
+            let h0 = &s[st.head[0].0 as usize..st.head[0].1 as usize];
+            if matches!(h0, b"struct" | b"union" | b"enum") {
+                mem.mode = if h0 == b"enum" { 2 } else { 1 };
+                mem.at = base + 1;
+                mem.start[0] = true;
+            }
+        }
         match c {
             b'(' | b'[' | b'{' => depth += 1,
             // (generic arguments in an item's head may hold a block: `fn f() -> Foo<{ N }> {` /
@@ -492,6 +652,57 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 ItemKind::Normal
             };
             h.add(&st.buf[..]);
+            let hash = h.finish();
+            // (the definition's: the hash the item would have without its doc attributes, and its header without
+            // its: as `hash` is made, of what is left of buf)
+            let header = match kind {
+                ItemKind::ImplMember(hi) | ItemKind::TraitMember(hi) => Some(&items[hi as usize]),
+                _ => None,
+            };
+            let def_hash = if st.doc_cuts.is_empty() && header.is_none_or(|it| it.def_hash == it.hash) {
+                hash
+            } else {
+                let mut kept = Vec::with_capacity(st.buf.len());
+                let mut at = 0;
+                for &(a, z) in &st.doc_cuts {
+                    kept.extend_from_slice(&st.buf[at..a]);
+                    at = z;
+                }
+                kept.extend_from_slice(&st.buf[at..]);
+                let mut d = KeyHasher::new();
+                if let Some(it) = header {
+                    d.add(&it.def_hash);
+                }
+                d.add(&kept[..]);
+                d.finish()
+            };
+            // (and with its member names left out: each one's tokens a mark in buf, and the names, as program.rs
+            // hashes those of the definition it reads, to see they are the same)
+            let shape = (!mem.off && !mem.cuts.is_empty() && kind == ItemKind::Normal).then(|| {
+                let mut cuts: Vec<(usize, usize, bool)> = st.doc_cuts.iter().map(|&(a, z)| (a, z, false))
+                    .chain(mem.cuts.iter().map(|&(a, z)| (a, z, true))).collect();
+                cuts.sort_unstable();
+                let mut kept = Vec::with_capacity(st.buf.len());
+                let mut at = 0;
+                for &(a, z, mark) in &cuts {
+                    kept.extend_from_slice(&st.buf[at.min(a)..a]);
+                    if mark {
+                        kept.push(0xee);
+                    }
+                    at = at.max(z);
+                }
+                kept.extend_from_slice(&st.buf[at..]);
+                let mut d = KeyHasher::new();
+                d.add(&kept[..]);
+                let mut n = KeyHasher::new();
+                for &(a, z) in &mem.names {
+                    n.add(std::str::from_utf8(&s[a..z]).ok()?);
+                }
+                Some(Box::new((d.finish(), n.finish())))
+            }).flatten();
+            mem = Members::default();
+            st.doc_cuts.clear();
+            st.doc_open = None;
             st.buf.clear();
             st.seen_ident = false;
             st.n_head = 0;
@@ -508,7 +719,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                 start: sp,
                 end: i,
                 line: ln,
-                hash: h.finish(),
+                hash,
+                def_hash,
+                shape,
                 idents,
                 float_literal,
                 kind,
@@ -787,6 +1000,41 @@ pub fn unterminated_literal(s: &[u8]) -> Option<String> {
 /// string_lit, looked for only at the bytes a string, byte or C string literal starts with (`"`, `b`, `r`, `c`): the
 /// others are most tokens, and string_lit is not inlined
 #[inline(always)]
+/// Whether the string literal s[start..end] is a doc attribute's text (`#[doc = ".."]`, `#![doc = ".."]`, as a
+/// derive's expansion writes a doc comment): not in an item's hash, as a doc comment's text is not (comments are not)
+fn doc_attr_text(s: &[u8], start: usize, end: usize) -> bool {
+    let back = |mut i: usize| {
+        while i > 0 && s[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    let i = back(start);
+    if i == 0 || s[i - 1] != b'=' || (i > 1 && matches!(s[i - 2], b'=' | b'!' | b'<' | b'>')) {
+        return false;
+    }
+    let i = back(i - 1);
+    if i < 3 || &s[i - 3..i] != b"doc" || (i > 3 && is_ident_cont(s[i - 4])) {
+        return false;
+    }
+    let i = back(i - 3);
+    if i == 0 || s[i - 1] != b'[' {
+        return false;
+    }
+    let mut i = back(i - 1);
+    if i > 0 && s[i - 1] == b'!' {
+        i = back(i - 1);
+    }
+    if i == 0 || s[i - 1] != b'#' {
+        return false;
+    }
+    let mut j = end;
+    while j < s.len() && s[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    s.get(j) == Some(&b']')
+}
+
 fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
     if matches!(s.get(i), Some(b'"' | b'b' | b'r' | b'c')) { string_lit(s, i) } else { None }
 }
@@ -853,6 +1101,83 @@ fn string_lit(s: &[u8], mut i: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tokens retokenize works out from a text's and a rewrite's edits are the rewritten text's: edits at random
+    /// places of texts of every kind of token, comments and raw strings, with replacements that join, split or open them
+    #[test]
+    fn retokenize_matches_tokenize() {
+        let base: &[u8] = b"fn main() { let r#x = r##\"a\"# b\"##; /* c /* d */ e */ let y = 'a'; let z: &'static str = \"s\\\"t\"; // end\n\
+            br#\"q\"# c\"w\" b'\\n' '\\u{1F600}' x/y /z//k\n*/ r #x r#\"u\"#y '\xc3\xa9' 'ab \t\n}\n";
+        let pieces: [&[u8]; 18] = [b"", b" ", b"\n", b"x", b"_y9", b"\"", b"'", b"/*", b"*/", b"//", b"#", b"r#", b"r\"", b"b'", b"\\", b"\"a b\" c", b"r##########", b"#########\""];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let mut texts = vec![base.to_vec()];
+        let mut big = Vec::new();
+        while big.len() < 5000 {
+            big.extend_from_slice(base);
+        }
+        texts.push(big);
+        for old in &texts {
+            let old_toks = tokenize_text(old);
+            for _ in 0..3000 {
+                let n_edits = 1 + rnd(6);
+                let mut at: Vec<usize> = (0..n_edits * 2).map(|_| rnd(old.len() + 1)).collect();
+                at.sort();
+                let mut edits = vec![];
+                let mut new = vec![];
+                let mut last = 0;
+                for e in at.chunks(2) {
+                    let (a, b) = (e[0], if rnd(3) == 0 { e[0] } else { e[1] });
+                    let rep: Vec<u8> = (0..rnd(3)).flat_map(|_| pieces[rnd(pieces.len())].to_vec()).collect();
+                    new.extend_from_slice(&old[last..a]);
+                    new.extend_from_slice(&rep);
+                    edits.push((a, b, rep.len()));
+                    last = b;
+                }
+                new.extend_from_slice(&old[last..]);
+                assert!(edits_rewrite(old, &new, &edits));
+                assert_eq!(retokenize(old, &old_toks, &new, &edits), tokenize_text(&new), "{edits:?} {:?}", String::from_utf8_lossy(&new));
+            }
+        }
+        // (a raw string's prefix `r` and more `#`s than RELEX_LOOK, the quote after them written by the edit)
+        let old = b"let a = r##########x b \"##########; c";
+        let at = old.iter().position(|&c| c == b'x').unwrap();
+        let mut new = old.to_vec();
+        new[at] = b'"';
+        assert_eq!(retokenize(old, &tokenize_text(old), &new, &[(at, at + 1, 1)]), tokenize_text(&new));
+        assert!(!edits_rewrite(b"abc", b"abd", &[(0, 1, 1)]));
+        assert!(!edits_rewrite(b"abc", b"xbc", &[(1, 1, 0), (0, 1, 1)]));
+        assert!(edits_rewrite(b"abc", b"xbc", &[(0, 1, 1)]));
+    }
+
+    /// The byte tables and the word-at-a-time scans answer what the byte-by-byte definitions do
+    #[test]
+    fn byte_scans_match_their_definitions() {
+        for c in 0..=255u8 {
+            assert_eq!(is_ident_start(c), c.is_ascii_alphabetic() || c == b'_' || c >= 0x80, "{c}");
+            assert_eq!(is_ident_cont(c), c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80, "{c}");
+        }
+        let texts: Vec<Vec<u8>> = vec![
+            b"".to_vec(), b"\n".to_vec(), b"abc".to_vec(), b"a\nb\n\nc".to_vec(), vec![b'\n'; 37],
+            (0..300u32).map(|i| if i % 7 == 3 { b'\n' } else { (i % 251) as u8 }).collect(),
+            (0..64u32).map(|i| [0x0a, 0x8a, 0x0b, 0x09, 0xff, 0x00][(i % 6) as usize]).collect(),
+            // (more than the 255 words a byte of count_newlines's sum counts, all newlines and some)
+            vec![b'\n'; 8 * 300 + 5],
+            (0..20_011u32).map(|i| if i % 3 == 0 || i % 11 == 5 { b'\n' } else { (i % 256) as u8 }).collect(),
+        ];
+        for t in &texts {
+            assert_eq!(count_newlines(t), t.iter().filter(|&&b| b == b'\n').count());
+            for i in 0..=t.len() {
+                let want = t[i..].iter().position(|&b| b == b'\n').map_or(t.len(), |p| i + p);
+                assert_eq!(newline_from(t, i), want);
+            }
+        }
+    }
 
     /// angle_scopes: the forward table answers what the backward scan of in_angle_scope answers, for every token of
     /// the repository's test programs and of brackets that do not match.
@@ -2184,6 +2509,75 @@ mod aliased {
     }
 
     #[test]
+    fn doc_attribute_text_does_not_change_hash() {
+        // (a derive's expansion writes the doc comments of its input as attributes: their text is not in the hash, as
+        // a doc comment's is not; whether there is one is)
+        let a = hashes("# [doc = \" one\" ] pub struct S { # [doc = \"x\"] pub a: u8 }\n#![doc = r\"m\"]\nfn f() {}");
+        let b = hashes("#[doc=\" two, longer\"] pub struct S { #[doc = \"y\" ] pub a: u8 }\n#![doc = r\"n\"]\nfn f() {}");
+        assert_eq!(a, b);
+        assert_ne!(hashes("#[doc = \"a\"] struct S;"), hashes("struct S;"));
+        assert_ne!(hashes("#[deprecated = \"a\"] struct S;"), hashes("#[deprecated = \"b\"] struct S;"));
+        assert_ne!(hashes("const D: &str = \"a\"; fn doc() {}"), hashes("const D: &str = \"b\"; fn doc() {}"));
+        assert_ne!(hashes("fn f() { let doc = \"a\"; }"), hashes("fn f() { let doc = \"b\"; }"));
+        assert_ne!(hashes("fn f() { m![doc = \"a\"]; }"), hashes("fn f() { m![doc = \"b\"]; }"));
+    }
+
+    #[test]
+    fn definition_hash_leaves_out_doc_attributes() {
+        // (the hash an item has without its doc attributes, also a member's whose header has one; the others' as
+        // they are)
+        let defs = |src: &str| split(src).unwrap().iter().map(|it| it.def_hash).collect::<Vec<_>>();
+        let docs = "# [derive (Debug ) ] # [doc = \" one\" ] pub struct S { # [doc = \"x\"] pub a: u8 }\n#[doc = \"h\"] impl S { #[doc = \"m\"] fn f() {} }\nfn g() {}";
+        let none = "# [derive (Debug ) ] pub struct S { pub a: u8 }\nimpl S { fn f() {} }\nfn g() {}";
+        assert_eq!(defs(docs), hashes(none));
+        assert_ne!(hashes(docs), hashes(none));
+        assert_ne!(defs("#[doc = \"a\"] struct S { a: u8 }"), defs("#[doc = \"a\"] struct S { a: u16 }"));
+        assert_eq!(defs("#[serde(rename = \"a\")] struct S;"), hashes("#[serde(rename = \"a\")] struct S;"));
+        assert_ne!(defs("#[serde(rename = \"a\")] struct S;"), defs("#[serde(rename = \"b\")] struct S;"));
+    }
+
+    #[test]
+    fn shape_leaves_out_member_names() {
+        let sh = |src: &str| split(src).unwrap().into_iter().map(|it| it.shape.map(|b| *b)).collect::<Vec<_>>();
+        let one = |src: &str| sh(src)[0];
+        let names = |ns: &[&str]| {
+            let mut h = KeyHasher::new();
+            ns.iter().for_each(|n| h.add(*n));
+            h.finish()
+        };
+        // (a field renamed: the same shape, other names)
+        let a = one("#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u32, pub(crate) id: u64, title: String }").unwrap();
+        let b = one("#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_2: u32, pub(crate) id: u64, title: String }").unwrap();
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, names(&["x_1", "id", "title"]));
+        assert_eq!(b.1, names(&["x_2", "id", "title"]));
+        // (a type, an attribute, a visibility, the name of the type: another shape)
+        for other in [
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u64, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { pub x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Job { #[serde(skip)] pub x_1: u32, pub(crate) id: u64, title: String }",
+            "#[derive(Debug)] pub struct Task { #[serde(skip)] pub x_1: u32, title: String, pub(crate) id: u64 }",
+        ] {
+            assert_ne!(a.0, one(other).unwrap().0, "{other}");
+        }
+        // (paths in types, a fn pointer's parameters, bounds, a const block: not members)
+        let c = one("struct S<T: Clone> where T: Copy { a: std::vec::Vec<T>, f: fn(x: u32) -> u32, n: [u8; { const K: usize = 2; K }] }").unwrap();
+        assert_eq!(c.1, names(&["a", "f", "n"]));
+        // (an enum's variants, each with its named fields)
+        let e = one("enum E { #[default] A, B(u32, fn(y: u8)), C { x: u32, pub y: String }, D }").unwrap();
+        assert_eq!(e.1, names(&["A", "B", "C", "x", "y", "D"]));
+        assert_eq!(e.0, one("enum E { #[default] Q, B(u32, fn(y: u8)), C { z: u32, pub y: String }, D }").unwrap().0);
+        assert_ne!(e.0, one("enum E { #[default] A, B(u64, fn(y: u8)), C { x: u32, pub y: String }, D }").unwrap().0);
+        // (none for an enum with a discriminant, a tuple or unit struct, other items)
+        assert_eq!(one("enum E { A = 1, B }"), None);
+        assert_eq!(sh("struct P(pub u32, u64); struct U; fn f() { let s = S { a: 1 }; }"), vec![None, None, None]);
+        // (the doc attributes left out too, as def_hash leaves them)
+        assert_eq!(one("struct S { # [doc = \" x\"] a: u8 }").unwrap().0, one("struct S { b: u8 }").unwrap().0);
+        assert_eq!(one("union U { a: u32, b: f32 }").unwrap().1, names(&["a", "b"]));
+    }
+
+    #[test]
     fn edits_change_only_that_item() {
         let a = hashes("fn f() { 1; }\nfn g() { 2; }");
         let b = hashes("fn f() { 1; }\nfn g() { 3; }");
@@ -2499,7 +2893,7 @@ fn qualify_crate_std_aliases_with_spans(
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
@@ -2615,21 +3009,15 @@ fn qualify_crate_std_aliases_with_spans(
     if reps.is_empty() {
         return None;
     }
+    let edits: Vec<(usize, usize, usize)> = reps.iter().map(|&(start, end, text)| (start, end, text.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|&(start, end, text)| (start, end, text.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 8);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (a, b, p) in reps {
         out.extend_from_slice(&s[last..a]);
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         out.extend_from_slice(p);
         scanned = out.len();
         cum += p.len() as i32 - (b - a) as i32;
@@ -2638,6 +3026,7 @@ fn qualify_crate_std_aliases_with_spans(
         last = b;
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -2659,7 +3048,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
@@ -2984,21 +3373,15 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     }
     let mut at: Vec<(usize, &[u8])> = path_of.into_iter().map(|(token, path)| (toks[ident_start(token)].1, path)).collect();
     at.sort_by_key(|x| x.0);
+    let edits: Vec<(usize, usize, usize)> = at.iter().map(|&(start, path)| (start, start, path.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(at.iter().map(|&(start, path)| (start, start, path.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + at.len() * 16);
     let (mut last, mut line, mut line_start, mut cum, mut scanned) = (0usize, 1u32, 0usize, 0i32, 0usize);
     for (p, path) in at {
         out.extend_from_slice(&s[last..p]);
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         out.extend_from_slice(path);
         scanned = out.len();
         cum += path.len() as i32;
@@ -3007,6 +3390,7 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
         last = p;
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -3019,7 +3403,7 @@ pub fn rename_raw_mods(src: &str) -> Option<String> {
 
 pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
     let raw_at = |k: usize| -> Option<(usize, &[u8])> {
         let (r, h, n) = (toks.get(k)?, toks.get(k + 1)?, toks.get(k + 2)?);
@@ -3052,9 +3436,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
                 out.push_str("__rmod_");
             }
             out.push_str(std::str::from_utf8(n).unwrap_or_default());
-            if spans.is_some() {
-                edits.push((toks[k].1, end, out.len() - at));
-            }
+            edits.push((toks[k].1, end, out.len() - at));
             last = end;
             k += 3;
             continue;
@@ -3062,6 +3444,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
         k += 1;
     }
     out.push_str(&src[last..]);
+    note_rewrite(s, out.as_bytes(), &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }
@@ -3082,14 +3465,19 @@ fn is_keyword(n: &[u8]) -> bool {
 
 // The alias resolver needs the complete span of a raw name. Plain raw names
 // share their lookup key with the equivalent spelling without the prefix.
-fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet<usize> {
+/// (the tokens copied only from the first one to join: most texts have none, and their tokens are shared)
+fn join_raw_alias_tokens(s: &[u8], tokens: &mut Arc<Vec<(u8, usize, usize)>>) -> LSet<usize> {
+    let raw_at = |t: &[(u8, usize, usize)]| matches!(t, [r, hash, name, ..] if r.0 == 0 && r.2 == r.1 + 1 && s[r.1] == b'r'
+        && hash.0 == 1 && s[hash.1] == b'#' && hash.1 == r.2 && name.0 == 0 && name.1 == hash.2);
     let mut unraw = LSet::default();
-    let (mut read, mut write) = (0, 0);
+    let Some(first) = (0..tokens.len()).find(|&i| raw_at(&tokens[i..])) else {
+        return unraw;
+    };
+    let tokens = Arc::make_mut(tokens);
+    let (mut read, mut write) = (first, first);
     while read < tokens.len() {
         let token = tokens[read];
-        if let [r, hash, name, ..] = &tokens[read..] && r.0 == 0 && &s[r.1..r.2] == b"r"
-            && hash.0 == 1 && s[hash.1] == b'#' && hash.1 == r.2 && name.0 == 0 && name.1 == hash.2
-        {
+        if let [r, _, name, ..] = &tokens[read..] && raw_at(&tokens[read..]) {
             let start = if is_keyword(&s[name.1..name.2]) {
                 r.1
             } else {
@@ -3108,81 +3496,368 @@ fn join_raw_alias_tokens(s: &[u8], tokens: &mut Vec<(u8, usize, usize)>) -> LSet
     unraw
 }
 
+thread_local! {
+    /// The last large texts tokenized and their tokens (tokenize): the preparation's passes read the same text one
+    /// after another, each tokenizing it again when the one before changed nothing
+    static TOKENIZED: std::cell::RefCell<Vec<(Arc<[u8]>, Kept)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A kept text's tokens (TOKENIZED): worked out, or to be worked out when read from those of the text a rewrite made it
+/// of (note_rewrite: the old text, its tokens, the edits), as the last pass of a stage's are not
+enum Kept {
+    Tokens(Arc<Vec<(u8, usize, usize)>>),
+    Rewrite(Arc<[u8]>, Arc<Vec<(u8, usize, usize)>>, Vec<(usize, usize, usize)>),
+}
+
+impl Kept {
+    /// The tokens of text (this entry's), worked out now if they are a rewrite's
+    fn tokens(&mut self, text: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
+        if let Kept::Rewrite(old, old_toks, edits) = self {
+            *self = Kept::Tokens(Arc::new(retokenize(old, old_toks, text, edits)));
+        }
+        match self {
+            Kept::Tokens(t) => t.clone(),
+            Kept::Rewrite(..) => unreachable!(),
+        }
+    }
+}
+
+/// The smallest text whose tokens tokenize keeps, and how many it keeps
+const TOKENIZED_MIN: usize = 1 << 16;
+const TOKENIZED_KEEP: usize = 2;
+
+/// The tokens of s: (kind, start, end), kind 0 an identifier, 1 a one-byte symbol, 2 a literal
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
+    if s.len() < TOKENIZED_MIN {
+        return tokenize_text(s);
+    }
+    Vec::clone(&tokenize_shared(s))
+}
+
+/// tokenize, the kept tokens of a large text shared, not copied (the preparation's passes, which read whole texts;
+/// the session, which reads the front's)
+pub fn tokenize_shared(s: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
+    if s.len() < TOKENIZED_MIN {
+        return Arc::new(tokenize_text(s));
+    }
+    let hit = TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.iter().position(|e| &*e.0 == s)?;
+        let mut e = m.remove(i);
+        let toks = e.1.tokens(&e.0);
+        m.push(e);
+        Some(toks)
+    });
+    if let Some(toks) = hit {
+        return toks;
+    }
+    if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+        eprintln!("tok: read {} bytes ({:?})", s.len(), std::thread::current().name());
+    }
+    let toks = Arc::new(tokenize_text(s));
+    keep_tokens(s, toks.clone());
+    toks
+}
+
+/// Whether a pass that rewrites a text of this length lists its edits for note_rewrite (when no spans need them)
+pub(crate) fn tracks_tokens(len: usize) -> bool {
+    len >= TOKENIZED_MIN
+}
+
+/// Moves a rewrite's line, line start and column shift over the newlines of out[*scanned..] (each newline: the next
+/// line, which starts after it, with no shift yet), and scanned to out's end: as reading it byte by byte does
+fn advance_lines(out: &[u8], scanned: &mut usize, line: &mut u32, line_start: &mut usize, cum: &mut i32) {
+    let tail = &out[*scanned..];
+    if let Some(last) = tail.iter().rposition(|&b| b == b'\n') {
+        *line += count_newlines(&tail[..=last]) as u32;
+        *line_start = *scanned + last + 1;
+        *cum = 0;
+    }
+    *scanned = out.len();
+}
+
+/// The first `\n` in s from i on, or s.len(): eight bytes at a time (a line comment's end)
+fn newline_from(s: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
     let n = s.len();
-    // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
-    let mut toks: Vec<(u8, usize, usize)> = vec![];
-    let mut i = 0;
-    while i < n {
-        let c = s[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            while i < n && s[i].is_ascii_whitespace() { i += 1; }
-            continue;
+    while i + 8 <= n {
+        let w = u64::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]]) ^ NL;
+        // (a byte of w is zero where s has `\n`: the lowest such byte sets the lowest high bit)
+        let z = w.wrapping_sub(ONES) & !w & HIGH;
+        if z != 0 {
+            return i + (z.trailing_zeros() / 8) as usize;
         }
-        if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
-            while i < n && s[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
-            let mut d = 0;
-            while i < n {
-                if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
-                    d += 1;
-                    i += 2;
-                } else if s[i] == b'*' && i + 1 < n && s[i + 1] == b'/' {
-                    d -= 1;
-                    i += 2;
-                    if d == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if let Some(end) = string_lit_at(s, i) {
-            toks.push((2, i, end));
-            i = end;
-            continue;
-        }
-        if is_ident_start(c) {
-            let st = i;
-            i += 1;
-            while i < n && is_ident_cont(s[i]) {
-                i += 1;
-            }
-            toks.push((0, st, i));
-            continue;
-        }
-        if c == b'\'' {
-            // 文字リテラル (ライフタイムは識別子の続きとして読む)
-            let st = i;
-            if i + 1 < n && s[i + 1] == b'\\' {
-                i += 2;
-                while i < n && s[i] != b'\'' {
-                    i += 1;
-                }
-                i += 1;
-                toks.push((2, st, i.min(n)));
-                continue;
-            }
-            let l = utf8_len(s.get(i + 1).copied().unwrap_or(0));
-            if i + 1 + l < n && s[i + 1 + l] == b'\'' {
-                i += 2 + l;
-                toks.push((2, st, i));
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        toks.push((1, i, i + 1));
+        i += 8;
+    }
+    while i < n && s[i] != b'\n' {
         i += 1;
     }
+    i
+}
+
+pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
+    let n = s.len();
+    // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
+    // (about a token for every four bytes of source: growing the vector one doubling at a time copied it again and again)
+    let mut toks: Vec<(u8, usize, usize)> = Vec::with_capacity(n / 4 + 8);
+    let mut i = 0;
+    while i < n {
+        let (next, tok) = lex_step(s, i);
+        if let Some(t) = tok {
+            toks.push(t);
+        }
+        i = next;
+    }
     toks
+}
+
+/// One step of tokenize_text at i (i < s.len(), where a token, a run of whitespace or a comment may start): where the
+/// next step starts, and the token read, which starts at i. What it reads is s[i..], never a byte before i, and no
+/// further than the token's end and RELEX_LOOK bytes after it (see token_reach), or the whitespace's or comment's end
+#[inline(always)]
+fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
+    let n = s.len();
+    let c = s[i];
+    if c.is_ascii_whitespace() {
+        i += 1;
+        while i < n && s[i].is_ascii_whitespace() { i += 1; }
+        return (i, None);
+    }
+    if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
+        return (newline_from(s, i), None);
+    }
+    if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
+        let mut d = 0;
+        while i < n {
+            if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
+                d += 1;
+                i += 2;
+            } else if s[i] == b'*' && i + 1 < n && s[i + 1] == b'/' {
+                d -= 1;
+                i += 2;
+                if d == 0 {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return (i, None);
+    }
+    if let Some(end) = string_lit_at(s, i) {
+        return (end, Some((2, i, end)));
+    }
+    if is_ident_start(c) {
+        let st = i;
+        i += 1;
+        while i < n && is_ident_cont(s[i]) {
+            i += 1;
+        }
+        return (i, Some((0, st, i)));
+    }
+    if c == b'\'' {
+        // 文字リテラル (ライフタイムは識別子の続きとして読む)
+        let st = i;
+        if i + 1 < n && s[i + 1] == b'\\' {
+            i += 2;
+            while i < n && s[i] != b'\'' {
+                i += 1;
+            }
+            i += 1;
+            return (i, Some((2, st, i.min(n))));
+        }
+        let l = utf8_len(s.get(i + 1).copied().unwrap_or(0));
+        if i + 1 + l < n && s[i + 1 + l] == b'\'' {
+            i += 2 + l;
+            return (i, Some((2, st, i)));
+        }
+        return (i + 1, None);
+    }
+    (i + 1, Some((1, i, i + 1)))
+}
+
+/// How far past a token's end reading it (and what tokenize_text read since the token before) may have looked
+/// (token_reach): an identifier's or a `/`'s next byte, a lifetime's quote's few, with room to spare
+const RELEX_LOOK: usize = 8;
+
+/// The end of what reading token t of s looked at, but for RELEX_LOOK: its end, or for `r` / `br` / `cr` before `#`s
+/// (a raw string's prefix, string_lit tried), past the `#`s and the byte after them
+fn token_reach(s: &[u8], t: (u8, usize, usize)) -> usize {
+    let mut end = t.2;
+    if t.0 == 0 && s.get(end) == Some(&b'#') && matches!(&s[t.1..t.2], b"r" | b"br" | b"cr") {
+        while end < s.len() && s[end] == b'#' {
+            end += 1;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// s.partition_point(pred), searched from s's start a doubling step at a time: where it is near the start (the next
+/// edit's tokens, a few after the last), reading what is there, not halves of the whole (a cache miss each)
+fn gallop_partition<T>(s: &[T], pred: impl Fn(&T) -> bool) -> usize {
+    // (pred holds for s[..lo]; then fails at s[lo + step - 1], or s ends before it)
+    let (mut lo, mut step) = (0, 1);
+    while lo + step <= s.len() && pred(&s[lo + step - 1]) {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(s.len());
+    lo + s[lo..hi].partition_point(pred)
+}
+
+/// tokenize_text(new), from the tokens of old (old_toks: tokenize_text(old)), which edits (ascending, apart: (start,
+/// end, length in new) of old's ranges) rewrite to new: old's tokens, moved, but near an edit, where new is read again
+/// from an earlier token's end until a token of it starts where one of old's does, past the edits before it, with what
+/// follows read alike in both texts (lex_step reads nothing before where it starts)
+fn retokenize(old: &[u8], old_toks: &[(u8, usize, usize)], new: &[u8], edits: &[(usize, usize, usize)]) -> Vec<(u8, usize, usize)> {
+    let n = new.len();
+    let mut out: Vec<(u8, usize, usize)> = Vec::with_capacity(old_toks.len() + old_toks.len() / 16 + 8);
+    // (the next edit not passed, and new - old for the positions between the one before it and it)
+    let mut ei = 0;
+    let mut delta: isize = 0;
+    // (the next old token, and where reading new goes on)
+    let mut oi = 0;
+    let mut i = 0;
+    // (an old token is read the same in new when what it reached ends RELEX_LOOK before the next edit)
+    let kept = |t: (u8, usize, usize), ei: usize| edits.get(ei).is_none_or(|e| token_reach(old, t) + RELEX_LOOK <= e.0);
+    loop {
+        // (the old tokens kept, from oi: those that end RELEX_LOOK before the edit (their ends ascend), but a raw
+        // string's prefix that the `#`s ending them follow, and those `#`s: it reached past them. (A prefix before
+        // other tokens reached less far than they end))
+        let mut end = match edits.get(ei) {
+            None => old_toks.len(),
+            Some(e) => oi + gallop_partition(&old_toks[oi..], |t| t.2 + RELEX_LOOK <= e.0),
+        };
+        let mut j = end;
+        while j > oi && old_toks[j - 1].0 == 1 && old[old_toks[j - 1].1] == b'#' && (j == end || old_toks[j].1 == old_toks[j - 1].2) {
+            j -= 1;
+        }
+        if j > oi && !kept(old_toks[j - 1], ei) {
+            end = j - 1;
+        }
+        if end > oi {
+            let d = delta as usize;
+            out.extend(old_toks[oi..end].iter().map(|&(k, a, b)| (k, a.wrapping_add(d), b.wrapping_add(d))));
+            i = old_toks[end - 1].2.wrapping_add(d);
+            oi = end;
+        }
+        if ei == edits.len() {
+            // (the rest of old's tokens, all moved: no edit after them)
+            debug_assert_eq!(oi, old_toks.len());
+            break;
+        }
+        let mut synced = false;
+        while i < n {
+            let (next, tok) = lex_step(new, i);
+            if let Some(t) = tok {
+                // (the edits that end where t starts or before)
+                while let Some(&(a, b, len)) = edits.get(ei) {
+                    if (a as isize + delta) as usize + len > t.1 {
+                        break;
+                    }
+                    delta += len as isize - (b - a) as isize;
+                    ei += 1;
+                }
+                if edits.get(ei).is_none_or(|e| t.1 < (e.0 as isize + delta) as usize) {
+                    let at = (t.1 as isize - delta) as usize;
+                    while oi < old_toks.len() && old_toks[oi].1 < at {
+                        oi += 1;
+                    }
+                    if oi < old_toks.len() && old_toks[oi].1 == at && kept(old_toks[oi], ei) {
+                        synced = true;
+                        break;
+                    }
+                }
+                out.push(t);
+            }
+            i = next;
+        }
+        if !synced {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether edits (old ranges, see retokenize) rewrite old to new: in order and apart, and what is between them the
+/// same in both
+fn edits_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize)]) -> bool {
+    let (mut last, mut at) = (0usize, 0usize);
+    for &(a, b, len) in edits {
+        if a < last || b < a || b > old.len() || at + (a - last) + len > new.len() || old[last..a] != new[at..at + (a - last)] {
+            return false;
+        }
+        at += a - last + len;
+        last = b;
+    }
+    new.len() - at == old.len() - last && old[last..] == new[at..]
+}
+
+/// A rewrite of a large text by a preparation pass (old to new by edits, see retokenize): when old's tokens are kept
+/// (tokenize), new's, worked out from them, are kept too, for the next pass that reads new
+#[track_caller]
+pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize)]) {
+    if new.len() < TOKENIZED_MIN || old.len() < TOKENIZED_MIN {
+        return;
+    }
+    // (old's text and tokens (worked out now if they are a rewrite's): new's are worked out from them when read)
+    let from = TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        let (text, kept) = m.iter_mut().rev().find(|e| &*e.0 == old)?;
+        edits_rewrite(old, new, edits).then(|| (text.clone(), kept.tokens(text)))
+    });
+    let Some((old_text, old_toks)) = from else {
+        if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+            eprintln!("tok: no rewrite of {} bytes to {} ({} edits{}, {})", old.len(), new.len(), edits.len(),
+                if edits_rewrite(old, new, edits) { "" } else { ", which do not rewrite it" }, std::panic::Location::caller());
+        }
+        return;
+    };
+    if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
+        eprintln!("tok: {} bytes to {} by {} edits ({})", old.len(), new.len(), edits.len(), std::panic::Location::caller());
+    }
+    let mut kept = if edits.is_empty() { Kept::Tokens(old_toks) } else { Kept::Rewrite(old_text, old_toks, edits.to_vec()) };
+    if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && *kept.tokens(new) != tokenize_text(new) {
+        panic!("internal: the tokens worked out from a rewrite's edits ({}) are not the text's", edits.len());
+    }
+    keep(new, kept);
+}
+
+/// The kept tokens of a large text, if this thread has them (to hand to another thread: keep_tokens_of)
+pub(crate) fn kept_tokens(s: &[u8]) -> Option<Arc<Vec<(u8, usize, usize)>>> {
+    if s.len() < TOKENIZED_MIN {
+        return None;
+    }
+    TOKENIZED.with(|m| m.borrow_mut().iter_mut().find(|e| &*e.0 == s).map(|(text, kept)| kept.tokens(text)))
+}
+
+/// Keeps another thread's tokens of s (kept_tokens) for this thread's tokenize. In debug builds, checked
+pub(crate) fn keep_tokens_of(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
+    debug_assert!(*toks == tokenize_text(s));
+    if s.len() >= TOKENIZED_MIN {
+        keep_tokens(s, toks);
+    }
+}
+
+/// Keeps the tokens of a large text (tokenize), the oldest kept dropped
+fn keep_tokens(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
+    keep(s, Kept::Tokens(toks));
+}
+
+fn keep(s: &[u8], kept: Kept) {
+    TOKENIZED.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(i) = m.iter().position(|e| &*e.0 == s) {
+            m.remove(i);
+        }
+        if m.len() >= TOKENIZED_KEEP {
+            m.remove(0);
+        }
+        m.push((Arc::from(s), kept));
+    });
 }
 
 /// The name a prelude item defines, from its identifiers (`idents`, ranges of src): a fn's, struct's, enum's, static's or
@@ -3309,13 +3984,146 @@ pub fn hoist_nested_items_parts(src: &str) -> Option<(String, Vec<(usize, String
 }
 
 pub(crate) fn hoist_nested_items_parts_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None, &[], spans)
+    hoist_parts_at(src, 0, None, &[], spans, None)
 }
 
 /// hoist_nested_items_parts_with_spans for a text of crates (their names; the items are `name__item` after the
 /// modules' flattening): an item moved out of a crate's item is named from where it is written (stable_hoist_names)
 pub(crate) fn hoist_nested_items_parts_in(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
-    hoist_parts_at(src, 0, None, crates, spans)
+    hoist_parts_at(src, 0, None, crates, spans, None)
+}
+
+/// hoist_nested_items_parts_in of body, for a body whose text before tail (its prefix) is one the hoist moved all
+/// its items out of, and which ends there with an item's `}` or `;` (prep_after_flattening's layers: the last layer's
+/// text, then the items it moved): the hoist of the text from tail on, with what the prefix adds to its reads of the
+/// whole (HoistPrefix). It moves and renames nothing in the prefix, which has no item to move and is outside every
+/// block a rename is in. ZUSTC_HOIST_TAIL_OFF: the hoist of the whole body; ZUSTC_HOIST_TAIL_VERIFY: both, checked
+pub(crate) fn hoist_tail_parts_in(body: &str, tail: usize, crates: &[String], mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+    let whole = |spans: Option<&mut MacroSpans>| hoist_nested_items_parts_in(body, crates, spans);
+    if std::env::var_os("ZUSTC_HOIST_TAIL_OFF").is_some() || tail == 0 || tail >= body.len() || body.as_bytes()[tail] != b'\n' {
+        return whole(spans);
+    }
+    let prefix = &body[..tail];
+    let ptoks = tokenize_shared(prefix.as_bytes());
+    // (the prefix ends with an item: its last token a `}` / `;`, past it only whitespace. A rewrite's prefix and tail
+    // tokens are then the whole text's, and the head of the first item in the tail starts in the tail)
+    let ends_item = ptoks.last().is_some_and(|t| t.0 == 1 && matches!(prefix.as_bytes()[t.1], b'}' | b';')
+        && prefix.as_bytes()[t.2..].iter().all(u8::is_ascii_whitespace));
+    if !ends_item {
+        return whole(spans);
+    }
+    let expected = std::env::var_os("ZUSTC_HOIST_TAIL_VERIFY").is_some().then(|| {
+        let mut spans = spans.as_deref().cloned();
+        (whole(spans.as_mut()), spans)
+    });
+    let hp = HoistPrefix::new(prefix, ptoks.clone());
+    let r = hoist_parts_at(&body[tail..], 0, None, crates, None, Some(&hp));
+    let r = r.map(|(text, parts)| {
+        let mut out = String::with_capacity(tail + text.len());
+        out.push_str(prefix);
+        out.push_str(&text);
+        // (the tokens of the whole: the prefix's, then those of the tail's text, which its rewrites kept)
+        if tracks_tokens(out.len()) {
+            let ttoks = tokenize_shared(text.as_bytes());
+            let mut toks = Vec::with_capacity(ptoks.len() + ttoks.len());
+            toks.extend_from_slice(&ptoks);
+            toks.extend(ttoks.iter().map(|&(k, a, b)| (k, a + tail, b + tail)));
+            if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && toks != tokenize_text(out.as_bytes()) {
+                panic!("internal: the tokens of a hoisted tail and its prefix are not the whole text's");
+            }
+            keep_tokens_of(out.as_bytes(), Arc::new(toks));
+        }
+        (out, parts.into_iter().map(|(at, item)| (at + tail, item)).collect::<Vec<_>>())
+    });
+    if let Some(spans) = spans.as_deref_mut() {
+        for edits in hp.edits.take() {
+            spans.rewrite(edits.into_iter().map(|(a, b, n)| (a + tail, b + tail, n)).collect::<Vec<_>>());
+        }
+    }
+    if let Some((r0, s0)) = expected {
+        assert!(r == r0 && spans.as_deref() == s0.as_ref(), "internal: the hoist of a body's tail is not the whole body's");
+    }
+    r
+}
+
+/// What a prefix adds to hoist_parts_at's reads of a whole text (hoist_tail_parts_in): its items' names at the top,
+/// the identifiers a new name could capture, the members its impls and traits declare, and its enums' variants. The
+/// edits the hoist made of the tail, for the spans
+pub(crate) struct HoistPrefix<'a> {
+    s: &'a [u8],
+    toks: Arc<Vec<(u8, usize, usize)>>,
+    top: LSet<&'a [u8]>,
+    existing: std::cell::OnceCell<LSet<&'a [u8]>>,
+    members: std::cell::OnceCell<LSet<&'a [u8]>>,
+    variants: std::cell::OnceCell<LSet<(&'a [u8], &'a [u8])>>,
+    edits: std::cell::RefCell<Vec<Vec<(usize, usize, usize)>>>,
+}
+
+impl<'a> HoistPrefix<'a> {
+    fn new(prefix: &'a str, toks: Arc<Vec<(u8, usize, usize)>>) -> Self {
+        let s = prefix.as_bytes();
+        let top = hoist_top_names(s, &toks);
+        HoistPrefix { s, toks, top, existing: Default::default(), members: Default::default(), variants: Default::default(), edits: Default::default() }
+    }
+
+    fn text(&self) -> &str {
+        // (a prefix of a str's, ending at a char boundary)
+        std::str::from_utf8(self.s).unwrap_or("")
+    }
+
+    fn tok(&self, k: usize) -> &'a [u8] {
+        let s: &'a [u8] = self.s;
+        &s[self.toks[k].1..self.toks[k].2]
+    }
+
+    /// (as hoist_parts_at's existing_names)
+    fn existing(&self) -> &LSet<&'a [u8]> {
+        self.existing.get_or_init(|| (0..self.toks.len()).filter(|&k| self.toks[k].0 == 0).map(|k| self.tok(k))
+            .filter(|w| w.last().is_some_and(|c| c.is_ascii_digit() || *c == b'_') && w.windows(3).any(|x| x == b"__h"))
+            .collect())
+    }
+
+    /// (as hoist_parts_at's members)
+    fn members(&self) -> &LSet<&'a [u8]> {
+        self.members.get_or_init(|| {
+            let m = hoist_member_decls(self.s, &self.toks);
+            (0..self.toks.len()).filter(|&k| m[k]).map(|k| self.tok(k)).collect()
+        })
+    }
+
+    /// (as hoist_parts_at's variants, by their names: the enum's and the variant's)
+    fn variants(&self) -> &LSet<(&'a [u8], &'a [u8])> {
+        self.variants.get_or_init(|| enum_variant_decls(self.s, &self.toks).into_iter().map(|(e, v)| (self.tok(e), self.tok(v))).collect())
+    }
+}
+
+/// The names hoist_parts_at's top_names has of a text: those after an item's keyword at its top, outside braces,
+/// parentheses and brackets (`static mut`'s past the `mut`)
+fn hoist_top_names<'a>(s: &'a [u8], toks: &[(u8, usize, usize)]) -> LSet<&'a [u8]> {
+    let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
+    let (mut depth, mut nest) = (0i32, 0i32);
+    let mut top = LSet::default();
+    for k in 0..toks.len() {
+        match toks[k].0 {
+            0 if depth == 0 && nest == 0 && k + 1 < toks.len()
+                && matches!(tok(k), b"fn" | b"struct" | b"enum" | b"const" | b"static" | b"union" | b"trait" | b"type") =>
+            {
+                let nk = if tok(k) == b"static" && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
+                if nk < toks.len() && toks[nk].0 == 0 {
+                    top.insert(tok(nk));
+                }
+            }
+            1 => match s[toks[k].1] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b'(' | b'[' => nest += 1,
+                b')' | b']' => nest = (nest - 1).max(0),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    top
 }
 
 /// The digits of a stable hoisted name's suffix, `NAME__h<16 digits>` (the position-numbered ones are shorter)
@@ -3368,16 +4176,23 @@ impl<'a> StableHoist<'a> {
         if self.parent.is_empty() {
             self.parent = vec![u32::MAX; self.toks.len()];
             let mut open: Vec<u32> = vec![];
-            for k in 0..self.toks.len() {
-                match self.sym(k) {
-                    b'{' => {
-                        self.parent[k] = open.last().copied().unwrap_or(u32::MAX);
-                        open.push(k as u32);
-                    }
-                    b'}' => {
-                        open.pop();
-                    }
-                    _ => {}
+            // (by the text's braces: the symbol token that starts at one, if a token does)
+            let mut k = 0;
+            for at in memchr::memchr2_iter(b'{', b'}', self.s) {
+                while k < self.toks.len() && self.toks[k].1 < at {
+                    k += 1;
+                }
+                if k == self.toks.len() {
+                    break;
+                }
+                if self.toks[k].1 != at || self.toks[k].0 != 1 {
+                    continue;
+                }
+                if self.s[at] == b'{' {
+                    self.parent[k] = open.last().copied().unwrap_or(u32::MAX);
+                    open.push(k as u32);
+                } else {
+                    open.pop();
                 }
             }
         }
@@ -3447,17 +4262,17 @@ impl<'a> StableHoist<'a> {
     /// The suffix of the i-th nested name, None where it keeps the position's. dup: another item has its name. A name
     /// that has a suffix takes no second one, but where it is another's too: `fn imp` in a nested `fn imp`, which
     /// the outer one's rename gave the outer one's name
-    fn suffix(&mut self, nested: &[(Vec<u8>, usize, u8)], i: usize, dup: bool) -> Option<Vec<u8>> {
-        let (n, b, _) = &nested[i];
+    /// (same: the nested items of its name, (their number, their block) in order; n its name, b its block)
+    fn suffix(&mut self, same: &[(usize, usize)], i: usize, dup: bool, n: &[u8], b: usize) -> Option<Vec<u8>> {
         if stable_hoisted(n) && !dup {
             return None;
         }
-        let h = self.path(*b)?;
+        let h = self.path(b)?;
         // (its number among the blocks of this path with an item of this name, `{ struct Bar; } { struct Bar; }`)
         let mut seen: Vec<usize> = vec![];
-        for (m, c, _) in &nested[..i] {
-            if m == n && c != b && !seen.contains(c) && self.path(*c) == Some(h) {
-                seen.push(*c);
+        for &(_, c) in same.iter().take_while(|x| x.0 < i) {
+            if c != b && !seen.contains(&c) && self.path(c) == Some(h) {
+                seen.push(c);
             }
         }
         let mut v = h;
@@ -4658,8 +5473,78 @@ pub fn opener_of(c: u8) -> u8 {
     }
 }
 
-/// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
-fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crates: &[String], mut spans: Option<&mut MacroSpans>) -> Option<(String, Vec<(usize, String)>)> {
+/// The tokens that name a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` (hoist_parts_at)
+fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
+    let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let mut m = vec![false; toks.len()];
+    // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
+    // `impl L<{ 1 + 1 }> {`, after which the header goes on)
+    let mut stack: Vec<u8> = vec![];
+    let mut start = 0usize;
+    for k in 0..toks.len() {
+        let t = tok(k);
+        if toks[k].0 == 1 && t == b"{" {
+            // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
+            // `fn f() -> impl Tr {`)
+            let mut j = start;
+            while j < k {
+                if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
+                    let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
+                    let mut d = 0i32;
+                    j += usize::from(tok(j) == b"#");
+                    while j < k {
+                        if tok(j) == open {
+                            d += 1;
+                        } else if tok(j) == close {
+                            d -= 1;
+                            if d <= 0 {
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    j += 1;
+                } else if toks[j].0 == 1 && tok(j) == b"!" {
+                    j += 1;
+                } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
+            let angle = (start..k).fold(0i32, |d, j| {
+                if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
+                    d
+                } else if tok(j) == b"<" {
+                    d + 1
+                } else if tok(j) == b">" {
+                    d - 1
+                } else {
+                    d
+                }
+            });
+            if block && angle > 0 {
+                stack.push(2);
+                continue;
+            }
+            stack.push(u8::from(block));
+            start = k + 1;
+        } else if toks[k].0 == 1 && t == b"}" {
+            if stack.pop() != Some(2) {
+                start = k + 1;
+            }
+        } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
+            start = k + 1;
+        } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
+            m[k] = true;
+        }
+    }
+    m
+}
+
+/// Whether a text may have an item hoist_parts_at moves (each of its lines looked at alone)
+fn hoist_gate(src: &str) -> bool {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
     let kws = hoist_kws;
@@ -4673,15 +5558,20 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (nor an item after a `{` / `;` / `}` on its line, `fn main() { fn g() {} g() }`: looked for here too, so that
     // whether it is moved does not depend on the rest of the source having an indented item (prep's incremental path
     // preprocesses a source of the changed chunks and the others' skeletons))
-    if !indented
-        && !(PM_EXPANDED.load(std::sync::atomic::Ordering::Relaxed) && src.contains(PM_MARK))
-        && !src.contains("const _")
-        && !has_inline_item(src)
-    {
+    indented
+        || (PM_EXPANDED.load(std::sync::atomic::Ordering::Relaxed) && src.contains(PM_MARK))
+        || src.contains("const _")
+        || has_inline_item(src)
+}
+
+/// depth: 名前を変えてやり直した回数 (壊れたソースで名前の変更が止まらないときは 8 回で止める)
+fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crates: &[String], mut spans: Option<&mut MacroSpans>, prefix: Option<&HoistPrefix>) -> Option<(String, Vec<(usize, String)>)> {
+    // (a prefix's lines may have them too: the whole text's are the prefix's and src's)
+    if !hoist_gate(src) && !prefix.is_some_and(|p| hoist_gate(p.text())) {
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     // (記号のトークンは 1 byte)
     let is_sym = |k: usize, c: &[u8]| toks[k].0 == 1 && s[toks[k].1] == c[0];
@@ -4735,7 +5625,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         0
     };
     // トップレベルのアイテムの名前 (入れ子のアイテムを外に出すとぶつかるもの)
-    let mut top_names: Vec<Vec<u8>> = vec![];
+    let mut top_names: LSet<&[u8]> = LSet::default();
     let mut k = 0;
     while k < toks.len() {
         let t = tok(k);
@@ -4752,7 +5642,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             if depth == 0 && nest == 0 && matches!(t, b"fn" | b"struct" | b"enum" | b"const" | b"static" | b"union" | b"trait" | b"type") && k + 1 < toks.len() {
                 let nk = if t == b"static" && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
                 if nk < toks.len() && toks[nk].0 == 0 {
-                    top_names.push(tok(nk).to_vec());
+                    top_names.insert(tok(nk));
                 }
             }
             let in_body = fn_bodies.last().is_some_and(|&(d, _)| depth > d);
@@ -5155,11 +6045,18 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     let mut rename_ns: Vec<u8> = vec![];
     let mut existing_names: Option<LSet<&[u8]>> = None;
     let mut stable_names = StableHoist::new(s, &toks, if owner_names.is_none() { crates } else { &[] });
+    // (each name's nested items, (their number, their block) in order: a crate's text has hundreds of them)
+    let mut same_name: LMap<&[u8], Vec<(usize, usize)>> = LMap::default();
+    for (j, (m, c, _)) in nested_names.iter().enumerate() {
+        same_name.entry(m.as_slice()).or_default().push((j, *c));
+    }
+    let mut body_close: Option<LMap<usize, usize>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
+        let same = &same_name[n.as_slice()];
         // (an item of a crate's item: named from its place, whether or not another has its name here)
-        let dup = nested_names.iter().enumerate().any(|(j, (m, c, _))| j != i && m == n && c != b) || top_names.contains(n);
-        let stable = stable_names.suffix(&nested_names, i, dup);
+        let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
+        let stable = stable_names.suffix(same, i, dup, n, *b);
         if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
             continue;
         }
@@ -5182,19 +6079,29 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             None
         };
-        if let Some((open, close)) = bodies.iter().find(|x| x.0 == *b).copied().or_else(|| close_of(*b).map(|c| (*b, c))) {
+        let body_close = body_close.get_or_insert_with(|| {
+            let mut m = LMap::default();
+            for &(open, close) in &bodies {
+                m.entry(open).or_insert(close);
+            }
+            m
+        });
+        if let Some((open, close)) = body_close.get(b).map(|&c| (*b, c)).or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
             // Items with the same original name in one scope can occupy separate namespaces.
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.
-            let first = nested_names[..i].iter().position(|(name, block, _)| name == n && block == b).unwrap_or(i);
+            let first = same.iter().find(|x| x.1 == *b).map_or(i, |x| x.0);
             match &stable {
                 Some(suffix) => nn.extend_from_slice(suffix),
                 None => nn.extend_from_slice(format!("__h{first}").as_bytes()),
             }
             // Avoid capturing any identifier already present in a declaration or a use.
+            // (the new name has `__h` and ends in a digit or `_`: only such identifiers can be it)
             let existing = existing_names.get_or_insert_with(|| toks.iter().filter(|t| t.0 == 0)
-                .map(|&(_, a, b)| &s[a..b]).collect());
-            while existing.contains(nn.as_slice()) { nn.push(b'_'); }
+                .map(|&(_, a, b)| &s[a..b])
+                .filter(|w| w.last().is_some_and(|c| c.is_ascii_digit() || *c == b'_') && w.windows(3).any(|x| x == b"__h"))
+                .collect());
+            while existing.contains(nn.as_slice()) || prefix.is_some_and(|p| p.existing().contains(nn.as_slice())) { nn.push(b'_'); }
             renames.push((open, close, n.clone(), nn));
             rename_ns.push(*ns);
         }
@@ -5209,12 +6116,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             .map(|r| r.2.as_slice()).collect();
         let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern, &|k| !item_pattern(k)) };
         let mut local_toks = vec![false; toks.len()];
+        let unscoped_names: LSet<&[u8]> = renames.iter().filter(|r| !lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
         for k in 0..toks.len() {
             if !(toks[k].0 == 0 && tok(k) == b"let") {
                 continue;
             }
             let nk = if k + 1 < toks.len() && tok(k + 1) == b"mut" { k + 2 } else { k + 1 };
-            if nk >= toks.len() || toks[nk].0 != 0 || !renames.iter().any(|r| !lifted_anons.contains(&r.0) && r.2.as_slice() == tok(nk)) {
+            if nk >= toks.len() || toks[nk].0 != 0 || !unscoped_names.contains(tok(nk)) {
                 continue;
             }
             // A constructor or a path in a pattern refers to the item, including on subsequent
@@ -5335,86 +6243,19 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         };
         // (nor a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` beside a nested `fn len`: the
         // method the `.len()` calls keep their name for)
-        let member_decl = {
-            let mut m = vec![false; toks.len()];
-            // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
-            // `impl L<{ 1 + 1 }> {`, after which the header goes on)
-            let mut stack: Vec<u8> = vec![];
-            let mut start = 0usize;
-            for k in 0..toks.len() {
-                let t = tok(k);
-                if toks[k].0 == 1 && t == b"{" {
-                    // (a header that starts with `impl` / `trait`, past its attributes and `pub` / `unsafe`; not
-                    // `fn f() -> impl Tr {`)
-                    let mut j = start;
-                    while j < k {
-                        if toks[j].0 == 1 && matches!(tok(j), b"#" | b"(") {
-                            let (open, close): (&[u8], &[u8]) = if tok(j) == b"#" { (b"[", b"]") } else { (b"(", b")") };
-                            let mut d = 0i32;
-                            j += usize::from(tok(j) == b"#");
-                            while j < k {
-                                if tok(j) == open {
-                                    d += 1;
-                                } else if tok(j) == close {
-                                    d -= 1;
-                                    if d <= 0 {
-                                        break;
-                                    }
-                                }
-                                j += 1;
-                            }
-                            j += 1;
-                        } else if toks[j].0 == 1 && tok(j) == b"!" {
-                            j += 1;
-                        } else if toks[j].0 == 0 && matches!(tok(j), b"pub" | b"unsafe" | b"default") {
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
-                    let angle = (start..k).fold(0i32, |d, j| {
-                        if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
-                            d
-                        } else if tok(j) == b"<" {
-                            d + 1
-                        } else if tok(j) == b">" {
-                            d - 1
-                        } else {
-                            d
-                        }
-                    });
-                    if block && angle > 0 {
-                        stack.push(2);
-                        continue;
-                    }
-                    stack.push(u8::from(block));
-                    start = k + 1;
-                } else if toks[k].0 == 1 && t == b"}" {
-                    if stack.pop() != Some(2) {
-                        start = k + 1;
-                    }
-                } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
-                    start = k + 1;
-                } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
-                    m[k] = true;
-                }
-            }
-            m
-        };
+        let member_decl = hoist_member_decls(s, &toks);
         // (and a type's path to such a member, `Self::len()` / `L::len(&l)`: the member, as its declaration keeps its
         // name. A module's `inner::len` is the nested item still)
         // (a type's name, also as a crate's sources have it after their items took the crate's name, `zmij__Table`
         // (`const EXTRA_SHIFT: usize = ExpShiftTable::EXTRA_SHIFT;` in a fn of zmij's): a part of it starts in upper case)
         let type_name = |n: &[u8]| (0..n.len()).any(|i| n[i].is_ascii_uppercase() && (i == 0 || (i >= 2 && &n[i - 2..i] == b"__")));
-        let members: Vec<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
+        let members: LSet<&[u8]> = (0..toks.len()).filter(|&k| member_decl[k]).map(|k| tok(k)).collect();
         let member_ref = |k: usize| {
-            !members.is_empty()
-                && members.contains(&tok(k))
-                && k >= 3
+            k >= 3
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
                 && toks[k - 3].0 == 0
+                && (members.contains(tok(k)) || prefix.is_some_and(|p| p.members().contains(tok(k))))
                 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
         };
         let mut variant_ref = |k: usize| {
@@ -5430,22 +6271,38 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             let name = tok(owner);
             name == b"Self" || (toks[owner].0 == 0 && type_name(name)
-                && variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
-                    .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k)))
+                && (variants.get_or_insert_with(|| enum_variant_decls(s, &toks)).iter()
+                    .any(|&(en, variant)| tok(en) == name && tok(variant) == tok(k))
+                    || prefix.is_some_and(|p| p.variants().contains(&(name, tok(k))))))
         };
-        for (ri, r) in renames.iter().enumerate() {
-            let anon_local = lifted_anons.contains(&r.0);
-            let mut k = r.0 + 1;
-            while k < r.1 {
+        // (each block once, with the names its renames change: a crate's text has hundreds of renames, many in one
+        // block. A token's candidates are in the order of the renames, as `at`'s sort keeps them)
+        let mut blocks: Vec<(usize, usize, LMap<&[u8], Vec<usize>>)> = vec![];
+        {
+            let mut block_at: LMap<usize, usize> = LMap::default();
+            for (ri, r) in renames.iter().enumerate() {
+                let e = *block_at.entry(r.0).or_insert_with(|| {
+                    blocks.push((r.0, r.1, LMap::default()));
+                    blocks.len() - 1
+                });
+                blocks[e].2.entry(r.2.as_slice()).or_default().push(ri);
+            }
+        }
+        for (open, close, names) in &blocks {
+            let anon_local = lifted_anons.contains(open);
+            for k in open + 1..*close {
+                if toks[k].0 != 0 {
+                    continue;
+                }
+                let Some(ris) = names.get(tok(k)) else { continue };
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
                 // Labels and lifetime parameters have their own namespace, including raw labels.
                 let before = &s[..toks[k].1];
-                if toks[k].0 == 0 && tok(k) == r.2 && !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
+                if !before.ends_with(b"'") && !before.ends_with(b"'r#") && !no_item[k] && !member_decl[k] && !member_ref(k) && !qualified
                     && !number_suffix(s, toks[k].1) && !after_path(k) && !variant_ref(k) && !hoist_field_label(&toks, s, k) && !assoc_binding_key(&toks, s, k) {
-                    at.push((k, ri));
+                    at.extend(ris.iter().map(|&ri| (k, ri)));
                 }
-                k += 1;
             }
         }
         // (同じトークンに複数あれば、その位置を囲むいちばん内側の block のもの: Rust の名前の見え方と同じ。
@@ -5559,6 +6416,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::new();
+        let track = spans.is_some() || tracks_tokens(s.len()) || prefix.is_some();
         for &(k, ri) in &at {
             let t = toks[k];
             while let Some(&(a, b, cri)) = captures.get(next_capture).filter(|c| c.0 < t.1) {
@@ -5569,7 +6427,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 out.extend_from_slice(&s[last..a]);
                 out.extend_from_slice(&renames[cri].3);
                 last = b;
-                if spans.is_some() {
+                if track {
                     edits.push((a, b, renames[cri].3.len()));
                 }
             }
@@ -5578,7 +6436,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 let attr = format!("#[link_name = \"{}\"] ", String::from_utf8_lossy(&renames[ri].2));
                 out.extend_from_slice(attr.as_bytes());
                 last = toks[st].1;
-                if spans.is_some() {
+                if track {
                     edits.push((last, last, attr.len()));
                 }
             }
@@ -5589,14 +6447,14 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 out.extend_from_slice(tok(k));
                 out.extend_from_slice(b": ");
                 last = toks[first].1;
-                if spans.is_some() {
+                if track {
                     edits.push((last, last, tok(k).len() + 2));
                 }
             }
             out.extend_from_slice(&s[last..t.1]);
             out.extend_from_slice(&renames[ri].3);
             last = t.2;
-            if spans.is_some() {
+            if track {
                 edits.push((t.1, t.2, renames[ri].3.len()));
             }
         }
@@ -5607,7 +6465,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             out.extend_from_slice(&s[last..a]);
             out.extend_from_slice(&renames[cri].3);
             last = b;
-            if spans.is_some() {
+            if track {
                 edits.push((a, b, renames[cri].3.len()));
             }
         }
@@ -5620,13 +6478,17 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         if owner_names.is_none() && (renamed.as_str() == src || redo >= 8) {
             return hoist_plain(s, &moves, |a| anon_moves.get(&a).and_then(|open| anon_traits.get(open).map(Vec::as_slice)));
         }
+        note_rewrite(s, renamed.as_bytes(), &edits);
+        if let Some(p) = prefix {
+            p.edits.borrow_mut().push(edits.clone());
+        }
         if let Some(spans) = spans.as_deref_mut() {
             spans.rewrite(edits);
         }
         if owner_names.is_some() {
             return Some((renamed, vec![]));
         }
-        return match hoist_parts_at(&renamed, redo + 1, None, crates, spans) {
+        return match hoist_parts_at(&renamed, redo + 1, None, crates, spans, prefix) {
             Some(r) => Some(r),
             None => Some((renamed, vec![])),
         };
@@ -5654,7 +6516,27 @@ fn hoist_plain<'a>(s: &[u8], moves: &[(usize, usize)], scope: impl Fn(usize) -> 
             }
         }
     }
+    note_blanking(s, &out, moves.to_vec());
     Some((String::from_utf8(out).ok()?, parts))
+}
+
+/// note_rewrite for a text whose ranges (any order, overlapping) were blanked in place
+fn note_blanking(old: &[u8], new: &[u8], mut ranges: Vec<(usize, usize)>) {
+    if !tracks_tokens(old.len()) {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut edits: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match edits.last_mut() {
+            Some(e) if a <= e.1 => {
+                e.1 = e.1.max(b);
+                e.2 = e.1 - e.0;
+            }
+            _ => edits.push((a, b, b - a)),
+        }
+    }
+    note_rewrite(old, new, &edits);
 }
 
 /// `thread_local! { static N: T = init; }` を、スレッドごとの値 (`__exr_tls_slot`、遅延初期化) を指す鍵と `N.with(|v| ..)` を持つ unit struct にする
@@ -5669,7 +6551,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     // (the tokens a..b; none when b <= a: `thread_local! { static X: ]` has no type before its end)
     let text = |a: usize, b: usize| -> String { if b <= a { String::new() } else { String::from_utf8_lossy(&s[toks[a].1..toks[b - 1].2]).into_owned() } };
@@ -5677,6 +6559,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
     let mut last = 0;
     let mut k = 0;
     let mut edits = Vec::new();
+    let mut tok_edits = Vec::new();
     while k < toks.len() {
         let is_tl = toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"thread_local".as_slice() && is_sym(k + 1, b'!');
         if !is_tl || !(is_sym(k + 2, b'{') || is_sym(k + 2, b'(')) {
@@ -5827,6 +6710,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         for _ in 0..s[a..end].iter().filter(|&&c| c == b'\n').count() {
             out.push('\n');
         }
+        tok_edits.push((a, end, out.len() - at));
         if let Some(spans) = spans.as_deref() {
             origins.insert(0, (0, spans.at(a)));
             edits.push((a, end, out.len() - at, origins));
@@ -5838,6 +6722,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         return None;
     }
     out.push_str(&src[last..]);
+    note_rewrite(s, out.as_bytes(), &tok_edits);
     if let Some(spans) = spans {
         for (start, end, len, origins) in edits.into_iter().rev() {
             spans.replace(start, end - start, len, origins);
@@ -5862,8 +6747,17 @@ pub fn trait_scopes(src: &str) -> Vec<(u32, u32, Vec<String>)> {
 #[cold]
 #[inline(never)]
 pub fn root_traits(src: &str) -> Vec<String> {
+    root_traits_in(src, &tokenize(src.as_bytes()))
+}
+
+/// root_traits, with src's tokens (`tokenize(src)`)
+pub fn root_traits_in(src: &str, toks: &[(u8, usize, usize)]) -> Vec<String> {
+    root_traits_depth(src, toks).0
+}
+
+/// root_traits_in, of the tokens of a part of src that starts at the root, and the depth of braces at its end
+pub fn root_traits_depth(src: &str, toks: &[(u8, usize, usize)]) -> (Vec<String>, i32) {
     let s = src.as_bytes();
-    let toks = tokenize(s);
     let mut out = vec![];
     let mut depth = 0i32;
     for k in 0..toks.len() {
@@ -5878,7 +6772,7 @@ pub fn root_traits(src: &str) -> Vec<String> {
             out.push(String::from_utf8_lossy(&s[toks[k + 1].1..toks[k + 1].2]).into_owned());
         }
     }
-    out
+    (out, depth)
 }
 
 /// trait_scopes, with whether src contains `mod` already known (one search of the text for both uses)
@@ -5938,6 +6832,266 @@ pub fn selected_trait_scopes(
     resolve_trait_scopes::<true>(src, tokens, root_module, crates, selected)
 }
 
+/// A scope of resolve_trait_scopes at its tokens: its `{` (None for the root's) and its `}` (usize::MAX where none
+/// closes it: the last token's place)
+pub type TraitPlace = (Option<usize>, usize, Vec<String>);
+
+/// What resolve_trait_scopes reads of a source's tokens (its skeleton): each `{` and `}`, and each word it looks at
+/// (`mod`, `trait`, `struct`, `enum`, `union`, `type`, `use`) with what it reads around one: whether a `pub` is
+/// before it, the two tokens after it and, after a `use`, the tokens to its `;`. The other tokens it passes over.
+/// Two sources of one skeleton have the same scopes, at the same of its entries: an edit that writes none of these (a
+/// statement in a body, a field, a comment) keeps them. (the skeleton's bytes, and each entry's token)
+pub fn trait_scope_skeleton(src: &str, toks: &[(u8, usize, usize)]) -> (Vec<u8>, Vec<u32>) {
+    let s = src.as_bytes();
+    let mut out = Vec::with_capacity(toks.len() / 4);
+    let mut at = Vec::new();
+    let put = |out: &mut Vec<u8>, k: usize| {
+        let (kind, a, z) = toks[k];
+        out.push(kind);
+        out.extend_from_slice(&((z - a) as u32).to_le_bytes());
+        out.extend_from_slice(&s[a..z]);
+    };
+    for (k, &(kind, a, z)) in toks.iter().enumerate() {
+        if kind == 1 && z == a + 1 && matches!(s[a], b'{' | b'}') {
+            out.push(s[a]);
+            at.push(k as u32);
+            continue;
+        }
+        if kind != 0 || !matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use") {
+            continue;
+        }
+        out.push(b'w');
+        put(&mut out, k);
+        out.push(pub_before(toks, s, k) as u8);
+        let next = (k + 3).min(toks.len());
+        out.push((next - k - 1) as u8);
+        for j in k + 1..next {
+            put(&mut out, j);
+        }
+        if &s[a..z] == b"use" {
+            let mut end = k + 1;
+            while end < toks.len() && !(toks[end].0 == 1 && toks[end].2 == toks[end].1 + 1 && s[toks[end].1] == b';') {
+                end += 1;
+            }
+            out.extend_from_slice(&((end - k - 1) as u32).to_le_bytes());
+            for j in k + 1..end {
+                put(&mut out, j);
+            }
+            out.push((end < toks.len()) as u8);
+        }
+        at.push(k as u32);
+    }
+    (out, at)
+}
+
+/// selected_trait_scopes's scopes at their tokens (TraitPlace)
+pub fn selected_trait_places(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitPlace> {
+    if selected.is_empty() {
+        return vec![];
+    }
+    trait_scope_places::<true>(src, tokens, root_module, crates, selected)
+}
+
+/// Places as the entries of their skeleton (trait_scope_skeleton's `at`), as bytes: None where one is at a token that
+/// is no entry's
+pub fn trait_places_bytes(places: &[TraitPlace], at: &[u32]) -> Option<Vec<u8>> {
+    let entry = |k: usize| at.binary_search(&u32::try_from(k).ok()?).ok().map(|e| e as u32);
+    let mut out = Vec::new();
+    out.extend_from_slice(&(places.len() as u32).to_le_bytes());
+    for (open, close, traits) in places {
+        let open = match open {
+            None => u32::MAX,
+            Some(k) => entry(*k)?,
+        };
+        let close = if *close == usize::MAX { u32::MAX } else { entry(*close)? };
+        out.extend_from_slice(&open.to_le_bytes());
+        out.extend_from_slice(&close.to_le_bytes());
+        out.extend_from_slice(&(traits.len() as u32).to_le_bytes());
+        for t in traits {
+            out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            out.extend_from_slice(t.as_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// trait_places_bytes read back, at the tokens of a source of the same skeleton (`at` its entries' tokens)
+pub fn trait_places_of(b: &[u8], at: &[u32]) -> Option<Vec<TraitPlace>> {
+    fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+        let v = b.get(*pos..*pos + n)?;
+        *pos += n;
+        Some(v)
+    }
+    fn u32_at(b: &[u8], pos: &mut usize) -> Option<u32> {
+        Some(u32::from_le_bytes(take(b, pos, 4)?.try_into().ok()?))
+    }
+    let pos = &mut 0;
+    let token = |e: u32| at.get(e as usize).map(|&k| k as usize);
+    let n = u32_at(b, pos)? as usize;
+    let mut out = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let (open, close, count) = (u32_at(b, pos)?, u32_at(b, pos)?, u32_at(b, pos)? as usize);
+        let open = if open == u32::MAX { None } else { Some(token(open)?) };
+        let close = if close == u32::MAX { usize::MAX } else { token(close)? };
+        let mut traits = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let len = u32_at(b, pos)? as usize;
+            traits.push(std::str::from_utf8(take(b, pos, len)?).ok()?.to_owned());
+        }
+        out.push((open, close, traits));
+    }
+    (*pos == b.len()).then_some(out)
+}
+
+/// Places (TraitPlace) as the source ranges of TraitScope: (line, column in chars) of their tokens
+pub fn trait_place_positions(src: &str, toks: &[(u8, usize, usize)], places: Vec<TraitPlace>) -> Vec<TraitScope> {
+    // (the places' token offsets in order, each one's line counted from the one before it)
+    let offset = |k: usize| toks[k.min(toks.len() - 1)].1;
+    let mut offsets: Vec<usize> = places.iter().filter_map(|&(open, close, _)| Some([offset(open?), offset(close)])).flatten().collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let b = src.as_bytes();
+    let (mut at, mut line) = (0, 1u32);
+    let lines: Vec<u32> = offsets.iter().map(|&o| {
+        line += count_newlines(&b[at..o]) as u32;
+        at = o;
+        line
+    }).collect();
+    let position = |k: usize| {
+        let o = offset(k);
+        let line = lines[offsets.binary_search(&o).unwrap_or_default()];
+        let start = b[..o].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        (line, src[start..o].chars().count() as u32)
+    };
+    places.into_iter().map(|(open, close, traits)| match open {
+        None => ((1, 0), (u32::MAX, u32::MAX), traits),
+        Some(open) => (position(open), position(close), traits),
+    }).collect()
+}
+
+/// The (line, column in chars) of each byte offset of src, the lines counted once in offset order
+fn offset_positions(src: &str, offsets: &[usize]) -> Vec<(u32, u32)> {
+    let mut sorted = offsets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let b = src.as_bytes();
+    let (mut at, mut line) = (0, 1u32);
+    let lines: Vec<u32> = sorted.iter().map(|&o| {
+        line += count_newlines(&b[at..o]) as u32;
+        at = o;
+        line
+    }).collect();
+    offsets.iter().map(|&o| {
+        let line = lines[sorted.binary_search(&o).unwrap_or_default()];
+        let start = b[..o].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        (line, src[start..o].chars().count() as u32)
+    }).collect()
+}
+
+/// Places (TraitPlace) of a source of two parts, as bytes: the own part's tokens first (`own` of them, the other
+/// part starting at a line's start, after `lines` lines), then another's that is the same at each read. A place at an
+/// own token is kept as its entry of the own part's skeleton (`at`), as trait_places_bytes keeps it; one at the other
+/// part's as its position there (`scopes`: trait_place_positions of the places), its line less the own part's. None
+/// where an own token is no entry's
+pub fn trait_part_places_bytes(places: &[TraitPlace], scopes: &[TraitScope], at: &[u32], own: usize, lines: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(places.len() as u32).to_le_bytes());
+    for ((open, close, traits), (from, to, _)) in places.iter().zip(scopes) {
+        let mut end = |k: usize, (l, c): (u32, u32)| -> Option<()> {
+            if k < own {
+                out.push(1);
+                out.extend_from_slice(&(at.binary_search(&u32::try_from(k).ok()?).ok()? as u32).to_le_bytes());
+            } else {
+                out.push(2);
+                out.extend_from_slice(&l.checked_sub(lines)?.to_le_bytes());
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            Some(())
+        };
+        match open {
+            None => out.push(0),
+            Some(k) => {
+                end(*k, *from)?;
+                end(*close, *to)?;
+            }
+        }
+        out.extend_from_slice(&(traits.len() as u32).to_le_bytes());
+        for t in traits {
+            out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            out.extend_from_slice(t.as_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// trait_part_places_bytes read back as scopes (TraitScope), for a source whose own part has the same skeleton (its
+/// tokens `own_toks`, `at` its entries' tokens, `lines` its lines) and whose other part is the same
+pub fn trait_part_scopes_of(b: &[u8], src: &str, own_toks: &[(u8, usize, usize)], at: &[u32], lines: u32) -> Option<Vec<TraitScope>> {
+    fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+        let v = b.get(*pos..*pos + n)?;
+        *pos += n;
+        Some(v)
+    }
+    fn u32_at(b: &[u8], pos: &mut usize) -> Option<u32> {
+        Some(u32::from_le_bytes(take(b, pos, 4)?.try_into().ok()?))
+    }
+    // (an end: an own token's offset, or a position in the other part)
+    enum End {
+        Own(usize),
+        At(u32, u32),
+    }
+    let pos = &mut 0;
+    let end = |pos: &mut usize, tag: u8| -> Option<End> {
+        match tag {
+            1 => {
+                let k = *at.get(u32_at(b, pos)? as usize)? as usize;
+                Some(End::Own(own_toks.get(k)?.1))
+            }
+            2 => Some(End::At(u32_at(b, pos)?.checked_add(lines)?, u32_at(b, pos)?)),
+            _ => None,
+        }
+    };
+    let n = u32_at(b, pos)? as usize;
+    let mut ends: Vec<Option<(End, End)>> = Vec::with_capacity(n.min(1 << 16));
+    let mut traits_of = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let tag = *take(b, pos, 1)?.first()?;
+        ends.push(match tag {
+            0 => None,
+            _ => {
+                let from = end(pos, tag)?;
+                let tag = *take(b, pos, 1)?.first()?;
+                Some((from, end(pos, tag)?))
+            }
+        });
+        let count = u32_at(b, pos)? as usize;
+        let mut traits = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let len = u32_at(b, pos)? as usize;
+            traits.push(std::str::from_utf8(take(b, pos, len)?).ok()?.to_owned());
+        }
+        traits_of.push(traits);
+    }
+    if *pos != b.len() {
+        return None;
+    }
+    let offsets: Vec<usize> = ends.iter().flatten().flat_map(|(a, z)| [a, z]).filter_map(|e| match e {
+        End::Own(o) => Some(*o),
+        End::At(..) => None,
+    }).collect();
+    let mut own_at = offset_positions(src, &offsets).into_iter();
+    let mut place = |e: &End| match *e {
+        End::Own(_) => own_at.next().unwrap_or_default(),
+        End::At(l, c) => (l, c),
+    };
+    Some(ends.iter().zip(traits_of).map(|(e, traits)| match e {
+        None => ((1, 0), (u32::MAX, u32::MAX), traits),
+        Some((a, z)) => (place(a), place(z), traits),
+    }).collect())
+}
+
 #[test]
 fn private_dependency_module_cannot_shadow_the_crate_import() {
     let source = "\
@@ -5965,6 +7119,21 @@ pub mod consumer {
 fn resolve_trait_scopes<const LEXICAL: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitScope> {
+    let own;
+    let toks: &[(u8, usize, usize)] = match src_toks {
+        Some(t) => t,
+        None => {
+            own = tokenize(src.as_bytes());
+            &own
+        }
+    };
+    let places = trait_scope_places::<LEXICAL>(src, Some(toks), root_module, crates, selected);
+    trait_place_positions(src, toks, places)
+}
+
+fn trait_scope_places<const LEXICAL: bool>(
+    src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
+) -> Vec<TraitPlace> {
     let s = src.as_bytes();
     let own;
     let toks: &[(u8, usize, usize)] = match src_toks {
@@ -6151,7 +7320,7 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
                 scopes.push(module);
             } else {
                 let slot = visible.len();
-                blocks.push((k, toks.len() - 1, *scopes.last().unwrap()));
+                blocks.push((k, usize::MAX, *scopes.last().unwrap()));
                 visible.push(Vec::new());
                 scopes.push(slot);
             }
@@ -6207,28 +7376,89 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
     // Explicit imports of non-trait types can shadow traits from a glob.
     type TypeImport = (usize, Vec<u8>, bool);
     let mut type_imports: Vec<TypeImport> = Vec::new();
+    // (scope, name, resolved trait, by a glob, public)
+    type Imported = (usize, Vec<u8>, String, bool, bool);
+    let mut imported: Vec<Imported> = vec![];
+    // (the tables the fixed point reads, by scope (a slot: slot_of of a module) and name, each list in its table's
+    // order: the passes look an entry up where they scanned the table)
+    let mut traits_at: LMap<(usize, &[u8]), ()> = LMap::default();
+    for (name, scope, _) in &traits {
+        traits_at.insert((slot_of(*scope), name.as_slice()), ());
+    }
+    let mut types_at: LMap<(usize, &[u8]), Vec<bool>> = LMap::default();
+    for (name, scope, public) in &types {
+        types_at.entry((slot_of(*scope), name.as_slice())).or_default().push(*public);
+    }
+    let mut keys_in: LMap<usize, Vec<usize>> = LMap::default();
+    for (k, (_, scope, _, _)) in keys.iter().enumerate() {
+        keys_in.entry(slot_of(*scope)).or_default().push(k);
+    }
+    // (a module path's child modules: the modules one name longer)
+    let mut children_of: LMap<&[Vec<u8>], Vec<usize>> = LMap::default();
+    for (target, (path, ..)) in mods.iter().enumerate() {
+        if let Some((_, parent)) = path.split_last() {
+            children_of.entry(parent).or_default().push(target);
+        }
+    }
+    // (a pass's: its aliases, type imports and imported traits by scope and name)
+    #[derive(Default)]
+    struct Ix<'a> {
+        alias_at: LMap<(usize, &'a [u8]), Vec<usize>>,
+        alias_in: LMap<usize, Vec<usize>>,
+        type_import_at: LMap<(usize, &'a [u8]), Vec<bool>>,
+        imported_at: LMap<(usize, &'a [u8]), Vec<usize>>,
+        imported_in: LMap<usize, Vec<usize>>,
+    }
+    fn index<'a>(aliases: &'a [ModuleAlias], type_imports: &'a [TypeImport], imported: &'a [Imported]) -> Ix<'a> {
+        let mut ix = Ix::default();
+        for (k, alias) in aliases.iter().enumerate() {
+            ix.alias_at.entry((alias.scope, alias.name.as_slice())).or_default().push(k);
+            ix.alias_in.entry(alias.scope).or_default().push(k);
+        }
+        for (scope, name, public) in type_imports {
+            ix.type_import_at.entry((*scope, name.as_slice())).or_default().push(*public);
+        }
+        for (k, (scope, name, ..)) in imported.iter().enumerate() {
+            ix.imported_at.entry((*scope, name.as_slice())).or_default().push(k);
+            ix.imported_in.entry(*scope).or_default().push(k);
+        }
+        ix
+    }
+    // (the first of a scope's aliases of a name that is no glob's, or else the first: min_by_key(glob) of the scan)
+    let first_alias = |aliases: &[ModuleAlias], ix: &Ix, scope: usize, name: &[u8], ok: &dyn Fn(&ModuleAlias) -> bool| {
+        let mut found: Option<usize> = None;
+        for &k in ix.alias_at.get(&(scope, name)).map_or(&[][..], Vec::as_slice) {
+            let alias = &aliases[k];
+            if !ok(alias) {
+                continue;
+            }
+            if !alias.glob {
+                return Some(alias.target);
+            }
+            found.get_or_insert(k);
+        }
+        found.map(|k| aliases[k].target)
+    };
     let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
     let child_module = |module, name: &[u8]| {
         let mut path = module_path(module).to_vec();
         path.push(name.to_vec());
         mod_of_path(&path)
     };
-    let module_binding = |aliases: &[ModuleAlias], from, module, name: &[u8]| {
+    let module_binding = |aliases: &[ModuleAlias], ix: &Ix, from, module, name: &[u8]| {
         child_module(module, name)
             .filter(|&target| accessible(from, module, mods[target].3))
-            .or_else(|| aliases.iter()
-                .filter(|alias| alias.scope == slot_of(module) && alias.name == name && accessible(from, module, alias.public))
-                .min_by_key(|alias| alias.glob).map(|alias| alias.target))
+            .or_else(|| first_alias(aliases, ix, slot_of(module), name, &|alias| accessible(from, module, alias.public)))
     };
-    let imported_module = |aliases: &[ModuleAlias], import: &Import| {
+    let imported_module = |aliases: &[ModuleAlias], ix: &Ix, import: &Import| {
         let walk = |module, path: &[Vec<u8>]| {
-            path.iter().try_fold(module, |module, name| module_binding(aliases, import.module, module, name))
+            path.iter().try_fold(module, |module, name| module_binding(aliases, ix, import.module, module, name))
         };
         let mut scope = import.scope;
         if let Some((first, rest)) = import.path.split_first() {
             loop {
-                if let Some(alias) = aliases.iter().filter(|alias| alias.scope == scope && &alias.name == first).min_by_key(|alias| alias.glob) {
-                    return walk(alias.target, rest);
+                if let Some(target) = first_alias(aliases, ix, scope, first, &|_| true) {
+                    return walk(target, rest);
                 }
                 if scope <= root_slot {
                     break;
@@ -6244,73 +7474,84 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             })
         })
     };
-    // (scope, name, resolved trait, by a glob, public)
-    let mut imported: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
     // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
-    let named_in = |imported: &[(usize, Vec<u8>, String, bool, bool)], aliases: &[ModuleAlias], type_imports: &[TypeImport], sc, n: &[u8]| {
+    let named_in = |imported: &[Imported], aliases: &[ModuleAlias], ix: &Ix, sc, n: &[u8]| {
         n != b"_" && (
-            traits.iter().any(|(t, tsc, _)| slot_of(*tsc) == sc && t == n)
-            || imported.iter().any(|(isc, i, _, glob, _)| *isc == sc && i == n && !glob)
-            || LEXICAL && (types.iter().any(|(name, scope, _)| slot_of(*scope) == sc && name == n)
-                || type_imports.iter().any(|(scope, name, _)| *scope == sc && name == n)
-                || aliases.iter().any(|alias| alias.scope == sc && alias.name == n && !alias.glob))
+            traits_at.contains_key(&(sc, n))
+            || ix.imported_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !imported[k].3))
+            || LEXICAL && (types_at.contains_key(&(sc, n))
+                || ix.type_import_at.contains_key(&(sc, n))
+                || ix.alias_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !aliases[k].glob)))
         )
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
     for _ in 0..max_passes {
-        let mut next: Vec<(usize, Vec<u8>, String, bool, bool)> = vec![];
+        let ix = index(&aliases, &type_imports, &imported);
+        let mut next: Vec<Imported> = vec![];
+        let mut next_at: LMap<(usize, Vec<u8>, String), usize> = LMap::default();
         let mut next_aliases = Vec::new();
         let mut next_type_imports = Vec::new();
         for import in &uses {
-            let Some(m) = (if LEXICAL { imported_module(&aliases, import) } else { resolve(import.module, &import.path) }) else { continue };
+            let Some(m) = (if LEXICAL { imported_module(&aliases, &ix, import) } else { resolve(import.module, &import.path) }) else { continue };
             let glob = import.name == b"*";
             if LEXICAL && glob {
                 let parent = module_path(m);
-                next_aliases.extend(mods.iter().enumerate().filter_map(|(target, (path, _, _, public))| {
-                    let [name] = path.strip_prefix(parent)? else { return None };
+                next_aliases.extend(children_of.get(parent).map_or(&[][..], Vec::as_slice).iter().filter_map(|&target| {
+                    let (path, _, _, public) = &mods[target];
+                    let name = path.last()?;
                     accessible(import.module, m, *public).then(|| ModuleAlias {
                         scope: import.scope, name: name.clone(), target, public: import.public, glob,
                     })
                 }));
-                next_aliases.extend(aliases.iter().filter(|alias| {
-                    alias.scope == slot_of(m) && accessible(import.module, m, alias.public)
+                next_aliases.extend(ix.alias_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &aliases[k]).filter(|alias| {
+                    accessible(import.module, m, alias.public)
                 }).map(|alias| ModuleAlias {
                     scope: import.scope, name: alias.name.clone(), target: alias.target, public: import.public, glob,
                 }));
             } else if LEXICAL && import.binding != b"_" {
-                if let Some(target) = module_binding(&aliases, import.module, m, &import.name) {
+                if let Some(target) = module_binding(&aliases, &ix, import.module, m, &import.name) {
                     next_aliases.push(ModuleAlias { scope: import.scope, name: import.binding.clone(), target, public: import.public, glob });
-                } else if types.iter().any(|(name, scope, public)| *scope == m && name == &import.name && accessible(import.module, m, *public))
-                    || type_imports.iter().any(|(scope, name, public)| *scope == slot_of(m) && name == &import.name && accessible(import.module, m, *public))
+                } else if types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
+                    || ix.type_import_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
                 {
                     next_type_imports.push((import.scope, import.binding.clone(), import.public));
                 }
             }
-            let effective = || imported.iter().filter(|(scope, name, _, from_glob, public)| {
-                *scope == slot_of(m) && accessible(import.module, m, *public)
-                    && !(*from_glob && named_in(&imported, &aliases, &type_imports, *scope, name))
+            let shown = |k: &usize| {
+                let (scope, name, _, from_glob, public) = &imported[*k];
+                accessible(import.module, m, *public)
+                    && !(*from_glob && named_in(&imported, &aliases, &ix, *scope, name))
                     && (name != b"_" || LEXICAL && glob)
-            });
+            };
             let found: Vec<(Vec<u8>, String)> = if glob {
-                let mut bindings = keys.iter().filter(|(_, sc, public, _)| *sc == m && accessible(import.module, m, *public))
+                let mut bindings = keys_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &keys[k])
+                    .filter(|(_, _, public, _)| accessible(import.module, m, *public))
                     .map(|(name, _, _, key)| (name.to_vec(), key.clone())).collect::<Vec<_>>();
-                bindings.extend(effective().map(|(_, name, key, _, _)| (name.clone(), key.clone())));
+                bindings.extend(ix.imported_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().filter(|k| shown(k))
+                    .map(|&k| (imported[k].1.clone(), imported[k].2.clone())));
                 bindings
-            } else if traits.iter().any(|(name, sc, _)| *name == import.name && *sc == m) {
-                keys.iter().filter(|(name, sc, public, _)| *sc == m && *name == import.name && accessible(import.module, m, *public))
+            } else if traits_at.contains_key(&(slot_of(m), import.name.as_slice())) {
+                keys_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &keys[k])
+                    .filter(|(name, _, public, _)| *name == import.name && accessible(import.module, m, *public))
                     .map(|(_, _, _, key)| (import.binding.clone(), key.clone())).collect()
             } else {
-                effective().filter(|(_, name, _, _, _)| *name == import.name)
-                    .map(|(_, _, key, _, _)| (import.binding.clone(), key.clone())).collect()
+                ix.imported_at.get(&(slot_of(m), import.name.as_slice())).map_or(&[][..], Vec::as_slice).iter().filter(|k| shown(k))
+                    .map(|&k| (import.binding.clone(), imported[k].2.clone())).collect()
             };
             for (name, key) in found {
-                match next.iter_mut().find(|(scope, n, k, _, _)| *scope == import.scope && *n == name && *k == key) {
-                    Some(entry) => {
+                let at = (import.scope, name, key);
+                match next_at.get(&at) {
+                    Some(&k) => {
+                        let entry = &mut next[k];
                         entry.3 &= glob;
                         entry.4 |= import.public;
                     }
-                    None => next.push((import.scope, name, key, glob, import.public)),
+                    None => {
+                        next_at.insert(at.clone(), next.len());
+                        let (scope, name, key) = at;
+                        next.push((scope, name, key, glob, import.public));
+                    }
                 }
             }
         }
@@ -6322,28 +7563,20 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
         if next == imported && next_aliases == aliases && next_type_imports == type_imports {
             break;
         }
+        drop(ix);
         imported = next;
         aliases = next_aliases;
         type_imports = next_type_imports;
     }
+    let ix = index(&aliases, &type_imports, &imported);
     for (scope, name, key, glob, _) in &imported {
-        if !(*glob && named_in(&imported, &aliases, &type_imports, *scope, name)) && !visible[*scope].contains(key) {
+        if !(*glob && named_in(&imported, &aliases, &ix, *scope, name)) && !visible[*scope].contains(key) {
             visible[*scope].push(key.clone());
         }
     }
-    let newlines: Vec<_> = src.match_indices('\n').map(|(at, _)| at).collect();
-    let position = |k: usize| {
-        let offset = toks[k.min(toks.len() - 1)].1;
-        let before = newlines.partition_point(|&at| at < offset);
-        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
-        (1 + before as u32, src[start..offset].chars().count() as u32)
-    };
-    let ranges = std::iter::once((0, toks.len(), root_slot))
-        .chain(mods.iter().enumerate().map(|(i, m)| (m.1, m.2, i)));
-    let mut out: Vec<_> = ranges.map(|(open, close, slot)| {
-        let (start, end) = if slot == root_slot { ((1, 0), (u32::MAX, u32::MAX)) } else { (position(open), position(close)) };
-        (start, end, visible[slot].clone())
-    }).collect();
+    let ranges = std::iter::once((None, usize::MAX, root_slot))
+        .chain(mods.iter().enumerate().map(|(i, m)| (Some(m.1), m.2, i)));
+    let mut out: Vec<TraitPlace> = ranges.map(|(open, close, slot)| (open, close, visible[slot].clone())).collect();
     let mut inherited: Vec<_> = (0..visible.len()).collect();
     for (i, (open, close, parent)) in blocks.into_iter().enumerate() {
         let slot = root_slot + 1 + i;
@@ -6354,10 +7587,11 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             inherited[slot] = parent;
         } else {
             own.extend(visible[parent].iter().cloned());
-            out.push((position(open), position(close), own.clone()));
+            out.push((Some(open), close, own.clone()));
             visible[slot] = own;
         }
     }
+    // (by the opening token, the root's first: the order of their places)
     out.sort_by_key(|&(start, _, _)| start);
     if LEXICAL && out.iter().all(|(_, _, traits)| traits.is_empty()) {
         out.clear();
@@ -6434,12 +7668,19 @@ fn trait_import_scopes(
         }
     };
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
-    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src.as_bytes()).collect();
+    // (the line and the column in chars of a token; the tokens are asked for in order: the column of the last one
+    // asked for on the same line is counted on from)
+    let last = std::cell::Cell::new((usize::MAX, 0usize, 0u32));
     let position = |i: usize| {
         let offset = tokens[i].1;
         let before = newlines.partition_point(|&at| at < offset);
         let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
-        (1 + before as u32, src[start..offset].chars().count() as u32)
+        let (line, from, col) = last.get();
+        let (from, col) = if line == before && from <= offset { (from, col) } else { (start, 0) };
+        let col = col + bytes[from..offset].iter().filter(|&&c| (c & 0xC0) != 0x80).count() as u32;
+        last.set((before, offset, col));
+        (1 + before as u32, col)
     };
     let end_of_source = (1 + newlines.len() as u32, u32::MAX);
     let mut scopes: Vec<UseScope> = vec![((1, 0), end_of_source, 0)];
@@ -6555,7 +7796,7 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
     };
     let text = |k: usize| toks.get(k).map_or(&b""[..], |&(_, lo, hi)| &s[lo..hi]);
     let is_sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
-    let newlines: Vec<usize> = src.match_indices('\n').map(|(at, _)| at).collect();
+    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src.as_bytes()).collect();
     let line_of = |k: usize| (newlines.partition_point(|&at| at < toks[k].1) + 1) as u32;
     let mut previous = (0u32, 0usize, 0u32);
     let mut position_of = |k: usize| {
@@ -6776,6 +8017,7 @@ pub(crate) fn use_walk_leaves(
 ) -> usize {
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut path = prefix.clone();
+    // (path is prefix and what follows it: put back to prefix by its length, not copied again)
     let mut absolute = absolute_prefix;
     while j < end {
         let t = tk(j);
@@ -6790,7 +8032,7 @@ pub(crate) fn use_walk_leaves(
                     let local = if as_x { tk(j + 2).to_vec() } else { prefix.last().cloned().unwrap_or_default() };
                     leaf(out.len(), true, absolute);
                     out.push((prefix.clone(), local));
-                    path = prefix.clone();
+                    path.truncate(prefix.len());
                     absolute = absolute_prefix;
                     j += if as_x { 3 } else { 1 };
                     continue;
@@ -6802,7 +8044,7 @@ pub(crate) fn use_walk_leaves(
                     let alias = tk(j + 1).to_vec();
                     leaf(out.len(), false, absolute);
                     out.push((path.clone(), alias));
-                    path = prefix.clone();
+                    path.truncate(prefix.len());
                     absolute = absolute_prefix;
                     j += 2;
                     continue;
@@ -6816,7 +8058,7 @@ pub(crate) fn use_walk_leaves(
                 let last = path.last().cloned().unwrap_or_default();
                 leaf(out.len(), false, absolute);
                 out.push((path.clone(), last));
-                path = prefix.clone();
+                path.truncate(prefix.len());
                 absolute = absolute_prefix;
             }
         } else if t == b":" {
@@ -6824,7 +8066,7 @@ pub(crate) fn use_walk_leaves(
             j += 1;
         } else if t == b"{" {
             j = use_walk_leaves(toks, s, j + 1, end, path.clone(), absolute, out, leaf);
-            path = prefix.clone();
+            path.truncate(prefix.len());
             absolute = absolute_prefix;
         } else if t == b"}" {
             return j + 1;
@@ -6835,11 +8077,11 @@ pub(crate) fn use_walk_leaves(
                 out.push((path.clone(), b"*".to_vec()));
             }
             if t != b"," {
-                path = prefix.clone();
+                path.truncate(prefix.len());
             }
             j += 1;
             if t == b"," {
-                path = prefix.clone();
+                path.truncate(prefix.len());
                 absolute = absolute_prefix;
             }
         }
@@ -6868,7 +8110,7 @@ pub fn rename_module_collisions_in(src: &str, crates: &[String]) -> Option<Strin
 /// 元の桁 = 桁 - ずれ (その行で桁が col 以上の最後の項)
 /// A cheap filter before resolving or tokenizing a possible module function.
 pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) -> bool {
-    src.match_indices(module).any(|(at, name)| {
+    match_indices_mm(src, module).any(|(at, name)| {
         let rest = src[at + name.len()..].trim_ascii_start();
         let Some(tail) = rest.strip_prefix("::") else {
             return rest.starts_with('/') || rest.strip_prefix(':')
@@ -6877,6 +8119,16 @@ pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) 
         let tail = tail.trim_ascii_start();
         tail.starts_with(['{', '/']) || tail.strip_prefix("r#").unwrap_or(tail).starts_with(function)
     })
+}
+
+/// hay.match_indices(pat) of a str pattern, by memmem: the same matches, left to right and none overlapping (an empty
+/// pattern by std's, whose matches are at char boundaries)
+pub(crate) fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    let empty = pat.is_empty();
+    let by_std = empty.then(|| hay.match_indices(pat)).into_iter().flatten();
+    let by_memmem = (!empty).then(|| memchr::memmem::find_iter(hay.as_bytes(), pat.as_bytes()).map(move |at| (at, &hay[at..at + pat.len()])))
+        .into_iter().flatten();
+    by_std.chain(by_memmem)
 }
 
 /// Whether a `use` renames an item of std (`use std::cell::LazyCell as Lazy;`), or brings one whose name another std fn
@@ -7242,6 +8494,16 @@ pub fn rename_module_collisions_fix(src: &str, crates: &[String], fix: &mut Vec<
     rename_module_collisions_pass(src, crates, fix, true, None)
 }
 
+/// A token's kind, length (to 255) and first two bytes in one word: tokens of one kind and text have the same, and
+/// tokens with the same are of one kind and, but for the length's limit and the bytes past the second, one text
+#[inline(always)]
+const fn tok_tag(kind: u8, t: &[u8]) -> u32 {
+    let len = if t.len() > 255 { 255 } else { t.len() as u32 };
+    let b0 = if !t.is_empty() { t[0] as u32 } else { 0 };
+    let b1 = if t.len() > 1 { t[1] as u32 } else { 0 };
+    (kind as u32) << 24 | len << 16 | b0 << 8 | b1
+}
+
 fn rename_module_collisions_pass(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
@@ -7270,13 +8532,16 @@ fn rename_module_collisions_pass(
                 && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
-    let mut toks = tokenize(s);
+    let mut toks = tokenize_shared(s);
     let unraw = if raw_alias_tokens { join_raw_alias_tokens(s, &mut toks) } else { LSet::default() };
     // (`assoc_binding_key` of the tokens below, from the scopes of all of them once the scans back run long)
     let angle_scopes_cell = AngleScopes::default();
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
-    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
-    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    // (each token's kind, length and first bytes in a word (tok_tag): the scans below compare it, not the token and its
+    // text, a word read per token where most are not the one looked for)
+    let tags: Vec<u32> = toks.iter().map(|t| tok_tag(t.0, &s[t.1..t.2])).collect();
+    let is_sym = |k: usize, c: u8| tags[k] == tok_tag(1, &[c]);
+    let is_id = |k: usize, w: &[u8]| tags[k] == tok_tag(0, w) && tok(k) == w;
     // モジュール: (名前の列 (パス), 開き `{`, 閉じ `}`)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![]; // (mods の番号, 開いたときの深さ)
@@ -7320,14 +8585,18 @@ fn rename_module_collisions_pass(
     }
     let scope_of = |k: usize| -> usize { scope_tab[k] };
     // (`{` のトークン → それを開くモジュール、パス → モジュール)
-    let mut open_of: LMap<usize, usize> = LMap::default();
+    // (by the `{` token, in order: the loop below reads the tokens in order, and finds each by a cursor, not a
+    //  lookup for every token)
+    let mut opens: Vec<(usize, usize)> = mods.iter().enumerate().map(|(i, m)| (m.1, i)).collect();
+    opens.sort_by_key(|o| o.0);
+    let mut next_open = 0;
     let mut mod_of_path: LMap<Vec<Vec<u8>>, usize> = LMap::default();
     for (i, m) in mods.iter().enumerate() {
-        open_of.insert(m.1, i);
         if !mod_of_path.contains_key(&m.0) {
             mod_of_path.insert(m.0.clone(), i);
         }
     }
+    let trie = ModTrie::new(&mods);
     // 各スコープのトップレベルのアイテムの名前 (そのスコープの深さの `fn x` / `struct X` など)
     let mut defs: Vec<(Vec<u8>, usize, usize)> = vec![]; // (名前, スコープ, 名前のトークン)
     let mut extern_close: Vec<i32> = vec![];
@@ -7336,7 +8605,16 @@ fn rename_module_collisions_pass(
     let mut scope_depth: Vec<(usize, i32)> = vec![(usize::MAX, 0)];
     let mut k = 0;
     while k < toks.len() {
-        if let Some(&m) = open_of.get(&k) {
+        while next_open < opens.len() && opens[next_open].0 < k {
+            next_open += 1;
+        }
+        // (the last of a `{` that opens two, as the map this was kept the one put last)
+        let mut opened = None;
+        while next_open < opens.len() && opens[next_open].0 == k {
+            opened = Some(opens[next_open].1);
+            next_open += 1;
+        }
+        if let Some(m) = opened {
             depth += 1;
             scope_depth.push((m, depth));
             k += 1;
@@ -7433,7 +8711,10 @@ fn rename_module_collisions_pass(
             j += 1;
         }
     }
-    let in_crate = |m: usize| -> bool { m != usize::MAX && mods[m].0.first().is_some_and(|r| crates.iter().any(|c| c.as_bytes() == r.as_slice())) };
+    // (whether each module is of one of the crates, and that crate's root module and node: read once, not by a scan of
+    // the crates at each path)
+    let in_crate_v: Vec<bool> = mods.iter().map(|m| m.0.first().is_some_and(|r| crates.iter().any(|c| c.as_bytes() == r.as_slice()))).collect();
+    let in_crate = |m: usize| -> bool { m != usize::MAX && in_crate_v[m] };
     // (each name's scopes, read once (a scan of all the definitions per name is quadratic in a crate of many items):
     // the first scope defining it, whether another scope does too, whether one that is not the root does)
     let mut scopes_of: LMap<&[u8], (usize, bool, bool)> = LMap::default();
@@ -7499,14 +8780,19 @@ fn rename_module_collisions_pass(
     }
     // (the definitions in the type namespace, a struct / enum / union / trait / type alias: (scope, name). A fn, const or
     // static is a value, which a path's first segment never names)
-    let ty_defs: LSet<(usize, Vec<u8>)> =
-        defs.iter().filter(|d| d.2 >= 1 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(d.2 - 1, w))).map(|d| (d.1, d.0.clone())).collect();
+    let ty_defs: LSet<(usize, &[u8])> =
+        defs.iter().filter(|d| d.2 >= 1 && [&b"struct"[..], b"enum", b"union", b"trait", b"type"].iter().any(|w| is_id(d.2 - 1, w))).map(|d| (d.1, d.0.as_slice())).collect();
     // (a dependency under another name, `common = { package = "crypto-common" }` (rustc's `--extern common=..`): the
     //  entry `digest:common=crypto_common` of crates, `:common=crypto_common` for the root of the source (a bin's).
     //  As in rustc's extern prelude, every module of that crate sees the name, after its own names; the crate keeps its
     //  own name everywhere. (the crate's root: its module, or usize::MAX, the name) → the crate's module)
-    let crate_root = |m: usize| -> usize { if in_crate(m) { mod_of_path.get(&vec![mods[m].0[0].clone()]).copied().unwrap_or(usize::MAX) } else { usize::MAX } };
-    let mut ext_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
+    let croot_v: Vec<(usize, Option<u32>)> = (0..mods.len()).map(|m| if in_crate(m) {
+        (trie.get(ModTrie::ROOT, &mods[m].0[..1]).unwrap_or(usize::MAX), trie.walk(ModTrie::ROOT, &mods[m].0[..1]))
+    } else {
+        (usize::MAX, None)
+    }).collect();
+    let crate_root = |m: usize| -> usize { if m == usize::MAX { usize::MAX } else { croot_v[m].0 } };
+    let mut ext_alias: LMap<(usize, &[u8]), usize> = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
         let Some((alias, target)) = rest.split_once('=') else { continue };
@@ -7523,87 +8809,78 @@ fn rename_module_collisions_pass(
                     continue;
                 }
             }
-            ext_alias.insert((root, alias.as_bytes().to_vec()), t);
+            ext_alias.insert((root, alias.as_bytes()), t);
         }
     }
     // (the module path a path from the extern prelude of the crate of scope `from` names: `common::block` →
     //  `crypto_common::block`)
-    let ext_path = |from: usize, segs: &[Vec<u8>]| -> Option<Vec<Vec<u8>>> {
+    // (as the module it names, if one: Some(None) where the path is the crate's but no module)
+    let ext_path = |from: usize, segs: &[Vec<u8>]| -> Option<Option<usize>> {
         if ext_alias.is_empty() {
             return None;
         }
-        let t = *ext_alias.get(&(crate_root(from), segs.first()?.clone()))?;
-        let mut p = mods[t].0.clone();
-        p.extend(segs[1..].iter().cloned());
-        Some(p)
+        let t = *ext_alias.get(&(crate_root(from), segs.first()?.as_slice()))?;
+        Some(trie.get(trie.node(t), &segs[1..]))
     };
     // モジュールのパス (`crate::a::b` / `a::b` / `self` / `super`) → mods の番号
+    // (the paths as ModTrie's nodes: from's module's, and its crate's root module's, joined with segments without being
+    // built)
     let resolve_mod = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
-        let mut base: Vec<Vec<u8>> = if from == usize::MAX { vec![] } else { mods[from].0.clone() };
+        let mut base: u32 = trie.node(from);
         // (クレートのモジュールの中の `crate::` はそのモジュール)
-        let croot: Vec<Vec<u8>> = if in_crate(from) { vec![mods[from].0[0].clone()] } else { vec![] };
+        let croot: Option<u32> = if from == usize::MAX { None } else { croot_v[from].1 };
         let mut rest = segs;
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
-            base = croot.clone();
+            base = croot.unwrap_or(ModTrie::ROOT);
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"super") {
             // Follow explicit parent scopes before looking for imported modules there.
             while rest.first().is_some_and(|x| x.as_slice() == b"super") {
-                base.pop();
+                base = trie.parent(base);
                 rest = &rest[1..];
             }
         } else {
             // (相対パスで見つからなければ crate からとみなす)
-            let mut rel = base.clone();
-            rel.extend(rest.iter().cloned());
-            let hit = mod_of_path.get(&rel).copied();
+            let hit = trie.get(base, rest);
             // (a name of the crate's extern prelude, unless the scope binds the first name in the type namespace itself:
             // a module of that name (whose re-exports the path may go on through, `common::inner` with `pub use
             // crate::local::inner;` in it), or a type. Another crate's module of the name, which the root of the source
             // holds, is none of the crate's; a fn of the name is a value)
             if !ext_alias.is_empty() && !rest.is_empty() && rest.len() == segs.len() {
                 let own = |m: usize| !(crate_root(from) == usize::MAX && in_crate(m));
-                let mut first = base.clone();
-                first.push(segs[0].clone());
-                let local = mod_of_path.get(&first).copied().is_some_and(own) || ty_defs.contains(&(from, segs[0].clone()));
+                let local = trie.get(base, &segs[..1]).is_some_and(own) || ty_defs.contains(&(from, segs[0].as_slice()));
                 if !local {
                     if let Some(p) = ext_path(from, segs) {
-                        return mod_of_path.get(&p).copied();
+                        return p;
                     }
                 }
             }
             if let Some(i) = hit {
                 return Some(i);
             }
-            if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") {
-                let mut first = base.clone();
-                first.push(rest[0].clone());
-                if mod_of_path.contains_key(&first) {
-                    return None;
-                }
+            if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") && trie.get(base, &rest[..1]).is_some() {
+                return None;
             }
-            if !croot.is_empty() {
-                let mut rel = croot.clone();
-                rel.extend(rest.iter().cloned());
-                if let Some(i) = mod_of_path.get(&rel).copied() {
-                    return Some(i);
-                }
+            if let Some(croot) = croot
+                && let Some(i) = trie.get(croot, rest)
+            {
+                return Some(i);
             }
-            base = vec![];
+            base = ModTrie::ROOT;
         }
-        base.extend(rest.iter().cloned());
-        if base.is_empty() {
+        // (the empty path: the root of the source)
+        if base == ModTrie::ROOT && rest.is_empty() {
             return Some(usize::MAX);
         }
-        mod_of_path.get(&base).copied()
+        trie.get(base, rest)
     };
     // (a path from `::` (`::common::block`, edition 2018 on): the name of the crate's extern prelude, else a crate's
     // module; never a module or alias of the scope's. Then the crate root's module, as edition 2015 reads it)
     let resolve_lead = |from: usize, segs: &[Vec<u8>]| -> Option<usize> {
         match ext_path(from, segs) {
-            Some(p) => mod_of_path.get(&p).copied(),
+            Some(p) => p,
             // (the crate's module by its own name: not through the names the root of the source (a bin) gives crates,
             // which are the bin's alone)
             None => mod_of_path.get(segs).copied().or_else(|| {
@@ -7626,6 +8903,8 @@ fn rename_module_collisions_pass(
     // `use crate::geom::shape;`. (scope, the name used) → the module, so `u::calls()` is `util::calls()`)
     let mut mod_alias: LMap<(usize, Vec<u8>), usize> = LMap::default();
     let mut use_ranges = Vec::new();
+    // (each one's tree, use_walk_in's: walked once, read again below)
+    let mut walked: Vec<(Vec<(Vec<Vec<u8>>, Vec<u8>)>, Vec<usize>)> = Vec::new();
     let mut glob_uses = Vec::new();
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
@@ -7675,18 +8954,14 @@ fn rename_module_collisions_pass(
         use_ranges.push((k, e));
         let mut items = vec![];
         let mut selfs = vec![];
-        if uses_atomic {
-            use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
-        } else {
-            use_walk(&toks, s, k + 1, e, vec![], &mut items);
-        }
+        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         // (in the module's own braces (or at the root), or in a block inside them)
         let own = if sc == usize::MAX { usize::MAX } else { mods[sc].1 };
         let block = block_of[k];
         let lead = use_lead(k);
-        for (i, (path, local)) in items.into_iter().enumerate() {
+        for (i, (path, local)) in items.iter().enumerate() {
             if local.as_slice() == b"*" {
-                glob_uses.push((sc, k, path, pub_before(&toks, s, k), lead));
+                glob_uses.push((sc, k, path.clone(), pub_before(&toks, s, k), lead));
                 continue;
             }
             if uses_spin_hint && local.as_slice() != b"_" && !path.is_empty() {
@@ -7697,20 +8972,20 @@ fn rename_module_collisions_pass(
             }
             if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
-                if let Some(m) = (if lead { resolve_lead(sc, &path) } else { resolve_mod(sc, &path) }).filter(|&m| importable_module(sc, m)) {
+                if let Some(m) = (if lead { resolve_lead(sc, path) } else { resolve_mod(sc, path) }).filter(|&m| importable_module(sc, m)) {
                     match close_at.get(&block) {
                         // (and its module: a `mod` declared in the block does not see it)
                         Some(&close) if block != own => {
                             if !lead && let [name] = path.as_slice() && name == b"atomic" {
                                 atomic_module_aliases.insert(block_alias.len());
                             }
-                            block_alias.push((block, close, local, m, sc));
+                            block_alias.push((block, close, local.clone(), m, sc));
                         }
                         _ => {
                             if pub_before(&toks, s, k) {
                                 alias_pub.push((sc, local.clone()));
                             }
-                            mod_alias.insert((sc, local), m);
+                            mod_alias.insert((sc, local.clone()), m);
                         }
                     }
                 } else if path.len() > 1 && (path.first() == path.last()
@@ -7720,10 +8995,11 @@ fn rename_module_collisions_pass(
                     // `pub use common::typenum::consts`.
                     || path.last().is_some_and(|name| module_names.contains(name.as_slice())))
                 {
-                    deferred_module_imports.push((k, path, local));
+                    deferred_module_imports.push((k, path.clone(), local.clone()));
                 }
             }
         }
+        walked.push((items, selfs));
         k = e + 1;
     }
     // (a path at token `at` in scope `from`: its first segment through the aliases, the innermost block's first)
@@ -7907,7 +9183,7 @@ fn rename_module_collisions_pass(
             matches!(path.as_slice(), [name] if name == b"atomic")
                 && !use_lead(*at) && local_atomic_type(scope_of(*at), *at, b"atomic").is_some()
         })
-        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), &[], spans.as_deref_mut())
+        && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&[b"atomic".as_slice()].into_iter().collect()), &[], spans.as_deref_mut(), None)
     {
         return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
     }
@@ -7939,9 +9215,7 @@ fn rename_module_collisions_pass(
                 .or_else(|| names.mod_alias.get(&(from, f.clone())).copied())
         });
         if let Some(m) = alias {
-            let mut p = mods[m].0.clone();
-            p.extend(segs[1..].iter().cloned());
-            return if segs.len() == 1 { Some(m) } else { mod_of_path.get(&p).copied() };
+            return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
         }
         resolve_mod(from, segs)
     };
@@ -7970,7 +9244,7 @@ fn rename_module_collisions_pass(
                 mods: &mods,
                 mod_pub: &mod_pub,
                 vis: &vis,
-                mod_of_path: &mod_of_path,
+                trie: &trie,
                 mod_alias: &mod_alias,
                 block_alias: &block_alias,
                 globs: $g,
@@ -8341,11 +9615,8 @@ fn rename_module_collisions_pass(
     }
     drop(sync_names);
     let use_names = names_with!(&final_globs, &no_imports);
-    for &(k, e) in &use_ranges {
+    for (&(k, _), (mut items, selfs)) in use_ranges.iter().zip(std::mem::take(&mut walked)) {
         let sc = scope_of(k);
-        let mut items = vec![];
-        let mut selfs = vec![];
-        use_walk_in(&toks, s, k + 1, e, vec![], &mut items, &mut selfs);
         if !sync_aliases.is_empty() {
             for (path, _) in &mut items {
                 if let Some(full) = resolve_sync(k, path, use_lead(k), &use_names, &sync_aliases) {
@@ -8686,7 +9957,7 @@ fn rename_module_collisions_pass(
                 .filter(|(block, _)| *block != usize::MAX && *block != module_brace(scope_of(*block + 1)))
                 .map(|(_, name)| name.as_slice()).collect();
             if rename_local_owners && !local_names.is_empty() && pending_variants.iter().any(|(_, _, _, path, _, _)| path.len() == 1 && local_names.contains(path[0].as_slice()))
-                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), &[], spans.as_deref_mut())
+                && let Some((renamed, _)) = hoist_parts_at(src, 0, Some(&local_names), &[], spans.as_deref_mut(), None)
             {
                 return rename_module_collisions_pass(&renamed, crates, fix, false, spans).or(Some(renamed));
             }
@@ -8843,6 +10114,12 @@ fn rename_module_collisions_pass(
     for i in &block_imports {
         interest.insert(name_hash(&i.2));
     }
+    // (block_imports of each name, in their order: the scans below for a name read only the name's)
+    let mut imports_by_name: LMap<&[u8], Vec<usize>> = LMap::default();
+    for (i, b) in block_imports.iter().enumerate() {
+        imports_by_name.entry(b.2.as_slice()).or_default().push(i);
+    }
+    let block_imports_of = |n: &[u8]| imports_by_name.get(n).map_or(&[][..], |v| v.as_slice()).iter().map(|&i| &block_imports[i]);
     // (the names as the rewrite sees them: through globs, by namespace, with what `use` imports)
     let names = names_with!(&final_globs, &imp_map);
     let local_tok;
@@ -8867,7 +10144,7 @@ fn rename_module_collisions_pass(
             let sc = scope_of(k);
             let n = tok(k);
             matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
-                && !block_imports.iter().any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
+                && !block_imports_of(n).any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
         };
         local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
     }
@@ -8972,7 +10249,7 @@ fn rename_module_collisions_pass(
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
                         let local = local_value_block(name, k, sc);
-                        let blk = block_imports.iter().filter(|b| {
+                        let blk = block_imports_of(name).filter(|b| {
                             b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
                                 && local.is_none_or(|start| start < b.0)
                         }).max_by_key(|b| b.0).map(|b| b.3.clone());
@@ -9050,10 +10327,7 @@ fn rename_module_collisions_pass(
         // (nor a method's `fn find(&self ..)` in an impl / trait beside a module's `fn find`: only the item is renamed.
         // A fn nested in a body is renamed with its calls, as before)
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
-        // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
-        // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
-        let binding = assoc_binding_key_in(&toks, s, k, &angle_scopes_cell);
-        if prev_dot || prev_path || assoc_def || method_def || binding {
+        if prev_dot || prev_path || assoc_def || method_def {
             k += 1;
             continue;
         }
@@ -9068,6 +10342,12 @@ fn rename_module_collisions_pass(
             k += 1;
             continue;
         }
+        // (nor an associated type's name in a binding, `TryStream<Error = Error>`: the trait's `Error`, not io's that
+        // a `use std::io::Error` brings; its value after the `=` is read as any type is (futures-util))
+        if assoc_binding_key_in(&toks, s, k, &angle_scopes_cell) {
+            k += 1;
+            continue;
+        }
         let mut segs: Vec<Vec<u8>> = vec![tok(k).to_vec()];
         let mut jj = k;
         while jj < j {
@@ -9079,7 +10359,7 @@ fn rename_module_collisions_pass(
             let nearest = defs.iter().filter(|&&(start, end, module)| start < k && k < end && module == sc).map(|d| d.0).max();
             nearest.is_some_and(|at| {
                 !block_alias.iter().chain(&block_mods).any(|&(start, end, ref name, _, module)| at < start && start < k && k < end && module == sc && name.as_slice() == tok(k))
-                    && !block_imports.iter().any(|&(start, end, ref name, _, module, ns)| at < start && start < k && k < end && module == sc && ns & NS_TYPE != 0 && name.as_slice() == tok(k))
+                    && !block_imports_of(tok(k)).any(|&(start, end, ref name, _, module, ns)| at < start && start < k && k < end && module == sc && ns & NS_TYPE != 0 && name.as_slice() == tok(k))
             })
         });
         if block_type && j > k {
@@ -9122,7 +10402,7 @@ fn rename_module_collisions_pass(
             || segs[0] == b"path" && segs[1] == b"Iter")
         {
             let first = segs[0].as_slice();
-            let binding = block_imports.iter().filter(|b| {
+            let binding = block_imports_of(first).filter(|b| {
                 b.0 < k && k < b.1 && b.2 == first && b.4 == sc && b.5 & NS_TYPE != 0
             }).max_by_key(|b| b.0);
             let source_block = block_alias.iter().chain(&block_mods).filter(|b| {
@@ -9366,7 +10646,7 @@ fn rename_module_collisions_pass(
             };
             if !leading && j == k && w != NS_TYPE && !block_values.is_empty()
                 && let Some(at) = local_value_block(n, k, sc)
-                && !block_imports.iter().any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
+                && !block_imports_of(n).any(|b| at < b.0 && b.0 < k && k < b.1 && b.4 == sc && b.5 & NS_VALUE != 0 && b.2 == n)
             {
                 k += 1;
                 continue;
@@ -9379,10 +10659,10 @@ fn rename_module_collisions_pass(
                     return None;
                 }
                 let of = |b: &&(usize, usize, Vec<u8>, Vec<u8>, usize, u8)| b.0 < k && k < b.1 && b.2 == n && b.4 == sc;
-                if !block_imports.iter().any(|b| of(&b)) {
+                if !block_imports_of(n).any(|b| of(&b)) {
                     return None;
                 }
-                let find = |ns: u8| block_imports.iter().filter(|b| of(b) && b.5 & ns != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
+                let find = |ns: u8| block_imports_of(n).filter(|b| of(b) && b.5 & ns != 0).max_by_key(|b| b.0).map(|b| b.3.clone());
                 if prim || w == NS_TYPE && matches!(n, b"atomic" | b"spin_loop_hint") {
                     find(NS_TYPE)
                 } else if w == NS_TYPE {
@@ -9502,7 +10782,7 @@ fn rename_module_collisions_pass(
                 if record_variant_paths.is_empty() || !record_variant_paths.contains(name) { return true; }
                 // A block-local unit variant can have the same written path as a record
                 // variant in another scope. Use the namespace of the visible alias.
-                let local_ns = block_imports.iter().filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
+                let local_ns = block_imports_of(n).filter(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc)
                     .max_by_key(|b| b.0).map(|b| b.5);
                 if local_ns.or_else(|| import_ns.get(&(sc, n.to_vec())).copied()) == Some(NS_VALUE) { return true; }
                 let Some(&end) = close_at.get(&after) else { return false };
@@ -9605,6 +10885,7 @@ fn rename_module_collisions_pass(
     let mut out = Vec::with_capacity(s.len() + repl.len() * 8);
     let mut last = 0;
     let mut edits = Vec::new();
+    let track = spans.is_some() || tracks_tokens(s.len());
     // (桁のずれ: 今の行と、その行の行頭の out の位置、ずれの合計)
     let (mut line, mut line_start, mut cum, mut scanned) = (1u32, 0usize, 0i32, 0usize);
     // (行頭からの文字数: 前に数えた所から数え足す)
@@ -9617,17 +10898,10 @@ fn rename_module_collisions_pass(
         out.extend_from_slice(&s[last..st]);
         out.extend_from_slice(t);
         last = en;
-        if spans.is_some() {
+        if track {
             edits.push((st, en, t.len()));
         }
-        while scanned < out.len() {
-            if out[scanned] == b'\n' {
-                line += 1;
-                line_start = scanned + 1;
-                cum = 0;
-            }
-            scanned += 1;
-        }
+        advance_lines(&out, &mut scanned, &mut line, &mut line_start, &mut cum);
         let d = t.len() as i32 - (en - st) as i32;
         if d != 0 {
             cum += d;
@@ -9643,6 +10917,7 @@ fn rename_module_collisions_pass(
         }
     }
     out.extend_from_slice(&s[last..]);
+    note_rewrite(s, &out, &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }
@@ -9665,13 +10940,31 @@ pub fn flatten_modules_fix(src: &str, crates: &[String], fix: &mut Vec<(u32, u32
 pub(crate) fn flatten_modules_fix_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
+    let pre = flatten_modules_paths_with_spans(src, crates, fix, spans.as_deref_mut());
+    flatten_modules_core_with_spans(pre.as_deref().unwrap_or(src), crates, fix, spans).or(pre)
+}
+
+/// The first passes of flatten_modules_fix_with_spans: the paths through a crate's std aliases and through module
+/// aliases written in full (None: none). The others (flatten_modules_core_with_spans) are on its result
+pub(crate) fn flatten_modules_paths_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>,
+) -> Option<String> {
     // Both rewrites require a use declaration. Share its presence check before reading
     // any paths, since most source chunks contain only function bodies.
-    if !src.contains("use") { return flatten_modules_fix_in(src, crates, fix, spans); }
+    if !src.contains("use") {
+        return None;
+    }
     let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    let aliased = expand_module_aliases_with_spans(src, spans.as_deref_mut());
-    flatten_modules_fix_in(aliased.as_deref().unwrap_or(src), crates, fix, spans).or(aliased).or(std_alias)
+    expand_module_aliases_with_spans(src, spans).or(std_alias)
+}
+
+/// The later passes of flatten_modules_fix_with_spans: the modules' names renamed where they collide, and the
+/// modules flattened
+pub(crate) fn flatten_modules_core_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>,
+) -> Option<String> {
+    flatten_modules_fix_in(src, crates, fix, spans)
 }
 
 /// A module imported by a `use` (`use crate::arch::generic::memchr as generic;`, `use crate::arch::{generic::packedpair}`):
@@ -9687,7 +10980,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tk = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let is_id = |k: usize| k < toks.len() && toks[k].0 == 0;
@@ -9721,6 +11014,9 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     if declared_in.is_empty() {
         return None;
     }
+    // (the names declared, and with the block each is declared in: asked for each name a `use` imports)
+    let declared_names: LSet<&[u8]> = declared_in.iter().map(|&(n, _)| n).collect();
+    let declared_at: LSet<(&[u8], Option<usize>)> = declared_in.iter().copied().collect();
     // (the innermost block around token k: a module's body, or a function's for a `use` in it. The `{`s still open
     // before k, read forward as k grows (the `use`s are asked in order): the innermost of them that a `}` closes.
     // Looking through every block for each `use` was quadratic in a program of many modules)
@@ -9792,6 +11088,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         v
     };
     let mut bindings = None;
+    let mut name_paths: Option<LMap<&[u8], Vec<usize>>> = None;
     for &(k, e, sc, ref binds) in &uses {
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
@@ -9813,7 +11110,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
-            let declared = declared_in.iter().any(|&(n, _)| n == last.as_slice());
+            let declared = declared_names.contains(last.as_slice());
             let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;
@@ -9824,7 +11121,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             //  use parse::{parse, ..};` beside `mod parse;`, whose `parse` in `use parse::parse_rfc3339;` stays the
             //  module. Where the scope declares none, it is the module imported: `use std::error;` in the program's `mod
             //  error` makes `error::Error` there std's)
-            if declared_in.iter().any(|&(n, o)| n == alias.as_slice() && o == sc.map(|s| s.0)) {
+            if declared_at.contains(&(alias.as_slice(), sc.map(|s| s.0))) {
                 continue;
             }
             // (from `::` as the `use` is: `use ::common::inner as i;`, `::common::inner::hi()`)
@@ -9855,7 +11152,22 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             }).get(alias.as_slice());
             // (the `use` is a module's own, not a function body's: `self::imp::..` in that module names it)
             let in_module = sc.is_none_or(|x| ranges.contains(&x));
-            for t in lo..hi {
+            // (only the tokens that are the name followed by `::`, in order: looking at every token of the scope for
+            // each name imported was most of the preparation of a program with many dependencies' modules)
+            let at = name_paths.get_or_insert_with(|| {
+                let mut by_name: LMap<&[u8], Vec<usize>> = LMap::default();
+                for t in 0..toks.len() {
+                    if is_id(t) && is_sym(t + 1, b':') && is_sym(t + 2, b':') {
+                        by_name.entry(tk(t)).or_default().push(t);
+                    }
+                }
+                by_name
+            }).get(alias.as_slice()).map_or(&[][..], |v| v.as_slice());
+            let first = at.partition_point(|&t| t < lo);
+            for &t in &at[first..] {
+                if t >= hi {
+                    break;
+                }
                 if (k..=e).contains(&t) || inner.iter().any(|&(o, c)| o <= t && t <= c) || in_tree[t] {
                     continue;
                 }
@@ -9898,8 +11210,9 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     // (the innermost `use` of a name wins: `use crate::b::m;` in a function over the module's `use crate::a::m;`)
     reps.sort_by_key(|r| (r.0, r.2));
     reps.dedup_by_key(|r| r.0);
+    let edits: Vec<(usize, usize, usize)> = reps.iter().map(|(token, text, _)| (toks[*token].1, toks[*token].2, text.len())).collect();
     if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|(token, text, _)| (toks[*token].1, toks[*token].2, text.len())));
+        spans.rewrite(edits.iter().copied());
     }
     let mut out = Vec::with_capacity(s.len() + reps.len() * 16);
     let mut at = 0;
@@ -9909,6 +11222,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         at = toks[t].2;
     }
     out.extend_from_slice(&s[at..]);
+    note_rewrite(s, &out, &edits);
     String::from_utf8(out).ok()
 }
 
@@ -9930,7 +11244,7 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         return None;
     }
     let s = src.as_bytes();
-    let toks = tokenize(s);
+    let toks = tokenize_shared(s);
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     // 対応する閉じ括弧のトークン位置
     let matching = |k: usize| -> Option<usize> {
@@ -9964,6 +11278,7 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         }
     };
     let mut changed = false;
+    let mut blanked = vec![];
     let mut k = 0;
     while k + 2 < toks.len() {
         if !(toks[k].0 == 0 && tok(k) == b"mod" && toks[k + 1].0 == 0 && tok(k + 2) == b"{") {
@@ -10022,12 +11337,18 @@ fn flatten_modules_inner(src: &str) -> Option<String> {
         changed = true;
         if is_test {
             blank(&mut out, toks[st].1, toks[close].2);
+            blanked.push((toks[st].1, toks[close].2));
             k = close + 1;
         } else {
             blank(&mut out, toks[st].1, toks[k + 2].2);
             blank(&mut out, toks[close].1, toks[close].2);
+            blanked.push((toks[st].1, toks[k + 2].2));
+            blanked.push((toks[close].1, toks[close].2));
             k += 3;
         }
+    }
+    if changed {
+        note_blanking(s, &out, blanked);
     }
     changed.then(|| String::from_utf8(out).unwrap_or_default())
 }
@@ -10314,6 +11635,74 @@ fn other_ns_item(names: &Names, m: usize, n: &[u8], ns: u8, nn: &[u8]) -> Option
     }
 }
 
+/// The modules' paths (rename_module_collisions_pass's mods, and its mod_of_path: each path's first module) as a tree,
+/// a node for each path and each prefix of one: a module's path joined with segments (`super::a`, `crate::a::b`, an
+/// alias's `m::b`) is found from the module's node, without being built
+struct ModTrie<'a> {
+    /// (parent node, segment) → node
+    children: LMap<(u32, &'a [u8]), u32>,
+    parents: Vec<u32>,
+    /// the module of each node's path (the first one of it, as mod_of_path's)
+    module: Vec<Option<usize>>,
+    /// each module's node
+    of_mod: Vec<u32>,
+}
+
+impl<'a> ModTrie<'a> {
+    /// The empty path's node (the root of the source, usize::MAX as a module)
+    const ROOT: u32 = 0;
+
+    fn new(mods: &'a [(Vec<Vec<u8>>, usize, usize)]) -> Self {
+        let mut t = ModTrie { children: LMap::default(), parents: vec![0], module: vec![None], of_mod: Vec::with_capacity(mods.len()) };
+        for (i, m) in mods.iter().enumerate() {
+            let mut n = Self::ROOT;
+            for seg in &m.0 {
+                n = match t.children.get(&(n, seg.as_slice())) {
+                    Some(&c) => c,
+                    None => {
+                        let c = t.parents.len() as u32;
+                        t.children.insert((n, seg.as_slice()), c);
+                        t.parents.push(n);
+                        t.module.push(None);
+                        c
+                    }
+                };
+            }
+            if t.module[n as usize].is_none() {
+                t.module[n as usize] = Some(i);
+            }
+            t.of_mod.push(n);
+        }
+        t
+    }
+
+    /// Module m's node (the root's for usize::MAX)
+    fn node(&self, m: usize) -> u32 {
+        if m == usize::MAX { Self::ROOT } else { self.of_mod[m] }
+    }
+
+    fn parent(&self, n: u32) -> u32 {
+        self.parents[n as usize]
+    }
+
+    fn child(&self, n: u32, seg: &[u8]) -> Option<u32> {
+        self.children.get(&(n, seg)).copied()
+    }
+
+    /// The node of n's path with segs after it, if any path starts so
+    fn walk(&self, mut n: u32, segs: &[Vec<u8>]) -> Option<u32> {
+        for seg in segs {
+            n = self.child(n, seg)?;
+        }
+        Some(n)
+    }
+
+    /// The module of n's path with segs after it (mod_of_path's for the joined path)
+    fn get(&self, n: u32, segs: &[Vec<u8>]) -> Option<usize> {
+        self.walk(n, segs).and_then(|n| self.module[n as usize])
+    }
+}
+
 /// Name resolution through glob re-exports, globs of globs too, as the module `viewer` sees them: a glob brings the
 /// names visible from where it is written (`pub` ones, and all of an ancestor's: `use super::*;`), so a private
 /// `mod linux` in libc's unix/linux_like does not collide with new's `pub(crate) mod linux`. Each (viewer, module,
@@ -10323,7 +11712,8 @@ struct Names<'a> {
     mods: &'a [(Vec<Vec<u8>>, usize, usize)],
     /// whether each module is declared `pub` (in any form)
     mod_pub: &'a [bool],
-    mod_of_path: &'a LMap<Vec<Vec<u8>>, usize>,
+    /// the modules' paths (as mod_of_path's)
+    trie: &'a ModTrie<'a>,
     mod_alias: &'a LMap<(usize, Vec<u8>), usize>,
     block_alias: &'a [(usize, usize, Vec<u8>, usize, usize)],
     #[allow(dead_code)]
@@ -10365,10 +11755,8 @@ impl<'a> Names<'a> {
     /// m's child module seg, or one m imports by name (glibc's `bits` has `pub(crate) use super::sysdeps::..::{types};`),
     /// that viewer sees
     fn child(&self, viewer: usize, m: usize, seg: &[u8]) -> Option<usize> {
-        let mut p: Vec<Vec<u8>> = if m == usize::MAX { vec![] } else { self.mods[m].0.clone() };
-        p.push(seg.to_vec());
         let inner = self.within(viewer, m);
-        if let Some(&c) = self.mod_of_path.get(&p) {
+        if let Some(c) = self.trie.child(self.trie.node(m), seg).and_then(|n| self.trie.module[n as usize]) {
             if inner || self.mod_pub[c] {
                 return Some(c);
             }
@@ -10596,11 +11984,23 @@ fn format_string_arg(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> bool {
 fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut out = vec![false; toks.len()];
-    let mut k = 0;
-    while k + 2 < toks.len() {
-        let protected = if sym(k, b'#') && (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))) {
-            Some(if sym(k + 1, b'[') { k + 1 } else { k + 2 })
-        } else if toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
+    // (from the text's `#` and `!`, the tokens that begin an attribute or a macro's call, found by their places:
+    // the tokens before one are passed as they are, and those of a protected one's brackets skipped)
+    let (mut next, mut from) = (0usize, 0usize);
+    for at in memchr::memchr2_iter(b'#', b'!', s) {
+        let j = from + toks[from..].partition_point(|t| t.1 < at);
+        from = j;
+        if j >= toks.len() || toks[j].1 != at || toks[j].0 != 1 || toks[j].2 != at + 1 {
+            continue;
+        }
+        let hash = s[at] == b'#';
+        let Some(k) = (if hash { Some(j) } else { j.checked_sub(1) }) else { continue };
+        if k < next || k + 2 >= toks.len() {
+            continue;
+        }
+        let protected = if hash {
+            (sym(k + 1, b'[') || (sym(k + 1, b'!') && sym(k + 2, b'['))).then(|| if sym(k + 1, b'[') { k + 1 } else { k + 2 })
+        } else if toks[k].0 == 0 && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{')) {
             out[k] = true;
             // stringify! quotes its token tree before value-name resolution.
             (&s[toks[k].1..toks[k].2] == b"stringify").then_some(k + 2)
@@ -10622,10 +12022,8 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
                 e += 1;
             }
             out[open..e.min(toks.len())].fill(true);
-            k = e + 1;
-            continue;
+            next = e + 1;
         }
-        k += 1;
     }
     out
 }
@@ -10823,3 +12221,6 @@ mod raw_mod_tests {
         assert_eq!(super::rename_raw_mods(src).as_deref(), Some("mod __rmod_ref { pub struct R; }\nuse crate::__rmod_ref::R;\nfn r#match() {}\n"));
     }
 }
+
+#[path = "lexer_penc.rs"]
+mod penc_impl;

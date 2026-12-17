@@ -214,7 +214,7 @@ fn iter_chain(src: &str) -> bool {
 }
 
 fn entry_key_use(src: &str) -> bool {
-    src.match_indices("key").any(|(at, name)| {
+    crate::lexer::match_indices_mm(src, "key").any(|(at, name)| {
         let before = src[..at].trim_end();
         let after = &src[at + name.len()..];
         if before.ends_with("::") {
@@ -294,7 +294,7 @@ fn skip_trivia(mut s: &str) -> &str {
 
 #[cfg(test)]
 fn may_split_by_str(src: &str) -> bool {
-    src.match_indices("split").any(|(i, _)| split_by_str_at(src, i))
+    crate::lexer::match_indices_mm(src, "split").any(|(i, _)| split_by_str_at(src, i))
 }
 
 /// Whether an argument to a text method could be a collection of characters.
@@ -306,7 +306,7 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
 /// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
 fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
     let (mut char_names, mut own_consts) = (None, None);
-    src.match_indices(method).any(|(i, name)| {
+    crate::lexer::match_indices_mm(src, method).any(|(i, name)| {
         (i == 0 || !matches!(src.as_bytes()[i - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
             && char_set_call(src, &src[i + name.len()..], by_ref, &mut char_names, &mut own_consts)
     })
@@ -315,7 +315,7 @@ fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
 /// The names the source declares `name: ty` (`stop: char`), ty a word
 fn names_declared_as<'a>(src: &'a str, ty: &str) -> Vec<&'a str> {
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices(ty)
+    crate::lexer::match_indices_mm(src, ty)
         .filter_map(|(j, _)| {
             if src.as_bytes().get(j + ty.len()).is_some_and(|&c| is_ident(c)) {
                 return None;
@@ -364,7 +364,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         let (owner, member) = (&arg[..ident_len], &rest[..member_len]);
         if member_len > 0 && rest[member_len..].trim_start().starts_with(')') {
             let consts = own_consts.get_or_insert_with(|| {
-                src.match_indices("const")
+                crate::lexer::match_indices_mm(src, "const")
                     .filter(|&(j, _)| j == 0 || !is_ident(src.as_bytes()[j - 1]))
                     .filter_map(|(j, _)| {
                         let decl = src[j + 5..].trim_start();
@@ -386,7 +386,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         let names = char_names.get_or_insert_with(|| names_declared_as(src, "char").into_iter().map(|n| (n, None)).collect());
         if let Some(k) = names.iter().position(|&(n, _)| n == ident) {
             let only_char = *names[k].1.get_or_insert_with(|| {
-                !src.match_indices(ident).any(|(j, _)| {
+                !crate::lexer::match_indices_mm(src, ident).any(|(j, _)| {
                     (j == 0 || !is_ident(src.as_bytes()[j - 1]))
                         && src[j + ident_len..].trim_start().strip_prefix(':').is_some_and(|t| {
                             let t = t.trim_start();
@@ -428,6 +428,24 @@ fn str_separators_are_seen_in_spaced_expansions() {
     assert!(may_split_by_str(r#"fn f(s: &str) { s.split("ab"); }"#));
     assert!(may_split_by_str(r#"part0 . split ("[{" )"#));
     assert!(!may_split_by_str("fn f(s: &str) { s.split(','); s  .  split  (  '='  ) ; s.split_at(1); split(x); }"));
+}
+
+/// A `#![no_std]` crate that uses alloc compares a Vec with a slice as std does (serde without its `std` feature)
+#[cfg(test)]
+#[test]
+fn no_std_crates_with_alloc_compare_vecs_and_slices() {
+    let src = "#![no_std]\npub use alloc :: vec :: Vec ;\npub fn f(v: Vec<u8>, s: &str) -> bool { v == s.as_bytes() || v[0] == 1 }\n";
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("PartialEq<&[U]> for Vec<T>"));
+}
+
+/// A path spaced by one space, `env :: var` (tracing-subscriber's `feature! { .. }` bodies), selects as `env::var` does
+#[cfg(test)]
+#[test]
+fn paths_spaced_by_one_space_select_their_items() {
+    let src = r#"fn f() -> bool { env :: var ("NO_COLOR" ) . is_ok () }"#;
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("__exr_env_var"));
 }
 
 #[cfg(test)]
@@ -742,7 +760,7 @@ fn impls_cmp_trait(src: &str) -> bool {
 fn open_range(src: &str) -> bool {
     // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
     let b = src.as_bytes();
-    src.contains("..)") && src.match_indices("..)").any(|(i, _)| {
+    src.contains("..)") && crate::lexer::match_indices_mm(src, "..)").any(|(i, _)| {
         let mut k = i;
         while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
             k -= 1;
@@ -755,7 +773,7 @@ fn open_range(src: &str) -> bool {
 #[cold]
 fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    for (i, _) in src.match_indices("..") {
+    for (i, _) in crate::lexer::match_indices_mm(src, "..") {
         let left = &src[..i];
         let mut before = left.trim_end();
         if before.ends_with("*/") || left[before.len()..].contains('\n')
@@ -885,7 +903,7 @@ const PANIC_MACROS: [&str; 7] = ["panic!(", "unreachable!(", "todo!(", "unimplem
 
 fn panic_with_args(src: &str) -> bool {
     PANIC_MACROS.iter().any(|m| {
-        src.match_indices(m).any(|(i, _)| {
+        crate::lexer::match_indices_mm(src, m).any(|(i, _)| {
             let rest = &src[i + m.len()..];
             let line = rest.split('\n').next().unwrap_or("");
             line.contains('{') && line.contains("\",")
@@ -1099,6 +1117,17 @@ pub(crate) fn rename_user_collisions_with_spans(
 /// (own_modules of orig and crates: prep has blanked the `mod`s of src).
 /// Every lowercase name a std `use` ends in is taken (`use std::mem::swap;` gives `swap`): no path starts from a function
 pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)], orig: &str, crates: &[String]) -> Vec<&'a str> {
+    let mut out = std_module_uses(src, toks);
+    if !out.is_empty() {
+        // (not a module of the program's: `mod error;` beside a `use std::error;`)
+        let own = own_modules(orig, crates);
+        out.retain(|w| !own.iter().any(|m| m == w));
+    }
+    out
+}
+
+/// The names of std's modules src's `use`s give (std_module_aliases, before the program's own modules are taken out)
+fn std_module_uses<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str> {
     let tx = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
     let punct = |i: usize, c: &str| toks.get(i).is_some_and(|t| t.0 == 1) && tx(i) == c;
     let ident = |i: usize| toks.get(i).is_some_and(|t| t.0 == 0);
@@ -1170,11 +1199,6 @@ pub fn std_module_aliases<'a>(src: &'a str, toks: &[(u8, usize, usize)], orig: &
         if ident(i) && matches!(tx(i), "std" | "core" | "alloc") {
             tree(i + 1, tx(i), &tx, &punct, &ident, &module, &mut out, 0);
         }
-    }
-    if !out.is_empty() {
-        // (not a module of the program's: `mod error;` beside a `use std::error;`)
-        let own = own_modules(orig, crates);
-        out.retain(|w| !own.iter().any(|m| m == w));
     }
     out
 }
@@ -1251,6 +1275,78 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
     if own_modules(orig, crates).iter().any(|m| m == "vec") {
         return None;
     }
+    if !vec_imports(orig, crates).is_some_and(|std_vec| std_vec) {
+        return None;
+    }
+    drained_at(src, &drain_paths(src))
+}
+
+/// std_vec_drain of a text whose dependencies' part (front::DepMemo) is read by part: the crate's own lines and the
+/// rest each time, the dependencies' module names, `vec` imports and `vec::Drain` paths kept by their text
+pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo) -> Option<String> {
+    if !src.contains("vec::Drain") {
+        return None;
+    }
+    let (Some((a, z)), Some((oa, oz))) = (deps.range(src), deps.range(orig)) else { return std_vec_drain(src, orig, crates) };
+    let r = std_vec_drain_by_part(src, orig, crates, deps, (a, z), (oa, oz));
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && r != std_vec_drain(src, orig, crates) {
+        panic!("internal: std_vec_drain by part differs from the whole text's");
+    }
+    r
+}
+
+fn std_vec_drain_by_part(
+    src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize), (oa, oz): (usize, usize),
+) -> Option<String> {
+    let opart = &orig[oa..oz];
+    let crates_key = crates.join("\n");
+    let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+    if own_modules(&orig[..oa], crates).iter().chain(&own_b).chain(&own_modules(&orig[oz..], crates)).any(|m| m == "vec") {
+        return None;
+    }
+    // (each part's: None where it imports another `vec`, else whether it imports std's)
+    let kept = deps.get_or(part_key("front: vec imports", &[opart, &crates_key]), || Some(vec![match vec_imports(opart, crates) {
+        None => 2,
+        Some(std_vec) => std_vec as u8,
+    }]))?;
+    let mut std_vec = false;
+    for v in [vec_imports(&orig[..oa], crates), match kept.first()? { 2 => None, &x => Some(x == 1) }, vec_imports(&orig[oz..], crates)] {
+        std_vec |= v?;
+    }
+    if !std_vec {
+        return None;
+    }
+    let part = &src[a..z];
+    let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
+        let mut b = vec![];
+        for at in drain_paths(part) {
+            b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+        }
+        Some(b)
+    })?;
+    let mut at: Vec<usize> = drain_paths(&src[..a]);
+    at.extend(kept.chunks_exact(4).map(|c| a + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    // (the text after the part: kept by its text too, when it is long (DepMemo::tail_key))
+    let tail = &src[z..];
+    match deps.tail_key(src, z) {
+        Some(t) => {
+            let kept = deps.get_or(kept_key("front: vec::Drain paths after the dependencies' part", &t, &[]), || {
+                let mut b = vec![];
+                for at in drain_paths(tail) {
+                    b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+                }
+                Some(b)
+            })?;
+            at.extend(kept.chunks_exact(4).map(|c| z + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+        }
+        None => at.extend(drain_paths(tail).into_iter().map(|x| z + x)),
+    }
+    drained_at(src, &at)
+}
+
+/// Whether orig imports std's `vec` (Some(true)), none (Some(false)), or another `vec` outside the crates' modules
+/// (None: std_vec_drain leaves the text as it is)
+fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
     let ob = orig.as_bytes();
     let ot = crate::lexer::tokenize(ob);
     let ow = |i: usize| &ob[ot[i].1..ot[i].2];
@@ -1289,15 +1385,16 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
         }
         i += 1;
     }
-    if !std_vec {
-        return None;
-    }
-    // (a path's start, `vec::Drain` written as one: not `std::vec::Drain`, nor a field or method `.vec`, nor a `use`'s)
+    Some(std_vec)
+}
+
+/// Where src writes `vec::Drain` as a path's start (as one: not `std::vec::Drain`, nor a field or method `.vec`, nor
+/// a `use`'s)
+fn drain_paths(src: &str) -> Vec<usize> {
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let w = |i: usize| &b[toks[i].1..toks[i].2];
-    let mut out = String::with_capacity(src.len());
-    let mut at = 0;
+    let mut out = vec![];
     for k in 0..toks.len().saturating_sub(3) {
         if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0 && w(k + 3) == b"Drain") || &b[toks[k].1..toks[k + 3].2] != b"vec::Drain" {
             continue;
@@ -1306,14 +1403,24 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
         if after_path || (k >= 1 && ((toks[k - 1].0 == 1 && w(k - 1) == b".") || (toks[k - 1].0 == 0 && w(k - 1) == b"use"))) {
             continue;
         }
-        out.push_str(&src[at..toks[k].1]);
-        out.push_str(STD_VEC_DRAIN);
-        at = toks[k + 3].2;
+        out.push(toks[k].1);
     }
-    if at == 0 {
+    out
+}
+
+/// src with STD_VEC_DRAIN at each of `at` (the `vec::Drain`s drain_paths finds), None at none
+fn drained_at(src: &str, at: &[usize]) -> Option<String> {
+    if at.is_empty() {
         return None;
     }
-    out.push_str(&src[at..]);
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for &x in at {
+        out.push_str(&src[last..x]);
+        out.push_str(STD_VEC_DRAIN);
+        last = x + "vec::Drain".len();
+    }
+    out.push_str(&src[last..]);
     Some(out)
 }
 
@@ -1412,6 +1519,74 @@ fn lex_to(b: &[u8], k: &mut usize, st: &mut LexAt, i: usize) -> LexAt {
 /// into items; an impl's or a trait's associated type, `type Duration = Duration;` (parking_lot's `RawMutexTimed`
 /// impls), defines no type of the program
 pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
+    let (mut defined, constants) = shadowed_defs_in(user_src, items, 0, user_src.len());
+    for w in constants {
+        if !defined.contains(&w) {
+            defined.push(w);
+        }
+    }
+    defined
+}
+
+/// shadowed_defs of a text whose lines are a workspace crate's source (front::DepMemo), by part: the names its scan
+/// finds in each part, the dependencies' kept by their text, put together as the scan of the whole finds them
+pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], deps: &mut crate::front::DepMemo) -> Vec<&'a str> {
+    let Some((a, z)) = deps.range(user_src) else { return shadowed_defs(user_src, items) };
+    let key = {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: shadowed definitions 2");
+        h.add(&crate::key::text_key(user_src[a..z].as_bytes()));
+        h.finish()
+    };
+    let kept = deps.get_or(key, || {
+        let (names, constants) = shadowed_defs_in(user_src, items, a, z);
+        Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+    });
+    let part = kept.as_deref().and_then(|b| {
+        let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+        Some((read(names)?, read(constants)?))
+    });
+    let Some((names_b, constants_b)) = part else { return shadowed_defs(user_src, items) };
+    let (names_a, constants_a) = shadowed_defs_in(user_src, items, 0, a);
+    // (the text after the part: its names kept by its text too, when it is long (DepMemo::tail_key))
+    let tail = deps.tail_key(user_src, z).and_then(|t| {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: shadowed definitions after the dependency items");
+        h.add(&t);
+        let b = deps.get_or(h.finish(), || {
+            let (names, constants) = shadowed_defs_in(user_src, items, z, user_src.len());
+            Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+        })?;
+        let (names, constants) = std::str::from_utf8(&b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+        Some((read(names)?, read(constants)?))
+    });
+    let (names_c, constants_c) = match tail {
+        Some((n, c)) => (n.into_iter().collect(), c.into_iter().collect()),
+        None => shadowed_defs_in(user_src, items, z, user_src.len()),
+    };
+    let mut defined: Vec<&str> = vec![];
+    for w in names_a.into_iter().chain(names_b).chain(names_c).chain(constants_a).chain(constants_b).chain(constants_c) {
+        if !defined.contains(&w) {
+            defined.push(w);
+        }
+    }
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && defined != shadowed_defs(user_src, items) {
+        panic!("internal: the shadowed definitions by part differ from the whole text's");
+    }
+    defined
+}
+
+/// A shadowable name as the prelude's own string
+fn shadowable_static(w: &str) -> Option<&'static str> {
+    static S: OnceLock<crate::fxhash::FxSet<&'static str>> = OnceLock::new();
+    S.get_or_init(|| SHADOWABLE.iter().copied().collect()).get(w).copied()
+}
+
+/// shadowed_defs of the bytes lo..hi and the items that start there: the names the keywords' scan finds, and the
+/// constants', each in order without repeats
+fn shadowed_defs_in<'a>(user_src: &'a str, items: &[SrcItem], lo: usize, hi: usize) -> (Vec<&'a str>, Vec<&'a str>) {
     let mut defined: Vec<&str> = vec![];
     // (whether byte i is in an impl's or a trait's member: the items are in order)
     let in_member = |i: usize| {
@@ -1421,9 +1596,9 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     let b = user_src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // (the scan that tells comments and strings, moved forward only to a candidate: lex_to)
-    let (mut lk, mut ls) = (0usize, LexAt::Code);
-    let mut i = 0;
-    while i < b.len() {
+    let (mut lk, mut ls) = (lo, LexAt::Code);
+    let mut i = lo;
+    while i < hi {
         let c = b[i];
         if matches!(c, b's' | b'e' | b't' | b'u') && (i == 0 || !is_id(b[i - 1])) {
             let rest = &b[i..];
@@ -1459,7 +1634,8 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
     }
     // (the program's constants, `const UNIX_EPOCH` / `static OS` (`static mut`): read off its items' heads, not the
     // bytes, where `*const c_void` and `<const N: usize>` would be found too)
-    for it in items {
+    let mut constants: Vec<&str> = vec![];
+    for it in items.iter().filter(|it| lo <= it.start && it.start < hi) {
         if it.kind != ItemKind::Normal {
             continue;
         }
@@ -1480,12 +1656,12 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
             continue;
         }
         if let Some(w) = item_constant(&user_src[it.start..it.end]) {
-            if is_shadowable(w) && !defined.contains(&w) {
-                defined.push(w);
+            if is_shadowable(w) && !constants.contains(&w) {
+                constants.push(w);
             }
         }
     }
-    defined
+    (defined, constants)
 }
 
 /// The name a `const` / `static` item defines, from its text: past attributes, comments and a visibility.
@@ -1624,9 +1800,50 @@ pub fn std_paths_to_shadowed(user_src: &str, defined: &[&str], orig: &str, crate
 pub(crate) fn std_paths_to_shadowed_with_spans(
     user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
 ) -> Option<String> {
+    std_paths_to_shadowed_in(user_src, defined, orig, crates, spans, &mut crate::front::DepMemo::default())
+}
+
+/// std_paths_to_shadowed_with_spans, of a text whose lines are a workspace crate's source (front::DepMemo) by part:
+/// the module names the `use`s give, and the replacements, of each part (the dependencies' kept by their text)
+pub(crate) fn std_paths_to_shadowed_in(
+    user_src: &str, defined: &[&str], orig: &str, crates: &[String], spans: Option<&mut crate::macro_spans::MacroSpans>,
+    deps: &mut crate::front::DepMemo,
+) -> Option<String> {
     if defined.is_empty() || !(user_src.contains("std::") || user_src.contains("core::") || user_src.contains("alloc::")) {
         return None;
     }
+    let whole = || {
+        let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(user_src.as_bytes()), orig, crates) } else { vec![] };
+        shadow_reps(user_src, defined, &aliases)
+    };
+    let reps = match deps.range(user_src).and_then(|r| shadow_reps_by_part(user_src, defined, orig, crates, deps, r)) {
+        Some(reps) => {
+            if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && reps != whole() {
+                panic!("internal: the std paths to shadowed names by part differ from the whole text's");
+            }
+            reps
+        }
+        None => whole(),
+    };
+    if reps.is_empty() {
+        return None;
+    }
+    if let Some(spans) = spans {
+        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
+    }
+    let mut out = String::with_capacity(user_src.len() + 16);
+    let mut last = 0;
+    for (a, e, t) in reps {
+        out.push_str(&user_src[last..a]);
+        out.push_str(&t);
+        last = e;
+    }
+    out.push_str(&user_src[last..]);
+    Some(out)
+}
+
+/// std_paths_to_shadowed's replacements in user_src: (start, end, text), in order
+fn shadow_reps(user_src: &str, defined: &[&str], aliases: &[&str]) -> Vec<(usize, usize, String)> {
     let b = user_src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // (an identifier at i: its end)
@@ -1640,7 +1857,6 @@ pub(crate) fn std_paths_to_shadowed_with_spans(
     let (mut lk, mut ls) = (0usize, LexAt::Code);
     // (the std modules a `use` names, `use std::time;`: `time::Duration` is a std path too. Not after `::`, where the
     // name is a module of another path's, `crate::time::Duration`)
-    let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(b), orig, crates) } else { vec![] };
     let alias_at = |i: usize| -> Option<usize> {
         if aliases.is_empty() || !b[i].is_ascii_lowercase() || (i >= 2 && &b[i - 2..i] == b"::") {
             return None;
@@ -1712,26 +1928,120 @@ pub(crate) fn std_paths_to_shadowed_with_spans(
         }
         i = e.max(k).max(i + 1);
     }
-    if reps.is_empty() {
-        return None;
+    reps
+}
+
+/// A list of names as bytes (names_of)
+fn names_bytes<S: AsRef<str>>(names: &[S]) -> Vec<u8> {
+    names.iter().map(|n| n.as_ref()).collect::<Vec<_>>().join("\n").into_bytes()
+}
+
+fn names_of(b: &[u8]) -> Option<Vec<String>> {
+    Some(std::str::from_utf8(b).ok()?.split('\n').filter(|w| !w.is_empty()).map(str::to_string).collect())
+}
+
+fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
+    let mut h = crate::key::KeyHasher::new();
+    h.add(what);
+    // (a part of megabytes, the dependencies', by its text_key: a few times fewer instructions than hashing it here)
+    for p in parts {
+        if p.len() >= 1 << 16 {
+            h.add(&1u8);
+            h.add(&crate::key::text_key(p.as_bytes()));
+        } else {
+            h.add(&0u8);
+            h.add(p);
+        }
     }
-    if let Some(spans) = spans {
-        spans.rewrite(reps.iter().map(|(start, end, text)| (*start, *end, text.len())));
+    h.finish()
+}
+
+/// shadow_reps of user_src by part (r: the dependencies' part, front::DepMemo::range): the module names the `use`s
+/// of each part give (std_module_aliases), and each part's replacements, the dependencies' kept by their text, and
+/// those of the text after them too when it is long (DepMemo::tail_key: the items preprocessing hoisted)
+fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize)) -> Option<Vec<(usize, usize, String)>> {
+    let (oa, oz) = deps.range(orig)?;
+    let tail = deps.tail_key(user_src, z);
+    let mut aliases: Vec<String> = vec![];
+    if user_src.contains("use") {
+        let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let part = &user_src[a..z];
+        let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
+        let uses_c = match &tail {
+            Some(k) => names_of(&deps.get_or(kept_key("front: std module uses after the part", k, b""), || Some(names_bytes(&uses(&user_src[z..]))))?)?,
+            None => uses(&user_src[z..]),
+        };
+        for w in uses(&user_src[..a]).into_iter().chain(uses_b).chain(uses_c) {
+            if !aliases.contains(&w) {
+                aliases.push(w);
+            }
+        }
+        if !aliases.is_empty() {
+            let opart = &orig[oa..oz];
+            let crates_key = crates.join("\n");
+            let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+            let own_c = match deps.tail_key(orig, oz) {
+                Some(k) => names_of(&deps.get_or(kept_key("front: own modules after the part", &k, crates_key.as_bytes()), || {
+                    Some(names_bytes(&own_modules(&orig[oz..], crates)))
+                })?)?,
+                None => own_modules(&orig[oz..], crates),
+            };
+            let own: Vec<String> = own_modules(&orig[..oa], crates).into_iter().chain(own_b).chain(own_c).collect();
+            aliases.retain(|w| !own.contains(w));
+        }
     }
-    let mut out = String::with_capacity(user_src.len() + 16);
-    let mut last = 0;
-    for (a, e, t) in reps {
-        out.push_str(&user_src[last..a]);
-        out.push_str(&t);
-        last = e;
+    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let part = &user_src[a..z];
+    let (defined_key, aliases_key) = (defined.join("\n"), aliases.join("\n"));
+    let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
+    let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
+    let mut reps = shadow_reps(&user_src[..a], defined, &alias_refs);
+    reps.extend(reps_of(&kept, a)?);
+    match &tail {
+        Some(k) => {
+            let extra = [defined_key.as_bytes(), b"\0", aliases_key.as_bytes()].concat();
+            let kept = deps.get_or(kept_key("front: std paths to shadowed names after the part", k, &extra), || {
+                reps_bytes(&shadow_reps(&user_src[z..], defined, &alias_refs))
+            })?;
+            reps.extend(reps_of(&kept, z)?);
+        }
+        None => reps.extend(shadow_reps(&user_src[z..], defined, &alias_refs).into_iter().map(|(x, y, t)| (x + z, y + z, t))),
     }
-    out.push_str(&user_src[last..]);
-    Some(out)
+    Some(reps)
+}
+
+/// shadow_reps' replacements as bytes (each start, end and text's length, then the text)
+fn reps_bytes(reps: &[(usize, usize, String)]) -> Option<Vec<u8>> {
+    let mut b = vec![];
+    for (x, y, t) in reps {
+        b.extend_from_slice(&u32::try_from(*x).ok()?.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(*y).ok()?.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(t.len()).ok()?.to_le_bytes());
+        b.extend_from_slice(t.as_bytes());
+    }
+    Some(b)
+}
+
+/// The replacements of reps_bytes, moved by at
+fn reps_of(mut r: &[u8], at: usize) -> Option<Vec<(usize, usize, String)>> {
+    let mut reps = vec![];
+    while !r.is_empty() {
+        let n = |r: &mut &[u8]| -> Option<usize> {
+            let (x, rest) = r.split_at_checked(4)?;
+            *r = rest;
+            Some(u32::from_le_bytes(x.try_into().ok()?) as usize)
+        };
+        let (x, y, len) = (n(&mut r)?, n(&mut r)?, n(&mut r)?);
+        let (t, rest) = r.split_at_checked(len)?;
+        r = rest;
+        reps.push((x + at, y + at, String::from_utf8(t.to_vec()).ok()?));
+    }
+    Some(reps)
 }
 
 /// The source calls `.get(..)` with a range, `s.get(2..)`: a `..` before the call's `)`
 fn get_of_range(src: &str) -> bool {
-    src.match_indices(".get(").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, ".get(").any(|(i, _)| {
         let rest = &src[i + 5..];
         let end = rest.find(')').unwrap_or(rest.len()).min(80);
         rest.get(..end).is_some_and(|a| a.contains(".."))
@@ -1742,7 +2052,7 @@ fn get_of_range(src: &str) -> bool {
 fn box_fn_value(src: &str) -> bool {
     let b = src.as_bytes();
     ["Box::new", "Box::as_ref", "Box::as_mut", "Box::into_raw"].iter().any(|pat| {
-        src.match_indices(pat).any(|(i, _)| {
+        crate::lexer::match_indices_mm(src, pat).any(|(i, _)| {
             let mut j = i + pat.len();
             // (a longer name, `Box::new_uninit`, is another)
             if j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
@@ -1757,8 +2067,13 @@ fn box_fn_value(src: &str) -> bool {
 }
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
-fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bool {
-    let b = scan.src.as_bytes();
+fn type_function_path(scan: &mut PreludeScan<'_>, owner: &str, function: &str) -> bool {
+    scan.any_at_by_part(&format!("a path to a type's function {owner}::{function}"), owner, &|text, k| type_function_path_at(text, k, owner, function))
+}
+
+/// Whether the match of owner at k in text is the path type_function_path looks for
+fn type_function_path_at(text: &str, k: usize, owner: &str, function: &str) -> bool {
+    let b = text.as_bytes();
     // (white space and comments between the path's tokens, as the parser skips them: `Box /* c */ ::from`)
     let ws = |mut i: usize| {
         loop {
@@ -1830,7 +2145,7 @@ fn type_function_path(scan: &PreludeScan<'_>, owner: &str, function: &str) -> bo
         }
         b[i..].starts_with(function.as_bytes()) && !b.get(i + function.len()).is_some_and(|&c| word(c))
     };
-    scan.any_text_match(owner, is_path)
+    is_path(k)
 }
 
 /// The prelude function used for a standard PartialOrd method item.
@@ -1905,8 +2220,29 @@ pub struct SelectCache {
     pub associated_trait: bool,
 }
 
+/// Names and a flag as bytes: the flag, then each name and a newline
+fn names_bytes_with(names: &[&str], flag: bool) -> Vec<u8> {
+    let mut b = vec![flag as u8];
+    for n in names {
+        b.extend_from_slice(n.as_bytes());
+        b.push(b'\n');
+    }
+    b
+}
+
+/// names_bytes_with read back
+fn names_with_of(b: &[u8]) -> Option<(Vec<&str>, bool)> {
+    let (&flag, rest) = b.split_first()?;
+    let text = std::str::from_utf8(rest).ok()?;
+    let names = text.strip_suffix('\n').map_or(vec![], |t| t.split('\n').collect());
+    (flag <= 1).then_some((names, flag == 1))
+}
+
 /// Checks each item instead of the whole user source (`contains` and so on), keeping results by item hash.
 /// Text outside the items (such as a leading `#![no_std]`) is checked directly. LSP skips unchanged items
+/// The most items PreludeScan::any asks one by one (keeping each one's answer); a source of more is read whole
+const ANY_BY_ITEM: usize = 64;
+
 struct PreludeScan<'a> {
     src: &'a str,
     spans: Vec<(usize, usize, crate::key::Key)>,
@@ -1919,6 +2255,36 @@ struct PreludeScan<'a> {
     /// Whether the source has a macro's expansion, whose paths are spaced (`std  ::  io  ::  Error`): asked once, at
     /// the first `has` of a path that finds nothing
     spaced: Option<bool>,
+    /// Whether the source has paths spaced by one space, `env :: var` (tracing-subscriber's `feature! { .. }` bodies)
+    spaced_one: Option<bool>,
+    /// The dependencies' part of a workspace crate's source (front::DepMemo): has_text looks in the rest, and keeps
+    /// what it finds in the part by the part's text
+    part: Option<ScanPart<'a>>,
+}
+
+/// The dependencies' part of PreludeScan's source: its range, its text's key and the memo that keeps what it has
+struct ScanPart<'a> {
+    a: usize,
+    z: usize,
+    key: crate::key::Key,
+    deps: &'a mut crate::front::DepMemo,
+    /// The key of the text after the part (z to the end, DepMemo::tail_key): what is found in it kept by its text
+    /// too, when it is long
+    tail: Option<crate::key::Key>,
+    /// The part's byte index, built at the first pattern none was kept for
+    idx: Option<ByteIdx>,
+    /// The byte indexes of the text before the part and after it (each built at the first pattern that reads it)
+    before: Option<ByteIdx>,
+    after: Option<ByteIdx>,
+}
+
+/// The key of what `what` gives for a text by its key, and extra
+fn kept_key(what: &str, text: &crate::key::Key, extra: &[u8]) -> crate::key::Key {
+    let mut h = crate::key::KeyHasher::new();
+    h.add(what);
+    h.add(text);
+    h.add(extra);
+    h.finish()
 }
 
 /// the positions of each indexed byte, in order (`start[b]..start[b + 1]` of `pos`)
@@ -1985,23 +2351,212 @@ impl<'a> PreludeScan<'a> {
     fn new(src: &'a str, user_items: &[SrcItem], memo: &'a mut crate::fxhash::FxMap<(crate::key::Key, u64), bool>) -> PreludeScan<'a> {
         let mut spans: Vec<(usize, usize, crate::key::Key)> = user_items.iter().map(|it| (it.start, it.end, it.hash)).collect();
         spans.sort_by_key(|x| x.0);
+        // (only `any` of a source of a few items reads them, item by item: a larger one is read whole, or by part)
         let mut gaps = String::new();
-        let mut at = 0;
-        for &(a, b, _) in &spans {
-            if a > at && !src[at..a].trim().is_empty() {
-                gaps.push_str(&src[at..a]);
-                gaps.push('\n');
+        if spans.len() <= ANY_BY_ITEM {
+            let mut at = 0;
+            for &(a, b, _) in &spans {
+                if a > at && !src[at..a].trim().is_empty() {
+                    gaps.push_str(&src[at..a]);
+                    gaps.push('\n');
+                }
+                at = at.max(b);
             }
-            at = at.max(b);
-        }
-        if at < src.len() {
-            gaps.push_str(&src[at..]);
+            if at < src.len() {
+                gaps.push_str(&src[at..]);
+            }
         }
         // (drop the old records when too many pile up)
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None }
+    }
+
+    /// Looks for a text by part: the dependencies' part (deps.range) by what was kept for it
+    fn by_part(mut self, deps: Option<&'a mut crate::front::DepMemo>) -> Self {
+        if let Some(deps) = deps
+            && self.src.len() >= 1 << 18
+            && let Some((a, z)) = deps.range(self.src)
+            && a < z
+        {
+            let key = crate::key::text_key(&self.src.as_bytes()[a..z]);
+            let tail = deps.tail_key(self.src, z);
+            self.part = Some(ScanPart { a, z, key, tail, deps, idx: None, before: None, after: None });
+        }
+        self
+    }
+
+    /// What make gives for the dependencies' part ((a, z), its range), kept by the part's text, what (the name of
+    /// the result) and extra: (a, z, the bytes). None without a part
+    fn kept_for_part(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
+        let part = self.part.as_mut()?;
+        let key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add(what);
+            h.add(&part.key);
+            h.add(extra);
+            h.finish()
+        };
+        let (a, z) = (part.a, part.z);
+        Some((a, z, part.deps.get_or(key, || make((a, z)))?))
+    }
+
+    /// kept_for_part for the text after the dependencies' part, kept by its text when it is long (ScanPart::tail):
+    /// (z, the source's end, the bytes). None without a part or such a text
+    fn kept_for_tail(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
+        let part = self.part.as_mut()?;
+        let key = kept_key(what, part.tail.as_ref()?, extra);
+        let (z, e) = (part.z, self.src.len());
+        Some((z, e, part.deps.get_or(key, || make((z, e)))?))
+    }
+
+    /// has_text by part (None without one): the text before and after the dependencies' part, and across its ends,
+    /// read; the part's answer kept by its text
+    fn has_text_by_part(&mut self, pat: &str) -> Option<bool> {
+        let part = self.part.as_mut()?;
+        let (src, p) = (self.src.as_bytes(), pat.as_bytes());
+        if p.is_empty() {
+            return None;
+        }
+        let (a, z, n) = (part.a, part.z, p.len() - 1);
+        let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
+        let found_in = |idx: &ByteIdx, h: &[u8]| idx.contains(h, p).unwrap_or_else(|| found(h));
+        let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
+        // (a match across an end starts within n bytes before it and ends within n after it)
+        if found_in(before, &src[..a])
+            || found(&src[a.saturating_sub(n)..(a + n).min(src.len())])
+            || found(&src[z.saturating_sub(n)..(z + n).min(src.len())])
+        {
+            return Some(true);
+        }
+        // (the text after the part: what was kept for its text, when it is kept so)
+        let (deps, after) = (&mut part.deps, &mut part.after);
+        let after_has = match &part.tail {
+            Some(t) => {
+                let kept = deps.get_or(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
+                    let idx = after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
+                    Some(vec![found_in(idx, &src[z..]) as u8])
+                })?;
+                kept.first() == Some(&1)
+            }
+            None => found_in(after.get_or_insert_with(|| ByteIdx::new(&src[z..])), &src[z..]),
+        };
+        if after_has {
+            return Some(true);
+        }
+        let key = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: the dependencies' part has");
+            h.add(&part.key);
+            h.add(pat);
+            h.finish()
+        };
+        let (deps, idx) = (&mut part.deps, &mut part.idx);
+        let kept = deps.get_or(key, || {
+            let text = &src[a..z];
+            let idx = idx.get_or_insert_with(|| ByteIdx::new(text));
+            Some(vec![idx.contains(text, p).unwrap_or_else(|| found(text)) as u8])
+        })?;
+        Some(kept.first() == Some(&1))
+    }
+
+    /// any by part (None without one): f on the text before the dependencies' part and after it, and f's answer on
+    /// the part kept by its text and key. (The part's ends are item boundaries: as any asks a small source item by
+    /// item, a match across them does not count)
+    fn any_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let src = self.src;
+        let part = self.part.as_mut()?;
+        let (a, z) = (part.a, part.z);
+        if f(&src[..a]) {
+            return Some(true);
+        }
+        // (the text after the part: f's answer kept by its text, when it is kept so)
+        let after = match &part.tail {
+            Some(t) => {
+                let kept = part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part any", t, key.as_bytes()), || Some(vec![f(&src[z..]) as u8]))?;
+                let found = kept.first() == Some(&1);
+                if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(&src[z..]) {
+                    panic!("internal: the prelude scan's kept answer for the text after the dependencies' part differs for {key:?}");
+                }
+                found
+            }
+            None => f(&src[z..]),
+        };
+        if after {
+            return Some(true);
+        }
+        let k = {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: the dependencies' part any");
+            h.add(&part.key);
+            h.add(key);
+            h.finish()
+        };
+        let kept = part.deps.get_or(k, || Some(vec![f(&src[a..z]) as u8]))?;
+        let found = kept.first() == Some(&1);
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(&src[a..z]) {
+            panic!("internal: the prelude scan's kept answer for the dependencies' part differs for {key:?}");
+        }
+        Some(found)
+    }
+
+    /// The names f finds in the source, in order: by part where it has one (f on the text before the dependencies'
+    /// part and after it, and f's names in the part kept by its text and key, as any_by_part keeps its answers).
+    /// The part's ends are item boundaries, which no name f finds spans. ZUSTC_FRONT_PART_VERIFY compares them with
+    /// f's on the whole text
+    fn names_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> Vec<&str>) -> Vec<String> {
+        let src = self.src;
+        let owned = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<String>>();
+        let Some(part) = self.part.as_mut() else { return owned(f(src)) };
+        let (a, z) = (part.a, part.z);
+        let to_bytes = |v: Vec<&str>| Some(v.join("\n").into_bytes());
+        let of_bytes = |b: Vec<u8>| -> Vec<String> {
+            if b.is_empty() { vec![] } else { String::from_utf8_lossy(&b).split('\n').map(str::to_owned).collect() }
+        };
+        let mut out = owned(f(&src[..a]));
+        let k = kept_key("prelude scan: the dependencies' part names", &part.key, key.as_bytes());
+        match part.deps.get_or(k, || to_bytes(f(&src[a..z]))) {
+            Some(b) => out.extend(of_bytes(b)),
+            None => out.extend(owned(f(&src[a..z]))),
+        }
+        let after = match &part.tail {
+            Some(t) => part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part names", t, key.as_bytes()), || to_bytes(f(&src[z..]))).map(of_bytes),
+            None => None,
+        };
+        out.extend(after.unwrap_or_else(|| owned(f(&src[z..]))));
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && out != owned(f(src)) {
+            panic!("internal: the prelude scan's kept names by part differ for {key:?}");
+        }
+        out
+    }
+
+    /// Whether f is true of the items (the source's, in order): by part where the source has one (f of the items
+    /// before the dependencies' part and after it, and f's answer of the part's kept by its text and key: the part's
+    /// items are the same at the same text). ZUSTC_FRONT_PART_VERIFY compares it with f of all of them
+    fn items_any_by_part(&mut self, key: &str, items: &[SrcItem], f: &dyn Fn(&[SrcItem]) -> bool) -> bool {
+        let Some(part) = self.part.as_mut() else { return f(items) };
+        let (a, z) = (part.a, part.z);
+        let (i, j) = (items.partition_point(|it| it.start < a), items.partition_point(|it| it.start < z));
+        if items[i..j].last().is_some_and(|it| it.end > z) {
+            return f(items);
+        }
+        let found = f(&items[..i]) || f(&items[j..]) || {
+            let k = kept_key("prelude scan: the dependencies' part's items any", &part.key, key.as_bytes());
+            match part.deps.get_or(k, || Some(vec![f(&items[i..j]) as u8])) {
+                Some(b) => b.first() == Some(&1),
+                None => f(&items[i..j]),
+            }
+        };
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(items) {
+            panic!("internal: the prelude scan's kept answer of the dependencies' part's items differs for {key:?}");
+        }
+        found
+    }
+
+    /// f of the whole source, by part where it has one (any_by_part: f's answer for the dependencies' part kept)
+    fn whole_by_part(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> bool {
+        self.any_by_part(key, f).unwrap_or_else(|| f(self.src))
     }
 
     /// any, when f can be true only where one of `pre` is in the source (looked up in the byte index first: most of
@@ -2017,8 +2572,8 @@ impl<'a> PreludeScan<'a> {
     fn any(&mut self, key: &str, f: &dyn Fn(&str) -> bool) -> bool {
         // (one look at the whole source, as `has` does: running f on every item was 12% of a no-op build of a
         // large program, and the memo only helps an LSP edit)
-        if self.spans.len() > 64 {
-            return f(self.src);
+        if self.spans.len() > ANY_BY_ITEM {
+            return self.any_by_part(key, f).unwrap_or_else(|| f(self.src));
         }
         let mut kh: u64 = 0xcbf2_9ce4_8422_2325;
         for &c in key.as_bytes() {
@@ -2053,13 +2608,28 @@ impl<'a> PreludeScan<'a> {
         }
         // (a path in a macro's expansion is spaced, `std  ::  io  ::  Error` for `std::io::Error` (getrandom's
         // `cfg_if! { .. std::io::Error::from_raw_os_error(e) .. }`): looked for so too, where the source has one)
-        if pat.contains("::") && *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) {
-            return self.has_text(&pat.replace("::", "  ::  "));
+        if !pat.contains("::") {
+            return false;
         }
-        false
+        if *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) && self.has_text(&pat.replace("::", "  ::  ")) {
+            return true;
+        }
+        // (or by one space: `env :: var ("NO_COLOR")` of tracing-subscriber's fmt_layer.rs, in a `feature! { .. }`)
+        *self.spaced_one.get_or_insert_with(|| self.src.contains(" :: ")) && self.has_text(&pat.replace("::", " :: "))
+    }
+
+    /// Whether the source is one has_text indexes (any_text_match then finds its matches as fast as `any` reads it)
+    fn large(&self) -> bool {
+        self.src.len() >= 1 << 14
     }
 
     fn has_text(&mut self, pat: &str) -> bool {
+        if let Some(found) = self.has_text_by_part(pat) {
+            if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != self.src.contains(pat) {
+                panic!("internal: the prelude scan by part differs from the whole text's for {pat:?}");
+            }
+            return found;
+        }
         // (the index costs two passes over the source; a selection asks ~100 patterns, each a whole pass without it:
         // past a few pages, the index is the cheaper)
         if self.src.len() < 1 << 14 {
@@ -2073,14 +2643,70 @@ impl<'a> PreludeScan<'a> {
         }
     }
 
+    /// Whether accept is true at a match of pat (overlapping ones too, as any_text_match), by part where the source
+    /// has one: the matches before the dependencies' part and across its ends looked at in the whole text, and
+    /// accept's answer at the part's matches, in the part's text alone, kept by the part's text and key (accept's
+    /// name); the text after the part's by its text, when it is kept so (ScanPart::tail). accept reads the text it is
+    /// given around the match: the part's ends are item boundaries, which the paths and calls it reads do not cross.
+    /// ZUSTC_FRONT_PART_VERIFY compares the answer with the whole text's
+    fn any_at_by_part(&mut self, key: &str, pat: &str, accept: &dyn Fn(&str, usize) -> bool) -> bool {
+        let src = self.src;
+        // (the matches that start at lo..hi of t)
+        let scan = |t: &str, lo: usize, hi: usize| -> bool {
+            let p = pat.as_bytes();
+            let end = (hi + p.len().saturating_sub(1)).min(t.len());
+            if p.is_empty() || lo >= end {
+                return false;
+            }
+            let finder = memchr::memmem::Finder::new(p);
+            let mut from = lo;
+            while let Some(i) = finder.find(&t.as_bytes()[from..end]) {
+                if accept(t, from + i) {
+                    return true;
+                }
+                from += i + 1;
+            }
+            false
+        };
+        let Some(part) = self.part.as_mut() else {
+            return self.any_text_match(pat, |at| accept(src, at));
+        };
+        let (a, z) = (part.a, part.z);
+        let extra = [key.as_bytes(), b"\0", pat.as_bytes()].concat();
+        let kept = |b: Option<Vec<u8>>| b.map(|b| b.first() == Some(&1));
+        let found = scan(src, 0, a) || scan(src, z.saturating_sub(pat.len().saturating_sub(1)), z)
+            || match &part.tail {
+                Some(t) => kept(part.deps.get_or(kept_key("prelude scan: the text after the dependencies' part matches", t, &extra), || Some(vec![scan(&src[z..], 0, src.len() - z) as u8]))),
+                None => None,
+            }.unwrap_or_else(|| scan(src, z, src.len()))
+            || kept(part.deps.get_or(kept_key("prelude scan: the dependencies' part matches", &part.key, &extra), || Some(vec![scan(&src[a..z], 0, z - a) as u8])))
+                .unwrap_or_else(|| scan(src, a, z));
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != scan(src, 0, src.len()) {
+            panic!("internal: the prelude scan's matches by part differ from the whole text's for {key:?}");
+        }
+        found
+    }
+
     fn any_text_match(&self, pat: &str, mut accept: impl FnMut(usize) -> bool) -> bool {
         if let Some(found) = self.idx.as_ref()
             .and_then(|idx| idx.any_match(self.src.as_bytes(), pat.as_bytes(), &mut accept))
         {
             return found;
         }
-        let Some(first) = pat.chars().next() else { return false };
-        self.src.match_indices(first).any(|(at, _)| self.src[at..].starts_with(pat) && accept(at))
+        // (each match, overlapping ones too, in order: memmem's search from the place after the last)
+        if pat.is_empty() {
+            return false;
+        }
+        let finder = memchr::memmem::Finder::new(pat.as_bytes());
+        let src = self.src.as_bytes();
+        let mut from = 0;
+        while let Some(i) = finder.find(&src[from..]) {
+            if accept(from + i) {
+                return true;
+            }
+            from += i + 1;
+        }
+        false
     }
 }
 
@@ -2144,7 +2770,7 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
     if !sc.has("Borrow") || !sc.has("impl") {
         return false;
     }
-    src.match_indices("Borrow").any(|(i, m)| {
+    crate::lexer::match_indices_mm(src, "Borrow").any(|(i, m)| {
         let mut r = src[i + m.len()..].trim_start();
         loop {
             if let Some(t) = r.strip_prefix("//") {
@@ -2178,7 +2804,7 @@ fn borrow_impl(sc: &mut PreludeScan, src: &str) -> bool {
 /// longer name, `s.starts_with(..)`
 fn range_field(src: &str) -> bool {
     [".start", ".end"].iter().any(|f| {
-        src.match_indices(f).any(|(i, m)| !src[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '('))
+        crate::lexer::match_indices_mm(src, f).any(|(i, m)| !src[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '('))
     })
 }
 
@@ -2190,7 +2816,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
     // right side only, not an array literal's `= [`)
     if sc.has("type ")
-        && src.match_indices("type ").any(|(i, _)| {
+        && crate::lexer::match_indices_mm(src, "type ").any(|(i, _)| {
             let r = &src[i + 5..];
             let r = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '\'');
             r.strip_prefix('=').map(str::trim_start).is_some_and(|r| r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| r.trim_start().starts_with(';')))
@@ -2203,7 +2829,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if !spaced && !path {
         return false;
     }
-    ["Rc", "Arc"].iter().any(|name| src.match_indices(name).any(|(i, _)| {
+    ["Rc", "Arc"].iter().any(|name| crate::lexer::match_indices_mm(src, name).any(|(i, _)| {
         let r = src[i + name.len()..].trim_start();
         let r = r.strip_prefix("::").map_or(r, str::trim_start);
         r.strip_prefix('<').is_some_and(|r| {
@@ -2219,7 +2845,7 @@ fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
 
 /// Whether src writes a `Box<[T]>` / `Box<str>`, with any spaces between the tokens (`Box < [u8] >`)
 fn box_of_slice_or_str(src: &str) -> bool {
-    src.match_indices("Box").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, "Box").any(|(i, _)| {
         src[i + 3..].trim_start().strip_prefix('<').is_some_and(|r| {
             let r = r.trim_start();
             r.starts_with('[') || r.strip_prefix("str").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
@@ -2308,7 +2934,7 @@ fn io_error_other_prefilter_keeps_spaced_and_raw_paths() {
 
 /// The types exposed through a grouped std I/O import, including `use std::io; pub use io::{Error, Result};`.
 fn grouped_io_type_import(src: &str) -> bool {
-    if !src.match_indices("io").any(|(at, _)| {
+    if !crate::lexer::match_indices_mm(src, "io").any(|(at, _)| {
         if at != 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
         }
@@ -2357,7 +2983,7 @@ fn has_ptr_spec(sc: &mut PreludeScan) -> bool {
         return false;
     }
     let b = sc.src.as_bytes();
-    sc.src.match_indices("p}").any(|(at, _)| {
+    crate::lexer::match_indices_mm(sc.src, "p}").any(|(at, _)| {
         // (back to the spec's `:`, over what a spec may hold; a `{` / `}` / quote / line break first means it is not
         // one. A `:` with another before it is the fill of `{::>8p}` when an alignment follows it, else a path's `::`)
         let lo = at.saturating_sub(128);
@@ -2400,6 +3026,11 @@ fn seq_accessor_option(need: &mut crate::fxhash::FxSet<&str>) {
 }
 
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
+    select_with_in(user_src, user_items, cache, None)
+}
+
+/// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
+pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
     cache.items = None;
     cache.vec_drain = false;
@@ -2407,127 +3038,200 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Building a set of every identifier costs ms per build on a large program, so look up in a small set
     // Compare directly with the few candidates per first character: no hashing, so large programs stay fast
     let by_first = PRELUDE_LOOKUP_NAMES;
+    // (the names the dependencies' part's items add, as kept: `need` borrows them)
+    let mut part_names_kept: Vec<u8> = vec![];
     // (Fx hashing: the set is asked thousands of times per build)
     let mut need: crate::fxhash::FxSet<&str> = Default::default();
     let bytes = user_src.as_bytes();
     let mut chain = false;
     let shadow_paths = cache.shadow_paths;
-    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan);
+    let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan).by_part(deps);
     let old = std::mem::take(&mut cache.map);
     // With an empty cache every item will be read. Rule out ranges once for the
     // whole source. On an edit only cache misses need to inspect their text.
     let may_have_range = !old.is_empty() || sc.has_text("..");
+    // (an item's names, and whether it chains an iterator: what it adds to the selection, read from its text)
+    let item_names = |it: &SrcItem| -> (Vec<&'static str>, bool) {
+        let mut names: Vec<&'static str> = vec![];
+    // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
+    // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
+    let mut parse_text: Option<bool> = None;
+    // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
+    // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
+    if shadow_paths {
+        for &(a, b) in &it.idents {
+            if let Some(w) = user_src[a as usize..b as usize].strip_prefix("__p_").filter(|w| !w.is_empty()) {
+                if let Some(n) = by_first[bucket(w.as_bytes()[0], w.len())].iter().find(|n| **n == w) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    for &(a, b) in &it.idents {
+        let cands = &by_first[bucket(bytes[a as usize], (b - a) as usize)];
+        if cands.is_empty() {
+            continue;
+        }
+        let w = &user_src[a as usize..b as usize];
+        if let Some(n) = cands.iter().find(|n| **n == w) {
+            // An Iterator method name counts only in a method call's position (`.count()`)
+            // (a local variable `count` or `sum` does not add Iterator)
+            // (the last segment of a path such as `mem::take(..)` counts)
+            let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
+            // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
+            // or as Formatter's path, `fmt::Formatter::align(f)`)
+            let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
+            if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
+                continue;
+            }
+            // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
+            // the name alone, for that type's)
+            if *n == "align" {
+                let fmt_member = fmt_member();
+                if fmt_member && !names.contains(&FMT_ALIGN) {
+                    names.push(FMT_ALIGN);
+                }
+                if !fmt_member && !after_path {
+                    continue;
+                }
+            }
+            let iterator_call = || after_path
+                || method_call_at(bytes, a as usize, b as usize)
+                || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
+            if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
+                continue;
+            }
+            // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
+            if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
+                && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
+            {
+                // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
+                if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
+                    names.extend([FMT_FORMAT, *n]);
+                }
+                continue;
+            }
+            if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
+                continue;
+            }
+            // (the program's own function `clamp(v, lo, hi)` does not add it)
+            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+                continue;
+            }
+            // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
+            // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
+            if (*n == "bool"
+                && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                    || bytes[b as usize..].starts_with(b"::from_str")
+                    || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
+                || *n == "ParseBoolError")
+                && !names.contains(&BOOL_PARSE)
+            {
+                names.push(BOOL_PARSE);
+            }
+            if *n == "bool" {
+                continue;
+            }
+            // (`Vec::from(..)`: a mark, VEC_FROM)
+            if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
+                names.push(VEC_FROM);
+            }
+            if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
+                names.push(BYTES_CALL);
+            }
+            if !names.contains(n) {
+                names.push(n);
+            }
+        }
+    }
+    // An iterator chain appears only inside an item
+    let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+    // A prefix range needs its type even when the source only spells the literal.
+    if may_have_range {
+        let source = &user_src[it.start..it.end];
+        if source.contains("..") {
+            add_prefix_range_types(source, &mut names);
+        }
+    }
+        (names, c)
+    };
+    // (the items wholly in the dependencies' part: what they add, kept by the part's text (PreludeScan::kept_for_part))
+    let part_names = sc.kept_for_part("prelude selection: the dependencies' items' names", &[shadow_paths as u8, may_have_range as u8], |(a, z)| {
+        let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            for n in n {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            chain |= c;
+        }
+        Some(names_bytes_with(&names, chain))
+    });
+    if let Some((_, _, b)) = &part_names {
+        part_names_kept = b.clone();
+    }
+    let part_range = part_names.as_ref().map(|&(a, z, _)| (a, z));
+    if part_range.is_some() {
+        let (names, c) = names_with_of(&part_names_kept).unwrap_or_default();
+        need.extend(names);
+        chain |= c;
+    }
+    // (the items after the part (the hoisted ones): theirs kept by their text too, when it is long)
+    let names_in = |(a, z): (usize, usize)| {
+        let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            for n in n {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            chain |= c;
+        }
+        Some(names_bytes_with(&names, chain))
+    };
+    let tail_names = part_range.and_then(|_| sc.kept_for_tail("prelude selection: the names of the items after the dependencies' part", &[shadow_paths as u8, may_have_range as u8], names_in));
+    let tail_names_kept = tail_names.as_ref().map(|(_, _, b)| b.clone());
+    let tail_range = tail_names.as_ref().map(|&(z, e, _)| (z, e));
+    if let Some(b) = &tail_names_kept {
+        let (names, c) = names_with_of(b).unwrap_or_default();
+        need.extend(names);
+        chain |= c;
+    }
     for it in user_items {
+        if part_range.is_some_and(|(a, z)| a <= it.start && it.end <= z) || tail_range.is_some_and(|(z, e)| z <= it.start && it.end <= e) {
+            continue;
+        }
         if let Some(r) = old.get(&it.hash) {
             need.extend(r.0.iter().copied());
             chain |= r.1;
             cache.map.insert(it.hash, r.clone());
             continue;
         }
-        let mut names: Vec<&'static str> = vec![];
-        // (whether the item writes `.parse()`, a parse whose type is inferred (one with a turbofish names it): asked
-        // once, at its first `bool`. The item's own text, as the names it brings are kept by its hash)
-        let mut parse_text: Option<bool> = None;
-        // (`__p_Duration`, a std path to a prelude type the program shadows (std_paths_to_shadowed): the prelude's
-        // `Duration`, which the program's own name alone does not bring. A loop of its own, only for such a source)
-        if shadow_paths {
-            for &(a, b) in &it.idents {
-                if let Some(w) = user_src[a as usize..b as usize].strip_prefix("__p_").filter(|w| !w.is_empty()) {
-                    if let Some(n) = by_first[bucket(w.as_bytes()[0], w.len())].iter().find(|n| **n == w) {
-                        names.push(n);
-                    }
-                }
-            }
-        }
-        for &(a, b) in &it.idents {
-            let cands = &by_first[bucket(bytes[a as usize], (b - a) as usize)];
-            if cands.is_empty() {
-                continue;
-            }
-            let w = &user_src[a as usize..b as usize];
-            if let Some(n) = cands.iter().find(|n| **n == w) {
-                // An Iterator method name counts only in a method call's position (`.count()`)
-                // (a local variable `count` or `sum` does not add Iterator)
-                // (the last segment of a path such as `mem::take(..)` counts)
-                let after_path = a >= 2 && &bytes[a as usize - 2..a as usize] == b"::";
-                // (Formatter's `width()` and so on, too, only as a method call: a field or variable `width` adds nothing;
-                // or as Formatter's path, `fmt::Formatter::align(f)`)
-                let fmt_member = || method_call_at(bytes, a as usize, b as usize) || (after_path && user_src[..a as usize - 2].ends_with("Formatter"));
-                if matches!(*n, "width" | "precision" | "fill" | "sign_plus" | "sign_minus" | "sign_aware_zero_pad") && !fmt_member() {
-                    continue;
-                }
-                // (`align` as Formatter's, a mark (FMT_ALIGN) that opens its member; another path's, `Layout::align(&l)`,
-                // the name alone, for that type's)
-                if *n == "align" {
-                    let fmt_member = fmt_member();
-                    if fmt_member && !names.contains(&FMT_ALIGN) {
-                        names.push(FMT_ALIGN);
-                    }
-                    if !fmt_member && !after_path {
-                        continue;
-                    }
-                }
-                let iterator_call = || after_path
-                    || method_call_at(bytes, a as usize, b as usize)
-                    || bytes[..a as usize].trim_ascii_end().ends_with(b"::");
-                if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
-                    continue;
-                }
-                // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
-                if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
-                    && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
-                {
-                    // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
-                    if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
-                        names.extend([FMT_FORMAT, *n]);
-                    }
-                    continue;
-                }
-                if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
-                    continue;
-                }
-                // (the program's own function `clamp(v, lo, hi)` does not add it)
-                if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
-                    continue;
-                }
-                // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
-                // (a `bool` with an inferred parse in its item: `let b: bool = s.parse().unwrap()`)
-                if (*n == "bool"
-                    && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
-                        || bytes[b as usize..].starts_with(b"::from_str")
-                        || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
-                    || *n == "ParseBoolError")
-                    && !names.contains(&BOOL_PARSE)
-                {
-                    names.push(BOOL_PARSE);
-                }
-                if *n == "bool" {
-                    continue;
-                }
-                // (`Vec::from(..)`: a mark, VEC_FROM)
-                if *n == "from" && vec_path_before(bytes, a as usize) && !names.contains(&VEC_FROM) {
-                    names.push(VEC_FROM);
-                }
-                if *n == "bytes" && iterator_call() && !names.contains(&BYTES_CALL) {
-                    names.push(BYTES_CALL);
-                }
-                if !names.contains(n) {
-                    names.push(n);
-                }
-            }
-        }
-        // An iterator chain appears only inside an item
-        let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
-        // A prefix range needs its type even when the source only spells the literal.
-        if may_have_range {
-            let source = &user_src[it.start..it.end];
-            if source.contains("..") {
-                add_prefix_range_types(source, &mut names);
-            }
-        }
+        let (names, c) = item_names(it);
         need.extend(names.iter().copied());
         chain |= c;
         cache.map.insert(it.hash, (names, c));
+    }
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && let Some((a, z)) = part_range {
+        let mut whole: crate::fxhash::FxSet<&str> = Default::default();
+        let mut whole_chain = false;
+        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+            let (n, c) = item_names(it);
+            whole.extend(n);
+            whole_chain |= c;
+        }
+        let (kept, kept_chain) = names_with_of(&part_names_kept).unwrap_or_default();
+        if kept.into_iter().collect::<crate::fxhash::FxSet<&str>>() != whole || kept_chain != whole_chain {
+            panic!("internal: the prelude selection's names by part differ from the items'");
+        }
+        if let (Some(r), Some(b)) = (tail_range, &tail_names_kept)
+            && names_in(r).as_deref() != Some(b.as_slice())
+        {
+            panic!("internal: the prelude selection's names after the dependencies' part differ from the items'");
+        }
     }
     cache.associated_trait = STANDARD_ASSOC_TRAITS.iter().any(|(name, ..)| need.contains(name));
     // A method may parse into Self with bool named only on its impl header.
@@ -2544,7 +3248,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
-    let calls_bounds = |name| user_src.match_indices(name).any(|(at, n)| method_call_at(user_src.as_bytes(), at, at + n.len()));
+    let mut calls_bounds = |name: &str| sc.any_at_by_part(&format!("a method call {name}"), name, &|t, at| method_call_at(t.as_bytes(), at, at + name.len()));
     let range_bounds = need.contains("start") && calls_bounds("start") || need.contains("end") && calls_bounds("end");
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
@@ -2574,23 +3278,26 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (`c"..."`: codegen makes it a call of __exr_cstr_lit, a `&'static CStr`; before the `no_std` return, which a
     //  program needing nothing else takes)
-    if has_cstr_literal(user_src) {
+    if sc.any("prelude: a c string literal", &has_cstr_literal) {
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
     if crate::prelude_names::PARTIAL_ORDER_METHOD_NAMES.iter().any(|&method| need.contains(method))
         && sc.has_text("Ord")
     {
-        sc.any_text_match("::", |at| {
-            let segment = skip_trivia(&user_src[at + 2..]);
-            let segment = segment.strip_prefix("r#").unwrap_or(segment);
-            if let Some(helper) = segment.get(..2).and_then(partial_order_fn)
-                && !segment[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        // (a path to one of them, `PartialOrd::lt`, `<T as PartialOrd>::ge`: each asked by part)
+        for name in ["lt", "le", "gt", "ge"] {
+            let at_path = |t: &str, at: usize| {
+                let segment = skip_trivia(&t[at + 2..]);
+                let segment = segment.strip_prefix("r#").unwrap_or(segment);
+                segment.get(..2) == Some(name) && !segment[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            };
+            if sc.any_at_by_part(&format!("a path to the PartialOrd method {name}"), "::", &at_path)
+                && let Some(helper) = partial_order_fn(name)
             {
                 need.insert(helper);
             }
-            false
-        });
+        }
     }
     // (`X::eq`, `<X as PartialEq>::ne` and `PartialOrd::partial_cmp` as values, of std's impls or a derive's, which
     // have no fn: the glue acg's qualified_ord_value makes the value of)
@@ -2694,7 +3401,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // Select the owning array iterator for written array iteration or an explicit standard type.
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
-        || (need.contains("IntoIter") && sc.has("array") && has_module_function(sc.src, b"array", b"IntoIter"))
+        || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
+            crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
+        }))
     {
         need.extend(["__ArrayIntoIter", "__exr_array_into_iter"]);
         if need.contains("next_back") || need.contains("rev") {
@@ -2712,10 +3421,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("iter_mut");
     }
     // A macro-expanded impl can use zip before its name enters the item index.
-    if sc.has_text("zip")
-        && crate::lexer::may_have_module_function(user_src, "iter", "zip")
-        && has_module_function(user_src, b"iter", b"zip")
-    {
+    if sc.has_text("zip") && sc.any("iter_zip_fn", &|s| {
+        crate::lexer::may_have_module_function(s, "iter", "zip") && has_module_function(s, b"iter", b"zip")
+    }) {
         // Core helpers are indexed by the name without `__core_`.
         need.extend(["zip", "core", "IntoIterator", "Iterator", "next"]);
     }
@@ -2852,7 +3560,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
-    if sc.has(".map(") && (writes_array_len(&sc.src) || map_on_array(&sc.src)) {
+    // (writes_array_len by part, kept for the dependencies' part: the scan of their megabytes. A `[` that is no array's
+    //  does not run on past an item's end, which a `}` or a call's `(` ends it at)
+    if sc.has(".map(") && (sc.whole_by_part("prelude: writes an array type or a repeat", &writes_array_len) || map_on_array(sc.src)) {
         need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
@@ -2908,14 +3618,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.insert("identity");
     }
     // (and `T::from` as a fn value, not called (`.map(String::from)` of Strings): the reflexive one is `identity`)
-    if !need.contains("identity") && sc.has("::from") && src.match_indices("::from").any(|(i, _)| {
+    if !need.contains("identity") && sc.has("::from") && crate::lexer::match_indices_mm(src, "::from").any(|(i, _)| {
         let rest = src[i + "::from".len()..].trim_start();
         !rest.starts_with(|c: char| c == '(' || c == '_' || c.is_alphanumeric())
     }) {
         need.insert("identity");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && type_function_path(&sc, "Box", "from") {
+    if sc.has("Box") && type_function_path(&mut sc, "Box", "from") {
         need.extend(["__exr_box_new", "__core_identity"]);
         if sc.has("Error") {
             need.insert("__exr_box_from_error");
@@ -2944,22 +3654,22 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
-    if sc.has("Box::") && box_fn_value(sc.src) {
+    if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
     }
-    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&sc, "BinaryHeap", "from_iter") {
+    if need.contains("BinaryHeap") && need.contains("from_iter") && type_function_path(&mut sc, "BinaryHeap", "from_iter") {
         need.extend(["Vec", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`BTreeMap::from_iter(xs)` as written: the Vec of them, as the collection's `from` takes it)
     if need.contains("from_iter") {
         for c in ["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque"] {
-            if need.contains(c) && type_function_path(&sc, c, "from_iter") {
+            if need.contains(c) && type_function_path(&mut sc, c, "from_iter") {
                 need.extend(["Vec", "from", "reverse", "pop", "insert", "push_back", "with_capacity", "len"]);
                 need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
             }
         }
     }
-    if need.contains("Vec") && need.contains("from_iter") && type_function_path(&sc, "Vec", "from_iter") {
+    if need.contains("Vec") && need.contains("from_iter") && type_function_path(&mut sc, "Vec", "from_iter") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "extend", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
     // (`Path::to_owned` as a path: a Path's `to_path_buf`, Program::fn_by_p; also spaced as `array :: from_fn` above,
@@ -2994,13 +3704,13 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (the module's name as a path segment: `Arc` has "rc" in it, and `async` "sync")
     if sc.has("Weak") {
         // (the word next to a `::`, after whatever is no part of a name: `Option<rc::Weak<T>>`, `use std::{sync};`)
-        let segment = |m: &str| {
-            let b = sc.src.as_bytes();
+        let mut segment = |m: &str| {
             let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            sc.src.match_indices(m).any(|(i, _)| {
+            sc.any_at_by_part(&format!("a path segment {m}"), m, &|t, i| {
+                let b = t.as_bytes();
                 let end = i + m.len();
                 (i == 0 || !is_id(b[i - 1])) && !b.get(end).is_some_and(|&c| is_id(c))
-                    && (sc.src[end..].trim_start().starts_with("::") || sc.src[..i].trim_end().ends_with("::"))
+                    && (t[end..].trim_start().starts_with("::") || t[..i].trim_end().ends_with("::"))
             })
         };
         if segment("rc") {
@@ -3066,7 +3776,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if sc.has("from_bytes") && sc.has("OsStr") {
         need.insert("__exr_os_str_of_bytes");
     }
-    if sc.has("OsStrExt") && type_function_path(&sc, "OsStrExt", "as_bytes") {
+    if sc.has("OsStrExt") && type_function_path(&mut sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
     }
     if need.contains("into_vec") && need.contains("OsString") {
@@ -3195,7 +3905,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             // (`has` first: an indexed look, for a method another prelude item needs that the source does not call; where
             // `has` built the index (a large source, which `any` would read whole for each method), its calls are found by
             // the index too)
-            if need.contains(method) && sc.has(method) && if sc.idx.is_some() {
+            if need.contains(method) && sc.has(method) && if sc.large() {
                 let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
                 sc.any_text_match(method, |at| {
                     (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
@@ -3297,7 +4007,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let hs = helper_suffixes();
     // (`matches` is the `matches!` macro's name too: `str::matches` only for a method call of it, `s.matches("ab")`,
     // `s.matches('a')`)
-    let str_matches = sc.has("matches") && sc.src.match_indices("matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
+    let str_matches = sc.has("matches") && crate::lexer::match_indices_mm(sc.src, "matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
     // (for a method name that integers, Option or iterators share, only when the program seems to use strings:
     //  String appears, or a string literal is the receiver (`"ab".repeat(3)`))
     // (or a `&str` / `&'static str` written: `NAME.to_ascii_lowercase()` with `static NAME: &'static str`)
@@ -3429,7 +4139,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if need.contains("split_terminator") {
         need.extend(["SplitTerminator", "__exr_str_split_terminator_fn", "Iterator", "next"]);
         // (a str separator: `s.split_terminator(", ")`)
-        if sc.src.match_indices("split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
+        if crate::lexer::match_indices_mm(sc.src, "split_terminator").any(|(i, n)| str_method_call_at(sc.src, i, n, true)) {
             need.extend(["__exr_str_split_terminator_str", "__SplitTerminatorStr", "__exr_str_split_str", "SplitStr"]);
         }
     }
@@ -3872,7 +4582,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     // (`Box::pin(x)`: `__exr_box_pin(x)`, a `Pin<Box<T>>`; also `Box::<T>::pin` and a spaced `Box :: pin`)
     if sc.has("Box::pin")
         || (sc.has("Box::<") && sc.has("pin"))
-        || (sc.has("pin") && crate::lexer::may_have_module_function(user_src, "Box", "pin") && has_module_function(user_src, b"Box", b"pin"))
+        || (sc.has("pin") && sc.any("box_pin_fn", &|s| {
+            crate::lexer::may_have_module_function(s, "Box", "pin") && has_module_function(s, b"Box", b"pin")
+        }))
     {
         need.extend(["__exr_box_pin", "Pin", "Deref", "deref", "deref_mut"]);
     }
@@ -4010,7 +4722,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     // 128-bit integers: division and formatting (and `x.isqrt()` on one). Also in the loop below, for a 128-bit type
     // that another prelude item brings in (`NonZeroU128::get`, `impl FromStr for u128`) rather than the program's text
-    let wide = |need: &mut crate::fxhash::FxSet<&'static str>| {
+    let wide = |need: &mut crate::fxhash::FxSet<_>| {
         need.extend(["__exr_udiv128", "__exr_sdiv128", "__exr_fmt_int128", "__exr_u128_to_f", "__exr_f_to_u128"]);
         if isqrt {
             need.insert("__exr_isqrt128");
@@ -4026,7 +4738,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let float_named = (need.contains("f64") || need.contains("f32")) && sc.any_pre("float_named", &["f64", "f32"], &|user_src: &str| {
         let b = user_src.as_bytes();
         ["f64", "f32"].iter().any(|w| {
-            user_src.match_indices(w).any(|(i, _)| {
+            crate::lexer::match_indices_mm(user_src, w).any(|(i, _)| {
                 let after = b.get(i + 3).copied().unwrap_or(b' ');
                 // (`3f32`: the suffix of a number literal counts; `x1f32` / `0x1f32` do not)
                 // (`1e3f32` / `1e-3f32`: the exponent is part of the number; `x1e-3f32` is `x1e - 3f32`, where the
@@ -4210,7 +4922,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         "binary_search_by_key", "BinaryHeap", "sort_by_cached_key",
     ];
     // (the prelude's Reverse impls PartialOrd / Ord and SipHasher impls Default)
-    let user_impls = user_impl_traits(user_src);
+    let user_impls = sc.names_by_part("prelude: the traits the program impls", &user_impl_traits);
     let weak_default = (need.contains("__RcWeak") || need.contains("__ArcWeak"))
         && (need.contains("default") || need.contains("Default"));
     if weak_default {
@@ -4248,12 +4960,14 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     if dyn_cmp_super {
         need.extend(["__exr_eq_dyn", "__exr_pcmp_dyn", "__exr_pcmp_m", "__exr_pcmp_fl", "__exr_cmp", "__exr_ordering", "__exr_pord_code", "__exr_ord_i32"]);
     }
-    let cmp_impl = user_impls.iter().any(|t| matches!(*t, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
+    let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
-    let mut op_impls: Vec<&str> = user_impls.iter().copied().filter(|t| OP_TRAITS.contains(t)).collect();
+    let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
     for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {
-        if need.contains(tr) && !op_impls.contains(&tr) && names_operator_bound(user_src, user_items, tr) {
+        if need.contains(tr) && !op_impls.contains(&tr)
+            && sc.items_any_by_part(&format!("prelude: a bound names {tr}"), user_items, &|items| names_operator_bound(user_src, items, tr))
+        {
             op_impls.push(tr);
             need.insert(method);
         }
@@ -4342,7 +5056,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
     }
-    if need.contains("String") && need.contains("as_ref") && type_function_path(&sc, "String", "as_ref") {
+    if need.contains("String") && need.contains("as_ref") && type_function_path(&mut sc, "String", "as_ref") {
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);
     }
@@ -4470,8 +5184,9 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     }
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
-    // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`))
-    if uses_std && sc.has("[")
+    // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`)
+    // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`)
+    if (uses_std || sc.has("alloc::")) && sc.has("[")
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
     {
         need.insert("__exr_seq_eq");
@@ -4491,7 +5206,7 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
     // An alias to Option can call `Alias::from` even when `Option::from` does not appear verbatim.
-    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(&sc, "Option", "from")
+    let written_option_from = sc.has("Option") && sc.has("from") && (type_function_path(&mut sc, "Option", "from")
         || user_items.iter().any(|item| {
             let mut idents = item.idents.iter().map(|&(a, b)| &user_src[a as usize..b as usize]);
             matches!(idents.find(|word| matches!(*word, "type" | "use" | "fn" | "struct" | "enum")), Some("type" | "use"))
@@ -5002,13 +5717,15 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
             end: start + text.len(),
             line: cur_line,
             hash: it.hash,
+            def_hash: it.hash,
+            shape: None,
             idents: it.idents.iter().map(|&(a, b)| (shift(a), shift(b))).collect(),
             float_literal: false,
             kind,
         });
         out.push_str(text);
         out.push('\n');
-        cur_line += text.bytes().filter(|&c| c == b'\n').count() + 1;
+        cur_line += crate::newlines::count(text.as_bytes()) + 1;
         if matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader) {
             open_impl = true;
         }
@@ -5422,7 +6139,7 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
 fn has_array_iteration_syntax(src: &str) -> bool {
     // Avoid tokenizing a whole crate just for calls on unrelated collections.
     let mut receivers = Vec::new();
-    let could_iterate_array = src.match_indices("into_iter").any(|(at, name)| {
+    let could_iterate_array = crate::lexer::match_indices_mm(src, "into_iter").any(|(at, name)| {
         let prefix = src[..at].trim_end();
         let Some(before_dot) = prefix.strip_suffix('.') else {
             return prefix.ends_with("::") && src[at + name.len()..].trim_start()
@@ -5531,7 +6248,7 @@ fn writes_array_len(src: &str) -> bool {
 /// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
 fn map_on_array(src: &str) -> bool {
     let b = src.as_bytes();
-    src.match_indices(".map(").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, ".map(").any(|(i, _)| {
         if i == 0 {
             return false;
         }
@@ -5589,7 +6306,7 @@ fn from_bytes_owners(src: &str) -> Vec<(&str, &'static str)> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = vec![];
     for m in ["from_le_bytes", "from_be_bytes", "from_ne_bytes"] {
-        for (i, _) in src.match_indices(m) {
+        for (i, _) in crate::lexer::match_indices_mm(src, m) {
             if b.get(i + m.len()).is_some_and(|&c| ident(c)) {
                 continue;
             }

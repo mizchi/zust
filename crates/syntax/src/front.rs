@@ -20,14 +20,285 @@ pub struct FrontMemo {
     pub split: Option<(String, Vec<SrcItem>)>,
     /// The result per preprocessing chunk
     pub prep: crate::prep::PrepMemo,
+    /// The dependencies' part of a workspace crate's source, and what is kept of it between builds
+    pub deps: DepMemo,
+    /// The tokens (lexer::tokenize) of the source the last with_prelude call was given, when it read them
+    pub src_tokens: Option<std::sync::Arc<Vec<(u8, usize, usize)>>>,
+    /// Those tokens when a thread reads them beside the analysis (std_renames verified there, prep::guess_renamed):
+    /// None from it when std_renames read no tokens
+    pub src_tokens_rx: Option<std::sync::mpsc::Receiver<Option<std::sync::Arc<Vec<(u8, usize, usize)>>>>>,
+}
+
+/// A workspace crate's source as zago gives it: the crate's own lines, then its dependencies' interfaces (each a `pub
+/// mod`), whose lines preprocessing keeps where they are (the items it hoists out of fn bodies, and the prelude, come
+/// after them). The dependencies' part is the same at each build of the crate: what a scan of the whole text finds in
+/// it is kept by the part's text (DepMemo::kept, the record the session reads and writes beside the crate's outputs),
+/// and the scan reads the rest (split_by_part). `ZUSTC_FRONT_PART_VERIFY=1` compares each such result with the scan
+/// of the whole text
+#[derive(Default)]
+pub struct DepMemo {
+    /// The crate's own lines and the newlines of the source before preprocessing: the dependencies' part is the
+    /// lines between (0 lines: no such part, the scans read the whole text)
+    pub own_lines: usize,
+    pub newlines: usize,
+    /// Whether the session keeps the record (a workspace crate's build or check)
+    pub on: bool,
+    /// The results kept from the last build, by key (of the part's text and what was asked)
+    pub kept: crate::fxhash::FxMap<crate::key::Key, Vec<u8>>,
+    /// The keys asked for in this build (what the record keeps when written again)
+    pub used: crate::fxhash::FxSet<crate::key::Key>,
+    /// A result was made that was not kept: the record is to be written
+    pub fresh: bool,
+    /// The compiler's identity (the session's): a record another compiler wrote is not read, as its results are of
+    /// that compiler's scans
+    pub compiler: crate::key::Key,
+}
+
+const DEP_RECORD_MAGIC: &[u8] = b"zust-front-deps-2\n";
+
+impl DepMemo {
+    /// Whether a source of this many newlines has a dependencies' part (newlines: the count before preprocessing)
+    pub fn active(&self) -> bool {
+        self.on && self.own_lines > 0 && self.newlines > self.own_lines
+    }
+
+    /// The byte range of the dependencies' part in a text whose lines are the source's: from the start of the line
+    /// after the crate's own to the end of the source's last newline
+    pub(crate) fn range(&self, t: &str) -> Option<(usize, usize)> {
+        if !self.active() {
+            return None;
+        }
+        // (32 bytes at a time (newlines): the text is megabytes, and each part's scan asks for the range)
+        let b = t.as_bytes();
+        let a = crate::newlines::after_nth(b, self.own_lines)?;
+        let z = a + crate::newlines::after_nth(&b[a..], self.newlines.checked_sub(self.own_lines)?)?;
+        Some((a, z))
+    }
+
+    /// The key of the text after the dependencies' part in t (z, range's end, to t's end), when it is long enough to
+    /// be kept by its text as the part is: the items preprocessing hoists out of fn bodies, the dependencies' (whose
+    /// interfaces have many) after the crate's own. The same at the next build unless an edit changes a hoisted item
+    /// or moves the dependencies' lines (each hoisted item's mark names its line), when it is read again
+    pub(crate) fn tail_key(&self, t: &str, z: usize) -> Option<crate::key::Key> {
+        let tail = t.as_bytes().get(z..)?;
+        (tail.len() >= 1 << 14).then(|| crate::key::text_key(tail))
+    }
+
+    /// The kept bytes for key, or make's (kept for the next build)
+    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        self.used.insert(key);
+        if let Some(v) = self.kept.get(&key) {
+            return Some(v.clone());
+        }
+        let v = make()?;
+        self.kept.insert(key, v.clone());
+        self.fresh = true;
+        Some(v)
+    }
+
+    /// The record of what was asked for in this build
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = DEP_RECORD_MAGIC.to_vec();
+        b.extend_from_slice(&self.compiler.to_le_bytes());
+        let mut keys: Vec<_> = self.used.iter().filter(|k| self.kept.contains_key(*k)).collect();
+        keys.sort();
+        b.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        for k in keys {
+            let v = &self.kept[k];
+            b.extend_from_slice(&k.to_le_bytes());
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        b
+    }
+
+    /// The kept results of a record (to_bytes); none when it does not read
+    pub fn read(&mut self, b: &[u8]) {
+        self.kept.clear();
+        let Some(mut r) = b.strip_prefix(DEP_RECORD_MAGIC) else { return };
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (a, rest) = r.split_at_checked(n)?;
+            r = rest;
+            Some(a)
+        };
+        let mut kept = crate::fxhash::FxMap::default();
+        let compiler = self.compiler;
+        let ok = (|| -> Option<()> {
+            if crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) != compiler {
+                return None;
+            }
+            let n = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            for _ in 0..n {
+                let k = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
+                let len = u64::from_le_bytes(take(8)?.try_into().ok()?) as usize;
+                kept.insert(k, take(len)?.to_vec());
+            }
+            Some(())
+        })();
+        if ok.is_some() {
+            self.kept = kept;
+        }
+    }
+}
+
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Items as bytes (read_items); None when a position does not fit in 32 bits
+fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
+    let mut b = Vec::with_capacity(items.len() * 48);
+    put_u32(&mut b, u32::try_from(items.len()).ok()?);
+    for it in items {
+        for v in [it.start, it.end, it.line] {
+            put_u32(&mut b, u32::try_from(v).ok()?);
+        }
+        b.extend_from_slice(&it.hash.to_le_bytes());
+        let (tag, h) = match it.kind {
+            ItemKind::Normal => (0u8, 0),
+            ItemKind::ImplHeader => (1, 0),
+            ItemKind::ImplMember(h) => (2, h),
+            ItemKind::TraitHeader => (3, 0),
+            ItemKind::TraitMember(h) => (4, h),
+            ItemKind::InnerAttr => (5, 0),
+        };
+        // (and the definition's hash after the item's, where it is another: tag's high bit)
+        // (and its shape's two keys after that: the next bit)
+        let own_def = it.def_hash != it.hash;
+        b.push(tag | u8::from(own_def) << 7 | u8::from(it.shape.is_some()) << 6);
+        if own_def {
+            b.extend_from_slice(&it.def_hash.to_le_bytes());
+        }
+        if let Some(sh) = &it.shape {
+            b.extend_from_slice(&sh.0.to_le_bytes());
+            b.extend_from_slice(&sh.1.to_le_bytes());
+        }
+        put_u32(&mut b, h);
+        b.push(it.float_literal as u8);
+        put_u32(&mut b, u32::try_from(it.idents.len()).ok()?);
+        for &(x, y) in &it.idents {
+            put_u32(&mut b, x);
+            put_u32(&mut b, y);
+        }
+    }
+    Some(b)
+}
+
+/// put_items' items, moved by `at` bytes, `lines` lines and `n` items (the index of a member's header)
+fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
+    let mut r = b;
+    let mut take = |k: usize| -> Option<&[u8]> {
+        let (a, rest) = r.split_at_checked(k)?;
+        r = rest;
+        Some(a)
+    };
+    let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
+        let end = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
+        let line = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + lines;
+        let hash = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
+        let tag = take(1)?[0];
+        let def_hash = if tag & 0x80 != 0 { crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) } else { hash };
+        let shape = if tag & 0x40 != 0 {
+            let a = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
+            Some(Box::new((a, crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?))))
+        } else {
+            None
+        };
+        let tag = tag & 0x3f;
+        let h = u32::from_le_bytes(take(4)?.try_into().ok()?) + n;
+        let kind = match tag {
+            0 => ItemKind::Normal,
+            1 => ItemKind::ImplHeader,
+            2 => ItemKind::ImplMember(h),
+            3 => ItemKind::TraitHeader,
+            4 => ItemKind::TraitMember(h),
+            5 => ItemKind::InnerAttr,
+            _ => return None,
+        };
+        let float_literal = take(1)?[0] == 1;
+        let ni = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let raw = take(ni * 8)?;
+        let at = at as u32;
+        let idents = raw.chunks_exact(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()) + at, u32::from_le_bytes(c[4..8].try_into().unwrap()) + at)).collect();
+        out.push(SrcItem { start, end, line, hash, def_hash, shape, idents, float_literal, kind });
+    }
+    r.is_empty().then_some(out)
+}
+
+/// items moved by `at` bytes, `lines` lines and `n` items (the index of a member's header)
+fn moved(items: Vec<SrcItem>, at: usize, lines: usize, n: u32) -> impl Iterator<Item = SrcItem> {
+    items.into_iter().map(move |mut it| {
+        it.start += at;
+        it.end += at;
+        it.line += lines;
+        for x in &mut it.idents {
+            x.0 += at as u32;
+            x.1 += at as u32;
+        }
+        it.kind = match it.kind {
+            ItemKind::ImplMember(h) => ItemKind::ImplMember(h + n),
+            ItemKind::TraitMember(h) => ItemKind::TraitMember(h + n),
+            k => k,
+        };
+        it
+    })
+}
+
+/// lexer::split of a text whose lines are a workspace crate's source (DepMemo), by part: the crate's own lines, the
+/// dependencies' (kept by their text's key) and the rest, each split as a text of its own and put together. None
+/// when the text has no such part, or a part does not split (the whole text's split gives the error)
+fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
+    let (a, z) = deps.range(src)?;
+    let own = lexer::split(&src[..a]).ok()?;
+    // (the text after the part: its items kept by its text too, when it is long (DepMemo::tail_key))
+    let rest = match deps.tail_key(src, z) {
+        Some(t) => {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("front: the items after the dependency items 3");
+            h.add(&t);
+            let tail = &src[z..];
+            Some(deps.get_or(h.finish(), || put_items(&lexer::split(tail).ok()?))?)
+        }
+        None => None,
+    };
+    let rest = match rest {
+        Some(b) => Err(b),
+        None => Ok(lexer::split(&src[z..]).ok()?),
+    };
+    let key = {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: dependency items 4");
+        h.add(&crate::key::text_key(src[a..z].as_bytes()));
+        h.finish()
+    };
+    let part = &src[a..z];
+    let bytes = deps.get_or(key, || put_items(&lexer::split(part).ok()?))?;
+    let n0 = own.len() as u32;
+    let mut out = own;
+    out.extend(read_items(&bytes, a, deps.own_lines, n0)?);
+    let n1 = out.len() as u32;
+    match rest {
+        Ok(rest) => out.extend(moved(rest, z, deps.newlines, n1)),
+        Err(b) => out.extend(read_items(&b, z, deps.newlines, n1)?),
+    }
+    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !lexer::split(src).is_ok_and(|w| same_items(&w, &out)) {
+        panic!("internal: the split by part differs from the whole text's");
+    }
+    Some(out)
 }
 
 fn clone_item(it: &SrcItem) -> SrcItem {
-    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, idents: it.idents.clone(), float_literal: it.float_literal, kind: it.kind }
+    SrcItem { start: it.start, end: it.end, line: it.line, hash: it.hash, def_hash: it.def_hash, shape: it.shape.clone(), idents: it.idents.clone(), float_literal: it.float_literal, kind: it.kind }
 }
 
+/// (a shape is its item's text's, as the hashes are, where both have one: the prelude's items have none, the
+/// program's deep hashes taking it only for the crate's own definitions)
 fn same_items(a: &[SrcItem], b: &[SrcItem]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.start == b.start && a.end == b.end && a.line == b.line && a.hash == b.hash && a.idents == b.idents && a.kind == b.kind)
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.start == b.start && a.end == b.end && a.line == b.line && a.hash == b.hash && a.def_hash == b.def_hash
+        && (a.shape.is_none() || b.shape.is_none() || a.shape == b.shape) && a.idents == b.idents && a.kind == b.kind)
 }
 
 fn count_nl(b: &[u8]) -> usize {
@@ -39,7 +310,14 @@ fn count_nl(b: &[u8]) -> usize {
 /// When the end of the middle may be inside a comment or a string, or when split fails, the whole is split
 #[doc(hidden)]
 pub fn split_inc(src: &str, memo: &mut Option<(String, Vec<SrcItem>)>) -> R<Vec<SrcItem>> {
+    split_inc_in(src, memo, &mut DepMemo::default())
+}
+
+/// split_inc, of a text whose dependencies' part (deps) is split by part (split_by_part) rather than as the middle of
+/// a change from the last text, which spans the part when a rewrite is made through it
+fn split_inc_in(src: &str, memo: &mut Option<(String, Vec<SrcItem>)>, deps: &mut DepMemo) -> R<Vec<SrcItem>> {
     let r = match memo.as_ref() {
+        _ if deps.active() => split_by_part(src, deps),
         Some((old, items)) if std::env::var_os("ZUSTC_NO_SPLIT_INC").is_none() => split_diff(old, items, src),
         _ => None,
     };
@@ -52,7 +330,8 @@ pub fn split_inc(src: &str, memo: &mut Option<(String, Vec<SrcItem>)>) -> R<Vec<
             return Err("internal: incremental split differs from the full split".into());
         }
     }
-    *memo = Some((src.to_string(), items.iter().map(clone_item).collect()));
+    // (not for a text split by part: the next is too, and a copy of a large program's items costs as much)
+    *memo = if deps.active() { None } else { Some((src.to_string(), items.iter().map(clone_item).collect())) };
     Ok(items)
 }
 
@@ -162,11 +441,20 @@ pub fn with_prelude_with_spans(
     mut spans: Option<&mut crate::macro_spans::MacroSpans>,
 ) -> R<(String, Vec<SrcItem>, usize, usize)> {
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
-    let renamed = crate::prep::std_renames(src);
+    let src_tokens = std::cell::OnceCell::new();
+    // (std_renames' result predicted from the last build's record, verified beside the analysis, or found here)
+    let renamed = match crate::prep::guess_renamed(src, crates, cfg, &mut cache.prep, spans.as_deref()) {
+        Some(r) => Some(r),
+        None => crate::prep::std_renames_noting(src, &src_tokens, &mut cache.prep),
+    };
+    cache.src_tokens = src_tokens.into_inner();
+    cache.src_tokens_rx = None;
+    cache.prep.raw_tokens = None;
     let src: &str = renamed.as_deref().unwrap_or(src);
     // (the source before prep flattens its modules: their names)
     let orig = src;
     let pre = crate::prep::prep_with_spans(src, crates, fix, cfg, &mut cache.prep, spans.as_deref_mut())?;
+    cache.src_tokens_rx = cache.prep.raw_tokens.take();
     let mut local_spans = (spans.is_none() && cache.prep.module_scope_source.is_some())
         .then(|| crate::macro_spans::MacroSpans::new(0));
     let mut spans = spans.or(local_spans.as_mut());
@@ -179,30 +467,30 @@ pub fn with_prelude_with_spans(
         Some(r) => r,
         None => pre,
     };
-    let mut items = split_inc(&pre, &mut cache.split)?;
+    let mut items = split_inc_in(&pre, &mut cache.split, &mut cache.deps)?;
     // (the program's types named as the prelude's: renamed, and split again)
     let pre = match crate::prelude::rename_user_collisions_with_spans(&pre, &items, orig, crates, spans.as_deref_mut()) {
         Some(r) => {
-            items = split_inc(&r, &mut cache.split)?;
+            items = split_inc_in(&r, &mut cache.split, &mut cache.deps)?;
             r
         }
         None => pre,
     };
     // (the prelude's types the program defines for itself, renamed in the prelude below; the program's std paths to
     // one name the prelude's: rewritten, and split again (rare: a type of the program's named as one, and a std path))
-    let defined = crate::prelude::shadowed_defs(&pre, &items);
-    let to_shadowed = crate::prelude::std_paths_to_shadowed_with_spans(&pre, &defined, orig, crates, spans.as_deref_mut());
+    let defined = crate::prelude::shadowed_defs_by_part(&pre, &items, &mut cache.deps);
+    let to_shadowed = crate::prelude::std_paths_to_shadowed_in(&pre, &defined, orig, crates, spans.as_deref_mut(), &mut cache.deps);
     if let (Some(spans), Some(scope)) = (spans, &mut cache.prep.module_scope_source) {
         scope.offsets = spans.scope_offsets.take().unwrap_or_default();
     }
     if let Some(r) = &to_shadowed {
-        items = split_inc(r, &mut cache.split)?;
+        items = split_inc_in(r, &mut cache.split, &mut cache.deps)?;
     }
     let src: &str = to_shadowed.as_deref().unwrap_or(&pre);
     let user = items.len();
     tm.lap("split", String::new());
     cache.sel.shadow_paths = to_shadowed.is_some();
-    let extra = crate::prelude::select_with(src, &items, &mut cache.sel);
+    let extra = crate::prelude::select_with_in(src, &items, &mut cache.sel, Some(&mut cache.deps));
     // The wasm host's fflush does not take a native FILE pointer.
     let stdout_flush = "__exr_fflush(__EXR_C_STDOUT)";
     let wasm_stdout = cfg.is_some_and(|cfg| cfg.target.is_wasm()) && extra.contains(stdout_flush);
@@ -213,9 +501,9 @@ pub fn with_prelude_with_spans(
     };
     // (`vec::Drain` through std's `vec`, which the selection looks for: std_vec_drain, a text of the same length, so
     // the positions above hold; split again)
-    let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain(src, orig, crates) } else { None };
+    let drained = if cache.sel.vec_drain { crate::prelude::std_vec_drain_in(src, orig, crates, &mut cache.deps) } else { None };
     if let Some(r) = &drained {
-        items = split_inc(r, &mut cache.split)?;
+        items = split_inc_in(r, &mut cache.split, &mut cache.deps)?;
     }
     let src: &str = drained.as_deref().unwrap_or(src);
     // (the selection's items, unless the text is renamed below: what splitting it would give)
@@ -226,7 +514,7 @@ pub fn with_prelude_with_spans(
         return Ok((src.to_string(), items, user, 0));
     }
     let base = src.len() + 1;
-    let lines = src.bytes().filter(|&c| c == b'\n').count() + 1;
+    let lines = crate::newlines::count(src.as_bytes()) + 1;
     let n0 = items.len() as u32;
     let extra_items = match picked {
         Some(v) => {
@@ -234,6 +522,22 @@ pub fn with_prelude_with_spans(
                 return Err("internal: the prelude selection's items differ from splitting its text".into());
             }
             v
+        }
+        // (the selection renamed (the prelude's types the program defines, rename_shadowed): its items kept by its text,
+        // the same at each build of a workspace crate)
+        None if cache.deps.on => {
+            let mut h = crate::key::KeyHasher::new();
+            h.add("front: the prelude selection's items");
+            h.add(&crate::key::text_key(extra.as_bytes()));
+            match cache.deps.get_or(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(&b, 0, 0, 0)) {
+                Some(v) => {
+                    if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !same_items(&v, &lexer::split(&extra)?) {
+                        panic!("internal: the prelude selection's kept items differ from splitting its text");
+                    }
+                    v
+                }
+                None => lexer::split(&extra)?,
+            }
         }
         None => lexer::split(&extra)?,
     };

@@ -1027,8 +1027,11 @@ impl TraitDb {
                 exact = false;
             }
             let alias = aliased_head(p, s, &gn, user, &own);
-            // A layout clause checks explicit static bounds on its substituted parameters.
-            let head = if future_static.as_ref().is_some_and(|parameters| !parameters.is_empty()) {
+            // The layout proof checks static bounds separately. The sole
+            // unconstrained self lifetime carries no relationship to prove.
+            let head = if future_static.as_ref().is_some_and(|parameters|
+                !parameters.is_empty() || s.hdr_regions.as_deref().is_some_and(|regions| !regions.lts.is_empty()))
+            {
                 None
             } else {
                 s.impl_head.clone()
@@ -1169,22 +1172,34 @@ impl TraitDb {
         })
     }
 
-    /// The where clauses of impl `item` on what is not one of its parameters, read by the driver from its header
-    /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): added to its clause; `all`: every one was read
-    pub fn add_where(&mut self, item: usize, preds: Vec<Pred>, all: bool) {
-        let lt = !preds.is_empty();
-        self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
-        let projected_subject = preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_)));
-        for (trait_name, clauses) in &mut self.clauses {
-            for c in clauses.iter_mut().filter(|c| c.item == item) {
-                if projected_subject {
-                    self.projected_subject_traits.insert(trait_name.clone());
+    /// The where clauses of impls on what is not one of their parameters, read by the driver from their headers
+    /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): (impl `item`, its clauses, `all`: every one was read),
+    /// added to its clause. All at once, in their order (an impl named twice takes both's clauses and the last's
+    /// `all`): the clauses read once, and lt_traits closed once (a closure: the same as after each)
+    pub fn add_wheres(&mut self, adds: Vec<(usize, Vec<Pred>, bool)>) {
+        if adds.is_empty() {
+            return;
+        }
+        let mut lt = false;
+        let mut by_item: FxMap<usize, (Vec<Pred>, bool)> = FxMap::default();
+        for (item, preds, all) in adds {
+            lt |= !preds.is_empty();
+            self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
+            let e = by_item.entry(item).or_insert_with(|| (vec![], all));
+            e.0.extend(preds);
+            e.1 = all;
+        }
+        for (trait_name, cs) in &mut self.clauses {
+            for c in cs.iter_mut() {
+                if let Some((preds, all)) = by_item.get(&c.item) {
+                    if preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))) {
+                        self.projected_subject_traits.insert(trait_name.clone());
+                    }
+                    c.body.extend(preds.iter().cloned());
+                    c.where_ok = *all;
                 }
-                c.body.extend(preds.iter().cloned());
-                c.where_ok = all;
             }
         }
-        // (its trait relates regions now, if such a clause does)
         if lt {
             self.close_lt_traits();
         }
@@ -3534,11 +3549,15 @@ pub fn impl_where_preds(p: &Program, t: Ty, bounds: &[&str], gn: &[&str], header
     })).collect()
 }
 
-/// Accept only nameable type parameters that must outlive 'static.
+/// Accept static type bounds and one independent lifetime of the future's self type.
 fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
     let Some(regions) = &summary.hdr_regions else { return Some(Vec::new()) };
-    if !regions.lts.is_empty() || !regions.outlives.is_empty() || !regions.trait_lts.is_empty()
-        || regions.self_slots.iter().any(|&slot| slot != crate::types::R_ELIDED_ADT)
+    // A single lifetime used once in Self is independent of the other arguments.
+    // This includes the anonymous lifetime in `impl Future for Next<'_, S>`.
+    let independent_self = regions.lts.len() == 1 && regions.self_slots == [0] && regions.free.is_empty();
+    if !regions.outlives.is_empty() || !regions.trait_lts.is_empty()
+        || !independent_self && (!regions.lts.is_empty()
+            || regions.self_slots.iter().any(|&slot| slot != crate::types::R_ELIDED_ADT))
     {
         return None;
     }
@@ -4603,6 +4622,12 @@ impl Cx<'_> {
         if let Some(value) = self.normalize(subject, member, Some(tr), args) {
             return Some((value, BindingOwner::Written(tr)));
         }
+        // Future output can depend on an iterator item forwarded through another trait.
+        if self.search.future_layout.is_some() && member == "Item" && args == Some(&[])
+            && let Some(item) = self.future_layout_item(subject, tr)
+        {
+            return Some((item, BindingOwner::Written(tr)));
+        }
         let with_defaults = args.filter(|args| args.len() < self.p.trait_parameters(tr).len()).and_then(|args| {
             let mut args = args.to_vec();
             self.p.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
@@ -4616,6 +4641,15 @@ impl Cx<'_> {
         let (owner, args) = self.inherited_binding_owner(subject, member, tr, with_defaults.as_deref().or(args))?;
         let value = self.normalize(subject, member, Some(owner), Some(&args))?;
         Some((value, BindingOwner::Inherited(owner, args)))
+    }
+
+    #[cold]
+    fn future_layout_item(&self, subject: Ty, tr: &str) -> Option<Ty> {
+        if !self.db.user.contains(tr) || !self.concrete(subject) {
+            return None;
+        }
+        let item = self.p.unique_assoc_of_targs(subject, tr, &[], "Item")?;
+        (self.concrete(item) && self.p.evaluate(subject, tr) == crate::program::Certainty::Yes).then_some(item)
     }
 
     fn declares_binding(&self, tr: &str, member: &str) -> bool {
@@ -5979,3 +6013,6 @@ mod tests {
         }
     }
 }
+
+#[path = "traits_penc.rs"]
+mod penc_impl;

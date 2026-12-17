@@ -143,7 +143,7 @@ def process_kind(command):
         return "zago"
     if "proc-macro-srv" in prog:
         return "proc-macro"
-    if prog in ("cc", "gcc", "clang", "ld", "ld.lld", "ld.bfd", "ld.gold", "mold", "wild", "collect2") or prog.startswith("ld"):
+    if prog in ("cc", "gcc", "clang", "ld", "ld.lld", "ld.bfd", "ld.gold", "mold", "wild", "rust-lld", "collect2") or prog.startswith("ld"):
         return "link"
     if prog in ("rustc", "rustc-real"):
         return "rustc"
@@ -233,7 +233,9 @@ class Edits:
             open(p, "w").write(text[:m.end()] + f"    let _: u32 = \"zust {n}\";\n" + text[m.end():])
         elif scenario == "app-test":
             p = os.path.join(self.d, "src/main.rs")
-            open(p, "w").write(base(p) + APP_TEST)
+            # (read before the file is opened for writing, which empties it: the first edit keeps the text it reads)
+            text = base(p)
+            open(p, "w").write(text + APP_TEST)
 
     def revert(self):
         for p, text in self.saved.items():

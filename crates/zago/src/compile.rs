@@ -44,6 +44,9 @@ pub struct BuildOpts {
     /// `zago test --lib` / `--bin x` / `--test x` ..: only the test crates whose label contains one of these
     /// (`(lib)`, `(bin x)`, `(test x)`; empty: every one)
     pub test_targets: Vec<String>,
+    /// The process exits after the call (zago's own commands): its session's memory is left to the exit
+    /// (Options::exits_after)
+    pub exits_after: bool,
 }
 
 pub struct Built {
@@ -777,6 +780,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 continue;
             }
             found.extend(o.bins.iter().filter(|x| **x == b.name));
+            // (`zago test`: a bin is built as cargo builds it then, only for an integration test of its package to run
+            //  (`CARGO_BIN_EXE_<name>`); its unit tests are a test crate of their own, below)
+            if o.test && !pk.m.tests.iter().any(|t| missing_features(g, &r, n, t).is_empty() && test_unit_selected(o, &format!("{} (test {})", pk.m.name, t.name), t)) {
+                continue;
+            }
             // (`required-features`: a bin is built only when they are all on; asking for it by name says which miss:
             //  checked before any build script runs, with the names asked for)
             if !missing_features(g, &r, n, b).is_empty() {
@@ -855,15 +863,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     units.push((format!("{} (test {})", pk.m.name, t.name), t, true));
                 }
             }
-            // (`--lib`, `--bin x`, `--test x` ..: only those are built. `test = false` leaves a target out, unless it is
-            //  named (`--lib`, `--bin x`, `--test x`), as cargo runs it then; `--bins` and `--tests` do not name one)
-            let named = |w: &str| w == "(lib)" || (w.ends_with(')') && (w.starts_with("(bin ") || w.starts_with("(test ")));
-            units.retain(|u| {
-                if o.test_targets.is_empty() {
-                    return u.1.test;
-                }
-                o.test_targets.iter().any(|w| u.0.contains(w.as_str()) && (u.1.test || named(w)))
-            });
+            units.retain(|u| test_unit_selected(o, &u.0, u.1));
             for (label, t, with_lib) in units {
                 let mut deps = dev.clone();
                 if lib.is_some() {
@@ -1011,6 +1011,17 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
 
 /// The `required-features` of a bin that are off (`dep/feat` is a feature of the dependency `dep`, on the node this
 /// package's edge reaches)
+/// `zago test`: whether the test crate of a target is built (label: `pkg (lib)`, `pkg (bin x)`, `pkg (test x)`). With
+/// `--lib`, `--bin x`, `--test x` .. (BuildOpts::test_targets) only those are; `test = false` leaves a target out,
+/// unless it is named (`--lib`, `--bin x`, `--test x`), as cargo runs it then; `--bins` and `--tests` do not name one
+fn test_unit_selected(o: &BuildOpts, label: &str, t: &crate::manifest::Target) -> bool {
+    let named = |w: &str| w == "(lib)" || (w.ends_with(')') && (w.starts_with("(bin ") || w.starts_with("(test ")));
+    if o.test_targets.is_empty() {
+        return t.test;
+    }
+    o.test_targets.iter().any(|w| label.contains(w.as_str()) && (t.test || named(w)))
+}
+
 fn missing_features<'a>(g: &Graph, r: &resolve::Resolved, n: Node, b: &'a crate::manifest::Target) -> Vec<&'a String> {
     let on = |f: &String| -> bool {
         match f.split_once('/') {
@@ -1137,7 +1148,7 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
 fn session_opts(o: &BuildOpts) -> R<Options> {
     // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
-    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), ..Options::default() };
+    let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), exits_after: o.exits_after, ..Options::default() };
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }
@@ -1167,7 +1178,10 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
     let mut errs = vec![];
     let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
-    Session::new(session_opts(o)?).check_workspace(&crates, &out, errs)
+    let mut s = Session::new(session_opts(o)?);
+    let r = s.check_workspace(&crates, &out, errs);
+    s.finish();
+    r
 }
 
 pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
@@ -1186,7 +1200,12 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     }
     let opts = session_opts(o)?;
     let wasm = opts.module_writer.is_some();
-    Session::new(opts).build_workspace(&crates, &out)?;
+    // (its writes finished, and, for a process that exits after it (BuildOpts::exits_after), what it holds left to the
+    // exit, the error's too)
+    let mut s = Session::new(opts);
+    let r = s.build_workspace(&crates, &out);
+    s.finish();
+    r?;
     // (wasm32: a bin is the module `<name>.wasm`)
     let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
     let bins = crates

@@ -289,7 +289,7 @@ pub(super) fn apply(at: &mut Levels, level: u8, names: u8) {
 }
 
 /// A lint attribute's source position and the interval it governs, in original source bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct ScopedLevel {
     attr: usize,
     start: usize,
@@ -309,11 +309,13 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// parentheses around ..`, at the `(`
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
-    // (the starts of the lines of the source as written, read once something is found)
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
+    // (the starts of the lines of the source as written, read once something is found: the crate's own (the items
+    // looked at are on them), not its dependencies' megabytes after them)
     let mut lines0: Option<Vec<usize>> = None;
+    let own0 = if own_lines == 0 { src0 } else { &src0[..crate::session::line_start_at(src0, own_lines + 1).unwrap_or(src0.len())] };
     let scope_marked = !around.is_empty();
-    let mut moved_lines: Vec<_> = crate::prep::hoist_marks(src).into_iter().map(|(_, line)| line).collect();
+    let mut moved_lines: Vec<_> = marks.iter().map(|&(_, line)| line).collect();
     moved_lines.sort_unstable();
     for it in items.iter().filter(|it| own_lines == 0 || it.line <= own_lines) {
         let text = src.get(it.start..it.end).unwrap_or("");
@@ -325,7 +327,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         if !moved_lines.is_empty() && text.contains("fn ") {
             let last = it.line + text.bytes().filter(|&c| c == b'\n').count();
             if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last) {
-                let lines = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+                let lines = lines0.get_or_insert_with(|| crate::session::line_starts(own0));
                 let column = |at| at - src[..at].rfind('\n').map_or(0, |i| i + 1);
                 if let Some((a, b)) = lines.get(it.line - 1).zip(lines.get(last - 1)) {
                     let range = (a + column(start), b + column(end));
@@ -387,8 +389,8 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], own_lines: 
         if found.expressions.is_empty() && found.positions.patterns.is_empty() && types.is_empty() {
             continue;
         }
-        let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        let l0 = lines0.get_or_insert_with(|| std::iter::once(0).chain(src0.match_indices('\n').map(|(i, _)| i + 1)).collect());
+        let starts: Vec<usize> = crate::session::line_starts(text);
+        let l0 = lines0.get_or_insert_with(|| crate::session::line_starts(own0));
         let first_col = start - src[..start].rfind('\n').map_or(0, |k| k + 1);
         let original_at = |o: usize| {
             let row = starts.partition_point(|&offset| offset <= o) - 1;
@@ -522,6 +524,17 @@ pub(super) fn levels_around(src0: &str, offset: usize, lint_name: &str, require_
 
 /// levels_around for the lint of a group
 pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str, group: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
+    levels_around_from(src0, offset, lint_name, group, require_known_scope, true)
+}
+
+/// levels_around of a part of a source past its head (its first item's start or later, outside every block): as the
+/// whole's scan reads that part
+pub(super) fn levels_around_past_head(part: &str, offset: usize, lint_name: &str, require_known_scope: bool) -> Option<Vec<ScopedLevel>> {
+    levels_around_from(part, offset, lint_name, "unused", require_known_scope, false)
+}
+
+/// levels_around_in_group, from the source's start (in_head) or from a place past its head
+fn levels_around_from(src0: &str, offset: usize, lint_name: &str, group: &str, require_known_scope: bool, in_head: bool) -> Option<Vec<ScopedLevel>> {
     let b = src0.as_bytes();
     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let skip = |i: usize| skip_space(b, i);
@@ -530,9 +543,14 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
     let (mut open, mut waiting, mut out) = (vec![], vec![], vec![]);
     let mut statements = Vec::new();
     // (in the crate's head, before its first item: its inner attributes are the crate's levels (crate_levels))
-    let mut head = true;
-    let mut i = head_start(b);
+    let mut head = in_head;
+    let mut i = if in_head { head_start(b) } else { 0 };
     while i < b.len() {
+        // (past the head, only a literal's or a comment's start, a brace or an attribute's `#` acts)
+        if !head && !matches!(b[i], b'r' | b'"' | b'\'' | b'/' | b'{' | b'}' | b'#') {
+            i += 1;
+            continue;
+        }
         if let Some(e) = super::literal_or_comment_end(b, i) {
             head = head && b[i] == b'/';
             i = e.max(i + 1);
@@ -555,16 +573,25 @@ pub(super) fn levels_around_in_group(src0: &str, offset: usize, lint_name: &str,
                 };
                 let close = super::attr_close(b, bracket)?;
                 i = close + 1;
-                let text = &src0[bracket + 1..close];
-                let text = crate::cfg::blank_comments(text);
-                let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let raw = &src0[bracket + 1..close];
+                // (one with no `(` names no lint (lint_attr_in_group): its text is not made)
+                if !raw.contains('(') {
+                    if !inner {
+                        head = false;
+                    }
+                    continue;
+                }
+                let text = crate::cfg::blank_comments(raw);
+                // (without its spaces: as written, when it has none)
+                let spaced = !text.is_ascii() || text.bytes().any(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r'));
+                let text: std::borrow::Cow<str> = if spaced { text.chars().filter(|c| !c.is_whitespace()).collect::<String>().into() } else { text };
                 // cfg_attr preserves its expanded attribute entries in the same bracket pair.
                 let entries = if text.contains(',') && (text.contains(group) || text.contains(lint_name) || text.contains("warnings")) {
                     crate::cfg::attr_entries(&text)
                 } else {
                     Vec::new()
                 };
-                let one = text.as_str();
+                let one: &str = &text;
                 let entries = if entries.is_empty() { std::slice::from_ref(&one) } else { &entries };
                 let mut lints = entries.iter().filter_map(|entry| super::lint_attr_in_group(entry, lint_name, group)).peekable();
                 if inner {

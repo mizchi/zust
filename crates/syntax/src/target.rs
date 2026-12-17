@@ -147,3 +147,6 @@ mod tests {
         assert_eq!(Target::X86_64Linux.id(), 0);
     }
 }
+
+#[path = "target_penc.rs"]
+mod penc_impl;

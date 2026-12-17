@@ -6,9 +6,17 @@
 
 use std::fmt::Write;
 
+#[path = "src/penc.rs"]
+#[allow(dead_code)]
+mod penc;
+
 #[path = "src/lexer.rs"]
 #[allow(dead_code)]
 mod lexer;
+
+#[path = "src/newlines.rs"]
+#[allow(dead_code)]
+mod newlines;
 
 #[path = "src/prelude_names.rs"]
 mod prelude_names;

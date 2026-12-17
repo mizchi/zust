@@ -164,6 +164,18 @@ fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let r = s.build_workspace(&crates, &out).unwrap();
     let rebuilt: Vec<&str> = r.crates.iter().filter(|(_, c)| c.fns_compiled + c.fns_hit > 0).map(|(n, _)| n.as_str()).collect();
     assert_eq!(rebuilt, ["util"], "body change only");
+    // A comment: the objects come out the same, and the executable linked from them is kept, but not one replaced
+    // since its link
+    let t0 = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, t0.replace("pub fn calls() -> u32 { unsafe { CALLS } }", "pub fn calls() -> u32 { unsafe { CALLS } } // the same")).unwrap();
+    let r = s.build_workspace(&crates, &out).unwrap();
+    assert_eq!((r.objects_written, r.linked), (0, 0), "a comment: {r:?}");
+    std::fs::write(out.join("app"), b"not the program").unwrap();
+    let r = s.build_workspace(&crates, &out).unwrap();
+    assert_eq!((r.objects_written, r.linked), (0, 1), "the executable replaced");
+    let (o, _, _) = run(&out.join("app"), &dir, 1);
+    assert!(o.starts_with("(9, -12)"), "{o}");
+    std::fs::write(&lib, t0).unwrap();
     // Changing the signature of a fn that geom uses recompiles geom too (the same behavior as the one built with rustc)
     let geom = dir.join("geom/src/lib.rs");
     let t = std::fs::read_to_string(&lib).unwrap().replace("pub fn helper(x: i64) -> i64 { let _ = 0u8; unsafe { CALLS += 2; } x * 3 }", "pub fn helper(x: i32) -> i64 { unsafe { CALLS += 2; } x as i64 * 3 }");
@@ -2088,9 +2100,14 @@ fn workspace_cached_expansion_keeps_macro_spans() {
         session.build_workspace(&crates, &target).unwrap_or_else(|e| panic!("build {k}: {e}"));
         let (out, err, code) = run(&target.join("app"), &dir, 0);
         assert_eq!((out.as_str(), code), (format!("{k}\n").as_str(), Some(0)), "build {k}: {err}");
-        // (the library's expansion is cached, with its spans on the line after the key)
-        let cached = std::fs::read_to_string(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
-        assert!(cached.lines().nth(1).is_some_and(|spans| spans.contains("2021.")), "build {k}: {}", &cached[..cached.len().min(300)]);
+        // (the library's expansion is cached, with its spans after the key: a line of their lengths, then the own
+        // text's spans in their byte form)
+        let cached = std::fs::read(target.join("wrapper.prep")).unwrap_or_else(|e| panic!("build {k}: {e}"));
+        let mut parts = cached.splitn(3, |&c| c == b'\n').skip(1);
+        let (lengths, rest) = (std::str::from_utf8(parts.next().unwrap()).unwrap(), parts.next().unwrap());
+        let own: usize = lengths.split(' ').next().unwrap().parse().unwrap_or_else(|e| panic!("build {k}: {lengths:?}: {e}"));
+        let spans = zustc::macro_spans::MacroSpans::from_bytes(&rest[..own]).unwrap_or_else(|| panic!("build {k}: the spans do not read back")).to_text();
+        assert!(spans.contains("2021."), "build {k}: {}", &spans[..spans.len().min(300)]);
         let modified = std::fs::metadata(target.join("wrapper.prep")).and_then(|m| m.modified()).unwrap();
         if k > 0 {
             assert_eq!(Some(modified), written, "build {k}: the library's expansion was made again, not read from its cache");
