@@ -1729,17 +1729,15 @@ impl Cx<'_> {
                 return Ok((Some(fat), want));
             }
         }
-        // Pin stores its pointer unchanged. Unsize the Box without moving its pointee.
+        // Pin has the same layout as its pointer, including the metadata of an unsized pointee.
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
             && ws != gs
             && self.prog.is_prelude_pin(ws)
             && self.prog.is_prelude_pin(gs)
-            && let [Ty::Box(Ty::Dyn(tr))] = self.prog.structs[ws as usize].args.as_slice()
-            && let [Ty::Box(inner)] = self.prog.structs[gs as usize].args.as_slice()
-            && !inner.is_unsized()
+            && let [from] = self.prog.structs[gs as usize].args.as_slice()
+            && let [to] = self.prog.structs[ws as usize].args.as_slice()
+            && let Some(fat) = self.unsize_pinned_pointer(v, *from, *to, expr_start(e))?
         {
-            let ptr = self.load_pointer_word(v, 0);
-            let fat = self.to_dyn(ptr, **inner, tr.as_str(), expr_start(e))?;
             return Ok((Some(fat), want));
         }
         // Convert a pinned boxed future into the representation of an opaque future result.
@@ -1917,6 +1915,34 @@ impl Cx<'_> {
             }
         }
         Ok((v, t))
+    }
+
+    fn unsize_pinned_pointer(&mut self, place: Value, from: Ty, to: Ty, span: Sp) -> R<Option<Value>> {
+        let (source, target) = match (from, to) {
+            (Ty::Box(source), Ty::Box(target)) => (*source, *target),
+            (Ty::Ref(source_mut, source), Ty::Ref(target_mut, target)) if source_mut || !target_mut => (*source, *target),
+            (Ty::Struct(_), Ty::Struct(_)) => {
+                let Some((source_base, source)) = self.prog.rc_receiver(from) else { return Ok(None) };
+                let Some((target_base, target)) = self.prog.rc_receiver(to) else { return Ok(None) };
+                if source_base != target_base {
+                    return Ok(None);
+                }
+                (source, target)
+            }
+            _ => return Ok(None),
+        };
+        match (source, target) {
+            (Ty::Dyn(source), Ty::Dyn(target)) => Ok(self.dyn_upcast(place, source.as_str(), target.as_str())),
+            (source, Ty::Dyn(tr)) if !source.is_unsized() => {
+                let data = self.load_pointer_word(place, 0);
+                self.to_dyn(data, source, tr.as_str(), span).map(Some)
+            }
+            (Ty::Array(source, len), Ty::Slice(target)) if source == target => {
+                let data = self.load_pointer_word(place, 0);
+                Ok(Some(self.make_fat(data, len as i64)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The address of what `&W`'s derefs reach where a `&want` is wanted: W's `deref` (`deref_mut` for a `&mut`), then the
