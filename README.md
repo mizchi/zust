@@ -259,7 +259,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-17, 1b80e2d<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-17, c889c0a<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -271,8 +271,8 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 2210 (92.0%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1691 (93.3%) |
+| run-pass (builds, runs, same output) | 2403 | 2212 (92.1%) |
+| check-pass (accepted by `zustc check`) | 1813 | 1694 (93.4%) |
 | build-pass | 135 | 129 (95.6%) |
 | compile-fail (rejected at an annotated line) | 7386 | 6568 (88.9%) |
 <!-- /auto:ui -->
