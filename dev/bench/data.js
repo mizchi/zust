@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797532211953,
+  "lastUpdate": 1797534169659,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -229277,6 +229277,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 46.714,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f8fd9f76d6141580ec174c97239ffef907bba9d2",
+          "message": "site/compare: apps and libraries measured again on main ff8cb60f4 (#2216)\n\nbench/realworld.py --reps 5 --no-valgrind --tools cargo (the second of two runs) and bench/scenarios.py\n--reps 3, with the zago built from main ff8cb60f4, on the same 4-core container as 41c32e9ba. Every\nincremental scenario of the four apps and the four libraries is still faster than cargo's. The lowest\nare async test (1.05x; 1.21x in the first run), service check (1.14x; 1.04x in the first run), async\nerror (1.17x) and rand error (1.27x).\n\nThe container is slower today and its speed moves: cargo's times are 5-15% longer than on 41c32e9ba, and\nthis zago, timed alternately with another build on the same edits, took 145 ms on service check and\n155 ms on async build, and 167 ms and 164 ms an hour later. Timed alternately with bae3b73ca's zago, it\nis as fast on async build and service check and about 5% slower on async test and service build.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:47:28Z",
+          "tree_id": "2dccb87cf267893f13c743e8f74a2063301f3475",
+          "url": "https://github.com/mizchi/zust/commit/f8fd9f76d6141580ec174c97239ffef907bba9d2"
+        },
+        "date": 1797534167463,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 151.85,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.897,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 23.034,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 106.365,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.297,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 139.682,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 788.381,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 625.754,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.027,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 79.731,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 292.9,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 77.344,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 7863.797,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3871.275,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.936,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 101.21,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.342,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.767,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 76.675,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 179.901,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 54.881,
             "unit": "ms"
           }
         ]
