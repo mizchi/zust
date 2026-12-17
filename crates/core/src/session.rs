@@ -7594,7 +7594,9 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     }
     // (the first fn in `body` or nested in it (one level of items per hoisting) that names an outer local: the fn's
     // name, the local, and where the fn's text uses it free (line 0 when not known))
-    fn capture(sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String], items: &crate::fxhash::FxSet<&str>) -> Option<(String, String, crate::parse::Pos)> {
+    // (items: whether a name is an item's, asked only of a name an outer fn has as a local: the item names are made
+    // when one is)
+    fn capture(sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String], items: &dyn Fn(&str) -> bool) -> Option<(String, String, crate::parse::Pos)> {
         let mut used = crate::ast_closure::used_vars_at(&Expr::Block(None, false, body.clone()));
         // (`self` in its own statements, not in an item inside it: serde's `deserialize` with an `impl Visitor for
         // KindVisitor` whose methods take `self`)
@@ -7615,7 +7617,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         // `#[allow(non_snake_case)]`. The free-variable walk reads a bare capitalized name in a pattern as a path)
         let upper_lets: Vec<String> = crate::ast_closure::let_bindings(body).into_iter().map(|(_, n)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase())).collect();
         used.retain(|(n, _)| !upper_lets.contains(n));
-        if let Some((n, at)) = used.iter().find(|(n, _)| !items.contains(n.as_str()) && outer.contains(n)) {
+        if let Some((n, at)) = used.iter().find(|(n, _)| outer.contains(n) && !items(n.as_str())) {
             return Some((sig.name.clone(), n.clone(), *at));
         }
         let mut mine = outer.to_vec();
@@ -7875,7 +7877,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         // (a constant's value: the first local it names, with `self` (which the walk does not give) where it is written)
         let in_const = f.is_none();
         let found_use = match &f {
-            Some(f) => capture(&f.sig, &f.block, &outer, item_names()),
+            Some(f) => capture(&f.sig, &f.block, &outer, &|n| item_names().contains(n)),
             None => layout_uses.into_iter().find(|(name, _)| scoped.contains(name))
                 .map(|(name, pos)| (String::new(), name, pos))
                 .or_else(|| values.iter().find_map(|e| {
@@ -7883,7 +7885,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                     if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
                         used.push(("self".to_string(), Default::default()));
                     }
-                    used.into_iter().find(|(n, _)| !item_names().contains(n.as_str()) && outer.contains(n)).map(|(n, at)| (String::new(), n, at))
+                    used.into_iter().find(|(n, _)| outer.contains(n) && !item_names().contains(n.as_str())).map(|(n, at)| (String::new(), n, at))
                 })),
         };
         let Some((fname, name, at)) = found_use else { continue };
@@ -10787,19 +10789,42 @@ fn dyn_in_signature(prog: &Program, src: &str, items: &[SrcItem]) -> Option<Stri
 /// program's `use` items: an import of `E::*`, `E::v` or `E::{.., v, ..}`. When the two enums have one name, the
 /// prelude's is the one imported through `std::` / `core::` / `alloc::`
 fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
+    // (only an item whose text starts so, past white space, is one: `pub(crate)use`, `pubuse` or `use`, read byte by
+    // byte while they are ASCII, which most items' heads are, and as chars from the first that is not)
+    fn starts_use_item(text: &str) -> bool {
+        const HEADS: [&[u8]; 3] = [b"pub(crate)use", b"pubuse", b"use"];
+        let mut head = [0u8; 13];
+        let mut n = 0;
+        for &b in text.as_bytes() {
+            if !b.is_ascii() {
+                let mut head = ['\0'; 13];
+                for (slot, c) in head.iter_mut().zip(text.chars().filter(|c| !c.is_whitespace())) {
+                    *slot = c;
+                }
+                return ["pub(crate)use", "pubuse", "use"].iter().any(|p| p.chars().zip(&head).all(|(a, &b)| a == b));
+            }
+            // (char::is_whitespace of an ASCII char: also the vertical tab)
+            if matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+                continue;
+            }
+            head[n] = b;
+            n += 1;
+            if HEADS.iter().any(|h| h.len() == n && h[..] == head[..n]) {
+                return true;
+            }
+            if n == head.len() || !HEADS.iter().any(|h| h.len() > n && h[..n] == head[..n]) {
+                return false;
+            }
+        }
+        false
+    }
     // (each `use` item's text without white space, and whether its path starts at std / core / alloc)
     let uses: Vec<(String, bool)> = items
         .iter()
         .filter_map(|it| {
             let text = src.get(it.start..it.end)?;
-            // (only an item whose text starts so is one: read past the first 13 characters, `pub(crate)use`'s, of the
-            // others)
-            // (as chars in place: most items are none, and a string for each was a copy of every item's head)
-            let mut head = ['\0'; 13];
-            for (slot, c) in head.iter_mut().zip(text.chars().filter(|c| !c.is_whitespace())) {
-                *slot = c;
-            }
-            if !["pub(crate)use", "pubuse", "use"].iter().any(|p| p.chars().zip(&head).all(|(a, &b)| a == b)) {
+            // (most items are none: told by their first bytes, with no copy of their heads)
+            if !starts_use_item(text) {
                 return None;
             }
             let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -23988,24 +24013,38 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
     if names.is_empty() {
         return None;
     }
+    // (the traits the crate's impls are of)
+    let impl_traits: FxSet<String> = impls.iter().map(|i| i.0.clone()).collect();
     (traits, impls, impls_ext) = (vec![], vec![], vec![]);
     // (a header that has one of the names as a word: each name looked for in it, the few there are, rather than its
-    // words split out and each looked up, for the thousands of a dependency's headers)
+    // words split out and each looked up, for the thousands of a dependency's headers; by a finder made once for each)
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    let named = |it: &SrcItem| {
+    let finders: Vec<(memchr::memmem::Finder, usize)> =
+        names.iter().filter(|n| !n.is_empty()).map(|n| (memchr::memmem::Finder::new(n.as_bytes()), n.len())).collect();
+    let head_of = |it: &SrcItem| {
         let raw = src.get(it.start..it.end).unwrap_or("");
-        let head = &raw[..raw.find('{').unwrap_or(raw.len())];
-        names.iter().any(|n| !n.is_empty() && head.match_indices(n.as_str()).any(|(i, _)| {
-            !head[..i].chars().next_back().is_some_and(word) && !head[i + n.len()..].chars().next().is_some_and(word)
+        &raw[..raw.find('{').unwrap_or(raw.len())]
+    };
+    let named = |it: &SrcItem| {
+        let head = head_of(it);
+        finders.iter().any(|(f, len)| f.find_iter(head.as_bytes()).any(|i| {
+            !head[..i].chars().next_back().is_some_and(word) && !head[i + len..].chars().next().is_some_and(word)
         }))
     };
-    for (it, &dep) in heads.iter().zip(heads_ext) {
-        if !dep || named(it) {
+    let read_heads: Vec<(&SrcItem, bool)> = heads.iter().zip(heads_ext).filter(|(it, dep)| !**dep || named(it)).map(|(it, &dep)| (*it, dep)).collect();
+    // (the traits first, of the headers that write `trait`: with none of the crate's impls' traits that has
+    // supertraits with lifetimes, there is nothing to find, and no impl is read)
+    for &(it, dep) in &read_heads {
+        if memchr::memmem::find(head_of(it).as_bytes(), b"trait").is_some() {
             read(it, dep, &mut traits, &mut impls, &mut impls_ext);
         }
     }
-    if traits.is_empty() {
+    if !traits.iter().any(|t| impl_traits.contains(&t.0)) {
         return None;
+    }
+    (traits, impls, impls_ext) = (vec![], vec![], vec![]);
+    for &(it, dep) in &read_heads {
+        read(it, dep, &mut traits, &mut impls, &mut impls_ext);
     }
     for (tr, targs, st, sargs, lts, at) in impls.iter().zip(&impls_ext).filter(|(_, dep)| !**dep).map(|(i, _)| i) {
         let Some((_, params, sups)) = traits.iter().find(|t| &t.0 == tr) else { continue };
@@ -26110,10 +26149,11 @@ fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: 
         false
     };
     // (the item a place is in: the items are in the order of their places)
+    let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
     let item_at = |w: usize| -> Option<usize> {
         let k = user_items.partition_point(|it| it.start <= w);
         let found = k.checked_sub(1).filter(|&k| w < user_items[k].end);
-        if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && found != user_items.iter().position(|it| it.start <= w && w < it.end) {
+        if verify && found != user_items.iter().position(|it| it.start <= w && w < it.end) {
             panic!("internal: the item at {w} is not the first one around it");
         }
         found
@@ -29947,8 +29987,34 @@ fn has_type_dependent_const_syntax(text: &str) -> bool {
 }
 
 fn has_anonymous_const_syntax(text: &str) -> bool {
-    text.find('[').is_some_and(|start| text[start + 1..].contains(';'))
+    (text.find('[').is_some_and(|start| text[start + 1..].contains(';')) && has_bracket_semicolon(text.as_bytes()))
         || text.match_indices('<').any(|(start, _)| text[start + 1..].trim_start().starts_with('{'))
+}
+
+/// Whether a `;` is written directly in a `[ .. ]`: an array's length or a repeat's count, `[u8; N]` / `[0; N]` (not
+/// one in a block inside it, nor in a literal or comment). Brackets that do not pair up are taken as having one
+fn has_bracket_semicolon(b: &[u8]) -> bool {
+    let mut open: Vec<u8> = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(end) = literal_or_comment_end(b, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match b[i] {
+            c @ (b'(' | b'[' | b'{') => open.push(c),
+            c @ (b')' | b']' | b'}') => {
+                let want = match c { b')' => b'(', b']' => b'[', _ => b'{' };
+                if open.pop() != Some(want) {
+                    return true;
+                }
+            }
+            b';' if open.last() == Some(&b'[') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    open.contains(&b'[')
 }
 
 fn collect_generic_self_const_items(
