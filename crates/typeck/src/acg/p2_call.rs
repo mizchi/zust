@@ -1746,6 +1746,9 @@ impl Cx<'_> {
         let declared = match self.gen_ty(recv, 0) {
             Some(Ty::Assoc(projection)) => return self.projected_bound_args(projection, trait_name),
             Some(param @ Ty::Param(_)) => param,
+            // (an associated type's placeholder the inference kept no projection for, a closure's parameter: `|e|
+            // e.into()` of a `D::Error` with `type Error: Into<io::Error>`, the bounds its placeholder has)
+            _ if let Ty::Struct(sid) = t && let Some(targets) = self.assoc_placeholder_bound_args(sid, trait_name) => return Some(targets),
             _ => t,
         };
         let mut found = Vec::new();
@@ -1774,6 +1777,29 @@ impl Cx<'_> {
             }
         }
         Some(found)
+    }
+
+    /// The U of each bound `Into<U>` (or of trait_name) of an associated type's placeholder: its declaration's
+    /// (`type Error: Into<io::Error>`) and the owning fn's where clauses on it. None for another type, where it has no
+    /// such bound, or where a bound's argument does not resolve here
+    fn assoc_placeholder_bound_args(&self, sid: u32, trait_name: &str) -> Option<Vec<Ty>> {
+        self.prog.assoc_placeholder_of(sid)?;
+        let mut found = Vec::new();
+        for bound in self.prog.structs[sid as usize].placeholder.as_ref()? {
+            let name = bound.split('<').next().unwrap_or(bound).trim();
+            if name.rsplit("::").next() != Some(trait_name) {
+                continue;
+            }
+            let arguments = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+                .map(crate::program::written_type_args).unwrap_or_default();
+            let [argument] = arguments.as_slice() else { return None };
+            let ty = crate::ast_summary::ty_of_text(argument, None)?;
+            let u = self.prog.resolve_env_edition(&ty, &self.env, self.edition()).ok()?;
+            if !found.contains(&u) {
+                found.push(u);
+            }
+        }
+        (!found.is_empty()).then_some(found)
     }
 
     /// A projected Into bound can give a receiver type to the next method in a chain.

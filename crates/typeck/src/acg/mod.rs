@@ -1250,9 +1250,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a closure's body is in its enclosing fn's environment: rigid when the fn's is)
     let top = std::iter::successors(Some(root), |r| prog.closures.get(r).map(|cd| cd.parent)).take(64).last().unwrap_or(root);
     cx.env_rigid = prog.fn_preds.get(&(top as u32)).is_none_or(|ps| ps.is_empty()) && (!where_bound || (sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| matches!(t, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty()))));
-    cx.projections_rigid = cx.env_rigid || sig.self_ty.is_none() && f.sig.generics.preds.iter().all(|(t, _)| {
+    cx.projections_rigid = cx.env_rigid || f.sig.generics.preds.iter().all(|(t, _)| {
         matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty()) && (p.segs.len() == 1
-            || p.segs.len() == 2 && f.sig.generics.params.iter().any(|g| matches!(g, crate::parse::GParam::Ty(x, ..) if *x == p.segs[0].name))))
+            || p.segs.len() == 2 && prog.sigs[top as usize].generics.iter().any(|g| g.0 == p.segs[0].name)))
     }) && prog.fn_preds.get(&(top as u32)).is_none_or(|ps| ps.iter().all(|(t, q, bs)| {
         q.is_empty() && matches!(t, crate::types::TySyn::Assoc(b, _) if matches!(&**b, crate::types::TySyn::Named(_))) && bs.iter().all(|b| !b.contains('='))
     }));
@@ -2251,8 +2251,9 @@ pub struct Cx<'p> {
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
     /// (holds_rigid): `Wrapper<P>` with `impl<P: Process> Wrap for Wrapper<P>` is no `dyn Wrap` for `P` unbounded
     pub env_rigid: bool,
-    /// env_rigid, or the fn is a free fn whose other where clauses bound projections of its type parameters alone,
-    /// with no binding (`where I::Item: Eq + Debug`): no type is a closed projection by them (rigid_associated_mismatch)
+    /// env_rigid, or the fn's other where clauses (an impl's or a trait's on its methods too) bound projections of
+    /// its type parameters alone, with no binding (`where I::Item: Eq + Debug`): no type is a closed projection by them
+    /// (rigid_associated_mismatch)
     pub projections_rigid: bool,
     /// How many named constants' values the fn's code is evaluating now (const_value_in): their code is their own
     /// item's, not the root fn's (a trait's default `const SHIFT: usize = Self::Prev::SHIFT;` read from an inherent
@@ -2804,8 +2805,7 @@ impl Cx<'_> {
             }
             let mut message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
             if self.projections_rigid && self.prog.any_placeholder() && self.rigid_associated_mismatch(got, want, 0) {
-                message.push(' ');
-                message.push_str(RIGID_ASSOC_MISMATCH);
+                message = format!("mismatched types: expected `{}`, found `{}` {RIGID_ASSOC_MISMATCH}", self.prog.tn_gat(want, self.root), self.prog.tn_gat(got, self.root));
             }
             Err(self.at(span, message))
         }
@@ -2819,19 +2819,31 @@ impl Cx<'_> {
             return false;
         }
         // (a reference to a placeholder whose bounds deref it, `&T::A` with `type A: Deref<Target = str>`, where a
-        // reference is wanted: the deref coercion may give it, `&str`)
+        // reference is wanted: the deref coercion may give it, `&str`. A bound of Deref, DerefMut or a trait with one
+        // of them among its supertraits; not one whose name has `Deref` in it, `NotDeref`)
         if depth == 0 && matches!(b, Ty::Ref(..)) {
             let mut inner = a;
             while let Ty::Ref(_, i) = inner {
                 inner = *i;
             }
+            let derefs = |bs: &[String]| bs.iter().any(|x| self.prog.bound_implies(x, &["Deref", "DerefMut"], false, 0));
             if inner != a && matches!(inner, Ty::Struct(sid) if self.prog.is_placeholder(sid)
-                && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|x| x.contains("Deref"))))
+                && self.prog.structs[sid as usize].placeholder.as_deref().is_some_and(derefs))
+            {
+                return false;
+            }
+            // (and so of a generic associated type's projection whose declaration is bounded so, `&T::A<u8>` with `type
+            // A<U>: Deref<Target = u32>`: zustc does not take the coercion through it, so no error of its own)
+            if inner != a && let Ty::Assoc(p) = inner
+                && let Some((member, _)) = crate::ast_types::gat_name(crate::ast_types::split_trait_assoc(&p.name).0)
+                && self.prog.assoc_bounds.iter().any(|((_, n), bs)| n == member && derefs(bs))
             {
                 return false;
             }
         }
-        let rigid_projection = |t| matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid) && self.prog.assoc_placeholder_closed(sid));
+        let rigid_projection = |t| {
+            matches!(t, Ty::Struct(sid) if self.prog.is_placeholder(sid) && self.prog.assoc_placeholder_rigid(sid)) || self.prog.gat_projection_rigid(t, self.root)
+        };
         // (a type with no placeholder in it, a trait object inside (`Box<dyn Debug>`) too, or one rigid_ty compares)
         let comparable = |t| {
             !matches!(t, Ty::Dyn(_)) && !self.prog.has_param(t) && !self.prog.names_placeholder(t, 0) && !self.prog.mentions_assoc(t)
@@ -2858,14 +2870,15 @@ impl Cx<'_> {
     /// built of concrete types, type parameters' placeholders and closed projections, which no where clause equates
     /// with another type. So a type with the projection in it is never the projection (`&I::Item` is not `I::Item`,
     /// `Vec<T::A>` not `T::A`), nor is a type of other parameters (`&U`). Not a trait object, nor a projection left
-    /// unnormalized, either of which may be the projection
+    /// unnormalized, either of which may be the projection, but a generic associated type's that no bound gives a value
+    /// (gat_projection_rigid)
     fn rigid_ty(&self, t: Ty, depth: u32) -> bool {
         if depth > 16 {
             return false;
         }
         match t {
             Ty::Struct(sid) if self.prog.is_placeholder(sid) => {
-                self.prog.placeholder_owner(sid).is_some() || self.prog.assoc_placeholder_closed(sid)
+                self.prog.placeholder_owner(sid).is_some() || self.prog.assoc_placeholder_rigid(sid)
             }
             Ty::Struct(sid) => {
                 let sd = &self.prog.structs[sid as usize];
@@ -2874,7 +2887,8 @@ impl Cx<'_> {
             Ty::Array(_, n) if n >= crate::types::CONST_LEN_BASE => false,
             Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.rigid_ty(*i, depth + 1),
             Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&x| self.rigid_ty(x, depth + 1)),
-            Ty::Dyn(_) | Ty::Assoc(_) | Ty::Param(_) => false,
+            Ty::Assoc(_) => self.prog.gat_projection_rigid(t, self.root),
+            Ty::Dyn(_) | Ty::Param(_) => false,
             _ => true,
         }
     }

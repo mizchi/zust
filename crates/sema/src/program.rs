@@ -16311,8 +16311,15 @@ impl Program {
             if self.const_index.contains_key(&qualified) {
                 return Some(self.const_int_t(&qualified, depth));
             }
+            // (the default of the trait the path names, for an impl that leaves the constant to it: `<S as B>::N`
+            // with `impl B for S {}`, not the `N` of another trait S implements)
+            if let Some(value) = self.trait_default_for(ty, trait_name, member, depth) {
+                return Some(value);
+            }
         }
-        if let Some(value) = self.trait_default_const(&name, member, depth) {
+        // (a default of whichever trait the type has an impl of, for a path that names none: trait_default_const
+        // does not ask which trait)
+        if trait_name.is_none() && let Some(value) = self.trait_default_const(&name, member, depth) {
             return Some(value);
         }
         // (the default of a trait the type implements, whose impl has no constant of its own: `impl TraitB for B {
@@ -16332,21 +16339,32 @@ impl Program {
                 return None;
             }
         }
-        Some(self.default_with_self(found?, ty, depth))
+        let index = found?;
+        let tr = self.const_index.iter().find(|&(_, &i)| i == index).and_then(|(key, _)| key.strip_suffix(suffix.as_str()))?;
+        Some(self.default_with_self(index, tr, ty, depth))
     }
 
     /// The default of trait `tr`'s constant `member` with `ty` for Self, for an impl that leaves the constant to it
     fn trait_default_for(&self, ty: Ty, tr: &str, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
         let &index = self.const_index.get(&format!("{tr}::{member}")).filter(|_| self.user_traits.contains(tr))?;
-        (!self.consts[index as usize].expr.trim().is_empty()).then(|| self.default_with_self(index, ty, depth))
+        (!self.consts[index as usize].expr.trim().is_empty()).then(|| self.default_with_self(index, tr, ty, depth))
     }
 
-    /// The value of the constant `index` (a trait's default) with `ty` for Self
-    fn default_with_self(&self, index: u32, ty: Ty, depth: u32) -> R<(i128, Option<It>)> {
+    /// The value of the constant `index` (a trait `tr`'s default) with `ty` for Self. A `Self::X` in it of a constant
+    /// of the trait is the trait's, `<Self as tr>::X`, as the trait's body knows Self only by the trait: not an
+    /// inherent constant of `ty`'s of the name (`impl S { const M: usize = 7; }`)
+    fn default_with_self(&self, index: u32, tr: &str, ty: Ty, depth: u32) -> R<(i128, Option<It>)> {
         let constant = &self.consts[index as usize];
         let self_sid = match ty { Ty::Struct(sid) => Some(self.base_of(sid)), _ => None };
         let env = TyEnv { self_sid, self_ty: Some(ty), params: vec![] };
-        let expr = crate::parse::parse_expr(&constant.expr)?;
+        let qualified = constant.expr.contains("Self").then(|| crate::parse::rewrite_tokens(&constant.expr, &mut |k, toks| {
+            // (`::` is two joint `:` tokens)
+            (toks[k].text == "Self" && (k == 0 || toks[k - 1].text != "<")
+                && toks.get(k + 1).is_some_and(|t| t.text == ":" && t.joint) && toks.get(k + 2).is_some_and(|t| t.text == ":")
+                && toks.get(k + 3).is_some_and(|t| self.const_index.contains_key(&format!("{tr}::{}", t.text))))
+                .then(|| format!("<Self as {tr}>"))
+        })).flatten();
+        let expr = crate::parse::parse_expr(qualified.as_deref().unwrap_or(&constant.expr))?;
         let declared = It::of_ty(constant.ty);
         let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
         Ok(match declared {
@@ -17320,38 +17338,191 @@ impl Program {
     /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
     /// trait: the bounds the trait puts on it, and the owning fn's where clauses on it as `T::Out: Bound`. So where
     /// the owning fn is a free function or the declaring trait's default method, its other where clauses do not
-    /// name the associated type, and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`).
+    /// name the associated type, and the placeholder's bounds do not name it (`T: Tr<Out: Copy>`), nor does a
+    /// supertrait of their traits bind one (`trait Sub: Tr<Out = u8>`, bound_supers_bind).
     pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
+        let Some((base, bound, name)) = self.assoc_placeholder_of(s) else { return false };
+        self.projection_closed(base, &name, Some(&bound))
+    }
+
+    /// assoc_placeholder_closed, where the owning fn may be any method too: of an impl, for a type parameter of its own
+    /// or of the impl's (whose where clauses on it its placeholder's bounds hold, and its fn_preds the others), or of a
+    /// trait with a body, `Self`'s projections of a supertrait's too. Read for a mismatch with another type
+    /// (rigid_associated_mismatch), not for what the placeholder implements
+    pub fn assoc_placeholder_rigid(&self, s: u32) -> bool {
+        let Some((base, _, name)) = self.assoc_placeholder_of(s) else { return false };
+        self.projection_closed(base, &name, None)
+    }
+
+    /// t is a projection of a generic associated type that no bound gives a value, `<T as X>::Y<i32>`
+    /// (`<(T#, i32)>::#gat:Y`, which normalize leaves as it is; `<(T0, i32)>::#gat:Y` with the type parameter of root,
+    /// the fn of the placeholder instance): of a type parameter's, as assoc_placeholder_rigid tells of a plain
+    /// associated type's
+    pub fn gat_projection_rigid(&self, t: Ty, root: u32) -> bool {
+        let Ty::Assoc(a) = t else { return false };
+        // (`Y` of `#gat:Y` and of a qualified path's `#gat:Y:0`, which counts the trait's arguments before its own)
+        let Some((name, _)) = crate::ast_types::gat_name(crate::ast_types::split_trait_assoc(&a.name).0) else { return false };
+        let Ty::Struct(tuple) = a.base else { return false };
+        if !self.is_tuple(tuple) {
+            return false;
+        }
+        match self.structs[tuple as usize].args.first() {
+            Some(&Ty::Struct(base)) if self.is_placeholder(base) && self.assoc_placeholder_of(base).is_none() => {
+                self.projection_closed(base, name, None)
+            }
+            // (the projection's self type left the fn's type parameter in its placeholder instance: root's k-th)
+            Some(&Ty::Param(k)) => self.sigs.get(root as usize).and_then(|sg| sg.generics.get(k as usize))
+                .is_some_and(|(_, bounds)| self.bounds_declare_assoc(bounds, name) && self.projection_closed_at(root, k as u32, bounds, name, None)),
+            _ => false,
+        }
+    }
+
+    /// Whether a bound of bounds, or a supertrait of one, is a trait of the program declaring an associated type of
+    /// the name (any, when none does). A projection of a type parameter no bound of which declares it is not a type
+    /// rustc has, but one zustc made: a callee's generics left in it, `<(T0, S)>::#gat:Buffer` for `S::as_ptr`'s
+    /// `*mut Self::Buffer<U>` (heapless's `QueueInner<T, S: Storage>`), which no mismatch with is an error
+    fn bounds_declare_assoc(&self, bounds: &[String], name: &str) -> bool {
+        let owners: Vec<&str> = self.assoc_bounds.keys().filter(|(_, n)| n == name).map(|(t, _)| t.path_tail().unwrap_or(t)).collect();
+        owners.is_empty() || bounds.iter().any(|b| self.bound_implies(b, &owners, false, 0))
+    }
+
+    /// tn of t, a generic associated type's projection shown as written, `T::Y<i32>` for `<(T0, i32)>::#gat:Y`, and a
+    /// type parameter's projection `T::Z` for `<T0>::Z` (the type parameters of root's generics by their names)
+    pub fn tn_gat(&self, t: Ty, root: u32) -> String {
+        let Ty::Assoc(a) = t else {
+            // (a type built of them, `&T::Y<i32>`, `Vec<T::Z>`: its parts shown so)
+            return match t {
+                Ty::Ref(m, i) => format!("&{}{}", if m { "mut " } else { "" }, self.tn_gat(*i, root)),
+                Ty::Ptr(m, i) => format!("*{} {}", if m { "mut" } else { "const" }, self.tn_gat(*i, root)),
+                Ty::Box(i) => format!("Box<{}>", self.tn_gat(*i, root)),
+                Ty::Slice(i) => format!("[{}]", self.tn_gat(*i, root)),
+                Ty::Array(i, n) => format!("[{}; {n}]", self.tn_gat(*i, root)),
+                Ty::Struct(id) => {
+                    let sd = &self.structs[id as usize];
+                    match sd.base {
+                        // (only a name inst_name gave, not a closure's or a long one's cut)
+                        Some(b) if !sd.args.is_empty() && self.inst_name(&self.structs[b as usize].name, &sd.args) == sd.name => {
+                            self.inst_name_with(&self.structs[b as usize].name, &sd.args, &|x| self.tn_gat(x, root))
+                        }
+                        _ => self.tn(t),
+                    }
+                }
+                _ => self.tn(t),
+            };
+        };
+        let (member, owner) = crate::ast_types::split_trait_assoc(&a.name);
+        let param = |x: Ty| match x {
+            Ty::Param(k) => self.sigs.get(root as usize).and_then(|sg| sg.generics.get(k as usize)).map(|g| g.0.clone()),
+            _ => None,
+        };
+        let Some((member, count)) = crate::ast_types::gat_name(member) else {
+            // (a plain associated type's of a type parameter left in the instance: `T::Z` for `<T0>::Z`)
+            return match (param(a.base), owner) {
+                (Some(base), None) => format!("{base}::{member}"),
+                _ => self.tn(t),
+            };
+        };
+        let Ty::Struct(tuple) = a.base else { return self.tn(t) };
+        let args = &self.structs[tuple as usize].args;
+        if !self.is_tuple(tuple) || args.len() < 1 + count {
+            return self.tn(t);
+        }
+        let shown = |x: Ty| match x {
+            Ty::Param(_) => param(x).unwrap_or_else(|| self.tn(x)),
+            Ty::Assoc(_) => self.tn_gat(x, root),
+            _ => self.tn(x),
+        };
+        let list = |xs: &[Ty]| if xs.is_empty() { String::new() } else { format!("<{}>", xs.iter().map(|&x| shown(x)).collect::<Vec<_>>().join(", ")) };
+        let own = list(&args[1 + count..]);
+        match owner {
+            Some(owner) => format!("<{} as {owner}{}>::{member}{own}", shown(args[0]), list(&args[1..1 + count])),
+            None => format!("{}::{member}{own}", shown(args[0])),
+        }
+    }
+
+    /// Whether a bound's trait has a supertrait with a binding (`#Eq` of trait_supers: `trait Sub: Sup<Z = Vec<i32>>`,
+    /// `where Self: Sup<Z = ..>`), of its own or of a supertrait's: rustc elaborates the bound to it, which gives the
+    /// projection that value. seen: the traits searched, each once, to the chain's end (`L8: L7`, .., `L0: Base<A =
+    /// u32>`), not cut at a depth that would leave a binding unseen
+    fn bound_supers_bind<'a>(&'a self, bound: &str, name: &str, seen: &mut Vec<&'a str>) -> bool {
+        let bound = match bound.strip_prefix("for<") {
+            Some(rest) => rest.split_once('>').map_or(rest, |x| x.1),
+            None => bound,
+        };
+        let head = bound.split('<').next().unwrap_or(bound).trim().trim_start_matches('?');
+        let tail = head.rsplit("::").next().unwrap_or(head);
+        let Some((key, supers)) = self.trait_supers.get_key_value(head).or_else(|| self.trait_supers.get_key_value(tail)) else {
+            return false;
+        };
+        if seen.contains(&key.as_str()) {
+            return false;
+        }
+        seen.push(key);
+        // (one that binds name itself, `trait Sub: Base<A = u32>` for `T::A`: not one binding another member, `trait Sub:
+        // Base<B = u8>`, which leaves `T::A` as closed as it was. A binding the supertraits written do not show, a
+        // where clause on Self's, binds any)
+        let binds_name = || {
+            let mut written = [&self.trait_super_binds, &self.trait_super_args]
+                .into_iter()
+                .filter_map(|m| m.get(head).or_else(|| m.get(tail)))
+                .flat_map(|(_, sups)| sups)
+                .filter(|s| s.contains('='))
+                .peekable();
+            written.peek().is_none() || written.any(|s| binds_member(s, name))
+        };
+        supers.iter().any(|x| x == "#Eq" && binds_name() || !x.starts_with('#') && self.bound_supers_bind(x, name, seen))
+    }
+
+    /// The projection `name` of placeholder base, a type parameter's, is closed (assoc_placeholder_closed). bound: the
+    /// bound it is of, where only a free fn's or the declaring trait's default method's are (None: any method's,
+    /// assoc_placeholder_rigid)
+    fn projection_closed(&self, base: u32, name: &str, bound: Option<&str>) -> bool {
+        let Some((id, k)) = self.placeholder_owner(base) else { return false };
+        let bounds = self.structs[base as usize].placeholder.clone().unwrap_or_default();
+        self.projection_closed_at(id, k, &bounds, name, bound)
+    }
+
+    /// projection_closed of the k-th type parameter of fn id, of the bounds given
+    fn projection_closed_at(&self, id: u32, k: u32, bounds: &[String], name: &str, bound: Option<&str>) -> bool {
         fn names(t: &TySyn, n: &str, depth: u32) -> bool {
             if depth > 16 {
                 return true;
             }
             match t {
-                TySyn::Assoc(b, a) => crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == n || names(b, n, depth + 1),
+                TySyn::Assoc(b, a) => {
+                    let a = crate::ast_types::split_trait_assoc(a).0.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+                    a == n || crate::ast_types::gat_name(a).is_some_and(|(g, _)| g == n) || names(b, n, depth + 1)
+                }
                 TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names(i, n, depth + 1),
                 TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| names(x, n, depth + 1)),
                 TySyn::Dyn(d) => d.contains(n),
                 _ => false,
             }
         }
-        let Some((base, bound, name)) = self.assoc_placeholder_of(s) else { return false };
-        let Some((id, k)) = self.placeholder_owner(base) else { return false };
         let Some(sg) = self.sigs.get(id as usize) else { return false };
         let Some(gname) = sg.generics.get(k as usize).map(|g| g.0.as_str()) else { return false };
-        let declaring_default = gname == "Self" && sg.has_body && sg.trait_of.as_deref().is_some_and(|owner| {
-            bound.split('<').next().unwrap_or(&bound).trim() == owner
-        });
-        if sg.impl_of.is_some() || self.closures.contains_key(&id)
-            || !declaring_default && (sg.self_ty.is_some() || sg.trait_of.is_some())
-        {
+        if self.closures.contains_key(&id) {
             return false;
         }
+        match bound {
+            Some(bound) => {
+                let declaring_default = gname == "Self" && sg.has_body && sg.trait_of.as_deref().is_some_and(|owner| {
+                    bound.split('<').next().unwrap_or(bound).trim() == owner
+                });
+                if sg.impl_of.is_some() || !declaring_default && (sg.self_ty.is_some() || sg.trait_of.is_some()) {
+                    return false;
+                }
+            }
+            // (`Self` is a placeholder in a trait's method with a body alone)
+            None if gname == "Self" && !(sg.has_body && sg.trait_of.is_some()) => return false,
+            None => {}
+        }
         let word = |x: &str| x.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
-        if self.structs[base as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| word(b))) {
+        if bounds.iter().any(|b| word(b) || self.bound_supers_bind(b, name, &mut Vec::new())) {
             return false;
         }
         self.fn_preds.get(&id).is_none_or(|ps| {
-            ps.iter().all(|(t, q, _)| !names(t, &name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+            ps.iter().all(|(t, q, _)| !names(t, name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
         })
     }
 
@@ -18502,7 +18673,12 @@ impl Program {
     /// Instance name `Name<A, B>` (`(A, B)` for tuples). Nested closure types (`dup(dup(..))`) double the name
     /// per level: one over 512 bytes becomes its head plus a hash of the whole (the hash keeps symbol names distinct)
     fn inst_name(&self, base_name: &str, args: &[Ty]) -> String {
-        let names: Vec<String> = args.iter().map(|&t| self.tn(t)).collect();
+        self.inst_name_with(base_name, args, &|t| self.tn(t))
+    }
+
+    /// inst_name with the arguments' names given by shown
+    fn inst_name_with(&self, base_name: &str, args: &[Ty], shown: &dyn Fn(Ty) -> String) -> String {
+        let names: Vec<String> = args.iter().map(|&t| shown(t)).collect();
         let full = if is_tuple_name(base_name) {
             if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
         } else if base_name == "Cow"
@@ -19970,7 +20146,14 @@ impl Program {
         {
             return Some(ty);
         }
-        let qualified = tr.and_then(|tr| self.assoc_of_trait(t, name, tr));
+        // (of a type parameter's placeholder bounded by the trait: the where clause gives the projection, which rustc
+        // prefers to an impl's (assoc_of0), not a blanket impl whose bounds the parameter does not meet. rayon's `Z:
+        // IntoParallelIterator` has `<Z as IntoParallelIterator>::Iter` (the name of more traits' types), not Z of
+        // `impl<T: ParallelIterator> IntoParallelIterator for T { type Iter = T; }`)
+        let by_where_clause = || matches!(t, Ty::Struct(sid) if self.is_placeholder(sid) && self.assoc_placeholder_of(sid).is_none()
+            && tr.is_some_and(|tr| self.user_traits.contains(tr) && self.structs[sid as usize].placeholder.as_deref()
+                .is_some_and(|bs| bs.iter().any(|b| self.bound_implies(b, &[tr.path_tail().unwrap_or(tr)], false, 0)))));
+        let qualified = tr.filter(|_| !by_where_clause()).and_then(|tr| self.assoc_of_trait(t, name, tr));
         if name == "Owned" && tr.is_some() {
             return qualified;
         }
@@ -27050,4 +27233,45 @@ fn tidy_type_text(s: &str) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Bound text s binds associated type name: `Base<B = u8>` binds B, `X<Y<i32> = Vec<i32>>` binds Y, `X<Y<fn() -> u8> =
+/// u32>` too, the `>` of a fn type's arrow closing no argument list (bound_supers_bind)
+fn binds_member(s: &str, name: &str) -> bool {
+    let b = s.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    s.match_indices(name).any(|(i, _)| {
+        if i > 0 && ident(b[i - 1]) {
+            return false;
+        }
+        let mut j = i + name.len();
+        if j < b.len() && ident(b[j]) {
+            return false;
+        }
+        while j < b.len() && b[j] == b' ' {
+            j += 1;
+        }
+        // (a generic associated type's own arguments, `Y<i32>`)
+        if j < b.len() && b[j] == b'<' {
+            let mut d = 0;
+            while j < b.len() {
+                match b[j] {
+                    b'<' => d += 1,
+                    b'>' if b[j - 1] != b'-' => {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            j += 1;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+        }
+        j < b.len() && b[j] == b'=' && b.get(j + 1) != Some(&b'=')
+    })
 }

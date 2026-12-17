@@ -3797,6 +3797,7 @@ run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-2.rs
 run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
 compile-fail	generic-associated-types/const_params_have_right_type.rs
+compile-fail	generic-associated-types/constraint-assoc-type-suggestion.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
@@ -9156,6 +9157,7 @@ compile-fail	suggestions/redundant-shared-reference-issue-133685.rs
 compile-fail	suggestions/ref-pattern-binding.rs
 compile-fail	suggestions/removal-of-multiline-trait-bound-in-where-clause.rs
 compile-fail	suggestions/remove-question-symbol-with-paren.rs
+compile-fail	suggestions/restrict-existing-type-bounds.rs
 compile-fail	suggestions/restrict-type-argument.rs
 compile-fail	suggestions/restrict-type-not-param.rs
 compile-fail	suggestions/return-bindings-multi.rs
