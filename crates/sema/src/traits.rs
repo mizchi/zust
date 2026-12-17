@@ -850,7 +850,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom" | "Future" | "Unpin")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -904,7 +904,7 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom" | "Unpin")
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
