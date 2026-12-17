@@ -1654,7 +1654,13 @@ impl Inf<'_> {
                         {
                             self.s.future_output_var(var)
                         } else {
-                            self.projection_var(var, &seg.name, &trait_args, name)
+                            match self.projection_var(var, &seg.name, &trait_args, name) {
+                                // (std's `IntoIterator` of a collection whose element is not known yet, `-> impl
+                                // IntoIterator<Item = u8> { None }`: its element, which the binding gives)
+                                None if seg.name == "IntoIterator" && name == "Item" && trait_args.is_empty()
+                                    && !self.prog.user_traits.contains("IntoIterator") => self.std_into_iter_item(var),
+                                assoc => assoc,
+                            }
                         };
                         if let Some(assoc) = assoc {
                             let expected = self.ty_var(ty);
@@ -1679,6 +1685,42 @@ impl Inf<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The variable of the Item of std's `IntoIterator` for a value whose type has variables (`None`, `Vec::new()`,
+    /// `HashSet::new()`, `Some(Vec::new())`, `std::iter::empty()`): an array's element, an iterator's own Item (std's
+    /// `impl<I: Iterator> IntoIterator for I`, for an iterator of the program's too), else the Item of what a prelude
+    /// collection's own `into_iter(self)` returns, its impl's parameters the collection's variables. Not another type
+    /// of the program's, whose `into_iter` is no `IntoIterator` impl
+    fn std_into_iter_item(&mut self, var: u32) -> Option<u32> {
+        let root = self.find(var);
+        let base = match self.shape[root as usize]? {
+            Shape::Arr(element, _) => return Some(element),
+            Shape::Adt(base, _, _) => base,
+            _ => return None,
+        };
+        if !self.prog.user_traits.contains("Iterator")
+            && let Some(item) = self.projection_var(var, "Iterator", &[], "Item")
+        {
+            return Some(item);
+        }
+        let prog = self.prog;
+        if prog.struct_item.get(base as usize).is_some_and(|&item| item < prog.prelude_from) {
+            return None;
+        }
+        if prog.method(base, "next").is_some() {
+            return self.assoc_var(var, "Item");
+        }
+        let id = prog.method(base, "into_iter")?;
+        let sig = &prog.sigs[id as usize];
+        if sig.params.len() != 1 || matches!(sig.params[0], Ty::Ref(..)) {
+            return None;
+        }
+        let ret = sig.ret;
+        let mut pv = vec![None; sig.generics.len()];
+        self.receiver_args(id, var, &mut pv);
+        let iter = self.known_g(ret, &mut pv);
+        self.assoc_var(iter, "Item")
     }
 
     fn apply(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize) -> u32 {
