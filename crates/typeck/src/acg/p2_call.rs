@@ -10344,6 +10344,23 @@ impl Cx<'_> {
             let mut s2 = sol.clone();
             if self.prog.match_ty(sig.ret, rt, &mut s2) {
                 sol = s2;
+            } else if has_hole(self.prog, rt) {
+                // The inferred result can still contain an open receiver,
+                // for example Collect<PollFn<_>, Vec<u32>>. Preserve the
+                // receiver inferred from the call while filling missing arguments.
+                s2.fill(None);
+                if self.prog.match_ty(sig.ret, rt, &mut s2)
+                    && sol.iter().zip(&s2).all(|(known, hinted)| match (*known, *hinted) {
+                        (Some(known), Some(hinted)) => hole_fits(self.prog, hinted, known),
+                        _ => true,
+                    })
+                {
+                    for (known, hinted) in sol.iter_mut().zip(s2) {
+                        if known.is_none() {
+                            *known = hinted.filter(|&t| !has_hole(self.prog, t));
+                        }
+                    }
+                }
             }
         }
         // (a written argument with a hole, `SmallVec::<[_; 8]>::new()` (parking_lot_core): the hole is what the

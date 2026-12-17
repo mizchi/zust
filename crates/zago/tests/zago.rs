@@ -3204,6 +3204,7 @@ futures = "=0.3.34"
 use futures::executor::block_on;
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
+use std::task::Poll;
 
 async fn request(id: u32) -> Result<String, String> {
     if id % 5 == 0 {
@@ -3223,6 +3224,11 @@ fn main() {
     println!("{:?} {:?}", tally(10), tally(40));
     let values: Vec<String> = block_on(stream::iter(vec!["a".to_string(), "b".to_string()]).collect());
     println!("{values:?}");
+    block_on(async {
+        let mut items = 1u32..=3;
+        let values: Vec<u32> = stream::poll_fn(|_| Poll::Ready(items.next())).collect().await;
+        println!("{values:?}");
+    });
 }
 "#),
     ]);
@@ -3232,7 +3238,7 @@ fn main() {
     assert!(ok, "cargo fetch: {err}");
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
-    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n");
+    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n[1, 2, 3]\n");
 }
 
 #[test]
