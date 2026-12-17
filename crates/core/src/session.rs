@@ -9855,6 +9855,20 @@ fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool 
     }
 }
 
+/// A type std's own impls make `IntoIterator` (or say it is not): an array or slice, a reference to one of these,
+/// `str`, or a type of the prelude (a tuple too)
+fn std_iterable(prog: &Program, t: Ty, depth: u32) -> bool {
+    depth < 4
+        && match t {
+            Ty::Array(..) | Ty::Slice(_) | Ty::Str => true,
+            Ty::Ref(_, inner) => std_iterable(prog, *inner, depth + 1),
+            Ty::Struct(sid) => {
+                prog.is_tuple(sid) || prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from)
+            }
+            _ => false,
+        }
+}
+
 /// An iterator item type to compare with the one an `impl Iterator<Item = X>` result names: written of primitives,
 /// references, slices, arrays and the program's or std's named types over them. No closures, trait objects or fn
 /// pointers (a coercion may stand between them), and, for the hidden type's (`!written`), no `i32` / `f64`: a literal's
@@ -10217,6 +10231,45 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 crate::traits::display_ty(prog, want),
                 crate::traits::display_ty(prog, got)
             ));
+        }
+        // (std's `IntoIterator<Item = X>` of a hidden type of std's whose items are another type, `-> impl
+        // IntoIterator<Item = u8>` of `vec!["a"]` or `Some(1u16)`: the collection's own iterator's item, an array's
+        // element, an iterator's Item; `String` and `&str` are no iterator. Not a type of the program's, whose
+        // `into_iter` may be no `IntoIterator` impl)
+        if !user
+            && n == "IntoIterator"
+            && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
+            && std_iterable(prog, t, 0)
+        {
+            let string = |t: Ty| matches!(t, Ty::Struct(sid) if prog.struct_index.get("String") == Some(&sid));
+            let no_iterator = match t {
+                Ty::Ref(false, Ty::Str) => true,
+                Ty::Ref(_, inner) => string(*inner),
+                Ty::Struct(sid) => string(t) || prog.is_tuple(sid),
+                _ => false,
+            };
+            if no_iterator {
+                return Some(format!("{at}`{tn}` is not an iterator (E0277)"));
+            }
+            if let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
+                && name == "Item"
+                && let Ok(want) = prog.resolve_g(want, &[])
+                && plain_item(prog, want, true, 0)
+                && let Some(got) = match t {
+                    // (an iterator's own, as the `Iterator` binding's above)
+                    Ty::Struct(sid) if prog.method(sid, "next").is_some() => {
+                        prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
+                    }
+                    _ => prog.std_into_iter_assoc(t, "Item"),
+                }
+                && plain_item(prog, got, false, 0)
+                && got != want
+            {
+                return Some(format!(
+                    "{at}type mismatch resolving `<{tn} as IntoIterator>::Item == {}` (E0271)",
+                    crate::traits::display_ty(prog, want)
+                ));
+            }
         }
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
