@@ -48,6 +48,58 @@
  ],
  "runs": [
   {
+   "id": "libs-2026-12-17",
+   "date": "2026-12-17",
+   "commit": "41c32e9ba",
+   "machine": "4 CPUs, Intel(R) Xeon(R) Processor @ 2.10GHz; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
+   "source": "bench/scenarios.py --reps 3 on claude/inspiring-sagan-oxhv1y",
+   "url": "https://github.com/mizchi/zust/blob/claude/inspiring-sagan-oxhv1y/bench/scenarios.py",
+   "times": {
+    "base64": {
+     "zust": {"cold": 250.5, "no-op": 3.8, "body": 52.8, "generic": 73.8, "add-fn": 66.3, "comment": 35.4, "sig": 58.2, "field": 78.2, "app": 30.5, "error": 36.7, "fix": 16.0, "check": 39.4, "test": 57.6, "revert": 83.4},
+     "cargo": {"cold": 998.9, "no-op": 48.4, "body": 262.5, "generic": 261.5, "add-fn": 246.5, "comment": 223.0, "sig": 254.2, "field": 272.7, "app": 139.4, "error": 146.5, "fix": 217.9, "check": 165.3, "test": 260.0, "revert": 280.1}
+    },
+    "hashbrown": {
+     "zust": {"cold": 591.8, "no-op": 4.2, "body": 107.2, "generic": 190.9, "add-fn": 172.8, "comment": 104.6, "sig": 193.3, "field": 104.8, "app": 51.9, "error": 170.8, "fix": 51.8, "check": 100.0, "test": 115.1, "revert": 197.7},
+     "cargo": {"cold": 1174.3, "no-op": 47.5, "body": 383.7, "generic": 371.9, "add-fn": 377.3, "comment": 305.6, "sig": 402.4, "field": 378.9, "app": 174.7, "error": 247.4, "fix": 301.8, "check": 260.3, "test": 335.7, "revert": 499.5}
+    },
+    "rand": {
+     "zust": {"cold": 1817.3, "no-op": 5.2, "body": 117.5, "generic": 160.8, "add-fn": 177.2, "comment": 85.3, "sig": 189.7, "field": 135.1, "app": 50.1, "error": 152.7, "fix": 63.3, "check": 88.0, "test": 107.8, "revert": 190.3},
+     "cargo": {"cold": 1888.1, "no-op": 53.7, "body": 350.4, "generic": 362.8, "add-fn": 367.5, "comment": 317.3, "sig": 358.2, "field": 347.6, "app": 152.6, "error": 189.6, "fix": 307.8, "check": 247.8, "test": 362.9, "revert": 369.1}
+    },
+    "syn": {
+     "zust": {"cold": 4170.2, "no-op": 5.5, "body": 308.1, "generic": 449.2, "add-fn": 456.4, "comment": 272.0, "sig": 479.5, "field": 312.1, "app": 73.1, "error": 347.1, "fix": 86.7, "check": 294.5, "test": 330.2, "revert": 558.3},
+     "cargo": {"cold": 3925.1, "no-op": 51.7, "body": 869.9, "generic": 857.1, "add-fn": 918.2, "comment": 759.0, "sig": 943.3, "field": 894.6, "app": 193.0, "error": 444.9, "fix": 765.5, "check": 600.5, "test": 837.9, "revert": 871.1}
+    }
+   }
+  },
+  {
+   "id": "libs-2026-12-16",
+   "date": "2026-12-16",
+   "commit": "d82277465",
+   "machine": "4 CPUs, Intel(R) Xeon(R) Processor @ 2.10GHz; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
+   "source": "bench/scenarios.py --reps 3 on claude/inspiring-sagan-oxhv1y",
+   "url": "https://github.com/mizchi/zust/blob/claude/inspiring-sagan-oxhv1y/bench/scenarios.py",
+   "times": {
+    "base64": {
+     "zust": {"cold": 205.6, "no-op": 7.1, "body": 56.3, "generic": 72.6, "add-fn": 72.1, "comment": 43.1, "sig": 60.8, "field": 89.5, "app": 34.0, "error": 43.7, "fix": 18.9, "check": 42.7, "test": 61.7, "revert": 93.7},
+     "cargo": {"cold": 569.0, "no-op": 47.6, "body": 286.4, "generic": 234.6, "add-fn": 246.8, "comment": 244.7, "sig": 255.5, "field": 271.8, "app": 142.9, "error": 149.8, "fix": 219.6, "check": 177.1, "test": 264.1, "revert": 260.8}
+    },
+    "hashbrown": {
+     "zust": {"cold": 623.2, "no-op": 6.8, "body": 113.3, "generic": 194.4, "add-fn": 179.2, "comment": 104.5, "sig": 204.9, "field": 104.6, "app": 54.6, "error": 173.0, "fix": 56.2, "check": 112.2, "test": 116.6, "revert": 193.8},
+     "cargo": {"cold": 1100.8, "no-op": 51.0, "body": 378.2, "generic": 406.2, "add-fn": 379.4, "comment": 325.7, "sig": 392.7, "field": 348.5, "app": 178.4, "error": 246.9, "fix": 293.9, "check": 248.5, "test": 342.0, "revert": 480.0}
+    },
+    "rand": {
+     "zust": {"cold": 1937.6, "no-op": 8.2, "body": 111.5, "generic": 170.3, "add-fn": 181.9, "comment": 98.3, "sig": 199.6, "field": 156.0, "app": 59.4, "error": 185.6, "fix": 71.6, "check": 97.3, "test": 135.5, "revert": 218.5},
+     "cargo": {"cold": 1809.3, "no-op": 65.6, "body": 350.8, "generic": 349.8, "add-fn": 363.9, "comment": 310.0, "sig": 362.8, "field": 388.5, "app": 175.7, "error": 194.2, "fix": 320.0, "check": 247.8, "test": 361.6, "revert": 386.6}
+    },
+    "syn": {
+     "zust": {"cold": 4412.8, "no-op": 9.0, "body": 332.4, "generic": 460.3, "add-fn": 484.8, "comment": 277.1, "sig": 481.3, "field": 312.9, "app": 90.8, "error": 370.5, "fix": 93.5, "check": 331.3, "test": 326.6, "revert": 571.0},
+     "cargo": {"cold": 3806.7, "no-op": 56.6, "body": 850.7, "generic": 831.0, "add-fn": 950.2, "comment": 669.4, "sig": 836.0, "field": 890.6, "app": 216.1, "error": 447.9, "fix": 715.0, "check": 638.0, "test": 855.9, "revert": 944.8}
+    }
+   }
+  },
+  {
    "id": "dev-loop",
    "date": "2026-12-10",
    "commit": "65cf5bf",
