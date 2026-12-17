@@ -4418,6 +4418,9 @@ impl Session {
         });
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
+        if deny_trivial_casts != (false, false) && own_lines != 0 {
+            prog.cast_lint_dependency_items.clone_from(&ext_items);
+        }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
@@ -20348,7 +20351,7 @@ impl Session {
         });
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
-        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32), a.prog.cast_lints_of_fn(id as u32));
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
@@ -34669,11 +34672,11 @@ fn first_accidentally_stable(src: &str, items: &[SrcItem]) -> Option<String> {
 /// The lint levels codegen checks (`#![deny(unused_must_use)]`, `trivial_casts` ..) as one byte for the cache keys: a
 /// function compiled before such a `#![deny]` was added is not reused without its check
 fn lint_bits(p: &Program) -> u16 {
-    lint_bits_for_edition(p, p.edition)
+    lint_bits_for_edition(p, p.edition, p.deny_trivial_casts)
 }
 
-fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
-    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
+fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) -> u16 {
+    (p.deny_must_use as u8 | (cast_lints.0 as u8) << 1 | (cast_lints.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
