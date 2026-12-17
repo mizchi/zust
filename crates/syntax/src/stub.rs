@@ -1014,9 +1014,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                     }
                     r += 1;
                 }
-                if has_for && ty_names.iter().all(|n| params.contains(&n.as_bytes())) {
-                    open_trait = tr_names.last().cloned();
-                }
+                let open_impl = has_for && ty_names.iter().all(|n| params.contains(&n.as_bytes()));
                 // (its keys: those of the trait's name, its arguments and the target type, not of the impl's type
                 //  parameters, lifetimes, path prefixes or associated types' bindings, `Item = u8`. An impl of a trait
                 //  for a type of a crate is reached by the type's names, gated by the trait; one for no crate's type by
@@ -1053,6 +1051,10 @@ pub fn items(src: &str) -> Vec<StubItem> {
                         }
                     }
                     x += 1;
+                }
+                // (the trait's name, not its arguments': `impl<T> UnwrapThrowExt<T> for Option<T>`'s is `UnwrapThrowExt`)
+                if open_impl {
+                    open_trait = tr_key.clone().or_else(|| tr_names.last().cloned());
                 }
                 // (an impl it does not read so (`for` within the trait's arguments only): reached by all its names)
                 if has_for == after && depth == 0 {
