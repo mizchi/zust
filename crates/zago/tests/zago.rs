@@ -3220,15 +3220,25 @@ fn tally(count: u32) -> (usize, usize) {
     (ok, results.len() - ok)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Wrapped<T>(T);
+
 fn main() {
     println!("{:?} {:?}", tally(10), tally(40));
     let values: Vec<String> = block_on(stream::iter(vec!["a".to_string(), "b".to_string()]).collect());
     println!("{values:?}");
+    let mut items = 1u32..=3;
+    let values: Vec<_> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{values:?}");
     block_on(async {
-        let mut items = 1u32..=3;
-        let values: Vec<u32> = stream::poll_fn(|_| Poll::Ready(items.next())).collect().await;
+        let mut items = 4u32..=6;
+        let values: Vec<_> = stream::poll_fn(|_| Poll::Ready(items.next())).collect().await;
         println!("{values:?}");
     });
+    let source = [Wrapped(7u32), Wrapped(8)];
+    let mut items = source.iter();
+    let copied: Vec<Wrapped<_>> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{copied:?}");
 }
 "#),
     ]);
@@ -3238,7 +3248,21 @@ fn main() {
     assert!(ok, "cargo fetch: {err}");
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
-    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n[1, 2, 3]\n");
+    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n[1, 2, 3]\n[4, 5, 6]\n[Wrapped(7), Wrapped(8)]\n");
+
+    project.write(&[("src/bin/ambiguous.rs", r#"
+use futures::{executor::block_on, stream::{self, StreamExt}};
+use std::task::Poll;
+
+fn main() {
+    let input = [1u32, 2, 3];
+    let mut items = input.iter();
+    let values: Vec<_> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{values:?}");
+}
+"#)]);
+    let (ok, _, err) = zago(&["check", "--bin", "ambiguous", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(!ok && err.contains("cannot infer type parameter `C`"), "{err}");
 }
 
 #[test]

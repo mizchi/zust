@@ -410,7 +410,7 @@ struct Inf<'p> {
     margs: crate::fxhash::FxMap<usize, usize>,
     /// 型を記録した式 (テキストでも引けるようにする)
     exprs: Vec<(*const Expr, u32)>,
-    await_operands: Vec<(usize, u32)>,
+    future_operands: Vec<(usize, u32)>,
     /// 今見ているマクロの引数 (開き括弧) のソース上の位置: 引数を読み直した式の位置の基準
     mbase: crate::parse::Pos,
     /// the targets of the `AsRef<X>` bounds in scope (the function's and its root's): what `x.as_ref()` gives
@@ -534,7 +534,7 @@ pub struct TextTypes {
     pub path_to_owned: Vec<u64>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
-    pub await_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
+    pub future_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
     /// At a closure literal, pairs of callback input and enclosing type-parameter indices.
     pub closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
@@ -710,7 +710,7 @@ fn infer_block(
         clo_keys: None,
         margs: Default::default(),
         exprs: vec![],
-        await_operands: vec![],
+        future_operands: vec![],
         mbase: Default::default(),
         asref,
         asmut,
@@ -1002,16 +1002,16 @@ fn infer_block(
             margs.insert(i, v);
         }
     }
-    let mut await_operand_hints = crate::fxhash::FxMap::default();
-    for (site, operand) in std::mem::take(&mut s.await_operands) {
-        if let Some(hint) = s.open_await_operand(operand) {
-            await_operand_hints.insert(site, hint);
+    let mut future_operand_hints = crate::fxhash::FxMap::default();
+    for (site, operand) in std::mem::take(&mut s.future_operands) {
+        if let Some(hint) = s.open_future_operand(operand) {
+            future_operand_hints.insert(site, hint);
         } else {
-            await_operand_hints.remove(&site);
+            future_operand_hints.remove(&site);
         }
     }
     let texts = TextTypes {
-        await_operand_hints: (!await_operand_hints.is_empty()).then(|| Box::new(await_operand_hints)),
+        future_operand_hints: (!future_operand_hints.is_empty()).then(|| Box::new(future_operand_hints)),
         types: texts,
         path_to_owned: s.path_to_owned_calls,
         as_ref_text_results: s.as_ref_text_results,
@@ -4646,7 +4646,7 @@ impl Inf<'_> {
                     if output != v && (self.no_record == 0 || self.pos_record > 0)
                         && matches!(crate::program::strip_parens(x), Expr::Call(..) | Expr::MethodCall(..))
                     {
-                        self.await_operands.push((e as *const Expr as usize, v));
+                        self.future_operands.push((x.as_ref() as *const Expr as usize, v));
                     }
                     output
                 } else {
@@ -6497,6 +6497,22 @@ impl Inf<'_> {
         // type, and its slot is left to the lowering)
         if let (Some(id), Expr::Path(None, p)) = (callee, f) {
             let sig = &self.prog.sigs[id as usize];
+            // An executor returning F::Output can constrain a nested call
+            // through the future's output even when F itself is still open.
+            if let Ty::Assoc(projection) = sig.ret
+                && let Ty::Param(parameter) = projection.base
+                && let Some((_, bounds)) = sig.generics.get(parameter as usize)
+                && !self.prog.user_traits.contains("Future")
+                && (matches!(crate::ast_types::split_trait_assoc(&projection.name), ("Output", Some("Future")))
+                    || projection.name == "Output" && matches!(bounds.as_slice(), [bound] if bound == "Future"))
+                && (self.no_record == 0 || self.pos_record > 0)
+            {
+                for ((arg, &variable), &ty) in args.iter().zip(&avs).zip(&sig.params) {
+                    if ty == Ty::Param(parameter) && matches!(crate::program::strip_parens(arg), Expr::Call(..) | Expr::MethodCall(..)) {
+                        self.future_operands.push((arg as *const Expr as usize, variable));
+                    }
+                }
+            }
             let free = sig.self_ty.is_none() && sig.impl_of.is_none() && sig.trait_of.is_none();
             let args: Vec<&GArg> = p.segs.last().map(|s| s.args.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).collect()).unwrap_or_default();
             let ng = sig.generics.len();
@@ -7485,16 +7501,16 @@ impl Inf<'_> {
     }
 
     /// Retain a shape such as `Fut<Vec<_>>` so lowering can finish the call's type arguments.
-    fn open_await_operand(&mut self, operand: u32) -> Option<Ty> {
+    fn open_future_operand(&mut self, operand: u32) -> Option<Ty> {
         if self.resolve(operand).is_some() {
             return None;
         }
-        let Ty::Struct(sid) = self.await_operand_shape(operand, &mut 32)? else { return None };
+        let Ty::Struct(sid) = self.future_operand_shape(operand, &mut 32)? else { return None };
         self.prog.structs[sid as usize].args.iter().any(|&arg| arg != Ty::Param(crate::program::HOLE))
             .then_some(Ty::Struct(sid))
     }
 
-    fn await_operand_shape(&mut self, v: u32, budget: &mut u32) -> Option<Ty> {
+    fn future_operand_shape(&mut self, v: u32, budget: &mut u32) -> Option<Ty> {
         if let Some(ty) = self.resolve(v) {
             return Some(ty);
         }
@@ -7503,7 +7519,7 @@ impl Inf<'_> {
         let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return None };
         let hole = Ty::Param(crate::program::HOLE);
         let args: Vec<_> = (start..start + len)
-            .map(|i| self.await_operand_shape(self.adt_args[i as usize], budget).unwrap_or(hole))
+            .map(|i| self.future_operand_shape(self.adt_args[i as usize], budget).unwrap_or(hole))
             .collect();
         self.prog.instantiate(base, args).ok().map(Ty::Struct)
     }
