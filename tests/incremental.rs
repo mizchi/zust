@@ -116,6 +116,38 @@ fn alias_in_a_constant_invalidates() {
 }
 
 #[test]
+fn reference_impl_signature_invalidates_callers() {
+    let dir = std::env::temp_dir().join(format!("d2cache_ref_impl_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = |arg: &str, value: &str| format!(r#"
+trait Raise<R> {{ fn raise(self, r: R) -> u32; }}
+impl<'a> Raise<{arg}> for &'a u32 {{
+    fn raise(self, r: {arg}) -> u32 {{ *self + {value} }}
+}}
+fn main() {{
+    let x = 5u32;
+    println!("{{}}", (&x).raise(Default::default()));
+}}
+"#);
+    for opt in [false, true] {
+        let out = dir.join(if opt { "release" } else { "debug" });
+        let cache = out.with_extension("cache");
+        let run = |src: String| {
+            let mut session = Session::new(Options { opt, jobs: 1, edition: 2021, ..Default::default() });
+            session.load_cache(&cache);
+            session.build(&src, &out).unwrap();
+            session.save_cache(&cache).unwrap();
+            let output = std::process::Command::new(&out).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        assert_eq!(run(source("u32", "r + 1000")), b"1005\n");
+        assert_eq!(run(source("String", "r.len() as u32 + 3000")), b"3005\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nested_trait_object_default_invalidates() {
     let dir = std::env::temp_dir().join(format!("d2cache_nested_dyn_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
