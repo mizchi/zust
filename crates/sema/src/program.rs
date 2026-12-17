@@ -12184,6 +12184,10 @@ impl Program {
     }
 
     pub fn const_usize(&self, name: &str) -> R<u64> {
+        let usize_typed = |ty: Option<It>| match ty {
+            Some(ty) if ty.name() != "usize" => Err(format!("mismatched types: expected `usize`, found `{}`", ty.name())),
+            _ => Ok(()),
+        };
         // (`<Foo as Bar>::SIZE`: the trait's under its qualified name, else the only `Foo::SIZE`; an expression with a
         // cast in it, `(1 as usize) + Foo::SIZE`, is not one)
         let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -12210,8 +12214,9 @@ impl Program {
                     // Self, as `<B as TraitB>::VALUE`)
                     if names_word(&self.consts[index as usize].expr, "Self")
                         && let Ok(e) = crate::parse::parse_expr(&format!("<{base} as {tr}>::{last}"))
-                        && let Ok((value, _)) = self.eval_t(&e, 1, None)
+                        && let Ok((value, ty)) = self.eval_t(&e, 1, None)
                     {
+                        usize_typed(ty)?;
                         return u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"));
                     }
                     return self.const_usize(&d);
@@ -12242,10 +12247,12 @@ impl Program {
             value
         } else if !self.const_index.contains_key(name) && name.contains("::")
             && let Ok(e) = crate::parse::parse_expr(name)
-            && let Ok((value, _)) = self.eval_t(&e, 1, None)
+            && let Ok((value, ty)) = self.eval_t(&e, 1, None)
         {
             // (a trait's default the type leaves to it, `B::VALUE` with `const VALUE: usize = Self::MyA::VALUE;`, or a
-            // constant through an associated type, `B::MyA::VALUE`: the expression's value)
+            // constant through an associated type, `B::MyA::VALUE`: the expression's value, of a usize constant: a
+            // `const N: u8 = 3;` default is no length)
+            usize_typed(ty)?;
             value
         } else {
             self.const_int(name, 0)?
@@ -15746,7 +15753,7 @@ impl Program {
             Expr::Path(Some(owner), p) if p.segs.len() == 1
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
-                && let Some(value) = self.eval_assoc_int(ty, &p.segs[0].name, depth) => value,
+                && let Some(value) = self.eval_assoc_int(ty, None, &p.segs[0].name, depth) => value,
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
@@ -15764,7 +15771,11 @@ impl Program {
                     if self.const_index.contains_key(&q) {
                         return self.const_int_t(&q, depth);
                     }
-                    return self.eval_assoc_int(ty, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                    // (the impl's, or the trait's default it leaves the constant to, with the type for Self: `<T as Tr>::N`
+                    // with `impl Tr for u8 {}`)
+                    return self.eval_assoc_int(ty, Some(trait_name), member, depth)
+                        .or_else(|| self.trait_default_for(ty, trait_name, member, depth))
+                        .unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
                 }
                 // (a type written with its arguments, `<Succ<Succ<Zero>> as Nat>::VALUE`: the instance's constant)
                 if p.segs.len() == 2 && !tp.segs[0].args.is_empty()
@@ -15824,10 +15835,10 @@ impl Program {
                     _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
                 });
                 if let Some(ty) = bound {
-                    return self.eval_assoc_int(ty, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                    return self.eval_assoc_int(ty, None, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
                 }
                 if self.aliases.contains_key(owner)
-                    && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, member, depth))
+                    && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, None, member, depth))
                 {
                     return value;
                 }
@@ -16107,7 +16118,7 @@ impl Program {
         if self.has_param(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(..)) {
             return None;
         }
-        if let Some(value) = self.eval_assoc_int(ty, member, depth) {
+        if let Some(value) = self.eval_assoc_int(ty, trait_name, member, depth) {
             return Some(value);
         }
         let name = match ty {
@@ -16141,28 +16152,41 @@ impl Program {
                 return None;
             }
         }
-        let constant = &self.consts[found? as usize];
-        let self_sid = match ty { Ty::Struct(sid) => Some(self.base_of(sid)), _ => None };
-        let env = TyEnv { self_sid, self_ty: Some(ty), params: vec![] };
-        Some((|| {
-            let expr = crate::parse::parse_expr(&constant.expr)?;
-            let declared = It::of_ty(constant.ty);
-            let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
-            Ok(match declared {
-                Some(ty) => (ty.wrap(value), Some(ty)),
-                None => (value, inferred),
-            })
-        })())
+        Some(self.default_with_self(found?, ty, depth))
     }
 
-    fn eval_assoc_int(&self, ty: Ty, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+    /// The default of trait `tr`'s constant `member` with `ty` for Self, for an impl that leaves the constant to it
+    fn trait_default_for(&self, ty: Ty, tr: &str, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+        let &index = self.const_index.get(&format!("{tr}::{member}")).filter(|_| self.user_traits.contains(tr))?;
+        (!self.consts[index as usize].expr.trim().is_empty()).then(|| self.default_with_self(index, ty, depth))
+    }
+
+    /// The value of the constant `index` (a trait's default) with `ty` for Self
+    fn default_with_self(&self, index: u32, ty: Ty, depth: u32) -> R<(i128, Option<It>)> {
+        let constant = &self.consts[index as usize];
+        let self_sid = match ty { Ty::Struct(sid) => Some(self.base_of(sid)), _ => None };
+        let env = TyEnv { self_sid, self_ty: Some(ty), params: vec![] };
+        let expr = crate::parse::parse_expr(&constant.expr)?;
+        let declared = It::of_ty(constant.ty);
+        let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
+        Ok(match declared {
+            Some(ty) => (ty.wrap(value), Some(ty)),
+            None => (value, inferred),
+        })
+    }
+
+    /// With `trait_name`, the constant of the type's impl of that trait (`<W<u8> as Tr>::N`), not an inherent one of
+    /// the name nor a primitive's own
+    fn eval_assoc_int(&self, ty: Ty, trait_name: Option<&str>, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
         if self.has_param(ty) {
             return None;
         }
         if depth > 64 {
             return Some(Err(format!("cycle while evaluating constant `{member}`")));
         }
-        if prim_assoc_const(ty, member).is_some() {
+        // (a primitive's own: `u8::BITS`, not a struct's, whose bit width is none: `W::<u8>::BITS` of `impl<T> W<T> {
+        // const BITS }` is the impl's)
+        if trait_name.is_none() && (ty.is_int() || ty.is_float() || ty == Ty::Char) && prim_assoc_const(ty, member).is_some() {
             return Some(self.prim_const_t(ty, member));
         }
         let (self_sid, name) = match ty {
@@ -16172,7 +16196,11 @@ impl Program {
             }
             _ => (None, self.tn(ty)),
         };
-        let mut index = *self.const_index.get(&format!("{name}::{member}"))?;
+        let key = match trait_name {
+            Some(tr) => format!("{name} as {tr}::{member}"),
+            None => format!("{name}::{member}"),
+        };
+        let mut index = *self.const_index.get(&key)?;
         if let Some(&group) = self.const_group.get(&index) {
             let mut matching = self.const_groups[group as usize].iter().copied().filter(|candidate| {
                 self.const_impls.get(candidate).is_some_and(|decl| {

@@ -92,22 +92,16 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<&str>>().join("::")
         }
         // (a constant of a type the path writes with its arguments, `Succ::<Zero>::VALUE`, or through a qualified
-        // path, `<Succ<Zero>>::VALUE` / `<Succ<Zero> as Nat>::VALUE`: the text, for Program to evaluate the instance's)
+        // path, `<Succ<Zero>>::VALUE` / `<Succ<Zero> as Nat>::VALUE`: the text, for Program to evaluate the instance's.
+        // Text that parses back to the type: a one-element tuple's comma, an array's length and a const argument kept,
+        // `W::<(u8,)>::V`, `<W<[u8; 3]> as Len>::V`, `Foo::<{ 3 }>::N`)
         Expr::Path(None, p) if !p.global && p.segs.len() >= 2 && p.segs.iter().all(|s| s.fn_args.is_none())
             && p.segs.last().is_some_and(|s| s.args.is_empty()) =>
         {
-            let parts = p.segs.iter().map(|s| {
-                let one = crate::parse::Path { segs: vec![s.clone()], ..p.clone() };
-                let text = crate::parse::path_text(&one);
-                if s.args.is_empty() { text } else { format!("{}::{}", s.name, &text[s.name.len()..]) }
-            }).collect::<Vec<_>>();
-            let text = parts.join("::");
-            if text.contains("{const}") { return None; }
-            text
+            const_path_text(p, 0, true)?
         }
         Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
-            let owner = crate::parse::ty_text(q);
-            if owner.contains("{const}") { return None; }
+            let owner = const_ty_text(q, 0)?;
             match p.segs.as_slice() {
                 [member] => format!("<{owner}>::{}", member.name),
                 [tr, member] => format!("<{owner} as {}>::{}", tr.name, member.name),

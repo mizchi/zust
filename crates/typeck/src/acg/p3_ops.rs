@@ -3406,7 +3406,11 @@ impl Cx<'_> {
                     Expr::Path(None, p) => p.segs[..p.segs.len().saturating_sub(1)].iter().any(|s| !s.args.is_empty()),
                     _ => false,
                 };
-                if written_args && self.const_of(e).is_some_and(|ci| self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params)) {
+                // (and one of impls for several instances, `<W<(u8,)> as Len>::V` beside `impl Len for W<u8>`: the
+                // instance's)
+                if written_args && self.const_of(e).is_some_and(|ci| {
+                    self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params) || self.prog.const_group.contains_key(&ci)
+                }) {
                     return self.array_len_expr(e);
                 }
                 let ts = crate::types::TySyn::Array(Box::new(crate::types::TySyn::Prim(Ty::U8)), crate::types::ArrLen::Const(name));

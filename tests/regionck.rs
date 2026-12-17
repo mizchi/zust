@@ -18918,3 +18918,31 @@ fn part191_trait_defaults_in_signatures_and_copy_supertraits() {
         ("trait Dup: Copy {}\nfn need<T: Send>(_: T) {}\npub fn bad<T: Dup>(x: T) { need(x) }\n", Some((3, "`T` cannot be sent between threads safely")), Some((3, "`T` cannot be sent between threads safely"))),
     ]);
 }
+
+#[test]
+fn part191_review_constants_of_trait_impls_and_written_instances() {
+    // Constants the review of part 191 showed zustc read wrong: a trait's `u8` default as an array length (E0308), the
+    // default of `<T as Tr>::N` for a type whose impl leaves it out, a struct's `BITS` (not a primitive's), the trait
+    // impl's constant of `<W<u8> as Tr>::N` beside an inherent one of the name, the instance a one-element tuple or an
+    // array type argument names (`<W<(u8,)> as Len>::V`, `W::<[u8; 3]>::V`), and a const argument (`Foo::<3>::N`).
+    // Each as rustc 1.97, in editions 2021 and 2024
+    part118_cases(&[
+        ("trait Tr { const N: u8 = 3; }\npub struct S;\nimpl Tr for S {}\npub fn f() -> [u8; 3] { [0u8; S::N] }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Tr { const N: usize = 3; }\npub struct S;\nimpl Tr for S {}\npub fn f() -> [u8; 3] { [0u8; S::N] }\n", None, None),
+        ("trait Tr { const N: usize = 3; }\nimpl Tr for u8 {}\nconst fn get<T: Tr>() -> usize { <T as Tr>::N }\npub fn f() -> [u8; 3] { [0; get::<u8>()] }\n", None, None),
+        ("trait Tr { const N: usize = 3; }\nimpl Tr for u8 {}\nconst fn get<T: Tr>() -> usize { <T as Tr>::N }\npub fn f() -> [u8; 4] { [0; get::<u8>()] }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("pub struct W<T>(T);\nimpl<T> W<T> { const BITS: usize = 7; }\nconst fn g() -> usize { W::<u8>::BITS }\npub fn f() -> [u8; 7] { [0; g()] }\n", None, None),
+        ("pub struct W<T>(T);\nimpl<T> W<T> { const BITS: usize = 7; }\nconst fn g() -> usize { W::<u8>::BITS }\npub fn f() -> [u8; 0] { [0; g()] }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("pub trait Tr { const N: usize; }\npub struct W<T>(T);\nimpl<T> Tr for W<T> { const N: usize = 3; }\nimpl<T> W<T> { const N: usize = 7; }\npub fn f() -> [u8; 3] { [0; <W<u8> as Tr>::N] }\n", None, None),
+        ("pub trait Tr { const N: usize; }\npub struct W<T>(T);\nimpl<T> Tr for W<T> { const N: usize = 3; }\nimpl<T> W<T> { const N: usize = 7; }\nconst fn g() -> usize { <W<u8> as Tr>::N }\npub fn f() -> [u8; 3] { [0; g()] }\n", None, None),
+        ("pub trait Tr { const N: usize; }\npub struct W<T>(T);\nimpl<T> Tr for W<T> { const N: usize = 3; }\nimpl<T> W<T> { const N: usize = 7; }\nconst fn g() -> usize { <W<u8> as Tr>::N }\npub fn f() -> [u8; 7] { [0; g()] }\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("pub trait Tr { const N: usize; }\npub struct W<T>(T);\nimpl<T> Tr for W<T> { const N: usize = 3; }\nimpl<T> W<T> { const N: usize = 7; }\nconst fn g() -> usize { W::<u8>::N }\npub fn f() -> [u8; 7] { [0; g()] }\n", None, None),
+        ("trait Len { const V: usize; }\npub struct W<T>(T);\nimpl Len for W<u8> { const V: usize = 1; }\nimpl Len for W<(u8,)> { const V: usize = 2; }\npub fn f(a: [u8; <W<(u8,)> as Len>::V]) -> usize { a.len() }\npub fn g() -> usize { f([0; 2]) }\n", None, None),
+        ("trait Len { const V: usize; }\npub struct W<T>(T);\nimpl Len for W<u8> { const V: usize = 1; }\nimpl Len for W<(u8,)> { const V: usize = 2; }\npub fn f(a: [u8; <W<(u8,)> as Len>::V]) -> usize { a.len() }\npub fn g() -> usize { f([0; 1]) }\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("trait Len { const V: usize; }\npub struct W<T>(T);\nimpl Len for W<u8> { const V: usize = 1; }\nimpl Len for W<(u8,)> { const V: usize = 2; }\npub fn f() -> [u8; 2] { [0; <W<(u8,)> as Len>::V] }\n", None, None),
+        ("pub struct W<T>(T);\nimpl W<u8> { const V: usize = 1; }\nimpl W<[u8; 3]> { const V: usize = 2; }\npub fn f(a: [u8; W::<[u8; 3]>::V]) -> usize { a.len() }\npub fn g() -> usize { f([0; 2]) }\n", None, None),
+        ("pub struct W<T>(T);\nimpl W<u8> { const V: usize = 1; }\nimpl W<[u8; 3]> { const V: usize = 2; }\npub fn f() -> [u8; 1] { [0; W::<[u8; 3]>::V] }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("pub struct Foo<const M: usize>;\nimpl<const M: usize> Foo<M> { const N: usize = 3; }\npub fn f(_: [u8; Foo::<3>::N]) {}\npub fn g() { f([0; 3]) }\n", None, None),
+        ("pub struct Foo<const M: usize>;\nimpl<const M: usize> Foo<M> { const N: usize = 3; }\npub fn f(_: [u8; Foo::<3>::N]) {}\npub fn g() { f([0; 2]) }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+    ]);
+}
