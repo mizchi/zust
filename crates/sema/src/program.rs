@@ -11780,7 +11780,10 @@ impl Program {
             let names: FxSet<String> = self.tdb.user.iter().filter_map(|tr| self.traits.get(tr)).flatten().copied()
                 .filter(|&d| self.sigs[d as usize].has_body && self.sigs[d as usize].has_self)
                 .filter_map(|d| self.names[d as usize].path_tail().map(str::to_string)).collect();
-            let mask = names.iter().fold(0, |m, n| m | Self::name_bit(n));
+            // (and in the mask, the methods of the blanket impls of the program's traits, `impl<X> T for X { fn h(&self)
+            // .. }`, whose names the blanket map has)
+            let blanket = self.blanket.iter().filter(|&(_, &id)| !self.has_mods && self.user_trait_of(id).is_some());
+            let mask = names.iter().chain(blanket.map(|(n, _)| n)).fold(0, |m, n| m | Self::name_bit(n));
             (names, mask)
         });
         if mask & Self::name_bit(name) == 0 {
@@ -11809,18 +11812,48 @@ impl Program {
         if step == 0 || self.tdb.user.is_empty() || !plain(first) {
             return None;
         }
-        if !names.contains(name) {
+        if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
             return None;
         }
         let by_type = self.impls_by_type.as_ref()?;
+        let earlier = |d: u32| {
+            let sig = &self.sigs[d as usize];
+            sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
+        };
+        let own = by_type.get(&base).into_iter().flatten().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
+            self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name) && earlier(d))
+        });
+        // (a blanket impl's method, its own or its trait's default, `impl<X: Copy> T for X {}`: where the impl is surely
+        // for the type, and in a program without modules, whose flattened scopes would not tell a trait out of scope)
+        let blanket = (!self.has_mods).then(|| self.blanket.get(name).copied().into_iter().chain(self.blanket_all.get(name).into_iter().flatten().copied()))
+            .into_iter().flatten()
+            .filter(|&d| earlier(d) && self.user_trait_of(d).is_some_and(|tr| self.blanket_surely_for(tr, Ty::Struct(sid))));
         // (of several, the one at the earliest step, the first declared of a step: not by the order of the set)
-        by_type.get(&base)?.iter().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
-            self.traits.get(tr)?.iter().copied().find(|&d| {
-                let sig = &self.sigs[d as usize];
-                sig.has_body && sig.has_self && self.names[d as usize].path_tail() == Some(name)
-                    && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
+        own.chain(blanket).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
+    }
+
+    /// The program's trait whose method (or default method) id is, without its arguments
+    fn user_trait_of(&self, id: u32) -> Option<&str> {
+        let sig = &self.sigs[id as usize];
+        let tr = sig.trait_of.as_deref().or(sig.impl_trait.as_deref())?;
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        self.tdb.user.contains(tr).then_some(tr)
+    }
+
+    /// Some blanket impl of the program's trait tr (`impl<X: Copy> T for X {}`) is surely for t: one zustc read all of
+    /// (TraitDb's exact clause, its where clauses read), with no trait arguments, whose where clauses and bounds are all
+    /// on its parameter (not `where Vec<X>: Clone`), each a trait of the program's or one of std's derivable ones that t
+    /// implements. (blanket_certainty takes std's bounds to hold; rustc's probe passes over an impl whose bounds fail)
+    fn blanket_surely_for(&self, tr: &str, t: Ty) -> bool {
+        self.tdb.clauses.get(tr).is_some_and(|clauses| clauses.iter().any(|c| {
+            let Some(Ty::Param(x)) = c.self_ty else { return false };
+            c.exact && c.where_ok && c.args.as_ref().is_some_and(Vec::is_empty) && c.body.iter().all(|p| {
+                p.ty == Ty::Param(x) && p.eqs.is_empty() && p.hr.is_none() && p.args.as_ref().is_some_and(Vec::is_empty)
+                    && (self.tdb.user.contains(&p.tr)
+                        || matches!(p.tr.as_str(), "Copy" | "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"))
+                    && self.implements(t.clone(), &p.tr)
             })
-        }).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
+        }))
     }
 
     /// During inference, an inapplicable blanket method leaves the deref target available.

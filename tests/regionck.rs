@@ -23652,3 +23652,56 @@ fn part224_method_probe_order_of_inherent_and_trait_methods() {
         ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl T for A {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part225_blanket_impl_methods_in_the_probe_order() {
+    // A blanket impl's method, its own or its trait's default (`impl<X> T for X {}`, `impl<X: Clone> T for X {}`), is
+    // taken at its step of the probe as a trait impl's is (part 224): `a.h()` of an inherent `fn h(&mut self)` beside
+    // the blanket impl's `fn h(&self)` is the blanket impl's, where the impl's bounds and where clauses, all on its
+    // parameter, surely hold of the type (a derived or written impl of Clone, Copy, Debug, Default, PartialEq, Eq,
+    // PartialOrd, Ord or Hash, or of the program's trait). Where they do not hold (`impl<X: Clone>` of a type without
+    // Clone, `impl<X: Copy>` of `A<String>`, `where Vec<X>: Clone`), the inherent method stays; so it does where zustc
+    // cannot tell (other bounds, trait arguments, a where clause on another type) and in a program with modules, whose
+    // flattened scopes do not tell a trait out of scope. Each as rustc 1.97
+    part118_cases(&[
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\ntrait V { fn h(&self) -> i32 { 3 } }\nimpl<X> T for X {}\nimpl<X> V for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", Some((7, "multiple applicable items in scope")), Some((7, "multiple applicable items in scope"))),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Copy> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone, Copy)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Copy> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(self) -> i32 where Self: Sized { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&self) -> i32 { 2 } }\nfn use_it() { let a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&mut self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: std::fmt::Debug> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Debug)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: std::fmt::Debug> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A<Y>(Y);\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl<Y> A<Y> { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A(1u8); println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\nmod m { pub trait T { fn h(&self) -> i32 { 1 } } impl<X> T for X {} }\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; let r = &mut a; println!(\"{}\", r.h()); }\n", None, None),
+        ("struct A { n: i32 }\ntrait T { fn get(&self) -> i32 { 7 } }\nimpl<X> T for X {}\nimpl A { fn get(&mut self) -> i32 { self.n += 1; self.n } }\nfn use_it() { let mut a = A { n: 0 }; println!(\"{} {}\", a.get(), a.n); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: ?Sized> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32; }\nimpl<X> T for X { fn h(&self) -> i32 { 1 } }\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(self) -> i32 where Self: Sized { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&self) -> i32 { 2 } }\nfn use_it() { let a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&mut self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Clone> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Clone> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait U {}\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: U> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait U {}\nimpl U for A {}\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: U> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X where X: Clone {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: ?Sized> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; let r = &mut a; println!(\"{}\", r.h()); }\n", None, None),
+        ("struct A<U>(U);\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Copy> T for X {}\nimpl<U> A<U> { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A(3u8); println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone, Copy)]\nstruct A<U>(U);\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Copy> T for X {}\nimpl<U> A<U> { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A(3u8); println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone, Copy)]\nstruct A<U>(U);\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Copy> T for X {}\nimpl<U> A<U> { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A(String::new()); println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn f(a: &mut A) -> i32 { a.h() }\nfn use_it() { let mut a = A; println!(\"{}\", f(&mut a)); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut v = vec![A]; println!(\"{}\", v[0].h()); }\n", None, None),
+        ("struct A { n: i32 }\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { self.n += 1; self.n } }\nfn use_it() { let mut a = A { n: 5 }; let x = a.h(); println!(\"{} {}\", x, a.n); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self, k: i32) -> i32 { k } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self, k: i32) -> i32 { k * 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h(4)); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", A::h(&mut a)); }\n", None, None),
+        ("use std::fmt::Debug;\n#[derive(Debug)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Debug> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(self) -> i32 { 2 } }\nfn use_it() { let a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; let s = &mut a; println!(\"{}\", (*s).h()); }\n", None, None),
+        ("#[derive(Clone)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X where X: Clone {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X where Vec<X>: Clone {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait U { fn u(&self) {} }\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X where X: U {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone, Default)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Clone + Default> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("#[derive(Clone)]\nstruct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X: Clone + Default> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+        ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
+    ]);
+}
