@@ -192,7 +192,7 @@ tokio-util = { version = "=0.7.20", features = ["codec"] }
 [workspace]
 "#),
         ("src/main.rs", r#"
-use futures::Sink;
+use futures::{Sink, SinkExt};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncReadExt, DuplexStream};
@@ -213,6 +213,10 @@ fn main() {
     futures::executor::block_on(peer.read_exact(&mut bytes)).unwrap();
     assert_eq!(&bytes, b"ab\n");
     println!("{bytes:?}");
+
+    futures::executor::block_on(lines.send(String::from("cd"))).unwrap();
+    futures::executor::block_on(peer.read_exact(&mut bytes)).unwrap();
+    assert_eq!(&bytes, b"cd\n");
 }
 "#),
     ]);
