@@ -17239,13 +17239,16 @@ impl Program {
             _ => Vec::new(),
         };
         // (the written target of a deref bound, `u32` of `Deref<Target = u32>`, against a primitive wanted: another
-        // primitive is no type it derefs to, and has no deref of its own)
+        // primitive is no type it derefs to, and has no deref of its own; a parameter of the trait named as a
+        // primitive (`trait Tr<u32>`) is the trait's argument, whatever it is, and the generic associated type's own
+        // (`type A<u32>`) its summary renamed `u32_`)
         const PRIM: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"];
         let wanted = self.tn(want);
-        let target_may_be = |bound: &str| {
+        let target_may_be = |tr: &str, bound: &str| {
             let Some(target) = bound.split_once("Target").and_then(|(_, r)| r.trim_start().strip_prefix('=')) else { return true };
             let target = target.trim().trim_end_matches('>').trim();
-            !(PRIM.contains(&target) && PRIM.contains(&wanted.as_str()) && target != wanted)
+            self.trait_params.get(tr).is_some_and(|ps| ps.iter().any(|p| p == target))
+                || !(PRIM.contains(&target) && PRIM.contains(&wanted.as_str()) && target != wanted)
         };
         self.assoc_bounds.iter().any(|((tr, n), bs)| {
             n == member
@@ -17256,7 +17259,7 @@ impl Program {
                         self_bounds.is_empty() || self_bounds.iter().any(|b| self.bound_implies(b, &[tr.as_str()], false, 0))
                     }
                 }
-                && bs.iter().any(|x| self.bound_implies(x, &["Deref", "DerefMut"], false, 0) && target_may_be(x))
+                && bs.iter().any(|x| self.bound_implies(x, &["Deref", "DerefMut"], false, 0) && target_may_be(tr, x))
         })
     }
 

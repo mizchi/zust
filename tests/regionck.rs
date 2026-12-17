@@ -19442,7 +19442,10 @@ fn part195_gat_deref_bounds_of_the_projections_own_trait_and_target() {
     // where a `&bool` or a `&u64` is wanted it is E0308, and so of a `T: Plain` whose `A` has no deref bound beside
     // another trait's `A` that has (and of `<T as Plain>::A<u8>`). Self in a trait's default method, an impl's
     // parameter, a where clause, a supertrait declaring the GAT, a `str` or a `Vec<u8>` target and a bound whose
-    // supertrait derefs pass as before. Each as rustc 1.97, in editions 2021 and 2024
+    // supertrait derefs pass as before. (The review of part 195) A parameter of the trait or of the GAT named as a
+    // primitive (`trait Tr<u32>`, `type A<u32>`) is that parameter, not the primitive: `&bool` passes for a target it
+    // names (also of a trait in a module); a target `u32` beside a parameter `V` stays the primitive, and a target
+    // `V` is the trait's argument. Each as rustc 1.97, in editions 2021 and 2024
     part118_cases(&[
         ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn bad<T: Tr>(x: &T::A<u8>) -> &bool {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
         ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = u32>; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
@@ -19458,5 +19461,10 @@ fn part195_gat_deref_bounds_of_the_projections_own_trait_and_target() {
         ("use std::ops::Deref;\ntrait Tr { type A<U>: Deref<Target = Vec<u8>>; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &[u8] {\n    x\n}\n", None, None),
         ("use std::ops::Deref;\ntrait Base: Deref<Target = u32> {}\ntrait Tr { type A<U>: Base; }\nfn ok<T: Tr>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
         ("use std::ops::Deref;\ntrait Sup { type A<U>: Deref<Target = u32>; }\ntrait Sub: Sup {}\nfn ok<T: Sub>(x: &T::A<u8>) -> &u32 {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr<u32> { type A<U>: Deref<Target = u32>; }\nfn ok<T: Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr { type A<u32>: Deref<Target = u32>; }\nfn ok<T: Tr>(x: &T::A<bool>) -> &bool {\n    x\n}\n", None, None),
+        ("mod m {\n    pub trait Tr<u32> { type A<U>: std::ops::Deref<Target = u32>; }\n}\nfn ok<T: m::Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
+        ("use std::ops::Deref;\ntrait Tr<V> { type A<U>: Deref<Target = u32>; }\nfn bad<T: Tr<bool>>(x: &T::A<u8>) -> &u64 {\n    x\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("use std::ops::Deref;\ntrait Tr<V> { type A<U>: Deref<Target = V>; }\nfn ok<T: Tr<bool>>(x: &T::A<u8>) -> &bool {\n    x\n}\n", None, None),
     ]);
 }

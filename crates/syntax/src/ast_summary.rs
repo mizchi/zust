@@ -226,6 +226,26 @@ pub fn bound_names(bs: &[Bound]) -> R<Vec<String>> {
     Ok(v)
 }
 
+/// The primitive types' names
+const PRIM_NAMES: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"];
+
+/// text with each whole word `from` (not after a `::`) written `to`
+fn rename_word(text: &str, from: &str, to: &str) -> String {
+    let b = text.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut last = 0;
+    for (i, _) in text.match_indices(from) {
+        if (i == 0 || !(id(b[i - 1]) || b[i - 1] == b':')) && b.get(i + from.len()).is_none_or(|&c| !id(c)) {
+            out.push_str(&text[last..i]);
+            out.push_str(to);
+            last = i + from.len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Whether the text writes the keyword `impl` (a whole word; not the raw identifier `r#impl`)
 fn impl_keyword_in(t: &str) -> bool {
     let b = t.as_bytes();
@@ -7214,10 +7234,20 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             // `type Item: Clone;` (an associated type declaration): its bounds (a binding `dyn Tr<Item = T>` must meet them)
             // (one without bounds too: a `dyn Tr` must bind every associated type the trait leaves without a
             // default (E0191))
-            ItemKind::Type(n, _, bs, None) => {
+            ItemKind::Type(n, g, bs, None) => {
                 let mut names = bound_names(bs)?;
                 if !relaxes_sized(bs) && !names.iter().any(|name| name == "Sized") {
                     names.push("Sized".to_owned());
+                }
+                // (a generic associated type's own parameter named as a primitive (`type A<u32>: Deref<Target =
+                // u32>`): the parameter, renamed `u32_` in its bounds so that no reader takes it for the primitive;
+                // `core::primitive::u32`, after a `::`, stays the primitive)
+                for p in &g.params {
+                    if let GParam::Ty(pn, ..) = p && PRIM_NAMES.contains(&pn.as_str()) {
+                        for name in &mut names {
+                            *name = rename_word(name, pn, &format!("{pn}_"));
+                        }
+                    }
                 }
                 // (and its lifetime bounds (`type Output: 'a;`): `'static`, or the trait's lifetime parameter by its
                 // place, `'0` for the first (a placeholder's associated type outlives it, regionck))
