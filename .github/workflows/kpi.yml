@@ -88,14 +88,15 @@ jobs:
                 | grep -v -e '\.md$' -e 'bench/kpi_log\.' -e 'bench/kpi_ratchet\.txt'
             } | sha256sum | cut -c1-24
           }
+          # v4 identifies the gen5000 measurements made with the environment below.
           if [ "${{ github.event_name }}" = pull_request ]; then
             # (the merge commit's first parent is main as GitHub merged it; its second is the pull request's head)
             [ "$(git rev-parse HEAD^2)" = "${{ github.event.pull_request.head.sha }}" ] || { echo "::error::HEAD is not the merge of the head"; exit 1; }
             base=$(git rev-parse HEAD^1)
             echo "base_sha=$base" >> "$GITHUB_OUTPUT"
-            echo "base=kpi-v3-$(kpi_key "$base")" >> "$GITHUB_OUTPUT"
+            echo "base=kpi-v4-$(kpi_key "$base")" >> "$GITHUB_OUTPUT"
           fi
-          echo "head=kpi-v3-$(kpi_key HEAD)" >> "$GITHUB_OUTPUT"
+          echo "head=kpi-v4-$(kpi_key HEAD)" >> "$GITHUB_OUTPUT"
       - name: Restore the base's KPIs
         if: github.event_name == 'pull_request'
         id: base_cache
@@ -233,6 +234,11 @@ jobs:
             jobs=""
             if grep -q -- '"--jobs"' bench/kpi_track.py; then jobs="--jobs 4"; fi
             python3 bench/kpi_track.py "$PART" --lsp --dry-run $jobs | tee "$OUT"
+          elif [ "$PART" = gen5000 ]; then
+            # The no-op and edit counts depend on the runner's inherited environment.
+            # Keep the tool path and home for both measurements.
+            env -i HOME="$HOME" PATH="$PATH" LC_ALL=C.UTF-8 \
+              python3 bench/kpi_track.py "$PART" --dry-run --jobs 4 --only "$PART" | tee "$OUT"
           else
             python3 bench/kpi_track.py "$PART" --dry-run --jobs 4 --only "$PART" | tee "$OUT"
           fi
