@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797519794732,
+  "lastUpdate": 1797519802856,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -532516,6 +532516,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b4bc03f7a27d582fed462c746ac8f104bf764211"
         },
         "date": 1797517348015,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 88.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6573,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "302106d63dc99189c6e28d786f7b860155a2d421",
+          "message": "Resolve future outputs through concrete stream item bounds (#2199)\n\n* Resolve future outputs through concrete stream item bounds\n\n* Keep the future item proof off the normal projection path",
+          "timestamp": "2026-12-17T23:49:49+09:00",
+          "tree_id": "d3f066e72f0d40acea093725beda53d5a8e2ff9b",
+          "url": "https://github.com/mizchi/zust/commit/302106d63dc99189c6e28d786f7b860155a2d421"
+        },
+        "date": 1797519801583,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
