@@ -13264,10 +13264,9 @@ impl Cx<'_> {
             // Keep the result's loans, including any closure it holds. End only the
             // borrow needed to invoke a captureless receiver inside the callback.
             let eager_map = takes_callback
-                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-                && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
-                    method == "map" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
-                });
+                && matches!(self.prog.names[id as usize].as_str(),
+                    "Option::map" | "Result::map" | "__p_Option::map" | "__p_Result::map")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from);
             // A callback result that consists only of its output cannot carry
             // the context a standard future borrow uses while polling.
             let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))

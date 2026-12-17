@@ -7825,14 +7825,16 @@ impl Cx<'_> {
                 // returned. Not `find(|a| ..)`, whose result does not)
                 let holds = matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan");
                 // (and what it holds by value holds: `it.map(|_| r)` with `r = st.as_str()`, E0515)
-                let eager_map = !self.bk.eager_callback_loans.is_empty() && name == "map"
-                    && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
-                        Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
                 for a in args.iter().filter(|_| holds) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        out.extend(ls.iter().copied().filter(|loan| {
-                            !eager_map || !self.bk.eager_callback_loans.contains(loan)
-                        }).map(Src::Loan));
+                        let eager_map = !self.bk.eager_callback_loans.is_empty() && name == "map"
+                            && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                                Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
+                        if eager_map {
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        } else {
+                            out.extend(ls.iter().copied().map(Src::Loan));
+                        }
                     }
                     if let Some(ls) = self.bk.cap_held.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         out.extend(ls.iter().map(|&l| Src::Local(l)));
