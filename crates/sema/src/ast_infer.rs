@@ -5844,10 +5844,12 @@ impl Inf<'_> {
             }
         }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
+        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
-            if p.segs.len() == 2
-                && p.segs[1].name == "from"
-                && matches!(p.segs[0].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+            if let [prefix @ .., owner, m] = p.segs.as_slice()
+                && m.name == "from"
+                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+                && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
                 && self.prog.struct_index.contains_key("Vec")
             {
                 let el = self.var();
@@ -6380,7 +6382,16 @@ impl Inf<'_> {
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 let arg = avs[0];
                 match p.segs[n - 1].name.as_str() {
-                    "new" => return self.with(Shape::Bx(arg)),
+                    "new" => {
+                        // (`Box::<u8>::new(1)`: the turbofish's type is the value's, its literal's too)
+                        if let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() {
+                            let written = self.ty_var(t);
+                            if !matches!(self.resolve(written), Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) {
+                                self.unify(arg, written);
+                            }
+                        }
+                        return self.with(Shape::Bx(arg));
+                    }
                     operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
                         let pointee = self.var();
                         let boxed = self.with(Shape::Bx(pointee));

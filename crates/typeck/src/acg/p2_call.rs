@@ -16700,19 +16700,22 @@ impl Cx<'_> {
                 }
             }
         }
-        if p.segs.len() != 2 {
-            return None;
-        }
-        let ty = p.segs[0].name.as_str();
         // `HashMap::from([(1, 2), ..])`: 配列を vec![..] にして `from(Vec)` を呼ぶ
-        if p.segs[1].name == "from"
-            && matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
+        if let [prefix @ .., owner, m] = p.segs.as_slice()
+            && m.name == "from"
+            && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+            && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
             && cargs.len() == 1
         {
             if let Expr::Array(es) = &cargs[0] {
                 return Some(Expr::Call(func.clone(), vec![vec_of(es)]));
             }
         }
+        if p.segs.len() != 2 {
+            return None;
+        }
+        let ty = p.segs[0].name.as_str();
         // `Ord::cmp(&a, &b)` / `PartialOrd::partial_cmp(..)` / `PartialEq::eq(..)`: メソッド呼び出しの形に
         if matches!(ty, "Ord" | "PartialOrd" | "PartialEq" | "Eq") && cargs.len() == 2 {
             let m = &p.segs[1].name;

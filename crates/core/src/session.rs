@@ -9855,6 +9855,36 @@ fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool 
     }
 }
 
+/// The part of a type that makes it surely no `Copy` by std's impls: the type itself for `&mut T`, a box, a collection,
+/// a smart pointer, a cell, `String`, a `Range` / `RangeFrom` / `RangeInclusive` or another iterator of std's (none is
+/// `Copy`); the first such element of an `Option`, a `Result`, a tuple or an array, which are `Copy` where all of theirs
+/// are; a type of the program's that the solver says is none. None where it is `Copy`, or where that is not known
+fn std_not_copy(prog: &Program, t: Ty, depth: u32) -> Option<Ty> {
+    if depth > 8 {
+        return None;
+    }
+    let args = |sid: u32| prog.structs[sid as usize].args.iter().find_map(|&a| std_not_copy(prog, a, depth + 1));
+    match t {
+        Ty::Ref(true, _) | Ty::Box(_) => Some(t),
+        Ty::Array(e, _) => std_not_copy(prog, *e, depth + 1),
+        Ty::Struct(sid) if prog.is_tuple(sid) => args(sid),
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                return (prog.tdb.holds(prog, t, "Copy") == crate::traits::Ans::No).then_some(t);
+            }
+            match prog.structs[base as usize].name.as_str() {
+                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "BinaryHeap" | "LinkedList" | "Box" | "Rc"
+                | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Range" | "RangeFrom" | "RangeInclusive" => Some(t),
+                "Option" | "Result" => args(sid),
+                _ if prog.method(base, "next").is_some() => Some(t),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A type std's own impls make `IntoIterator` (or say it is not): an array or slice, a reference to one of these,
 /// `str`, or a type of the prelude (a tuple too)
 fn std_iterable(prog: &Program, t: Ty, depth: u32) -> bool {
@@ -10271,6 +10301,13 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 ));
             }
         }
+        // (std's `Copy` of a hidden type of std's that is none, `-> impl Copy` of `Vec::<u8>::new()`, `Some(String::new())`,
+        // `(1u8, String::new())` or `Box::new(1u8)`: rustc's E0277 for the part that is no Copy, "in" a tuple. The solver
+        // leaves an instance of std's generic types open)
+        if !user && b.trim() == "Copy" && let Some(part) = std_not_copy(prog, t, 0) {
+            let inside = if part != t && matches!(t, Ty::Struct(sid) if prog.is_tuple(sid)) { format!(" in `{tn}`") } else { String::new() };
+            return Some(format!("{at}the trait bound `{}: Copy` is not satisfied{inside} (E0277)", crate::traits::display_ty(prog, part)));
+        }
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
                 return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
@@ -10544,9 +10581,14 @@ fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &cr
             P::Slice(inner) => go(inner, t.and_then(|t| match t { Ty::Slice(i) => Some(*i), _ => None }), out),
             P::Array(inner, _) => go(inner, t.and_then(|t| match t { Ty::Array(i, _) => Some(*i), _ => None }), out),
             P::Ptr(_, inner) => go(inner, None, out),
+            // (a tuple's elements, `-> (impl Copy, u8)` of `(vec![1], 2)`: each one's part of the hidden tuple)
             P::Tuple(ps) => {
-                for p in ps {
-                    go(p, None, out);
+                let parts = t.and_then(|t| match t {
+                    Ty::Struct(sid) if prog.is_tuple(sid) && prog.structs[sid as usize].args.len() == ps.len() => Some(prog.structs[sid as usize].args.clone()),
+                    _ => None,
+                });
+                for (k, p) in ps.iter().enumerate() {
+                    go(p, parts.as_ref().map(|a| a[k]), out);
                 }
             }
             P::Fn(ps, r, _) => {
