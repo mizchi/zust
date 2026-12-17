@@ -16490,7 +16490,7 @@ impl Cx<'_> {
                 if let Some((first, rest)) = cargs.split_first() && let Some(call) = self.slice_io_ufcs(&tr, &ms, first, rest) {
                     return Some(call);
                 }
-                let keep_path = if self.prog.has_user_blanket_impl(&tr) {
+                let keep_path = if self.prog.keep_blanket_trait_path(&tr) {
                     !self.ufcs_vtable_receiver(&tr, &ms, &cargs[0])
                 } else {
                     self.prog.trait_method_shares_builtin_name(&tr, &ms) && self.peek(&cargs[0]).is_some_and(|t| {

@@ -10798,6 +10798,12 @@ impl Program {
         self.blanket_bounds.contains_key(tr) && self.tdb.user.contains(tr)
     }
 
+    /// Keep the explicitly named trait when a method call could pick a different blanket impl.
+    pub fn keep_blanket_trait_path(&self, tr: &str) -> bool {
+        // `IntoFuture::into_future` shares its method name with `futures::StreamExt`.
+        tr == "IntoFuture" || self.has_user_blanket_impl(tr)
+    }
+
     /// Whether a generic trait tr that declares a method m has impls for one type that differ in the trait's arguments,
     /// `impl Contains<&'a Net> for Net` beside `impl Contains<&'a Addr> for Net`. A path call `Contains::contains(self, x)`
     /// in `fn contains<T>(&self, x: T) where Self: Contains<T>` takes the trait's arguments from the bound, where the
