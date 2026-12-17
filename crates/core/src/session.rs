@@ -9885,6 +9885,145 @@ fn std_not_copy(prog: &Program, t: Ty, depth: u32) -> Option<Ty> {
     }
 }
 
+/// std's traits whose impls for std's types param_lack follows, with rustc's "in" (Clone and Copy of a tuple are
+/// built in) for the first two
+const PARAM_LACK_TRAITS: [&str; 10] = ["Clone", "Copy", "Debug", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Send", "Sync"];
+
+/// What std's impls say of `t: tr` (one of PARAM_LACK_TRAITS) for a hidden type whose parts are a generic fn's type
+/// parameters as their placeholders: Some(None) when it holds, Some(Some((part, tuple, trait))) when it surely does
+/// not, by `part`: a placeholder whose bounds give no `trait` (`T: Clone` of `Vec<T>: Clone`, `T: Copy` of
+/// `Cell<T>: Clone`), or a type of std's that never has it (`Vec<T>: Copy`, `&mut T: Clone`, `&T: Send` where `T`
+/// is no Sync). `tuple`: the tuple it is an element of, for rustc's "in `(T, u8)`" of Clone and Copy (built in for
+/// tuples: the outermost of tuples nested in each other directly; `Vec<(T, u8)>` is "in `(T, u8)`", `(Vec<T>, u8)` has
+/// none). None: not known (the program's types but for their derived impls, iterators, closures, projections), or an
+/// earlier part not known
+fn param_lack(prog: &Program, owner: u32, t: Ty, tr: &'static str, tuple: Option<Ty>, depth: u32) -> Option<Option<(Ty, Option<Ty>, &'static str)>> {
+    use crate::traits::Ans;
+    if depth > 8 {
+        return None;
+    }
+    // (a part naming none of them: the solver's yes; its no is not followed here)
+    if !prog.names_placeholder(t, 0) {
+        return (prog.tdb.holds(prog, t, tr) == Ans::Yes).then_some(None);
+    }
+    let lacks = |part: Ty| Some(Some((part, tuple, tr)));
+    let each = |ts: &[Ty], tr: &'static str, tuple: Option<Ty>| -> Option<Option<(Ty, Option<Ty>, &'static str)>> {
+        for &a in ts {
+            if let Some(l) = param_lack(prog, owner, a, tr, tuple, depth + 1)? {
+                return Some(Some(l));
+            }
+        }
+        Some(None)
+    };
+    let copy_like = matches!(tr, "Clone" | "Copy");
+    let auto = matches!(tr, "Send" | "Sync");
+    match t {
+        // (one of the fn's parameters: another placeholder is not known here)
+        Ty::Struct(sid) if prog.is_placeholder(sid) => {
+            if prog.placeholder_of(sid).is_none_or(|(o, _)| o != owner) {
+                return None;
+            }
+            let no = if auto { prog.tdb.holds_rigid(prog, t, tr) == Ans::No } else { prog.tdb.placeholder_lacks(prog, t, tr) };
+            Some(no.then_some((t, tuple, tr)))
+        }
+        Ty::Ref(false, inner) => match tr {
+            "Clone" | "Copy" => Some(None),
+            // (`&T: Send` needs `T: Sync`: rustc's error is of `&T`)
+            "Send" => match *inner {
+                Ty::Struct(s) if prog.is_placeholder(s) => match param_lack(prog, owner, *inner, "Sync", None, depth + 1)? {
+                    Some(_) => lacks(t),
+                    None => Some(None),
+                },
+                _ => None,
+            },
+            _ => param_lack(prog, owner, *inner, tr, None, depth + 1),
+        },
+        Ty::Ref(true, inner) => if copy_like { lacks(t) } else { param_lack(prog, owner, *inner, tr, None, depth + 1) },
+        Ty::Box(inner) => if tr == "Copy" { lacks(t) } else { param_lack(prog, owner, *inner, tr, None, depth + 1) },
+        Ty::Array(e, _) => param_lack(prog, owner, *e, tr, None, depth + 1),
+        Ty::Struct(sid) if prog.is_tuple(sid) => {
+            let args = &prog.structs[sid as usize].args;
+            // (std's impls of the comparison, hashing and formatting traits are for tuples of up to 12)
+            if !copy_like && !auto && args.len() > 12 {
+                return None;
+            }
+            each(args, tr, if copy_like { tuple.or(Some(t)) } else { None })
+        }
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            let args = &prog.structs[sid as usize].args;
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                // (the program's type: a derived impl bounds each type argument by the trait)
+                return (!auto && prog.derived.get(&base).is_some_and(|d| d.iter().any(|d| d == tr))).then(|| each(args, tr, None)).flatten();
+            }
+            let name = prog.structs[base as usize].name.as_str();
+            match name {
+                "Vec" | "VecDeque" | "LinkedList" | "BTreeMap" | "BTreeSet" => if tr == "Copy" { lacks(t) } else { each(args, tr, None) },
+                "Option" | "Result" => each(args, tr, None),
+                "BinaryHeap" | "HashMap" | "HashSet" => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Debug" | "Send" | "Sync" => each(args, tr, None),
+                    _ => None,
+                },
+                // (`Rc<T>` is neither Send nor Sync; `Arc<T>` is either when `T` is Sync and then Send)
+                "Rc" | "Arc" => match tr {
+                    "Clone" => Some(None),
+                    "Copy" => lacks(t),
+                    "Send" | "Sync" if name == "Rc" => lacks(t),
+                    "Send" | "Sync" => match each(args, "Sync", None)? {
+                        Some(l) => Some(Some(l)),
+                        None => each(args, "Send", None),
+                    },
+                    _ => each(args, tr, None),
+                },
+                "RefCell" => match tr {
+                    "Copy" => lacks(t),
+                    "Hash" | "Sync" => None,
+                    _ => each(args, tr, None),
+                },
+                // (`Cell<T>: Clone` needs `T: Copy`, its Debug `T: Copy` and then `T: Debug`)
+                "Cell" => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" => each(args, "Copy", None),
+                    "Debug" => match each(args, "Copy", None)? {
+                        Some(l) => Some(Some(l)),
+                        None => each(args, tr, None),
+                    },
+                    "Send" => each(args, tr, None),
+                    _ => None,
+                },
+                "PhantomData" => if auto { each(args, tr, None) } else { Some(None) },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The first bound of a generic fn's `-> impl Tr` whose hidden type t, naming the fn's type parameters as their
+/// placeholders, surely lacks it by std's impls (param_lack): rustc's E0277 at the signature, for every instance
+fn param_bound_error(prog: &Program, id: u32, t: Ty, names: &[String], line: usize) -> Option<String> {
+    for b in names {
+        if b.contains(['<', '(', '=']) {
+            continue;
+        }
+        let n = b.rsplit("::").next().unwrap_or(b).trim();
+        let Some(&tr) = PARAM_LACK_TRAITS.iter().find(|&&x| x == n) else { continue };
+        if prog.tdb.user.contains(n) {
+            continue;
+        }
+        if let Some(Some((part, tuple, leaf))) = param_lack(prog, id, t, tr, None, 0) {
+            let show = |t: Ty| crate::traits::display_ty(prog, t);
+            let inside = match tuple {
+                Some(tu) if matches!(leaf, "Clone" | "Copy") => format!(" in `{}`", show(tu)),
+                _ => String::new(),
+            };
+            return Some(format!("{line}:1: {}{inside} (E0277)", crate::traits::not_held(&show(part), leaf)));
+        }
+    }
+    None
+}
+
 /// A type std's own impls make `IntoIterator` (or say it is not): an array or slice, a reference to one of these,
 /// `str`, or a type of the prelude (a tuple too)
 fn std_iterable(prog: &Program, t: Ty, depth: u32) -> bool {
@@ -10368,25 +10507,69 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         };
         crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, sig, &env, None, id).filter(|&t| ground(t))
     };
+    // (one that names them: inferred again with each parameter as its placeholder, for what std's impls say of it
+    // (param_bound_error). Not where a where clause bounds another type than a parameter (`where Option<T>: Clone`,
+    // `where Self: Clone`), which the placeholders' bounds do not have, nor of a trait's default method)
+    let placeholder_hidden = |id: u32, f: &ItemFn, ii: usize| -> Option<Ty> {
+        let body = prog.opaque_generic.get(&id)?;
+        let written @ crate::parse::Ty::Impl(_) = body.3.as_ref()? else { return None };
+        let sig = &prog.sigs[id as usize];
+        let bare = |ty: &crate::parse::Ty| {
+            matches!(ty, crate::parse::Ty::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none()
+                && (sig.generics.iter().any(|g| g.0 == p.segs[0].name) || p.segs[0].name.starts_with('\'')))
+        };
+        if sig.trait_of.is_some() || prog.fn_preds.get(&id).is_some_and(|ps| !ps.is_empty()) || !f.sig.generics.preds.iter().all(|(ty, _)| bare(ty)) {
+            return None;
+        }
+        // (an impl's method: its header's where clauses)
+        if let ItemKind::ImplMember(h) = items[ii].kind
+            && items.get(h as usize).and_then(|h| src.get(h.start..h.end)).is_none_or(|head| whole_word(&blank_comments(head), "where").is_some())
+        {
+            return None;
+        }
+        let inst: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(id, k as u32, n, bs))).collect();
+        let decl = crate::program::FnSig { params: sig.params.iter().map(|&t| prog.subst(t, &inst)).collect(), ..sig.clone() };
+        let env = TyEnv {
+            self_sid: sig.impl_of,
+            params: sig.generics.iter().map(|g| g.0.clone()).zip(inst.iter().copied()).collect(),
+            self_ty: sig.self_ty.map(|t| prog.subst(t, &inst)),
+        };
+        crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, &decl, &env, None, id)
+            .filter(|&t| !prog.has_param(t) && !has_hole_ty(t) && prog.names_placeholder(t, 0))
+    };
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
-        let t = if sig.is_generic() {
+        let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
+        // (the fn's syntax, once parsed for placeholder_hidden)
+        let mut parsed = None;
+        let (t, params) = if sig.is_generic() {
             match generic_hidden(id) {
-                Some(t) => t,
-                None => continue,
+                Some(t) => (t, false),
+                None => {
+                    let Some(f) = parse_fn(src, &items[ii])? else { continue };
+                    let Some(t) = placeholder_hidden(id, &f, ii) else { continue };
+                    parsed = Some(f);
+                    (t, true)
+                }
             }
         } else {
-            sig.ret
+            (sig.ret, false)
         };
-        if !ground(t) {
+        if !params && !ground(t) {
             continue;
         }
-        let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
-        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        let f = match parsed {
+            Some(f) => f,
+            None => {
+                let Some(f) = parse_fn(src, &items[ii])? else { continue };
+                f
+            }
+        };
         // (an `impl Trait` inside the result, `-> Option<impl Copy>` or `-> impl IntoIterator<Item = impl Iterator>`:
         // its bounds asked of the part of the hidden type it stands for, at its own place (E0277,
         // impl-trait/nested-rpit-not-iterator-ice-159559.rs))
-        if let Some(ret) = &f.sig.ret
+        if !params
+            && let Some(ret) = &f.sig.ret
             && let Some(e) = nested_opaque_bound_error(prog, src, &items[ii], ret, t, &check)
         {
             return Ok(Some(e));
@@ -10413,6 +10596,12 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             if heads.windows(2).any(|w| w[0] != w[1]) {
                 continue;
             }
+        }
+        if params {
+            if let Some(e) = param_bound_error(prog, id, t, &names, items[ii].line) {
+                return Ok(Some(e));
+            }
+            continue;
         }
         // (a body whose value is an untyped literal and that has no `return` of another)
         lit.set(if whole_word(src.get(items[ii].start..items[ii].end).unwrap_or(""), "return").is_none() { tail_number(&f.block) } else { TailNumber::Other });
