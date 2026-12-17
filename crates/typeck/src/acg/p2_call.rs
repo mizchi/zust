@@ -13325,12 +13325,11 @@ impl Cx<'_> {
             }
             let exp = exp.or_else(|| self.texts.future_operand_hints.as_deref()
                 .and_then(|hints| hints.get(&(*a as *const Expr as usize)).copied()));
-            let r = if self.bk_on() && !apart && !hold
-                && !store_args.contains(&(i + skip))
-                && i + skip == 1 && sig0.params.len() == 2
-                && sig0.has_self && sig0.regions.is_some()
+            let r = if sig0.has_self && let Ty::Param(param) = pt
+                && i + skip == 1 && sig0.params.len() == 2 && sig0.regions.is_some()
+                && self.bk_on() && !apart && !hold && !store_args.contains(&(i + skip))
                 && !matches!(sig0.params[0], Ty::Ref(..) | Ty::Ptr(..))
-                && let (Ty::Param(param), Expr::Struct(_, fields, None)) = (pt, strip_paren(a))
+                && let Expr::Struct(_, fields, None) = strip_paren(a)
                 && sig0.generics.get(param as usize).is_some_and(|(_, bounds)| {
                     matches!(bounds.as_slice(), [bound] if bound.contains('\''))
                 })
