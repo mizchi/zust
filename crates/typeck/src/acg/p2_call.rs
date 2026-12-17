@@ -992,6 +992,96 @@ impl Cx<'_> {
         Ok(Some((v, t)))
     }
 
+    /// method_call_inner's call of a method of a number, bool or char that the receiver's derefs reached through a
+    /// user's `Deref` (`y.refm()` with `Y: Deref<Target = i32>`, `impl RefM for i32 { fn refm(&self) }`): a `&self`
+    /// method of the program's impl for the scalar takes the reference `deref` gave, with the receiver's shared loan
+    /// (a result that borrows from self borrows from the receiver); any other (std's `pow`, a `self` method, two traits'
+    /// of the name) is the scalar's own lookup on a copy. None for a `&mut self` method: that needs `DerefMut`
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn deref_scalar_method(&mut self, recv: &Expr, recv_is_place: bool, recv_srcs: &[borrowck::Src], p0_ty: Ty, (a, o, pt): (Value, i32, Ty), method: &str, gargs: &[GArg], margs: &[Expr], expected: Option<Ty>, msp: crate::parse::Span) -> R<Option<V>> {
+        // (not a method every type has, of std's blanket impls (`y.into()` is Y's own); nor, where a step is std's
+        // Box, Rc or Arc, a method of the traits std implements for them by the target's (`rc.max(50)` is
+        // `Rc<i32>`'s `Ord::max`, E0308), which the prelude's pointers do not carry)
+        const EVERY_TYPE: &[&str] = &["into", "try_into", "borrow", "borrow_mut", "type_id"];
+        const BY_TARGET: &[&str] = &["max", "min", "clamp", "cmp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "hash"];
+        if EVERY_TYPE.contains(&method) {
+            return Ok(None);
+        }
+        // (Ord's of a float: `Rc<f64>` is not Ord, and the probe goes on to f64's own `max`)
+        if BY_TARGET.contains(&method) && !(pt.is_float() && matches!(method, "max" | "min" | "clamp" | "cmp")) {
+            let mut t = p0_ty;
+            for _ in 0..16 {
+                t = match t {
+                    Ty::Ref(_, i) => *i,
+                    Ty::Box(_) => return Ok(None),
+                    Ty::Struct(s) => {
+                        let base = self.prog.base_of(s);
+                        if self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+                            return Ok(None);
+                        }
+                        match self.deref_target(s) {
+                            Some(next) => next,
+                            None => break,
+                        }
+                    }
+                    _ => break,
+                };
+            }
+        }
+        let found = self.prog.prim_self_method(pt, method);
+        if found.is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))) {
+            return Ok(None);
+        }
+        let by_ref = found.filter(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
+            user && sig.has_self && sig.impl_trait.is_some() && sig.params.first() == Some(&Ty::Ref(false, intern(pt)))
+                && self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|group| group.len() < 2)
+        });
+        let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(gargs);
+        if let Some(id) = by_ref {
+            self.check_unsafe_call(id, msp.start)?;
+            if self.bk_on() && recv_is_place {
+                let flows = self.bk_ret_from(id, 0);
+                let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(p0_ty)), flows);
+                self.bk_push(ev);
+            } else if self.bk_on() && !matches!(p0_ty, Ty::Ref(..)) && self.bk_ret_from(id, 0) {
+                self.bk_temp_borrow(recv, false, p0_ty);
+            }
+            // (what the receiver holds lives through the arguments: the reference to the step is used at the call, and the
+            // receiver's regions outlive it (`MyPtr(s).poke(s)` with `struct MyPtr<'a>(&'a mut usize)` is E0499))
+            let t0 = self.bk.call_temps.len();
+            if self.bk_on() && !margs.is_empty() {
+                if recv_is_place {
+                    if self.bk_ty(p0_ty).1 && let Some((place, _)) = self.bk_place(recv) {
+                        self.bk_call_temp_all(&[borrowck::Src::Local(place.local)]);
+                    }
+                } else {
+                    self.bk_call_temp_all(recv_srcs);
+                }
+            }
+            let args: Vec<&Expr> = margs.iter().collect();
+            let v = self.addr_plus(a, o);
+            let r = self.call_fn(id, Some((v, Ty::Ref(false, intern(pt)))), &args, tf, expected, msp.at).map(Some);
+            self.bk_call_temps_end(t0);
+            return r;
+        }
+        if self.bk_on() && recv_is_place {
+            let ev = self.bk_recv_ev(recv, Ty::Ref(false, intern(p0_ty)), false);
+            self.bk_push(ev);
+        }
+        let (v, _) = self.read(Place::Mem(a, o, pt));
+        let n = "__exr_dscalar".to_string();
+        self.scopes.push(vec![]);
+        self.bind(n.clone(), pt, v);
+        let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(path_expr(&n)), method.to_string(), gargs.to_vec(), margs.to_vec(), msp));
+        let r = self.expr(ne, expected);
+        self.scopes.pop();
+        r.map(Some)
+    }
+
     /// The number of derefs at which a Box or a struct with a Deref impl (or a reference to one) reaches a scalar whose
     /// method is the program's impl for a shared reference to it, and that method (`x.get()` with `x: Box<isize>` and
     /// `impl Get for &isize { fn get(self) }`): rustc's probe autorefs at that step, `(&*x).get()`. None when a step
@@ -4175,7 +4265,7 @@ impl Cx<'_> {
                 }
             }
             let own = match self.peek(recv).map(|t| self.strip_refs(t)) {
-                Some(Ty::Struct(sid)) => self.prog.method(sid, "clamp").is_some(),
+                Some(t @ Ty::Struct(sid)) => self.prog.method(sid, "clamp").is_some() || self.deref_lacks_cmp(t, "clamp", "Ord"),
                 Some(_) => false,
                 // (型が分からない: 自分の型に clamp があるときだけ普通のメソッド呼び出しにする)
                 None => self.prog.names.iter().any(|n| n.ends_with("::clamp")),
@@ -4188,7 +4278,9 @@ impl Cx<'_> {
         // `a.max(b)` / `a.min(b)` (Ord を実装した struct / タプル / String): prelude の __exr_max / __exr_min
         if matches!(method, "max" | "min") && margs.len() == 1 && self.prog.index.contains_key("__exr_max") {
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
-                if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
+                if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
+                    && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
+                {
                     let f = if method == "max" { "__exr_max" } else { "__exr_min" };
                     let e = Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]);
                     return self.expr(&e, expected);
@@ -4591,6 +4683,8 @@ impl Cx<'_> {
         // takes it, so its loans end at the call, `D(&x).consume()`)
         let mut recv_holder: Option<u32> = None;
         let mut recv_borrows = vec![];
+        // (what a temporary receiver borrows, kept for deref_scalar_method)
+        let mut recv_srcs = vec![];
         // (whether the receiver was reached through a reference: a `self` by value there moves out of it)
         let mut through_ref = false;
         // (a Box value that is not a place: `Box::new(s).m()`, for `self: Box<Self>`)
@@ -4673,6 +4767,8 @@ impl Cx<'_> {
                 recv_holder = Some(self.bk_drop_temp(r.1, srcs));
             } else if matches!(r.1, Ty::Ref(false, _)) && matches!(tail_only(strip_paren(recv)), Expr::Ref(false, _)) {
                 recv_borrows = srcs.into_iter().filter(|s| matches!(s, borrowck::Src::Loan(_))).collect();
+            } else {
+                recv_srcs = srcs;
             }
             // 一時値の受け手は文の終わりまで所有する (値で受けるメソッドならムーブ)
             if let (Some(v), t) = r {
@@ -5200,6 +5296,15 @@ impl Cx<'_> {
                             let ix = Expr::Index(Box::new(recv.clone()), Box::new(margs[0].clone()), msp);
                             let r: &Expr = self.keep_expr(Expr::Ref(method == "index_mut", Box::new(ix)));
                             return self.expr(r, expected);
+                        }
+                        // (a number, bool or char that a user's `Deref` (or an Rc's) reached, `y.refm()` / `y.pow(2)` of a
+                        // `Y: Deref<Target = i32>` with `impl RefM for i32`: rustc's probe goes on to its steps, as for
+                        // `(*y).refm()`; the receiver's own steps had no method of the name)
+                        if (derefs > 0 || matches!(self.strip_refs(p0_ty), Ty::Box(_))) && let Place::Mem(a, o, pt) = p
+                            && (pt.is_int() || pt.is_float() || matches!(pt, Ty::Bool | Ty::Char))
+                            && let Some(r) = self.deref_scalar_method(recv, recv_is_place, if recv_srcs.is_empty() { &recv_borrows } else { &recv_srcs }, p0_ty, (a, o, pt), method, gargs, margs, expected, msp)?
+                        {
+                            return Ok(r);
                         }
                         let t = self.prog.tn(p.ty());
                         return err(SP, format!("no method `{}` on type `{t}`", method));

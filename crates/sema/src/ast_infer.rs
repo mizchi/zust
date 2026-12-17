@@ -8376,7 +8376,13 @@ impl Inf<'_> {
             // (and the program's `w.clone()` of a type with no Clone that derefs, `impl<T> Deref for Guard<T>`: rustc's
             // probe goes on to the target, whose clone it is, as the code generator's clone_call takes `(*w).clone()`)
             let clone_through = n == "clone" && args.is_empty() && self.user && self.named_trait.is_none() && self.not_clone(rv, 0);
-            if guard || clone_through || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
+            // (`w.max(v)` of a type of the program's with an Ord of its own, derived or written: Ord's, at the
+            // receiver's step, not its target's (`W { val: 4 }.max(W { val: 5 })` of a `W<T>: Deref<Target = T>`))
+            let own_ord = matches!(n, "max" | "min" | "clamp")
+                && self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
+                && (self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Ord"))
+                    || self.prog.impls.contains(&(base, "Ord".to_string())));
+            if !own_ord && (guard || clone_through || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq")) {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);
                 let root = self.find(rv);

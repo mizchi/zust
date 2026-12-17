@@ -2162,6 +2162,10 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a Deref struct's that lacks the trait: its target's, through the ordinary lookup)
+        if self.explicit_trait.is_none() && self.peek(&**receiver).is_some_and(|t| self.deref_lacks_cmp(t, &name, trait_name)) {
+            return Ok(None);
+        }
         // (E0599: a receiver that surely lacks the trait, `P` with no PartialOrd or `P<N>` of a derived one with an N
         // that has none)
         if self.explicit_trait.is_none()

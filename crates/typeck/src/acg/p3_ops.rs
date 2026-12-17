@@ -366,6 +366,21 @@ impl Cx<'_> {
         }
     }
 
+    /// A struct of the program's (behind references) with a Deref impl and no impl of tr (Ord / PartialOrd), nor a
+    /// method of the name: rustc's probe passes over its steps and goes on to what it derefs to, `y.cmp(&5)` /
+    /// `y.max(5)` of a `Y: Deref<Target = i32>` (i32's), not the comparison helpers' Self = Y. A generic struct's
+    /// instance by its definition's (`W<i32>` of a `struct W<T>` with no impl of tr for any W)
+    #[inline(never)]
+    pub(crate) fn deref_lacks_cmp(&self, t: Ty, name: &str, tr: &str) -> bool {
+        let Ty::Struct(sid) = self.strip_refs(t) else { return false };
+        let base = self.prog.base_of(sid);
+        (self.prog.has_deref(sid) || self.prog.has_deref(base))
+            && self.prog.method(sid, name).is_none() && self.prog.self_default_method(sid, name).is_none()
+            && (self.lacks_cmp(t, &|| Some(t), tr, 0)
+                || base != sid && !self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|x| x == tr))
+                    && self.lacks_cmp(Ty::Struct(base), &|| Some(Ty::Struct(base)), tr, 0))
+    }
+
     /// A struct of the program in t that does not implement tr (PartialEq / PartialOrd), the type of a comparison's
     /// operands: itself, the elements of an array / slice / tuple, behind references. A prelude type or a generic
     /// struct's instance is left to the impls it has
