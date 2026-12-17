@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797534181905,
+  "lastUpdate": 1797534194367,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -442870,6 +442870,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/22a190197f285c5f5b20fb9edb019958d5195ff1"
         },
         "date": 1797532201730,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.913,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 65.517,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 73.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 70,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.243,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f8fd9f76d6141580ec174c97239ffef907bba9d2",
+          "message": "site/compare: apps and libraries measured again on main ff8cb60f4 (#2216)\n\nbench/realworld.py --reps 5 --no-valgrind --tools cargo (the second of two runs) and bench/scenarios.py\n--reps 3, with the zago built from main ff8cb60f4, on the same 4-core container as 41c32e9ba. Every\nincremental scenario of the four apps and the four libraries is still faster than cargo's. The lowest\nare async test (1.05x; 1.21x in the first run), service check (1.14x; 1.04x in the first run), async\nerror (1.17x) and rand error (1.27x).\n\nThe container is slower today and its speed moves: cargo's times are 5-15% longer than on 41c32e9ba, and\nthis zago, timed alternately with another build on the same edits, took 145 ms on service check and\n155 ms on async build, and 167 ms and 164 ms an hour later. Timed alternately with bae3b73ca's zago, it\nis as fast on async build and service check and about 5% slower on async test and service build.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:47:28Z",
+          "tree_id": "2dccb87cf267893f13c743e8f74a2063301f3475",
+          "url": "https://github.com/mizchi/zust/commit/f8fd9f76d6141580ec174c97239ffef907bba9d2"
+        },
+        "date": 1797534193115,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
