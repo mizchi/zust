@@ -10834,9 +10834,13 @@ fn imported_prelude_variants(prog: &mut Program, src: &str, items: &[SrcItem]) {
             if !starts_use_item(text) {
                 return None;
             }
-            let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            let t = t.strip_prefix("pub(crate)").or_else(|| t.strip_prefix("pub")).unwrap_or(&t).strip_prefix("use")?.to_string();
-            let t = t.strip_prefix("::").unwrap_or(&t).to_string();
+            // (one copy, white space out, and its head cut off in place)
+            let mut t = String::with_capacity(text.len());
+            t.extend(text.split(char::is_whitespace));
+            let rest = t.strip_prefix("pub(crate)").or_else(|| t.strip_prefix("pub")).unwrap_or(&t).strip_prefix("use")?;
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            let cut = t.len() - rest.len();
+            t.drain(..cut);
             let from_std = ["std::", "core::", "alloc::"].iter().any(|p| t.starts_with(p));
             Some((t, from_std))
         })
@@ -11130,19 +11134,20 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&allow_overflowing_literals);
     h.add(&ext_items);
     let mut first: FxMap<usize, u32> = FxMap::default();
+    // (each item's kind, owner and the first item of its line, hashed at once: tens of thousands of items)
+    let mut all: Vec<u32> = Vec::with_capacity(items.len() * 3);
     for (i, it) in items.iter().enumerate() {
         let (k, of) = match it.kind {
-            ItemKind::Normal => (0u8, 0),
+            ItemKind::Normal => (0u32, 0),
             ItemKind::ImplHeader => (1, 0),
             ItemKind::ImplMember(o) => (2, o),
             ItemKind::TraitHeader => (3, 0),
             ItemKind::TraitMember(o) => (4, o),
             ItemKind::InnerAttr => (5, 0),
         };
-        h.add(&k);
-        h.add(&of);
-        h.add(first.entry(it.line).or_insert(i as u32));
+        all.extend([k, of, *first.entry(it.line).or_insert(i as u32)]);
     }
+    h.add(&all[..]);
     h.finish()
 }
 

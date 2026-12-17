@@ -3960,10 +3960,22 @@ impl Session {
                 h.add(portable_display(f, out_dir));
             }
         }
-        for &(j, _, hash) in reached {
-            h.add(&crates[j].name);
-            h.add(&hash);
+        // (each item reached by its crate's place among deps, whose names come above, and its hash: hashed at once)
+        let mut at = vec![u32::MAX; crates.len()];
+        for (n, &j) in deps.iter().enumerate() {
+            at[j] = n as u32;
         }
+        let mut all: Vec<u8> = Vec::with_capacity(reached.len() * 20);
+        for &(j, _, hash) in reached {
+            all.extend_from_slice(&at[j].to_le_bytes());
+            // (one of no dep's: by its name)
+            if at[j] == u32::MAX {
+                all.extend_from_slice(crates[j].name.as_bytes());
+                all.push(0xff);
+            }
+            all.extend_from_slice(&hash.to_le_bytes());
+        }
+        h.add(&all[..]);
         key_hex(h.finish())
     }
 
