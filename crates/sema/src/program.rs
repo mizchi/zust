@@ -794,18 +794,19 @@ impl It {
         if self.character {
             return "char";
         }
+        if self.ptr {
+            return if self.signed { "isize" } else { "usize" };
+        }
         match (self.bits, self.signed) {
             (1, false) => "bool",
             (8, false) => "u8",
             (16, false) => "u16",
             (32, false) => "u32",
-            (64, false) if self.ptr => "usize",
             (64, false) => "u64",
             (128, false) => "u128",
             (8, true) => "i8",
             (16, true) => "i16",
             (32, true) => "i32",
-            (64, true) if self.ptr => "isize",
             (64, true) => "i64",
             _ => "i128",
         }
@@ -903,6 +904,12 @@ pub fn unchecked_integer_operator(name: &str) -> Option<&'static str> {
 /// An error of constant evaluation that is rustc's at the constant (E0080): an overflow or a division by zero
 pub fn const_eval_err(e: &str) -> bool {
     e.contains("overflow in constant") || e.ends_with("(E0080)")
+}
+
+/// The E0599 of a primitive's constant that std does not have (`[u8; usize::BYTES]`), as const_usize gives it
+pub fn missing_prim_const_err(e: &str) -> bool {
+    e.starts_with("no associated function or constant named `") && e.ends_with("in the current scope (E0599)")
+        && e.contains("` found for type `")
 }
 
 /// An E0080 without the place of its operation (`1:14:1:22: attempt to ..`, It::arith_err), which is in the text the
@@ -1159,6 +1166,8 @@ pub struct Program {
     /// The associated types of trait impls by name (indices into assocs), made once for normalize: every name is
     /// looked for again by each instance's goals
     pub assoc_index: std::sync::OnceLock<FxMap<(String, u32), Vec<u32>>>,
+    /// Associated definitions in insertion order, indexed once their names are complete.
+    assocs_by_name: FxMap<String, Vec<u32>>,
     /// Whether some fn has a where clause on a reference to a type parameter (`where for<'a> &'a T: Bar`), made once:
     /// the solver reads those of a call only then (Solver::int_lit_by_preds)
     pub ref_preds: std::sync::OnceLock<bool>,
@@ -1208,6 +1217,7 @@ pub struct Program {
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
     /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
     assoc_iter_item_bounds: FxMap<u32, Vec<(u8, Ty)>>,
+    assoc_future_outputs: FxMap<u32, (Option<u8>, Vec<u8>)>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
     /// `#![deny(unreachable_patterns)]` (or forbid) in the source: an arm no value can reach is an error
@@ -1230,6 +1240,9 @@ pub struct Program {
     /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
     /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
     pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
+    /// A struct / enum of the program's: its type parameters' closure-trait bounds (`struct S<F: Fn() -> u8>`), by the
+    /// parameter's place, for the fn items its literals give them
+    pub adt_fn_bounds: FxMap<u32, Vec<(usize, String)>>,
     /// A struct's type parameters declared `?Sized` (base ids: the places), which its last field may make unsized
     pub unsized_params: FxMap<u32, Vec<usize>>,
     /// A fn's own type parameters, by their index in its generics: those that must be sized (a call's type for one is
@@ -1306,6 +1319,8 @@ pub struct Program {
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
     pub borrow_imported: bool,
+    /// Source scopes that import the standard BorrowMut trait.
+    pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -1326,6 +1341,7 @@ pub struct Program {
     pub deny_unused_mut: bool,
     /// the source allows (or warns of) `overflowing_literals`, at the crate or an item: no "literal out of range"
     pub allow_overflowing_literals: bool,
+    pub allow_arithmetic_overflow: bool,
     /// The names a `use` of the program's has a path through (`E` of `use E::*;` / `use m::E::{A, B};`): an enum of
     /// one of these names may have its variants in scope, so a binding of a variant's name may be the variant
     pub use_prefixes: Vec<String>,
@@ -1487,6 +1503,7 @@ pub struct Program {
     pub disambiguate_numeric_from: bool,
     pub trait_import_scopes: Vec<crate::lexer::TraitScope>,
     deferred_trait_imports: Option<Arc<DeferredTraitImports>>,
+    deferred_blanket_imports: Option<Arc<DeferredBlanketImports>>,
     pub trait_import_hoists: Vec<(usize, usize)>,
     /// The first columns of the items, for trait_import_origin.
     pub trait_import_item_cols: Vec<u32>,
@@ -1658,6 +1675,11 @@ pub struct Program {
     /// lifetimes, the impl's self type's codes, the `'d: 'a` its header declares of them, and the codes of the
     /// lifetimes its trait path writes (RImplSyn::trait_lts)
     pub assoc_regions: FxMap<u32, AssocRegions>,
+    /// The `T: 'a` and `T::Item: 'a` its impl's header declares, by associated type (one of assoc_regions): the type
+    /// parameter's index, the associated type's name and the traits the parameter's bounds name (none for T itself),
+    /// and the lifetime's code. What the hidden type of an `impl Trait` result must meet for the impl to give the
+    /// binding (regionck's rg_opaque_bindings)
+    pub assoc_ty_outlives: FxMap<u32, Vec<AssocTyOutlives>>,
     /// The item (an impl's member) each associated type is defined in, by its index in assocs: a function's cache
     /// key holds the definitions of the program's own, whose values (and their lifetimes) the function's types and
     /// region check read
@@ -1740,6 +1762,9 @@ pub struct Program {
     /// captures every type parameter (a `use<..>` must list them all), so a call's type arguments outlive 'a, as the
     /// result's type is well formed (rg_call)
     pub opaque_ref_captures: crate::fxhash::FxSet<u32>,
+    /// fns of the program whose result is a top-level `impl Trait`: the result as written (`impl Sized`), which is what
+    /// a caller sees of the fn item's result (rustc's words for E0271 at `Box::new(f)` as a `Box<dyn Fn() -> u8>`)
+    pub opaque_shown: HashMap<u32, String>,
     /// fns of the program with where clauses on what is not a parameter, under a binder of their own (`fn need<T>()
     /// where for<'a> &'a T: Foo<'static>`), of traits an impl of which relates regions: the predicates with their
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
@@ -1871,6 +1896,9 @@ fn default_object_region_codes(codes: &[u8]) -> bool {
 /// Program::assoc_regions' entry: (value codes, impl self type codes, header outlives, trait path lifetime codes)
 pub type AssocRegions = (Vec<u8>, Vec<u8>, Vec<(u8, u8)>, Vec<u8>);
 
+/// Program::assoc_ty_outlives' entry: (type parameter, associated type and the traits of the parameter's bounds, code)
+pub type AssocTyOutlives = (u8, Option<(String, Vec<String>)>, u8);
+
 pub(crate) const ITERATOR_ITEM: &str = "#tr:Iterator:Item";
 
 /// `impl<..> Trait for S<..> { type Name = Value; }`
@@ -1943,6 +1971,20 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
+fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, names: &FxSet<String>, found: &mut Vec<&'a String>) {
+    let mut collect = |ty| collect_self_projections(ty, self_ty, names, found);
+    match ty {
+        TySyn::Assoc(base, name) if &**base == self_ty => {
+            if names.contains(name) && !found.contains(&name) {
+                found.push(name);
+            }
+        }
+        TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => collect(inner),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().for_each(collect),
+        _ => {}
+    }
+}
+
 /// Find the declaration of a bound's associated type with its inherited arguments.
 fn bound_projection_owner(
     p: &Program, subject: &TySyn, bound: &str, member: &str,
@@ -1952,6 +1994,11 @@ fn bound_projection_owner(
             || tr == "Future" && member == "Output"
     };
     let (tr, args) = crate::ast_summary::bound_args(bound)?;
+    if member == "Target" && matches!(tr.as_str(), "Deref" | "DerefMut") && args.is_empty()
+        && !p.user_traits.contains("Deref") && !p.user_traits.contains(&tr)
+    {
+        return Some(("Deref".to_string(), args));
+    }
     if declares(&tr) {
         return Some((tr, args));
     }
@@ -2325,6 +2372,10 @@ pub struct Insts {
     /// (`G: Get<&'a i32>`, session's placeholder_wave): checked for the regions a callee's bound that one proves has
     /// (regionck's rg_env_bound_args), which an instance's impl is no proof of; region errors only
     pub recheck_env: FxSet<u32>,
+    /// Of those, the instances of fns that instances were made of whose result is a type parameter their body ends
+    /// in a literal for (`-> T { () }`, session's placeholder_wave): checked for the mismatch of that, which an
+    /// instance with `()` for T hides; type mismatches only
+    pub recheck_ret: FxSet<u32>,
     /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
     /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
     /// so are the closures they request
@@ -2339,13 +2390,33 @@ pub struct Insts {
     /// of one, in any body, takes the entry that owns its environment (the function that makes the closure knows
     /// this from its borrow check; another closure's body that calls it reads it here)
     pub fnonce_clo: FxSet<u32>,
-    /// The closures' bodies kind_free, fnonce_clo or closure_rg was given a fact for, in order: what a function's lowering told
+    /// Closures (by their fn id) that a call's type parameter is, whose `Fn` / `FnMut` bound no parameter's type
+    /// names: the closure another closure returns (`B` of `F: Fn() -> B, B: Fn() -> U`). The body that makes it
+    /// checks it as that kind (acg's closure_value), as rustc deduces its kind from the bound
+    pub kind_want: FxMap<u32, &'static str>,
+    /// Those of kind_want made inside a closure that was made before the call (`let f = || move || { n += 1; };` of
+    /// `both(f, f)`): to rustc its kind is its body's, which must be the bound's (E0525 at the closure)
+    pub kind_made: FxSet<u32>,
+    /// The closures' bodies kind_free, fnonce_clo, closure_rg or kind_want was given a fact for, in order: what a function's lowering told
     /// the closures it makes, kept with its Blob (acg::Blob::clo_facts), as one taken from a cache, a check's record
     /// or another process is not lowered here
     pub fx_log: Vec<u32>,
+    /// The hidden types of generic fns' `impl Trait` results in the instances made (`PhantomData<T#>` of
+    /// `opaque::<T#>()` for `fn opaque<T>() -> impl Project2 { PhantomData::<T> }`), with the traits of their bounds. A
+    /// caller sees those bounds only (rustc's analysis typing mode): an impl of one of these traits for the hidden
+    /// type holds there by the bound, whatever the impl's where clauses ask of the caller's placeholders
+    /// (layout/normalization-failure.rs without its transmute)
+    pub opaque_hidden: FxMap<Ty, Vec<String>>,
+    /// Set by session's placeholder_wave around its own request of a fn's placeholder instance: a generic fn's `impl
+    /// Trait` result whose hidden type the body does not give (most often for an error of the body, `self.b(|| 0)`
+    /// with no method `b` (traits/issue-117794.rs)) makes the instance with `!` for its result, not an error
+    pub opaque_fallback: bool,
+    /// The instances made so (opaque_fallback): acg::compile reports only their errors that do not depend on the
+    /// result, a method or a name the body does not find
+    pub opaque_unknown: FxSet<u32>,
 }
 
-/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg)
+/// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg, Insts::kind_want)
 #[derive(Clone, Debug)]
 pub struct CloFact {
     pub body: u32,
@@ -2353,6 +2424,10 @@ pub struct CloFact {
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
     pub param_bounds: Vec<(u8, u8)>,
+    /// Insts::kind_want: `Fn` or `FnMut`
+    pub want: Option<&'static str>,
+    /// Insts::kind_made
+    pub made: bool,
 }
 
 /// Insts::closure_rg (codes: see typeck's regionck)
@@ -2374,6 +2449,19 @@ pub struct CloRg {
     pub async_body: bool,
     /// Those placeholders (an `async fn`'s body): each and its region's code
     pub ph: Vec<(u32, u8)>,
+    /// That body's fn's output is an `impl Trait` (regionck's Rg::async_opaque): what its result, the hidden type,
+    /// must be of the fn's regions
+    pub opaque: Option<CloOpaque>,
+}
+
+/// CloRg::opaque: before edition 2024, the codes of the lifetimes the bounds name, one of which (or 'static) each
+/// region of the hidden type must be (rustc's member constraints, E0700); the `+ 'a` bounds' codes, which each outlives;
+/// and where rustc reports either, the fn's body
+#[derive(Clone, Debug, Default)]
+pub struct CloOpaque {
+    pub choices: Option<Vec<u8>>,
+    pub outlives: Vec<u8>,
+    pub at: crate::parse::Pos,
 }
 
 /// Program::prim_picks: a clone of the program starts it afresh
@@ -2392,6 +2480,50 @@ struct DeferredTraitImports {
     crates: Vec<String>,
     traits: Vec<String>,
     scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
+}
+
+struct DeferredBlanketImports {
+    source: String,
+    root: Option<String>,
+    crates: Vec<String>,
+    traits: Vec<String>,
+    methods: FxSet<String>,
+    ranges: Vec<BlanketImportRange>,
+    root_scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
+}
+
+struct BlanketImportRange {
+    bytes: std::ops::Range<usize>,
+    lines: std::ops::Range<u32>,
+    visible: Vec<usize>,
+    source_key: OnceLock<Key>,
+    scope_key: OnceLock<Key>,
+    scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
+}
+
+impl DeferredBlanketImports {
+    fn root_scopes(&self) -> &[crate::lexer::TraitScope] {
+        self.root_scopes.get_or_init(|| {
+            let traits: Vec<_> = self.traits.iter().map(String::as_str).collect();
+            crate::lexer::selected_trait_scopes(&self.source, None, self.root.as_deref(), &self.crates, &traits)
+        })
+    }
+
+    fn scopes(&self, owner: usize) -> Option<&[crate::lexer::TraitScope]> {
+        let range = self.ranges.get(owner)?;
+        Some(range.scopes.get_or_init(|| {
+            let mut source = String::new();
+            let mut next_line = 1;
+            for &dependency in &range.visible {
+                let range = &self.ranges[dependency];
+                source.extend(std::iter::repeat_n('\n', range.lines.start.saturating_sub(next_line) as usize));
+                source.push_str(&self.source[range.bytes.clone()]);
+                next_line = range.lines.end;
+            }
+            let traits: Vec<_> = self.traits.iter().map(String::as_str).collect();
+            crate::lexer::selected_trait_scopes(&source, None, None, &self.crates, &traits)
+        }))
+    }
 }
 
 fn scalar_extension_receiver(ty: Ty) -> bool {
@@ -2490,11 +2622,17 @@ impl Insts {
             recheck: FxSet::default(),
             recheck_static: FxMap::default(),
             recheck_env: FxSet::default(),
+            recheck_ret: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
             fnonce_clo: FxSet::default(),
+            kind_want: FxMap::default(),
+            kind_made: FxSet::default(),
             fx_log: vec![],
+            opaque_hidden: FxMap::default(),
+            opaque_fallback: false,
+            opaque_unknown: FxSet::default(),
         }
     }
 
@@ -2519,6 +2657,27 @@ impl Insts {
             ));
         }
         let gn: Vec<&str> = b.generics.iter().map(|g| g.0.as_str()).collect();
+        // (a method of an impl for the hidden type of a generic fn's `impl Trait` result, of a trait of its bounds, in a
+        // placeholder instance: the impl holds by the bound (Insts::opaque_hidden), so its where clauses' bindings are
+        // not asked of the caller's placeholders)
+        let by_opaque_bound = self.lenient && !self.opaque_hidden.is_empty() && b.impl_trait.as_deref().is_some_and(|tr| {
+            let name = tr.split('<').next().unwrap_or(tr).trim();
+            let name = name.path_tail().unwrap_or(name);
+            b.self_ty.map(|s| prog.subst(s, &args))
+                .and_then(|s| self.opaque_hidden.get(&s))
+                .is_some_and(|traits| traits.iter().any(|t| t == name))
+        });
+        // (but not a bound the trait's declaration of the method writes too, `fn get<U: P<A = u8>>(&self, u: U)`: the
+        // caller's argument must meet it whatever the hidden type is (`mk(x).get(v)` with `V: P<A = u16>`))
+        let declared = |pn: &str, tr: &str| -> bool {
+            let Some(trait_name) = b.impl_trait.as_deref() else { return false };
+            let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
+            let method = prog.names[base as usize].rsplit("::").next().unwrap_or("");
+            prog.traits.get(trait_name).is_some_and(|ms| ms.iter().any(|&m| {
+                prog.names[m as usize].rsplit("::").next() == Some(method)
+                    && prog.sigs[m as usize].generics.iter().any(|(n, bs)| n == pn && bs.iter().any(|x| x == tr))
+            }))
+        };
         for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
             if let Ty::Dyn(object) = t && object.contains('=')
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
@@ -2561,7 +2720,7 @@ impl Insts {
                             return Err(format!("implementation of `{tn}` is not general enough: the trait bound `{goal}` is not satisfied (for `{pn}`) {}", crate::traits::SOLVED_NO));
                         }
                     }
-                    if tr.contains('=') && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
+                    if tr.contains('=') && !by_opaque_bound && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                         && let Some((projection, got, want)) = prog.tdb.caller_projection_mismatch(prog, t, tr, &gn, &args)
                     {
                         return Err(format!("type mismatch resolving `{projection} == {}`: it is `{}` {}",
@@ -2620,7 +2779,7 @@ impl Insts {
                 if matches!(tr.as_str(), "Send" | "Sync") && matches!(t, Ty::Struct(s) if prog.structs[s as usize].placeholder.is_some()) && prog.tdb.holds(prog, t, tr) == crate::traits::Ans::No {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
                 }
-                if self.lenient && tr.contains('=') && prog.is_placeholder_ty(t)
+                if self.lenient && tr.contains('=') && (!by_opaque_bound || declared(pn, tr)) && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                     && let Some((projection, got, want)) = prog.tdb.placeholder_binding_mismatch(prog, t, tr, &gn, &args)
                 {
@@ -2826,7 +2985,7 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                if let Some((proj, want, got)) = own.then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
+                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -2888,6 +3047,7 @@ impl Insts {
         };
         // (a generic fn returning `impl Trait`: the type of this instance's body)
         let mut sig = sig;
+        let mut unknown = false;
         if let Some(body) = prog.opaque_generic.get(&base) {
             let env = TyEnv {
                 self_sid: sig.impl_of,
@@ -2900,11 +3060,24 @@ impl Insts {
             };
             let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, base);
             match r.filter(|&t| !prog.has_param(t)) {
-                Some(t) => sig.ret = t,
+                Some(t) => {
+                    // (a result that is an `impl` itself: the traits of its bounds)
+                    if (written.is_some() || body.3.is_none()) && let Some(binds) = prog.opaque_binds.get(&base) {
+                        self.opaque_hidden.entry(t).or_default().extend(binds.iter().map(|(tr, _)| tr.clone()));
+                    }
+                    sig.ret = t;
+                }
+                None if self.opaque_fallback && self.lenient => {
+                    sig.ret = Ty::Never;
+                    unknown = true;
+                }
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
             }
         }
         let id = self.n_fns + self.list.len() as u32;
+        if unknown {
+            self.opaque_unknown.insert(id);
+        }
         // (the check again of a fn whose first stopped at a type nothing decides, with `!` for it (acg's compile):
         // an instance the `!` reaches is made for its signature only, not checked, nor kept for a request after)
         let fallback = infer_fallback() && args.iter().any(|&t| prog.names_never(t, 0));
@@ -2983,6 +3156,19 @@ impl Insts {
         out
     }
 
+    /// Closure cid is a call's type parameter with a `Fn` / `FnMut` bound (kind_want): the stronger of two bounds that
+    /// name it (`G: Fn()` and `H: FnMut()` of `both(f, f)`), whatever their order; made: kind_made. Logged in fx_log
+    pub fn want_kind(&mut self, cid: u32, want: &'static str, made: bool) {
+        let k = self.kind_want.entry(cid).or_insert(want);
+        if want == "Fn" {
+            *k = "Fn";
+        }
+        if made {
+            self.kind_made.insert(cid);
+        }
+        self.fx_log.push(cid);
+    }
+
     /// A closure's body's facts
     pub fn facts_of(&self, b: u32) -> Vec<CloFact> {
         vec![CloFact {
@@ -2991,6 +3177,8 @@ impl Insts {
             once: self.fnonce_clo.contains(&b),
             rg: self.closure_rg.get(&b).cloned(),
             param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
+            want: self.kind_want.get(&b).copied(),
+            made: self.kind_made.contains(&b),
         }]
     }
 
@@ -3002,6 +3190,9 @@ impl Insts {
             }
             if f.once {
                 self.fnonce_clo.insert(f.body);
+            }
+            if let Some(w) = f.want {
+                self.want_kind(f.body, w, f.made);
             }
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());
@@ -3250,6 +3441,11 @@ impl Program {
                 let sig = &self.sigs[id as usize];
                 sig.impl_trait.as_deref().or(sig.trait_of.as_deref()).and_then(|tr| tr.split('<').next()).is_some_and(|tr| vis.iter().any(|v| v == tr))
             })
+        {
+            return Some(id);
+        }
+        if self.has_scoped_blanket_method(name)
+            && let Some(id) = self.unique_imported_blanket(ii as usize, all.iter().copied())
         {
             return Some(id);
         }
@@ -3767,13 +3963,13 @@ impl Program {
 
     /// Like build_with_edition, with per-item editions and lint settings needed during layout.
     pub fn build_with_item_editions(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>) -> R<Program> {
-        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[])
+        Self::build_for_crate(items, sums, need_main, user, edition, lints, item_editions, &[], crate::target::Target::default())
     }
 
     /// Dependency signatures are checked during compilation of their owning crate.
-    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items, target);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -3782,7 +3978,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool]) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -3852,10 +4048,12 @@ impl Program {
             unwind_safe: None,
             assoc_param_fn_bounds: FxMap::default(),
             assoc_iter_item_bounds: FxMap::default(),
+            assoc_future_outputs: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
             hr_outlives: FxMap::default(),
             assoc_index: std::sync::OnceLock::new(),
+            assocs_by_name: FxMap::default(),
             ref_preds: std::sync::OnceLock::new(),
             self_static_any: std::sync::OnceLock::new(),
             normalized: Default::default(),
@@ -3878,6 +4076,7 @@ impl Program {
             const_regions: FxMap::default(),
             blanket_consts: FxMap::default(),
             assoc_regions: FxMap::default(),
+            assoc_ty_outlives: FxMap::default(),
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
             const_generics: FxMap::default(),
@@ -3906,7 +4105,7 @@ impl Program {
             variant_binding_key: 0,
             deny_must_use: false,
             edition,
-            target: crate::target::Target::default(),
+            target,
             item_editions,
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
@@ -3914,6 +4113,7 @@ impl Program {
             deny_unused_alloc: false,
             deny_unused_mut: false,
             allow_overflowing_literals,
+            allow_arithmetic_overflow: false,
             use_prefixes: Vec::new(),
             use_leaves: Vec::new(),
             imported_variants: vec![],
@@ -3993,6 +4193,7 @@ impl Program {
             disambiguate_numeric_from: true,
             trait_import_scopes: vec![],
             deferred_trait_imports: None,
+            deferred_blanket_imports: None,
             trait_import_hoists: vec![],
             trait_import_item_cols: vec![],
             prim_trait_scopes: Default::default(),
@@ -4025,6 +4226,7 @@ impl Program {
             alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
+            adt_fn_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
@@ -4052,6 +4254,7 @@ impl Program {
             op_assign_imports: 0,
             op_imports: 0,
             borrow_imported: false,
+            borrow_mut_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             impld_traits: FxSet::default(),
@@ -4086,6 +4289,7 @@ impl Program {
             opaque_return_bounds: Default::default(),
             opaque_static: Default::default(),
             opaque_ref_captures: Default::default(),
+            opaque_shown: Default::default(),
             fn_where_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
@@ -4445,16 +4649,10 @@ impl Program {
                     let pk = p.consts[prev as usize].item as usize;
                     let other_block = header(ii).is_some() && header(pk).is_some() && header(ii) != header(pk);
                     match (trait_of(ii), trait_of(pk)) {
-                        // (two of one trait impl's: a real duplicate. But impls for trait objects of each arity,
-                        // `impl Tr for dyn Fn(A) -> R` and `.. for dyn Fn(A, B) -> R`, are one `__dyn_Fn` here: the
-                        // first one's stands when they give it alike, `const IS_MUT: bool = false;`)
+                        // Each impl remains selectable by its full self type, including callable
+                        // objects of different arities with the same associated constant value.
                         (Some(a), Some(b)) if a == b => {
-                            // (not two in one impl: `impl Tr for dyn Obj { const N: bool = false; const N: bool = false; }`
-                            // is E0201's duplicate)
-                            if n.starts_with("__dyn_") && ii != pk && other_block && sums[pk].consts.iter().any(|c| c.0 == n && c.2 == *e) {
-                                // (kept under a name no path reaches: the consts stay in the summaries' order)
-                                n = format!("{n}#dyn{}", p.consts.len());
-                            } else if other_block {
+                            if other_block {
                                 // (two impls of one trait for one type, with other trait arguments or self types:
                                 // `impl ToInt<i8> for Z0` and `impl ToInt<i16> for Z0` (typenum), `impl FixedTag for S`
                                 // and `impl FixedTag for &S` (der). Each has its own; a use chooses (pick_const))
@@ -4726,6 +4924,13 @@ impl Program {
                         }
                     }
                 }
+                if ii < user {
+                    for (pn, b) in &sm.adt_fn_bounds {
+                        if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
+                            p.adt_fn_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
+                        }
+                    }
+                }
                 for pn in &sm.adt_unsized {
                     if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
                         p.unsized_params.entry(sdefs.len() as u32).or_default().push(k);
@@ -4875,15 +5080,24 @@ impl Program {
         let associated_projection_names = p.assoc_bounds.keys()
             .filter_map(|(tr, name)| (p.targ_traits.contains(tr) || conversion_error_projection(tr, name)).then_some(name.clone()))
             .collect::<FxSet<_>>();
-        if !associated_projection_names.is_empty() {
+        let standard_futures = p.impld_traits.contains("Future") && !p.user_traits.contains("Future");
+        if !associated_projection_names.is_empty() || standard_futures {
             let mut qualified = Vec::new();
+            let future_projections = standard_futures.then(|| {
+                associated_projection_names.iter().cloned()
+                    .chain(["Output", "Ok", "Error"].map(str::to_string)).collect::<FxSet<_>>()
+            });
             for (ii, (it, summary)) in items.iter().zip(sums).enumerate() {
                 let crate::lexer::ItemKind::ImplMember(header) = it.kind else { continue };
+                let future = standard_futures && sums[header as usize].impl_trait.as_deref()
+                    .and_then(|tr| tr.path_tail()) == Some("Future");
                 let generics = &sums[header as usize].impl_generics;
                 for (index, assoc) in summary.assocs.iter().enumerate() {
-                    if has_bound_projection(&assoc.value, &associated_projection_names) {
+                    let owner_names = future_projections.as_ref().filter(|_| future && assoc.name == "Output")
+                        .unwrap_or(&associated_projection_names);
+                    if has_bound_projection(&assoc.value, owner_names) {
                         let mut value = assoc.value.clone();
-                        qualify_bound_projections(&p, &mut value, generics, &associated_projection_names, Some(&assoc.self_ty), false, 0);
+                        qualify_bound_projections(&p, &mut value, generics, owner_names, Some(&assoc.self_ty), false, 0);
                         qualified.push((ii, index, value));
                     }
                 }
@@ -4929,6 +5143,7 @@ impl Program {
                         p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                     }
                     p.note_iterator_item_bounds(items, sums, ii, &gn);
+                    p.note_future_output_bounds(items, sums, ii, &gn);
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
                     early.push((ii, k));
@@ -5003,6 +5218,7 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
                 early.push((ii, k));
@@ -5207,7 +5423,10 @@ impl Program {
                     r => r.map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?,
                 };
                 if let Some(hs) = header {
-                    if matches!(hs.impl_self.as_deref(), Some("__slice" | "__array")) && hs.impl_trait.is_some() {
+                    if hs.impl_trait.is_some()
+                        && (matches!(hs.impl_self.as_deref(), Some("__slice" | "__array"))
+                            || matches!(hs.impl_self_ty, Some(TySyn::Dyn(_))))
+                    {
                         let info = p.const_impl_info(items, sums, ii, hs, &gn);
                         p.const_impls.insert(k as u32, info);
                     }
@@ -5287,8 +5506,16 @@ impl Program {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
                 p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
+            }
+        }
+        for (id, assoc) in p.assocs.iter().enumerate() {
+            if let Some(definitions) = p.assocs_by_name.get_mut(assoc.name.as_str()) {
+                definitions.push(id as u32);
+            } else {
+                p.assocs_by_name.insert(assoc.name.clone(), vec![id as u32]);
             }
         }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
@@ -5599,6 +5826,34 @@ impl Program {
                         }
                     }
                     own.extend(from_bounds.into_iter().filter_map(|(name, ty)| Some((name, vec![], ty?))));
+                }
+                // A default body's signature must keep its associated types with their
+                // declaring trait when instantiating the body for an implementor.
+                if let crate::lexer::ItemKind::TraitMember(header) = it.kind
+                    && ss.has_body && !bound_projection_names.is_empty()
+                    && let Some(trait_name) = &ss.trait_of
+                {
+                    let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
+                    let mut names = vec![];
+                    for ty in ss.params.iter().chain([&ss.ret]) {
+                        collect_self_projections(ty, self_ty, &bound_projection_names, &mut names);
+                    }
+                    let mut args = None;
+                    for name in names {
+                        if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            continue;
+                        }
+                        let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
+                            .filter(|(param, _)| !param.starts_with('#'))
+                            .map(|(param, _)| TySyn::Named(param.clone())).collect::<Vec<_>>());
+                        let projection = if args.is_empty() {
+                            TySyn::Assoc(Box::new(trait_self.clone()), format!("{}{trait_name}:{name}", crate::ast_types::TRAIT_ASSOC))
+                        } else {
+                            let parts = std::iter::once(trait_self.clone()).chain(args.iter().cloned()).collect();
+                            TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{trait_name}#{name}", crate::ast_types::TARGS_PREFIX))
+                        };
+                        own.push((name.clone(), vec![], projection));
+                    }
                 }
                 // Preserve Self::Output of a positional Index supertrait.
                 if let crate::lexer::ItemKind::TraitMember(header) = it.kind
@@ -6161,6 +6416,15 @@ impl Program {
                     }
                 }
             }
+            // (`impl Foo for [u8; usize::BYTES]`: a primitive's constant std does not have, E0599 at the header)
+            if ii < user && sn == "__array" {
+                let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
+                    if let Err(e) = p.resolve_g(a, &gn) && missing_prim_const_err(&e) {
+                        return Err(format!("{}:1: {e}", it.line));
+                    }
+                }
+            }
             if tr.starts_with("PartialEq<") || tr.starts_with("PartialOrd<") || sn == "__array" || sn == "__slice" || sn.starts_with("__dyn_") {
                 // (`impl BufRead for &[u8]`: remembered for whether bounds hold)
                 if sn == "__slice" && matches!(sm.impl_self_ty, Some(TySyn::Ref(false, _))) && !tr.contains('<')
@@ -6231,7 +6495,7 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 for a in sm.impl_trait_args.iter().chain(sm.impl_self_ty.as_ref()) {
                     if let Err(e) = p.resolve_g(a, &gn) {
-                        if e.starts_with("cannot find type") || const_eval_err(&e) {
+                        if e.starts_with("cannot find type") || const_eval_err(&e) || ii < user && missing_prim_const_err(&e) {
                             return Err(format!("{}:1: {e}", it.line));
                         }
                     }
@@ -8221,7 +8485,12 @@ impl Program {
             return Certainty::any(impls.iter().filter(|(im, _)| *im == m).map(|(_, bs)| {
                 Certainty::all(bs.iter().map(|b| {
                     let name = b.split('<').next().unwrap_or(b).trim();
-                    if !self.user_traits.contains(name) { Certainty::Yes } else { self.goal(*inner, name) }
+                    // The prelude's `Future for &mut F` requires the referent to be a future.
+                    if name == "Future" || self.user_traits.contains(name) {
+                        self.goal(*inner, name)
+                    } else {
+                        Certainty::Yes
+                    }
                 }))
             }));
         };
@@ -8361,6 +8630,11 @@ impl Program {
     /// implements_concrete's own, so nothing runs between this and evaluate reading it but returns
     fn impl_applies_noted(&self, t: Ty, tr: &str) -> bool {
         let c = self.impl_certainty(t, tr);
+        let c = if c != Certainty::No && self.tdb.excludes_projected_nominal_impl(self, t, tr) {
+            Certainty::No
+        } else {
+            c
+        };
         NOTED.with(|n| n.set(Some(c)));
         c != Certainty::No
     }
@@ -8521,6 +8795,14 @@ impl Program {
             let mut b = t;
             while let Ty::Ref(_, i) = b {
                 b = *i;
+            }
+            // Box<T> implements AsRef<T>, including unsized slices.
+            if let Ty::Box(target) = b && !self.user_traits.contains("AsRef")
+                && inner.strip_prefix('<').and_then(|want| want.strip_suffix('>'))
+                    .and_then(|want| crate::ast_summary::ty_of_text(want, None))
+                    .is_some_and(|want| self.resolve(&want) == Ok(*target))
+            {
+                return true;
             }
             // (std's String / Vec / PathBuf, not a program's type of the name)
             let name = match b {
@@ -8799,6 +9081,29 @@ impl Program {
                 if t == xt || hit("From", xt, t) || hit("Into", t, xt) {
                     return true;
                 }
+            }
+        }
+        if tr.strip_prefix("BorrowMut").is_some_and(|args| args.trim_start().starts_with('<'))
+            && !self.tdb.user.contains("BorrowMut")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [target] = args.as_slice()
+            && let Ok(target) = self.resolve(target)
+            && !self.has_param(target)
+        {
+            return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
+        }
+        // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
+        // impls over the Fn traits: `async || ..`, `|| async {}`, an `async fn`). As for an Fn bound, the signature
+        // is the caller's to check, and a closure's kind the borrow check's
+        if tr.starts_with("AsyncFn")
+            && let Some((_, ps, _)) = crate::ast_summary::parse_async_fn_bound(tr)
+        {
+            match t {
+                Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
+                    return self.structs[sid as usize].args.last().is_some_and(|&r| self.future_output(r).is_some());
+                }
+                Ty::Fn(f) => return f.implements_call_traits() && ps.len() == f.params.len() && self.future_output(f.ret).is_some(),
+                _ => {}
             }
         }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
@@ -9306,9 +9611,21 @@ impl Program {
         Ok(Some((positional, parts)))
     }
 
+    /// An opaque result may get its `Future::Output` equality through a supertrait.
+    pub fn has_std_future_output_bound(&self, bounds: &[crate::parse::Bound]) -> bool {
+        use crate::parse::{Bound, GArg};
+        !self.user_traits.contains("Future") && bounds.iter().any(|bound| {
+            let Bound::Trait(false, path) = bound else { return false };
+            let Some(segment) = path.segs.last() else { return false };
+            segment.args.iter().any(|arg| matches!(arg, GArg::Bind(name, _) if name == "Output"))
+                && (segment.name == "Future" || self.object_binding_owner(&segment.name, "Output") == Some("Future"))
+        })
+    }
+
     /// An object binding has one declaring trait, including inherited members.
     pub(crate) fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
-        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()));
+        let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()))
+            || tr == "Future" && member == "Output" && !self.user_traits.contains(tr);
         let traits = self.supertrait_repetitions(principal);
         let mut owners = traits.iter().filter(|(tr, _)| declares(tr));
         let (&owner, &repeated) = owners.next()?;
@@ -11064,16 +11381,27 @@ impl Program {
         self.self_default_method_matching(sid, name, |_| true)
     }
 
+    /// During inference, an inapplicable blanket method leaves the deref target available.
+    pub(crate) fn infer_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.self_default_method_inner(sid, name, |_| true, true)
+    }
+
     /// Select a default or blanket method whose obligations can hold at the receiver.
-    pub fn self_default_method_matching(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+    pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.self_default_method_inner(sid, name, allowed, false)
+    }
+
+    fn self_default_method_inner(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
         self.default_method_inner(sid, name, true, &mut allowed).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
             let receiver = Ty::Struct(sid);
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
+            let deref_after_failure = || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
             let Some(group) = self.blanket_all.get(name) else {
-                return (allowed(preferred) && (!placeholder || self.blanket_applies(preferred, receiver))).then_some(preferred);
+                return (allowed(preferred) && (!(placeholder || deref_after_failure()) || self.blanket_applies(preferred, receiver)))
+                    .then_some(preferred);
             };
             let applies = |id: u32| self.blanket_applies(id, receiver);
             let preferred_allowed = allowed(preferred);
@@ -11081,16 +11409,168 @@ impl Program {
                 return Some(preferred);
             }
             let mut applicable = group.iter().copied().filter(|&id| id != preferred && allowed(id) && applies(id));
+            let fallback = || (preferred_allowed && !deref_after_failure()).then_some(preferred);
             match (applicable.next(), applicable.next()) {
                 (Some(id), None) => Some(id),
-                _ => preferred_allowed.then_some(preferred),
+                (Some(first), Some(second)) if self.has_scoped_blanket_method(name) => {
+                    SCOPE_ITEM.with(|item| item.get()).and_then(|item| {
+                        self.unique_imported_blanket(item as usize, [first, second].into_iter().chain(applicable))
+                    }).or_else(fallback)
+                }
+                _ => fallback(),
             }
         })
     }
 
+    /// Pick the single imported candidate when the method's module rules out
+    /// the other blanket implementations.
+    #[cold]
+    fn unique_imported_blanket(&self, item: usize, candidates: impl Iterator<Item = u32>) -> Option<u32> {
+        let visible = self.blanket_imports_at_item(item)?;
+        if visible.is_empty() {
+            return None;
+        }
+        let mut imported = candidates.filter_map(|id| {
+            let tr = self.blanket_trait_head(id)?;
+            visible.iter().any(|name| name == tr).then_some((id, tr))
+        });
+        let (first, trait_name) = imported.next()?;
+        imported.all(|(_, tr)| tr == trait_name).then_some(first)
+    }
+
+    pub fn blanket_trait_head(&self, id: u32) -> Option<&str> {
+        let sig = &self.sigs[id as usize];
+        let tr = sig.trait_of.as_deref().or(sig.impl_trait.as_deref())?;
+        Some(tr.split('<').next().unwrap_or(tr).trim_end())
+    }
+
+    /// Preserve the trait chosen by the module's imports when ranking its overloads.
+    #[inline]
+    pub fn scoped_blanket_trait(&self, selected: u32) -> Option<&str> {
+        self.deferred_blanket_imports.as_ref()?;
+        let sig = &self.sigs[selected as usize];
+        sig.trait_of.as_ref().or(sig.impl_trait.as_ref())?;
+        let name = &self.names[selected as usize];
+        let (_, method) = name.split('#').next()?.rsplit_once("::")?;
+        if !self.has_scoped_blanket_method(method) {
+            return None;
+        }
+        let group = self.blanket_all.get(method)?;
+        if !group.contains(&selected) {
+            return None;
+        }
+        let item = SCOPE_ITEM.with(|item| item.get())?;
+        let imported = self.unique_imported_blanket(item as usize, group.iter().copied())?;
+        let trait_name = self.blanket_trait_head(imported)?;
+        (self.blanket_trait_head(selected) == Some(trait_name)).then_some(trait_name)
+    }
+
+    pub fn has_scoped_blanket_methods(&self) -> bool {
+        self.deferred_blanket_imports.is_some()
+    }
+
+    pub fn has_scoped_blanket_method(&self, method: &str) -> bool {
+        self.deferred_blanket_imports.as_ref().is_some_and(|input| input.methods.contains(method))
+    }
+
+    pub fn defer_blanket_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], dependencies: &[(u32, u32, Vec<usize>, u32)]) {
+        let mut traits = FxSet::default();
+        let mut methods = FxSet::default();
+        for (method, ids) in &self.blanket_all {
+            let mut candidates = ids.iter().copied().filter(|&id| self.sigs[id as usize].has_self)
+                .filter_map(|id| self.blanket_trait_head(id));
+            let Some(first) = candidates.next() else { continue };
+            if !candidates.clone().any(|name| name != first) {
+                continue;
+            }
+            let mut imported = std::iter::once(first).chain(candidates).filter(|name| self.user_traits.contains(*name)).peekable();
+            if imported.peek().is_none() {
+                continue;
+            }
+            traits.extend(imported);
+            methods.insert(method.clone());
+        }
+        if methods.is_empty() {
+            return;
+        }
+        let mut traits: Vec<_> = traits.into_iter().map(str::to_owned).collect();
+        traits.sort_unstable();
+        let line_starts: Vec<_> = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        let start_of = |line: u32| line_starts.get((line - 1) as usize).copied().unwrap_or(source.len());
+        let ranges = dependencies.iter().map(|(start, end, visible, _)| BlanketImportRange {
+            bytes: start_of(*start)..start_of(*end),
+            lines: *start..*end,
+            visible: visible.clone(),
+            source_key: OnceLock::new(),
+            scope_key: OnceLock::new(),
+            scopes: OnceLock::new(),
+        }).collect();
+        self.deferred_blanket_imports = Some(Arc::new(DeferredBlanketImports {
+            source: source.to_owned(), root: root.map(str::to_owned), crates: crates.to_vec(),
+            traits, methods, ranges, root_scopes: OnceLock::new(),
+        }));
+    }
+
+    /// The traits whose imports the deferred blanket scopes are of (root_scopes)
+    pub fn blanket_import_traits(&self) -> Option<&[String]> {
+        self.deferred_blanket_imports.as_ref().map(|input| input.traits.as_slice())
+    }
+
+    /// Give the root crate's blanket import scopes as root_scopes would read them of the whole source (a session's
+    /// are kept by their skeleton): none read before
+    pub fn preset_blanket_root_scopes(&self, scopes: Vec<crate::lexer::TraitScope>) {
+        if let Some(input) = &self.deferred_blanket_imports {
+            let _ = input.root_scopes.set(scopes);
+        }
+    }
+
+    pub fn blanket_import_source(&self) -> Option<&str> {
+        self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
+    }
+
+    pub fn blanket_import_key_at_item(&self, item: usize) -> Option<Key> {
+        let owner = *self.item_crate.get(item)?;
+        let input = self.deferred_blanket_imports.as_ref()?;
+        if owner == u32::MAX - 1 {
+            // The root crate's body may change independently of its imports.
+            let visible = self.blanket_imports_at_item(item)?;
+            let mut hash = KeyHasher::new();
+            hash.add(visible);
+            return Some(hash.finish());
+        }
+        let range = input.ranges.get(owner as usize)?;
+        Some(*range.scope_key.get_or_init(|| {
+            let mut hash = KeyHasher::new();
+            hash.add(&input.crates);
+            hash.add(&input.traits);
+            for &dependency in &range.visible {
+                let dependency = &input.ranges[dependency];
+                hash.add(dependency.source_key.get_or_init(|| {
+                    let mut hash = KeyHasher::new();
+                    hash.add(&input.source[dependency.bytes.clone()]);
+                    hash.finish()
+                }));
+            }
+            hash.finish()
+        }))
+    }
+
+    fn blanket_imports_at_item(&self, item: usize) -> Option<&[String]> {
+        let input = self.deferred_blanket_imports.as_ref()?;
+        let owner = *self.item_crate.get(item)?;
+        let line = *self.item_lines.get(item)?;
+        let column = self.trait_import_item_cols.get(item).copied().unwrap_or_default();
+        let position = self.trait_import_position(line, column);
+        let scopes = if owner == u32::MAX - 1 { input.root_scopes() } else { input.scopes(owner as usize)? };
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .map(|(_, _, visible)| visible.as_slice())
+    }
+
     /// Whether the blanket impl's method id applies to the receiver type: its trait implemented, with the trait's
     /// supertraits and the impl's bounds
-    fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
+    pub fn blanket_applies(&self, id: u32, receiver: Ty) -> bool {
         let sig = &self.sigs[id as usize];
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -11195,11 +11675,21 @@ impl Program {
     }
 
     /// Read a trait impl predicate or associated value with the full argument list of each owning trait.
-    pub(crate) fn resolve_impl_bound_ty(
+    pub fn resolve_impl_bound_ty(
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
         self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+    }
+
+    /// The nominal type whose Future layout clause receives these predicates.
+    pub fn future_impl_base(&self, header: &crate::types::Summary, names: &[&str]) -> Option<u32> {
+        if header.impl_trait.as_deref() != Some("Future") || self.tdb.user.contains("Future") {
+            return None;
+        }
+        let ty = header.impl_self_ty.as_ref()?;
+        let Ty::Struct(id) = self.resolve_g(ty, names).ok()? else { return None };
+        self.tdb.has_future_output_binding(self, Ty::Struct(id)).then(|| self.base_of(id))
     }
 
     /// Resolve a bound argument in the environment that declared its projections.
@@ -11222,6 +11712,31 @@ impl Program {
         let mut qualified = ty.clone();
         qualify_bound_projections(self, &mut qualified, generics, &projections, self_ty, true, 0);
         Some(qualified)
+    }
+
+    /// Read a callable bound with the trait that owns any parameter projections.
+    pub(crate) fn resolve_callable_bound_type(
+        &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<Ty>,
+    ) -> R<Ty> {
+        if self_ty.is_none()
+            && let TySyn::Assoc(base, member) = ty
+            && matches!(&**base, TySyn::Named(name) if name == "Self")
+            && matches!(member.as_str(), "Ok" | "Error")
+            && let Some((index, (_, bounds))) = generics.iter().enumerate().find(|(_, (name, _))| name == "Self")
+        {
+            // Trait methods such as `and_then` name the associated type of
+            // a supertrait on their implicit Self parameter.
+            let mut owners = bounds.iter().filter_map(|bound| bound_projection_owner(self, base, bound, member));
+            if let Some((owner, args)) = owners.next()
+                && args.is_empty() && owners.all(|other| other.0 == owner && other.1.is_empty())
+                && self.tdb.future_projection_pattern(&owner, member).is_some()
+            {
+                let name = format!("{}{owner}:{member}", crate::ast_types::TRAIT_ASSOC);
+                return Ok(Ty::Assoc(intern_assoc(AssocTy { base: Ty::Param(index as u8), name })));
+            }
+        }
+        let qualified = self.qualify_parameter_bound_type(ty, generics, None);
+        self.resolve_bound_g(qualified.as_ref().unwrap_or(ty), names, self_ty)
     }
 
     /// resolve_g of a type in a fn's bound, whose `Self` is the fn's impl's self type: `F: FnOnce(&Self, &[u8]) ->
@@ -11450,7 +11965,11 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
-                            || (self.user_traits.contains(tr) || tr == "Future" && n == "Output") && self.assoc_traits_of(n) > 1 => {
+                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
+                            || n == "Iter" && matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs")
+                            || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
+                                && !self.user_traits.contains(tr)
+                            || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)
                         }
                         _ => n.to_string(),
@@ -11817,7 +12336,38 @@ impl Program {
         self.const_usize(name)
     }
 
+    /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have
+    /// and no constant of the program (an impl's, a trait's default) is named, of a primitive type the program does
+    /// not shadow. Not a method's name: zustc's prelude does not have each of std's
+    pub fn prim_lacks_const(&self, prim: &str, name: &str) -> bool {
+        let Some(t) = Ty::prim(prim) else { return false };
+        if !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || self.const_by_last.get(name).is_some_and(|v| !v.is_empty())
+            || self.struct_index.contains_key(prim)
+            || self.aliases.contains_key(prim)
+            || self.traits.contains_key(prim)
+        {
+            return false;
+        }
+        let std_has = match t {
+            Ty::F32 | Ty::F64 => matches!(
+                name,
+                "RADIX" | "MANTISSA_DIGITS" | "DIGITS" | "EPSILON" | "MIN" | "MIN_POSITIVE" | "MAX" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" | "NAN" | "INFINITY" | "NEG_INFINITY"
+            ),
+            Ty::Char => matches!(name, "MIN" | "MAX" | "REPLACEMENT_CHARACTER" | "UNICODE_VERSION"),
+            t if t.is_int() => matches!(name, "MIN" | "MAX" | "BITS"),
+            Ty::Bool | Ty::Str => false,
+            _ => return false,
+        };
+        !std_has
+    }
+
     pub fn const_usize(&self, name: &str) -> R<u64> {
+        let usize_typed = |ty: Option<It>| match ty {
+            Some(ty) if ty.name() != "usize" => Err(format!("mismatched types: expected `usize`, found `{}`", ty.name())),
+            _ => Ok(()),
+        };
         // (`<Foo as Bar>::SIZE`: the trait's under its qualified name, else the only `Foo::SIZE`; an expression with a
         // cast in it, `(1 as usize) + Foo::SIZE`, is not one)
         let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -11839,7 +12389,16 @@ impl Program {
                     return self.const_usize(&k);
                 }
                 let d = format!("{tr}::{last}");
-                if self.const_index.contains_key(&d) {
+                if let Some(&index) = self.const_index.get(&d) {
+                    // (a default that names Self, `const VALUE: usize = Self::MyA::VALUE;`: evaluated with base for
+                    // Self, as `<B as TraitB>::VALUE`)
+                    if names_word(&self.consts[index as usize].expr, "Self")
+                        && let Ok(e) = crate::parse::parse_expr(&format!("<{base} as {tr}>::{last}"))
+                        && let Ok((value, ty)) = self.eval_t(&e, 1, None)
+                    {
+                        usize_typed(ty)?;
+                        return u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"));
+                    }
                     return self.const_usize(&d);
                 }
                 return self.const_usize(&format!("{base}::{last}"));
@@ -11865,6 +12424,15 @@ impl Program {
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
                 return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
             }
+            value
+        } else if !self.const_index.contains_key(name) && name.contains("::")
+            && let Ok(e) = crate::parse::parse_expr(name)
+            && let Ok((value, ty)) = self.eval_t(&e, 1, None)
+        {
+            // (a trait's default the type leaves to it, `B::VALUE` with `const VALUE: usize = Self::MyA::VALUE;`, or a
+            // constant through an associated type, `B::MyA::VALUE`: the expression's value, of a usize constant: a
+            // `const N: u8 = 3;` default is no length)
+            usize_typed(ty)?;
             value
         } else {
             self.const_int(name, 0)?
@@ -13531,7 +14099,7 @@ impl Program {
         let decl = if ty == Ty::Char || ty == Ty::Unit && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Char) {
             Some(It::CHAR)
         } else {
-            It::of_ty(ty)
+            It::of_ty(ty).map(|kind| self.target_const_int(kind))
         };
         // (its places are in its initializer's text, not the source's)
         let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
@@ -14519,10 +15087,23 @@ impl Program {
                 let [Ty::Box(object) | Ty::Ref(true, object)] = self.structs[id as usize].args.as_slice() else { return None };
                 **object
             }
-            _ => return self.builtin_async_output(ty),
+            Ty::Struct(id) => {
+                let base = self.base_of(id);
+                if let [_, output] = self.structs[id as usize].args.as_slice()
+                    && self.structs[base as usize].name == "__PollFn"
+                    && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                {
+                    return Some(*output);
+                }
+                return self.builtin_async_output(ty);
+            }
+            _ => return None,
         };
-        let Ty::Dyn(bounds) = object else { return None };
-        self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        if let Ty::Dyn(bounds) = object {
+            self.dyn_binding_with_args(object, bounds, "Future", &[], "Output")
+        } else {
+            self.builtin_async_output(object)
+        }
     }
 
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
@@ -14623,7 +15204,23 @@ impl Program {
         u32::try_from(count).ok().filter(|&count| count < CONST_LEN_BASE)
     }
 
+    #[inline]
     fn eval_t_in(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
+        if !self.target.is_wasm() {
+            return self.eval_t_expr(e, depth, want, env);
+        }
+        let want = want.map(|kind| self.target_const_int(kind));
+        let (value, kind) = self.eval_t_expr(e, depth, want, env)?;
+        Ok(match kind {
+            Some(kind) if kind.ptr && kind.bits == 64 => {
+                let kind = self.target_const_int(kind);
+                (kind.wrap(value), Some(kind))
+            }
+            _ => (value, kind),
+        })
+    }
+
+    fn eval_t_expr(&self, e: &crate::parse::Expr, depth: u32, want: Option<It>, env: Option<&TyEnv>) -> R<(i128, Option<It>)> {
         let eval = |e, depth, want| self.eval_t_in(e, depth, want, env);
         use crate::parse::Expr;
         let un = |v: i128| Ok((v, None));
@@ -14648,7 +15245,8 @@ impl Program {
                 // (unsuffixed: the type the context wants, `const M: u8 = 255`)
                 Ok(match it.or(want) {
                     Some(it) => {
-                        if env.is_some() && t.starts_with(|c: char| c.is_ascii_digit()) {
+                        let it = self.target_const_int(it);
+                        if (env.is_some() || it.ptr && self.target.is_wasm()) && t.starts_with(|c: char| c.is_ascii_digit()) {
                             self.check_const_literal_range(v as u128, it, false, *pos)?;
                         }
                         (it.wrap(v), Some(it))
@@ -14661,7 +15259,7 @@ impl Program {
             // (an integer `as` wraps to its type, as rustc's: `4294967297u64 as i32` is 1; another type keeps the value)
             Expr::Cast(x, t) => {
                 let target = self.cast_prim(t);
-                let it = It::of_name(&target);
+                let it = It::of_name(&target).map(|kind| self.target_const_int(kind));
                 if target == "bool" {
                     let (value, actual) = eval(x, depth, None)?;
                     if actual == Some(It::BOOL) {
@@ -15335,21 +15933,54 @@ impl Program {
             Expr::Path(Some(owner), p) if p.segs.len() == 1
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
-                && let Some(value) = self.eval_assoc_int(ty, &p.segs[0].name, depth) => value,
+                && let Some(value) = self.eval_assoc_int(ty, None, &p.segs[0].name, depth) => value,
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
-                // (the trait impl's under its qualified name first, where an inherent const took the plain one)
-                if p.segs.len() == 2 {
-                    let q = format!("{} as {}::{}", tp.segs[0].name, p.segs[0].name, p.segs[1].name);
+                // (a type parameter of the const fn being evaluated, or its Self: the constant of the type it
+                // stands for, `<T as MyTrait>::ASSOC` with T = u8)
+                let owner = tp.segs[0].name.as_str();
+                if p.segs.len() == 2 && tp.segs[0].args.is_empty()
+                    && let Some(ty) = env.and_then(|env| match owner {
+                        "Self" => env.self_ty,
+                        _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
+                    })
+                {
+                    let (trait_name, member) = (&p.segs[0].name, &p.segs[1].name);
+                    let q = format!("{} as {trait_name}::{member}", self.tn(ty));
                     if self.const_index.contains_key(&q) {
                         return self.const_int_t(&q, depth);
+                    }
+                    // (the impl's, or the trait's default it leaves the constant to, with the type for Self: `<T as Tr>::N`
+                    // with `impl Tr for u8 {}`)
+                    return self.eval_assoc_int(ty, Some(trait_name), member, depth)
+                        .or_else(|| self.trait_default_for(ty, trait_name, member, depth))
+                        .unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                }
+                // (a type written with its arguments, `<Succ<Succ<Zero>> as Nat>::VALUE`: the instance's constant)
+                if p.segs.len() == 2 && !tp.segs[0].args.is_empty()
+                    && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env)
+                {
+                    return value;
+                }
+                // (the trait impl's under its qualified name first, where an inherent const took the plain one)
+                if p.segs.len() == 2 {
+                    let key = format!("{} as {}::{}", tp.segs[0].name, p.segs[0].name, p.segs[1].name);
+                    if self.const_index.contains_key(&key) {
+                        return self.const_int_t(&key, depth);
                     }
                     if let Some(k) = self.blanket_defines(&p.segs[0].name, &p.segs[1].name) {
                         return self.const_int_t(&k, depth);
                     }
                     let d = format!("{}::{}", p.segs[0].name, p.segs[1].name);
-                    if self.const_index.contains_key(&d) {
+                    if let Some(&index) = self.const_index.get(&d) {
+                        // (a default that names Self, `<B as TraitB>::VALUE` with `const VALUE: usize =
+                        // Self::MyA::VALUE;`: evaluated with B for Self)
+                        if names_word(&self.consts[index as usize].expr, "Self")
+                            && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env)
+                        {
+                            return value;
+                        }
                         return self.const_int_t(&d, depth);
                     }
                 }
@@ -15360,6 +15991,17 @@ impl Program {
                 let t = Ty::prim(&tp.segs[0].name).ok_or("unsupported path in constant")?;
                 self.prim_const_t(t, &p.segs.last().unwrap().name)
             }
+            // (a type the path writes with its arguments, or one an associated type names: `Succ::<Zero>::VALUE`,
+            // `B::MyA::VALUE` (a trait default's `Self::MyA::VALUE` for B): the constant of that instance)
+            Expr::Path(None, p) if !p.global && (p.segs.len() == 3 || p.segs.len() == 2 && !p.segs[0].args.is_empty())
+                && let Some(value) = self.written_type_const(
+                    &crate::parse::Ty::Path(None, crate::parse::Path { segs: p.segs[..p.segs.len() - 1].to_vec(), ..p.clone() }),
+                    None, &p.segs[p.segs.len() - 1].name, depth, env,
+                ) => value,
+            // (`<Succ<Zero> as Nat>::VALUE`, `<B::MyA as TraitA>::VALUE`)
+            Expr::Path(Some(q), p) if p.segs.len() == 2
+                && !matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1 && tp.segs[0].args.is_empty())
+                && let Some(value) = self.written_type_const(q, Some(&p.segs[0].name), &p.segs[1].name, depth, env) => value,
             Expr::Path(None, p) if p.segs.len() == 2 => {
                 // (a primitive's own const before a trait impl's of the name: `Self::MANTISSA_DIGITS` in zmij's `impl
                 // Float for f64 { const MANTISSA_DIGITS: u32 = Self::MANTISSA_DIGITS; }` is f64's)
@@ -15373,10 +16015,10 @@ impl Program {
                     _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
                 });
                 if let Some(ty) = bound {
-                    return self.eval_assoc_int(ty, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                    return self.eval_assoc_int(ty, None, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
                 }
                 if self.aliases.contains_key(owner)
-                    && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, member, depth))
+                    && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, None, member, depth))
                 {
                     return value;
                 }
@@ -15403,6 +16045,14 @@ impl Program {
                 // (a trait's default, for a type with an impl of the trait: `f64::EXP_MASK` with zmij's `const
                 // EXP_MASK: i32 = (1 << Self::NUM_EXP_BITS) - 1;` in FloatTraits)
                 if let Some(r) = self.trait_default_const(&p.segs[0].name, &p.segs[1].name, depth) {
+                    return r;
+                }
+                // (a trait's default for a type whose impl of the trait has no constant: `B::VALUE` with `impl TraitB
+                // for B { type MyA = A; }`)
+                if Ty::prim(&p.segs[0].name).is_none() && let Some(r) = self.written_type_const(
+                    &crate::parse::Ty::Path(None, crate::parse::Path { segs: vec![p.segs[0].clone()], ..p.clone() }),
+                    None, &p.segs[1].name, depth, env,
+                ) {
                     return r;
                 }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
@@ -15628,14 +16278,95 @@ impl Program {
     }
 
     /// Evaluate an associated integer constant with the type arguments of its owner.
-    fn eval_assoc_int(&self, ty: Ty, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+    /// The constant `member` of the type `owner` writes (of its impl of `trait_name`, when the path names one): an
+    /// instance of a generic impl's (`<Succ<Zero>>::VALUE` with `impl<N: Nat> Nat for Succ<N>`), or a trait's default
+    /// through an associated type (`B::MyA::VALUE`). None when `owner` is no concrete type
+    fn written_type_const(
+        &self, owner: &crate::parse::Ty, trait_name: Option<&str>, member: &str, depth: u32, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        // (not a type a module path names, `crate::W::MAX` / `m::V::MAX`: those are the module's, found by its path
+        // (module_type_name), where a written type's syntax would read the module as a type)
+        if let crate::parse::Ty::Path(None, path) = owner
+            && path.segs[..path.segs.len().saturating_sub(1)].iter().any(|s| {
+                matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && Ty::prim(&s.name).is_none()
+            })
+        {
+            return None;
+        }
+        let syntax = crate::ast_types::tysyn(owner, None).ok()?;
+        let ty = self.resolve_env(&syntax, env.unwrap_or(&TyEnv::default())).ok()?;
+        if self.has_param(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(..)) {
+            return None;
+        }
+        if let Some(value) = self.eval_assoc_int(ty, trait_name, member, depth) {
+            return Some(value);
+        }
+        let name = match ty {
+            Ty::Struct(sid) if self.base_of(sid) == sid => self.structs[sid as usize].name.clone(),
+            Ty::Struct(_) => return None,
+            _ => self.tn(ty),
+        };
+        if let Some(trait_name) = trait_name {
+            let qualified = format!("{name} as {trait_name}::{member}");
+            if self.const_index.contains_key(&qualified) {
+                return Some(self.const_int_t(&qualified, depth));
+            }
+        }
+        if let Some(value) = self.trait_default_const(&name, member, depth) {
+            return Some(value);
+        }
+        // (the default of a trait the type implements, whose impl has no constant of its own: `impl TraitB for B {
+        // type MyA = A; }` and `const VALUE: usize = Self::MyA::VALUE;`, evaluated with B for Self)
+        let suffix = format!("::{member}");
+        let mut found = None;
+        for (key, &index) in &self.const_index {
+            let Some(tr) = key.strip_suffix(suffix.as_str()).filter(|tr| !tr.contains("::") && !tr.contains(' ')) else { continue };
+            // (an impl the associated types show, before the impls are known: a signature's or a field's `[u8;
+            // B::VALUE]`, read before the functions)
+            if trait_name.is_some_and(|t| t != tr) || !self.user_traits.contains(tr) || self.consts[index as usize].expr.trim().is_empty()
+                || !(self.implements(ty, tr) || self.assocs.iter().any(|a| a.ngen == 0 && a.self_ty == ty && a.trait_name == tr))
+            {
+                continue;
+            }
+            if found.replace(index).is_some() {
+                return None;
+            }
+        }
+        Some(self.default_with_self(found?, ty, depth))
+    }
+
+    /// The default of trait `tr`'s constant `member` with `ty` for Self, for an impl that leaves the constant to it
+    fn trait_default_for(&self, ty: Ty, tr: &str, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
+        let &index = self.const_index.get(&format!("{tr}::{member}")).filter(|_| self.user_traits.contains(tr))?;
+        (!self.consts[index as usize].expr.trim().is_empty()).then(|| self.default_with_self(index, ty, depth))
+    }
+
+    /// The value of the constant `index` (a trait's default) with `ty` for Self
+    fn default_with_self(&self, index: u32, ty: Ty, depth: u32) -> R<(i128, Option<It>)> {
+        let constant = &self.consts[index as usize];
+        let self_sid = match ty { Ty::Struct(sid) => Some(self.base_of(sid)), _ => None };
+        let env = TyEnv { self_sid, self_ty: Some(ty), params: vec![] };
+        let expr = crate::parse::parse_expr(&constant.expr)?;
+        let declared = It::of_ty(constant.ty);
+        let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
+        Ok(match declared {
+            Some(ty) => (ty.wrap(value), Some(ty)),
+            None => (value, inferred),
+        })
+    }
+
+    /// With `trait_name`, the constant of the type's impl of that trait (`<W<u8> as Tr>::N`), not an inherent one of
+    /// the name nor a primitive's own
+    fn eval_assoc_int(&self, ty: Ty, trait_name: Option<&str>, member: &str, depth: u32) -> Option<R<(i128, Option<It>)>> {
         if self.has_param(ty) {
             return None;
         }
         if depth > 64 {
             return Some(Err(format!("cycle while evaluating constant `{member}`")));
         }
-        if prim_assoc_const(ty, member).is_some() {
+        // (a primitive's own: `u8::BITS`, not a struct's, whose bit width is none: `W::<u8>::BITS` of `impl<T> W<T> {
+        // const BITS }` is the impl's)
+        if trait_name.is_none() && (ty.is_int() || ty.is_float() || ty == Ty::Char) && prim_assoc_const(ty, member).is_some() {
             return Some(self.prim_const_t(ty, member));
         }
         let (self_sid, name) = match ty {
@@ -15645,7 +16376,11 @@ impl Program {
             }
             _ => (None, self.tn(ty)),
         };
-        let mut index = *self.const_index.get(&format!("{name}::{member}"))?;
+        let key = match trait_name {
+            Some(tr) => format!("{name} as {tr}::{member}"),
+            None => format!("{name}::{member}"),
+        };
+        let mut index = *self.const_index.get(&key)?;
         if let Some(&group) = self.const_group.get(&index) {
             let mut matching = self.const_groups[group as usize].iter().copied().filter(|candidate| {
                 self.const_impls.get(candidate).is_some_and(|decl| {
@@ -15926,16 +16661,35 @@ impl Program {
 
     /// `u8::MAX` and the like, with their type (`BITS` is a u32)
     fn prim_const_t(&self, t: Ty, name: &str) -> R<(i128, Option<It>)> {
-        let v = prim_assoc_const(t, name).ok_or("unsupported constant")?;
+        let v = self.prim_assoc_const(t, name).ok_or("unsupported constant")?;
         Ok((
             v,
             match name {
                 "BITS" | "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Some(It::U32),
                 _ if t == Ty::Char => Some(It::CHAR),
                 _ if t.is_float() => Some(It::I32),
-                _ => It::of_ty(t),
+                _ => It::of_ty(t).map(|kind| self.target_const_int(kind)),
             },
         ))
+    }
+
+    pub fn prim_assoc_const(&self, t: Ty, name: &str) -> Option<i128> {
+        prim_assoc_const(self.target_integer_type(t), name)
+    }
+
+    pub fn target_integer_type(&self, t: Ty) -> Ty {
+        match (self.target.is_wasm(), t) {
+            (true, Ty::Isize) => Ty::I32,
+            (true, Ty::Usize) => Ty::U32,
+            _ => t,
+        }
+    }
+
+    fn target_const_int(&self, mut kind: It) -> It {
+        if kind.ptr {
+            kind.bits = 8 * self.target.pointer_size();
+        }
+        kind
     }
 
     /// The (built-in) generic definition of an n-element tuple
@@ -16696,11 +17450,13 @@ impl Program {
         // In generic code the receiver's written bounds choose the Clone impl, even when the instantiated type has others.
         let mut written = receiver;
         let mut generic = false;
+        let mut root_of = None;
         if let Some((root, ty)) = declared.filter(|(_, ty)| self.has_param(*ty)) {
             let generics = &self.sigs.get(root as usize)?.generics;
             let args: Vec<Ty> = generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
             written = self.subst(ty, &args);
             generic = true;
+            root_of = Some(root);
         }
 
         while let (Ty::Ref(true, written_inner), Ty::Ref(_, inner)) = (written, receiver) {
@@ -16716,9 +17472,36 @@ impl Program {
             Ty::Ref(true, _) => Some(receiver),
             // (a value of a type of its own, `&S`: the callers' (its clone, or the reference's when S is surely not
             // Clone); not for a wrapper, whose Clone asks it of its payload)
-            ty if self.maybe_unsized(ty) || ((wrapper || generic) && self.surely_not_clone_impl(ty, 0, wrapper)) => Some(receiver),
+            // (but where a where clause on the type gives it Clone, `impl<T> P<T> where P<T>: Clone`: its clone)
+            ty if self.maybe_unsized(ty)
+                || ((wrapper || generic) && self.surely_not_clone_impl(ty, 0, wrapper) && !root_of.is_some_and(|root| self.where_clone(root, ty))) =>
+            {
+                Some(receiver)
+            }
             _ => matches!(*inner, Ty::Ref(false, _)).then_some(*inner),
         }
+    }
+
+    /// Whether a where clause of fn root's, or of its impl's header, gives t Clone (`impl<T> P<T> where P<T>: Clone`),
+    /// t a type of root's placeholders
+    pub fn where_clone(&self, root: u32, t: Ty) -> bool {
+        let Some(preds) = self.fn_preds.get(&root) else { return false };
+        let Ty::Struct(sid) = t else { return false };
+        if !self.holds_placeholder(t, 0) {
+            return false;
+        }
+        let Some(sig) = self.sigs.get(root as usize) else { return false };
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let args: Vec<Ty> = sig.generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
+        let base = self.base_of(sid);
+        preds.iter().any(|(subject, qualifier, bounds)| {
+            bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim().rsplit("::").next() == Some("Clone"))
+                && match self.pred_subject(subject, qualifier, sig, &names, &args) {
+                    Some(s) => s == t,
+                    // (a subject pred_subject cannot resolve: by the type's name)
+                    None => matches!(subject, TySyn::App(n, _) if self.struct_index.get(n).is_some_and(|&s| self.base_of(s) == base)),
+                }
+        })
     }
 
     /// Whether t is surely not Clone (`r.clone()` of `&t` is then the reference's clone): a type of the program with no
@@ -16880,7 +17663,9 @@ impl Program {
             seen.push(tr);
             // (a lifetime bound, `F: 'static`, implies no trait; std's closure traits only each other: `Fn: FnMut`,
             // `FnMut: FnOnce`, so `F: FnOnce()` is not `F: Send` (closures/closure-bounds-cant-promote-superkind-in-struct))
-            if tr.starts_with('\'') {
+            // (nor does a summary's marker among the supertraits, `#Clone` of `trait MyTrait: Copy`, which no trait is
+            // named: not a trait zustc does not know, which `unknown` would take to give any (impl-trait/in-ctfe))
+            if tr.starts_with(['\'', '#']) {
                 continue;
             }
             if matches!(tr, "Fn" | "FnMut" | "FnOnce") && !self.user_traits.contains(tr) {
@@ -17076,6 +17861,42 @@ impl Program {
         crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, &|method| self.method_takes_self(ty, method))
     }
 
+    /// The declared type parameter of an owned receiver's field.
+    pub fn generic_receiver_field_param(&self, parent: u32, field: &str) -> Option<usize> {
+        let signature = &self.sigs[parent as usize];
+        let Ty::Struct(owner) = *signature.params.first().filter(|_| signature.has_self)? else { return None };
+        let owner = &self.structs[owner as usize];
+        let (_, declared, _) = self.structs[owner.base? as usize].fields.iter().find(|entry| entry.0 == field)?;
+        let Ty::Param(index) = declared else { return None };
+        let Ty::Param(parameter) = *owner.args.get(*index as usize)? else { return None };
+        Some(parameter as usize)
+    }
+
+    /// Calling a bound's by-value method on a generic receiver field consumes
+    /// the field even when its concrete substitution happens to be Copy.
+    pub fn consumes_generic_receiver_field(&self, parent: u32, field: &str, method: &str) -> bool {
+        let Some(parameter) = self.generic_receiver_field_param(parent, field) else { return false };
+        let Some((_, bounds)) = self.sigs[parent as usize].generics.get(parameter) else { return false };
+        if bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0)) {
+            return false;
+        }
+        let mut found = false;
+        for bound in bounds {
+            let trait_name = bound.split(['<', '(']).next().unwrap_or(bound).trim();
+            for id in self.dyn_methods(trait_name) {
+                if self.names[id as usize].path_tail() != Some(method) {
+                    continue;
+                }
+                let declaration = &self.sigs[id as usize];
+                if !declaration.has_self || declaration.params.first() != Some(&Ty::Param(0)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Select an owned field without following any implicit dereference.
     pub fn owning_capture_field(&self, owner: Ty, field: &str, explicit_move: bool) -> Option<Ty> {
         let Ty::Struct(sid) = owner else { return None };
@@ -17126,7 +17947,11 @@ impl Program {
         }
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
-        self.self_default_method(sid, name).is_some_and(|id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()))
+        self.self_default_method(sid, name).map_or_else(
+            // The standard From-to-Into conversion is lowered directly and has no method instance to find.
+            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t),
+            |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
+        )
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.
@@ -18840,8 +19665,37 @@ impl Program {
         // Keep it on a method's written return slot, without inferring a lifetime
         // for other projections of the associated type.
         if !default_object_region_codes(&codes) || !outlives.is_empty() {
-            self.assoc_regions.insert(self.assocs.len() as u32 - 1, (codes.into_owned(), self_slots, outlives, trait_lts));
+            let ai = self.assocs.len() as u32 - 1;
+            self.assoc_regions.insert(ai, (codes.into_owned(), self_slots, outlives, trait_lts));
+            let tyo = self.impl_ty_outlives(sums, h as usize, &sums[ii].assocs[k].generics);
+            if !tyo.is_empty() {
+                self.assoc_ty_outlives.insert(ai, tyo);
+            }
         }
+    }
+
+    /// The `T: 'a` and `T::Item: 'a` (or `<T as Tr>::Item: 'a`) the header of impl h declares of its type parameters
+    /// (names), with the traits T's bounds name (Program::assoc_ty_outlives)
+    fn impl_ty_outlives(&self, sums: &[Summary], h: usize, names: &[String]) -> Vec<AssocTyOutlives> {
+        let Some(r) = sums[h].hdr_regions.as_ref() else { return vec![] };
+        let mut out = vec![];
+        for (name, c) in &r.ty_outlives {
+            // (not one qualified by its trait's lifetime arguments, `T::Output@'b`, nor the mark of other types, `#?`)
+            if name.contains('@') || name.starts_with('#') {
+                continue;
+            }
+            let (param, assoc) = match name.split_once("::") {
+                Some((t, a)) => (t, Some(a)),
+                None => (name.as_str(), None),
+            };
+            let Some(k) = names.iter().position(|n| n == param).filter(|&k| k < 256) else { continue };
+            let assoc = assoc.map(|a| {
+                let traits = sums[h].impl_generics.iter().filter(|(n, _)| n == param).flat_map(|(_, bs)| bs).filter_map(|b| b.split('<').next().and_then(|t| t.trim().path_tail()).map(str::to_owned)).collect();
+                (a.to_owned(), traits)
+            });
+            out.push((k as u8, assoc, *c));
+        }
+        out
     }
 
     /// Expand the region slots of an alias used as an associated type value.
@@ -18927,6 +19781,14 @@ impl Program {
     /// The associated type `name` of t that an impl of trait tr gives (`<&J as BitAnd>::Output`), when the impls of
     /// two traits give one of that name for t. For `Owned`, select the trait even when only one impl is recorded,
     /// since the standard `ToOwned` impl for str or a slice need not appear in the impl list.
+    fn assoc_defs_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a AssocDef> + Clone {
+        let without_index = if self.assocs_by_name.is_empty() { self.assocs.as_slice() } else { &[] };
+        let indices = self.assocs_by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+        without_index.iter().filter(move |def| def.name == name).chain(
+            indices.iter().map(|&id| &self.assocs[id as usize]),
+        )
+    }
+
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
         if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
             match t {
@@ -18938,21 +19800,36 @@ impl Program {
                 _ => {}
             }
         }
-        let fits = |a: &AssocDef| a.name == name && a.ngat == 0 && self.match_ty(a.self_ty, t, &mut vec![None; a.ngen]);
-        if name != "Owned" && self.assocs.iter().filter(|a| fits(a)).nth(1).is_none() {
-            return None;
+        let solve = |a: &AssocDef| {
+            if a.ngat != 0 { return None; }
+            let mut solution = vec![None; a.ngen];
+            self.match_ty(a.self_ty, t, &mut solution).then_some(solution)
+        };
+        let mut candidates = self.assoc_defs_named(name);
+        if name != "Owned" {
+            if candidates.size_hint().1.is_some_and(|count| count < 2) {
+                return None;
+            }
+            let mut scratch = Vec::new();
+            let mut matches = candidates.clone().filter(|a| {
+                if a.ngat != 0 { return false; }
+                if a.ngen == 0 { return self.match_ty(a.self_ty, t, &mut []); }
+                scratch.clear();
+                scratch.resize(a.ngen, None);
+                self.match_ty(a.self_ty, t, &mut scratch)
+            });
+            matches.nth(1)?;
         }
-        let of_tr = |a: &&AssocDef| a.trait_name == tr && fits(a);
+        let of_tr = |a: &AssocDef| (a.trait_name == tr).then(|| solve(a)).flatten();
         let concrete = |a: &&AssocDef| !matches!(a.self_ty, Ty::Param(_));
-        let a = self
-            .assocs
-            .iter()
+        let (a, mut sol) = candidates.clone()
             .filter(concrete)
-            .find(|a| of_tr(a) && self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]))
-            .or_else(|| self.assocs.iter().filter(|a| !concrete(a)).find(of_tr))
-            .or_else(|| self.assocs.iter().find(of_tr))?;
-        let mut sol = vec![None; a.ngen];
-        self.match_ty(a.self_ty, t, &mut sol);
+            .find_map(|a| {
+                let sol = of_tr(a)?;
+                self.match_ty_exact(a.self_ty, t, &mut vec![None; a.ngen]).then_some((a, sol))
+            })
+            .or_else(|| candidates.clone().filter(|a| !concrete(a)).find_map(|a| of_tr(a).map(|sol| (a, sol))))
+            .or_else(|| candidates.find_map(|a| of_tr(a).map(|sol| (a, sol))))?;
         // (the parameters the self type leaves open, from their parameters' Fn / Future bounds, as assoc_of0)
         if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
             self.solve_param_fn_bounds(a, &mut sol);
@@ -18968,25 +19845,20 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
-        if !self.tdb.user.contains(tr) {
-            return None;
+        if self.tdb.user.contains(tr) {
+            return self.tdb.normalize_open_projection(self, t, name, tr, args);
         }
-        self.tdb.normalize_open_projection(self, t, name, tr, args)
+        if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
+            return self.tdb.normalize_layout_projection(self, t, name, tr, args);
+        }
+        None
     }
 
     /// How many traits' impls give an associated type of the name
     pub fn assoc_traits_of(&self, name: &str) -> usize {
-        let mut trs: Vec<&str> = vec![];
-        for a in self.assocs.iter().filter(|a| a.name == name) {
-            let t = a.trait_name.as_str();
-            if !trs.contains(&t) {
-                trs.push(t);
-                if trs.len() > 1 {
-                    break;
-                }
-            }
-        }
-        trs.len()
+        let mut definitions = self.assoc_defs_named(name);
+        let Some(first) = definitions.next() else { return 0 };
+        if definitions.any(|assoc| assoc.trait_name != first.trait_name) { 2 } else { 1 }
     }
 
     /// assoc_of; with std_impls false, not std's impls the prelude does not write out (`<i32 as Local>::Output`)
@@ -19110,7 +19982,7 @@ impl Program {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty(a.self_ty, t, &mut sol) && sol.iter().any(|x| x.is_none())
                 };
-                if self.assocs.iter().any(|a| a.name == name && a.trait_name == tr && a.ngat == 0 && open(a)) {
+                if self.assoc_defs_named(name).any(|a| a.trait_name == tr && a.ngat == 0 && open(a)) {
                     return None;
                 }
             }
@@ -19284,7 +20156,10 @@ impl Program {
                     if let Some(v) = self.assoc_open_value(a, &sol) {
                         return Some(v);
                     }
-                    if let Some(tr) = tr.and_then(|path| path.path_tail()).filter(|&tr| tr == a.trait_name)
+                    let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
+                        (a.trait_name == "Future" && name == "Output").then_some("Future")
+                    });
+                    if let Some(tr) = owner.filter(|&tr| tr == a.trait_name)
                         && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
                     {
                         return Some(value);
@@ -19356,6 +20231,78 @@ impl Program {
         if !inputs.is_empty() {
             self.assoc_iter_item_bounds.insert(self.assocs.len() as u32 - 1, inputs);
         }
+    }
+
+    /// Future adapters can state that two component futures have the same output.
+    fn note_future_output_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
+        let Some(def) = self.assocs.last() else { return };
+        let Ty::Assoc(output) = def.value else { return };
+        if def.name != "Output" || def.trait_name != "Future" || self.user_traits.contains("Future") {
+            return;
+        }
+        let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
+        let summary = &sums[header as usize];
+        if summary.hdr_regions.is_some() {
+            return;
+        }
+        // Reuse the type parameter's Future::Output variable when the impl
+        // header establishes which trait owns the written projection.
+        let source = match (output.base, crate::ast_types::split_trait_assoc(&output.name)) {
+            (Ty::Param(index), ("Output", Some("Future"))) => Some(index),
+            (Ty::Param(index), ("Output", None)) if names.get(index as usize).is_some_and(|name| {
+                summary.impl_generics.iter().find(|(parameter, _)| parameter == name).is_some_and(|(_, bounds)| {
+                    bounds.iter().any(|bound| crate::traits::trait_name(bound) == "Future")
+                })
+            }) => Some(index),
+            _ => None,
+        };
+        let mut inputs = Vec::new();
+        for (name, bounds) in &summary.impl_generics {
+            let Some(index) = names.iter().position(|candidate| candidate == name) else { continue };
+            if !self.names_param(def.self_ty, index as u8) {
+                continue;
+            }
+            if bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Future")
+                .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
+                .any(|(member, mut ty)| {
+                    if member != "Output" {
+                        return false;
+                    }
+                    let mut projections = FxSet::default();
+                    param_projection_names(&ty, &mut projections);
+                    qualify_bound_projections(self, &mut ty, &summary.impl_generics, &projections, summary.impl_self_ty.as_ref(), true, 0);
+                    let written = self.resolve_g(&ty, names).ok();
+                    // The bound and the associated type's value may have been
+                    // lowered with different qualification of the same Output.
+                    written == Some(def.value) || matches!(written, Some(Ty::Assoc(other))
+                        if source.map(Ty::Param) == Some(other.base)
+                            && matches!(crate::ast_types::split_trait_assoc(&other.name), ("Output", None | Some("Future"))))
+                })
+            {
+                inputs.push(index as u8);
+            }
+        }
+        if !inputs.is_empty() {
+            self.assoc_future_outputs.insert(self.assocs.len() as u32 - 1, (source, inputs));
+        }
+    }
+
+    pub(crate) fn future_output_bounds(&self, def: &AssocDef) -> (Option<u8>, &[u8]) {
+        if self.assoc_future_outputs.is_empty() {
+            return (None, &[]);
+        }
+        let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
+        self.assoc_future_outputs.get(&(at as u32)).map_or((None, &[]), |(source, inputs)| (*source, inputs.as_slice()))
+    }
+
+    pub(crate) fn has_future_output_equality(&self, base: u32) -> bool {
+        self.assoc_future_outputs.keys().any(|&index| {
+            matches!(self.assocs[index as usize].self_ty, Ty::Struct(id) if self.base_of(id) == base)
+        })
+    }
+
+    pub(crate) fn has_future_output_equalities(&self) -> bool {
+        !self.assoc_future_outputs.is_empty()
     }
 
     pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[(u8, Ty)] {
@@ -19679,7 +20626,15 @@ impl Program {
         if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
             return None;
         }
-        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output")).filter(|&o| !self.has_param(o) || self.has_param(t))
+        self.assoc_of_trait(t, "Output", "Future").or_else(|| self.assoc_of(t, "Output"))
+            .filter(|&o| !self.has_param(o) || self.has_param(t))
+            .or_else(|| {
+                if self.has_param(t) || !self.tdb.has_future_output_binding(self, t) {
+                    return None;
+                }
+                self.tdb.normalize_layout_projection(self, t, "Output", "Future", Some(&[]))
+                    .filter(|&o| !self.has_param(o))
+            })
     }
 
     /// Resolve HashMap iterator projections before the prelude's collection methods are available.
@@ -22116,6 +23071,10 @@ impl Program {
         }
     }
 
+    pub fn pointer_size(&self) -> u32 {
+        self.target.pointer_size()
+    }
+
     pub fn size_align(&self, t: Ty) -> (u32, u32) {
         match t {
             Ty::Struct(id) => {
@@ -22127,7 +23086,8 @@ impl Program {
                 let (s, a) = self.size_align(*e);
                 (s.wrapping_mul(n), a)
             }
-            t if t.is_fat() => (16, 8),
+            t if t.is_fat() => (2 * self.pointer_size(), self.pointer_size()),
+            t if t.is_pointer_sized() => (self.pointer_size(), self.pointer_size()),
             // (an unsized tail has size 0 and the element's alignment: the tail of `S<[T]>` sits where `S<[T; N]>`'s does)
             Ty::Slice(e) => (0, self.size_align(*e).1),
             Ty::Unit | Ty::Never | Ty::Str | Ty::Dyn(_) | Ty::Param(_) | Ty::ConstArg(_) => (0, 1),
@@ -22192,7 +23152,9 @@ impl Program {
             Ty::ConstArg(n) => n.to_string(),
             Ty::Slice(i) => format!("[{}]", self.tn(*i)),
             Ty::Str => "str".into(),
-            Ty::Dyn(s) => format!("dyn {}", self.dyn_shown(s, true).replace(" (", "(").replace("( ", "(").replace(" )", ")")),
+            // (an object's tokens joined by spaces, `Future < Output = () >`, shown as written: `Future<Output = ()>`)
+            Ty::Dyn(s) if !s.contains(PMARK) && !s.contains(SMARK) => format!("dyn {}", tidy_interned(s)),
+            Ty::Dyn(s) => format!("dyn {}", tidy_type_text(&self.dyn_shown(s, true))),
             Ty::Box(i) => format!("Box<{}>", self.tn(*i)),
             Ty::Assoc(a) => format!("<{}>::{}", self.tn(a.base), crate::ast_types::split_trait_assoc(&a.name).0),
             Ty::Fn(f) => {
@@ -26048,3 +27010,44 @@ mod adt_table_tests {
 
 #[path = "program_penc.rs"]
 mod penc_impl;
+
+/// A trait object's text as rustc shows it, from its tokens as join_tokens joins them (`Future < Output =() >`,
+/// `Fn(u8 , & u16) ->(u8 , u16)`): `Future<Output = ()>`, `Fn(u8, &u16) -> (u8, u16)`
+/// tidy_type_text of an interned object text, once per text (tn shows a `dyn` at each request key)
+fn tidy_interned(s: &'static String) -> &'static str {
+    thread_local! {
+        static TIDY: std::cell::RefCell<FxMap<usize, &'static str>> = std::cell::RefCell::new(FxMap::default());
+    }
+    let k = s as *const String as usize;
+    TIDY.with(|m| {
+        if let Some(&r) = m.borrow().get(&k) {
+            return r;
+        }
+        let r: &'static str = match tidy_type_text(s) {
+            x if x == **s => s.as_str(),
+            x => Box::leak(x.into_boxed_str()),
+        };
+        m.borrow_mut().insert(k, r);
+        r
+    })
+}
+
+fn tidy_type_text(s: &str) -> String {
+    if !s.contains([' ', '=', ',']) && !s.contains("->") {
+        return s.to_string();
+    }
+    let mut t = s.replace(" (", "(").replace("( ", "(").replace(" )", ")");
+    for (a, b) in [(" <", "<"), ("< ", "<"), (" >", ">"), ("& ", "&"), (" ,", ","), (" =", "="), ("= ", "="), (" ::", "::"), (":: ", "::")] {
+        while t.contains(a) {
+            t = t.replace(a, b);
+        }
+    }
+    let t = t.replace(',', ", ").replace("->", " -> ").replace('=', " = ");
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        if !(c == ' ' && (out.is_empty() || out.ends_with(' '))) {
+            out.push(c);
+        }
+    }
+    out.trim_end().to_string()
+}

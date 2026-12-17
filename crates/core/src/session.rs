@@ -180,6 +180,8 @@ pub struct Analysis {
     backend_id: u8,
     /// The target the object is written for (its machine and relocation types)
     pub target: crate::target::Target,
+    /// Function IDs exported from the final Wasm module, before library linkage is applied.
+    wasm_exports: FxSet<u32>,
     /// prelude の先頭の行 (結合したソースの行)
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
@@ -327,6 +329,92 @@ fn blank_comments(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+/// The offset of an item's body: its first `{` outside string and char literals, attributes (`#[doc = "{"]`) and
+/// the brackets of generic arguments and parameters (`W<{ N }>`); the text's length when it has no body. For a text
+/// whose comments are blanked
+fn head_end(s: &str) -> usize {
+    let b = s.as_bytes();
+    // (`array` is the depth at which an array type's length began, `[u8; (1 < 2) as usize]`: its comparisons are no
+    // brackets either)
+    let (mut depth, mut braces, mut array, mut i) = (0usize, 0usize, usize::MAX, 0);
+    while i < b.len() {
+        if matches!(b[i], b'"' | b'\'' | b'r') && let Some(e) = literal_end(b, i) {
+            i = e;
+            continue;
+        }
+        match b[i] {
+            b'{' if depth == 0 => return i,
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            // (a const argument's block, `W<{ A < B }>`: its comparisons are no brackets)
+            _ if braces > 0 => {}
+            b';' if depth > 0 && array == usize::MAX => array = depth,
+            b'<' | b'>' if depth >= array => {}
+            b'(' | b'[' | b'<' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b')' | b']' | b'>' => {
+                if depth == array {
+                    array = usize::MAX;
+                }
+                depth = depth.saturating_sub(1)
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// Whether an item's own attributes set one of the lints to allow, expect or warn: the outer attributes its text starts
+/// with and the inner ones its body starts with (`#[allow(refining_impl_trait)]`, `#![expect(..)]`). Not a mention
+/// elsewhere, such as a string in its body
+fn lint_relaxed(text: &str, lints: &[&str]) -> bool {
+    let relaxes = |attr: &str| {
+        let words: Vec<&str> = attr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        words.iter().any(|w| matches!(*w, "allow" | "expect" | "warn")) && words.iter().any(|w| lints.contains(w))
+    };
+    // (the attributes at the start of s, `#[..]` or `#![..]`, each to its matching `]`)
+    let leading = |s: &str, inner: bool| -> bool {
+        let mut s = s;
+        loop {
+            s = s.trim_start();
+            let Some(rest) = s.strip_prefix(if inner { "#!" } else { "#" }) else { return false };
+            let rest = rest.trim_start();
+            if !rest.starts_with('[') {
+                return false;
+            }
+            let b = rest.as_bytes();
+            let (mut depth, mut i) = (0usize, 0);
+            let end = loop {
+                if i >= b.len() {
+                    return false;
+                }
+                if matches!(b[i], b'"' | b'\'' | b'r') && let Some(e) = literal_end(b, i) {
+                    i = e;
+                    continue;
+                }
+                match b[i] {
+                    b'[' | b'(' | b'{' => depth += 1,
+                    b']' | b')' | b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break i;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            };
+            if relaxes(&rest[..end]) {
+                return true;
+            }
+            s = &rest[end + 1..];
+        }
+    };
+    let body = head_end(text);
+    leading(text, false) || (body < text.len() && leading(&text[body + 1..], true))
+}
+
 /// The end of the `use` declaration whose keyword ends at sb[b]: its `;`, not one in a comment (`use a::{ /* ; */ b };`),
 /// else stop
 fn use_end(sb: &[u8], b: usize, stop: usize) -> usize {
@@ -379,8 +467,12 @@ fn fmt_imports(src: &str, decls: &[(usize, usize)]) -> u8 {
 /// Whether the items' `use` declarations (fn bodies' too) bring std's Borrow into scope: `use std::borrow::Borrow;`,
 /// `.. as _`, `core::borrow::{self, Borrow}`, a glob of a `borrow` path. Not a trait of the program's named Borrow
 /// (Program::borrow_imported)
-fn borrow_imported(src: &str, decls: &[(usize, usize)]) -> bool {
-    use_imports(src, decls, "borrow", |name| u16::from(name == "Borrow")) != 0
+fn borrow_imports(src: &str, decls: &[(usize, usize)]) -> u16 {
+    use_imports(src, decls, "borrow", |name| match name {
+        "Borrow" => 1,
+        "BorrowMut" => 2,
+        _ => 0,
+    })
 }
 
 /// The items' `use` declarations (fn bodies' too): each one's text after `use`, up to its `;` (not one in a comment),
@@ -1047,6 +1139,10 @@ pub struct Options {
     /// wasm32-unknown-unknown: writes the module instead of an ELF object, and does not link (zust_wasm::write_module;
     /// `backend` is then zust_wasm::compile). Session::new makes `target` wasm32 when this is set
     pub module_writer: Option<ModuleWriter>,
+    /// Resolves target-specific static archives before the module's unused functions are stripped.
+    pub module_archive_linker: Option<ModuleArchiveLinker>,
+    /// Module writer used when the linked output carries WIT component type metadata.
+    pub component_module_writer: Option<ModuleWriter>,
     /// The edition (`--edition`, 2021 by default). Only what differs between 2015 and later reads it: the crate root's
     /// own `extern crate std` holds the name `std` in 2015 alone
     pub edition: u16,
@@ -1059,12 +1155,15 @@ pub struct Options {
     pub exits_after: bool,
 }
 
+pub type ModuleFunction = (String, Vec<u8>, Vec<crate::ir::Reloc>, bool);
+pub type ModuleData = (String, Vec<u8>, Vec<(u32, String, i64)>, bool);
 /// Writes the output from the functions and data build.rs lays out (in place of the ELF object)
-pub type ModuleWriter = fn(&[(String, Vec<u8>, Vec<crate::ir::Reloc>, bool)], &[(String, Vec<u8>, Vec<(u32, String, i64)>, bool)]) -> Result<Vec<u8>, String>;
+pub type ModuleWriter = fn(&[ModuleFunction], &[ModuleData]) -> Result<Vec<u8>, String>;
+pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[String], &[&std::path::Path]) -> Result<(), String>;
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
 
@@ -1742,6 +1841,7 @@ impl Session {
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
         let deps_path = path.with_extension("front-deps");
         self.sel.deps.on = true;
+        self.sel.deps.compiler = self.cid;
         self.sel.deps.kept.clear();
         self.sel.deps.used.clear();
         self.sel.deps.fresh = false;
@@ -2659,6 +2759,41 @@ impl Session {
                     if let Some(e) = crate::ast_summary::hidden_lifetimes(&src, it, &adts, &outer) {
                         return Err(e);
                     }
+                }
+            }
+        }
+        // (E0228: object types the context gives no default lifetime, outside bodies: a type argument of a struct or
+        // enum of the program whose parameter has two lifetime bounds, or the value of a binding to a trait given a
+        // lifetime argument. Only an item that writes `dyn` after a `=`, or names such a struct or enum, is read
+        // again)
+        {
+            let mut ambiguous: crate::fxhash::FxMap<&str, Vec<bool>> = Default::default();
+            let mut lt_traits: Vec<&str> = vec![];
+            for sm in &sums[..user_src] {
+                if let Some(r) = sm.adt_regions.as_deref().filter(|r| r.ty_outlives.len() > 1) {
+                    let v: Vec<bool> = sm.adt_generics.iter().map(|n| {
+                        let mut cs: Vec<u8> = r.ty_outlives.iter().filter(|(t, _)| t == n).map(|x| x.1).collect();
+                        cs.sort_unstable();
+                        cs.dedup();
+                        cs.len() > 1
+                    }).collect();
+                    if v.contains(&true) {
+                        for n in sm.structs.iter().map(|s| s.0.as_str()).chain(sm.enums.iter().map(|e| e.0.as_str())) {
+                            ambiguous.insert(n, v.clone());
+                        }
+                    }
+                }
+                if let Some(t) = sm.trait_decl.as_deref().filter(|_| sm.hdr_regions.as_deref().is_some_and(|r| !r.lts.is_empty())) {
+                    lt_traits.push(t);
+                }
+            }
+            for it in &items[..user_src] {
+                let Some(text) = src.get(it.start..it.end).filter(|t| t.contains("dyn")) else { continue };
+                if !bound_dyn(text) && !(!ambiguous.is_empty() && ambiguous.keys().any(|n| names_word(text, n))) {
+                    continue;
+                }
+                if let Some(e) = crate::ast_summary::indeterminate_object_lifetimes(&src, it, &ambiguous, &lt_traits) {
+                    return Err(e);
                 }
             }
         }
@@ -3742,13 +3877,14 @@ impl Session {
             ["allow", "warn", "expect"].iter().any(|a| head.trim_start().strip_prefix(a).is_some_and(|rest| rest.trim_start().starts_with('('))) && !in_text(i)
         });
         let allow_overflowing_literals = lint_allowed("overflowing_literals");
+        let allow_arithmetic_overflow = self.opts.target.is_wasm() && lint_allowed("arithmetic_overflow");
         let allow_implicit_autorefs = lint_allowed("dangerous_implicit_autorefs");
         let layout_lints = (deny_bare, allow_overflowing_literals);
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items));
+        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
@@ -3791,7 +3927,7 @@ impl Session {
         let built = kept.is_none();
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items)
+            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, self.opts.target)
                 .map_err(|e| {
                     // Layout can encounter a generic Self before the const-argument checks.
                     if e.contains("cannot find constant `Self::")
@@ -4065,6 +4201,14 @@ impl Session {
                 }
             }
         }
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+            prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
+        }
+        let scoped_blankets = prog.has_scoped_blanket_methods();
+        if scoped_blankets {
+            prog.trait_import_hoists.clone_from(&marks);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+        }
         prog.disambiguate_numeric_from = disambiguate_numeric_from;
         let own_source = |source: &str| {
             if own_lines == 0 { source.len() } else {
@@ -4184,7 +4328,7 @@ impl Session {
         }
         let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
-            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods()
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets
         {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
@@ -4212,6 +4356,7 @@ impl Session {
             }
         }
         prog.overflow_checks = !self.opts.opt;
+        prog.allow_arithmetic_overflow = allow_arithmetic_overflow;
         prog.deny_unreachable = deny_unreachable;
         prog.variant_binding_levels = binding_levels;
         prog.variant_binding_key = binding_key;
@@ -4221,8 +4366,36 @@ impl Session {
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
-        // (the prelude's constant for the target's Linux ABI: syscall numbers, libc's struct layouts)
-        prog.target = self.opts.target;
+        if prog.target.is_wasm() {
+            // Foreign signatures have no body item, so use the configured prelude's declarations.
+            for (name, _) in sums[user..].iter().flat_map(|summary| &summary.fns).filter(|(_, sig)| sig.is_extern) {
+                let symbol = match name.as_str() {
+                    "__exr_write" => crate::ir::WASM_STD_WRITE,
+                    "__exr_putchar" => crate::ir::WASM_STD_PUTCHAR,
+                    "__exr_fflush" => crate::ir::WASM_STD_FLUSH,
+                    "__exr_exit" => crate::ir::WASM_STD_EXIT,
+                    "__exr_abort" => crate::ir::WASM_STD_ABORT,
+                    _ => continue,
+                };
+                if let Some(&id) = prog.index.get(name) {
+                    let sig = &mut prog.sigs[id as usize];
+                    if sig.is_extern {
+                        sig.symbol = symbol.to_owned();
+                    }
+                }
+            }
+        }
+        if prog.target.is_wasm() && src.contains("wasm_import_module") {
+            for (item, summary) in items.iter().zip(&sums).filter(|(_, summary)| summary.fns.first().is_some_and(|(_, sig)| sig.is_extern)) {
+                let Some(module) = wasm_link_module(&src[item.start..item.end]) else { continue };
+                for (name, _) in &summary.fns {
+                    if let Some(&id) = prog.index.get(name) && prog.sigs[id as usize].is_extern {
+                        let sig = &mut prog.sigs[id as usize];
+                        sig.symbol = crate::ir::wasm_import_symbol(&module, &sig.symbol);
+                    }
+                }
+            }
+        }
         if prog.target.is_aarch64() {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
@@ -4437,7 +4610,31 @@ impl Session {
                 })
                 .collect();
         }
+        // (the keys of the blanket imports, a check's (blanket_check_key) and a fn's (hash_lexical_imports), read the root
+        // crate's scopes of them where one of its items names a method of theirs: kept by the scopes' skeleton
+        // (trait_scopes_by_skeleton), not read again of the whole source each time (root_scopes)
+        if let Some(traits) = prog.blanket_import_traits() {
+            let root_items = (prog.prelude_from as usize).min(items.len()).min(prog.item_crate.len());
+            let named = (0..root_items).any(|item| prog.item_crate[item] == u32::MAX - 1
+                && items[item].idents.iter().any(|&(start, end)| prog.has_scoped_blanket_method(&src[start as usize..end as usize])));
+            if named {
+                let traits: Vec<&str> = traits.iter().map(String::as_str).collect();
+                let scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), dep_part_of(), &crates, &traits);
+                prog.preset_blanket_root_scopes(scopes);
+            }
+        }
         resolve_opaque(&mut prog, &src, &items)?;
+        // (a use of a moved result is borrowck's error, which rustc reports after the type check's: as late_err)
+        let mut moved = None;
+        if let Some(e) = opaque_identity_error(&prog, &src, &items, &ext_items, &mut moved) {
+            return Err(e);
+        }
+        if late_err.is_none() {
+            late_err = moved;
+        }
+        if let Some(e) = unconstrained_try_error(&prog, &src, &items, &ext_items) {
+            return Err(e);
+        }
         // (a const initializer that reads a const two traits give a type, by a path naming neither (E0034): where the
         // program has modules, one of the traits may be out of scope)
         if !prog.has_mods && let Some(err) = prog.ambiguous_const_initializer(&items, &sums, user) {
@@ -4495,7 +4692,12 @@ impl Session {
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
         if src[..user_end].contains("borrow") {
-            prog.borrow_imported = borrow_imported(&src, decls());
+            let imports = borrow_imports(&src, decls());
+            prog.borrow_imported = imports & 1 != 0;
+            if imports & 2 != 0 && src[..user_end].contains("borrow_mut") {
+                prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
+                prog.trait_import_hoists.clone_from(&marks);
+            }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
@@ -4508,6 +4710,18 @@ impl Session {
                 }
             }
         }
+        // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
+        if src[..user_end].contains("async") && src[..user_end].contains("Send")
+            && items[..user].iter().zip(&sums).any(|(item, summary)| {
+                !summary.fns.is_empty()
+                    && item.idents.iter().any(|&(start, end)| {
+                        end - start == 5 && sb.get(start as usize..end as usize) == Some(b"async")
+                    })
+            })
+            && let Some(e) = future_send_error(&prog, &src, &items, &ext_items)
+        {
+            return Err(e);
+        }
         // (a field or an impl's self type that names a struct of the program's whose parameter's bound does not hold:
         // `struct Hoge<K> { s: S<K> }` with `struct S<T: Tr>`)
         // (only when one of them has a bounded parameter)
@@ -4516,9 +4730,11 @@ impl Session {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
-            if let Some(e) = opaque_argument_wf_error(&prog, &sums, &src, &items, user, &ext_items) {
-                return Err(e);
-            }
+        }
+        // (an `impl Trait` given to a bounded parameter of the program's struct: also a bound with arguments, which
+        // adt_bounds leaves out (`struct W<T: Mark<u8>>`), so it has its own gate)
+        if let Some(e) = opaque_argument_wf_error(&prog, &sums, &src, &items, user, &ext_items) {
+            return Err(e);
         }
         if let Some(e) = sized_error(&sums, &src, &items, user, &ext_items) {
             return Err(e);
@@ -4570,7 +4786,7 @@ impl Session {
         if let Some(e) = coherence_leak_error(&sums, &src, &items, user, deny_coherence_leak) {
             return Err(e);
         }
-        if deny_refining && let Some(e) = refining_impl_trait_error(&sums, &src, &items, user) {
+        if deny_refining && let Some(e) = refining_impl_trait_error(&sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
         // (a `Drop` bound or `dyn Drop` where drop_bounds or dyn_drop is denied: the first of the program's items)
@@ -4619,8 +4835,18 @@ impl Session {
             } else {
                 &raw[..end]
             };
-            let Some(preds) = where_preds(head) else { continue };
+            let preds = where_preds(head);
+            if preds.is_none() && sm.impl_trait.as_deref() != Some("Future") {
+                continue;
+            }
             let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+            let future_base = prog.future_impl_base(sm, &gn);
+            let Some(preds) = preds else {
+                if let Some(base) = future_base {
+                    prog.tdb.add_future_where(base, ii, &[], true);
+                }
+                continue;
+            };
             let mut all = true;
             let mut extra = vec![];
             // (the regions of the head, which a subject's codes are of)
@@ -4634,7 +4860,9 @@ impl Session {
                 // lifetimes in its codes, which the region check makes placeholders of)
                 let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
                 let ty = match &hr {
-                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| prog.resolve_g(&t, &gn).ok()),
+                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| {
+                        prog.resolve_impl_bound_ty(&t, &gn, &sm.impl_generics, sm.impl_self_ty.as_ref()).ok()
+                    }),
                     None => None,
                 };
                 let Some(ty) = ty else {
@@ -4662,7 +4890,7 @@ impl Session {
                 };
                 let owned: Vec<String> = bounds.iter().filter(|b| !b.starts_with('\'')).map(|b| unbind(b)).collect();
                 let bs: Vec<&str> = owned.iter().map(|b| b.as_str()).collect();
-                let mut ps = crate::traits::preds_of(&prog, ty, &bs, &gn);
+                let mut ps = crate::traits::impl_where_preds(&prog, ty, &bs, &gn, sm);
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;
                 }
@@ -4675,6 +4903,9 @@ impl Session {
             }
             if !extra.is_empty() || !all {
                 where_other.insert(ii);
+            }
+            if let Some(base) = future_base {
+                prog.tdb.add_future_where(base, ii, &extra, all);
             }
             wheres.push((ii, extra, all));
             where_all.insert(ii, all);
@@ -5458,6 +5689,11 @@ impl Session {
                 return Err(e);
             }
         }
+        let wasm_exports = if self.opts.target.is_wasm() && self.ctx.lib.is_some() {
+            prog.sigs.iter().enumerate().filter_map(|(id, sig)| sig.export.then_some(id as u32)).collect()
+        } else {
+            FxSet::default()
+        };
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {
@@ -5560,17 +5796,37 @@ impl Session {
                 }
             }
         }
-        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty()
-            || deferred_trait_import_key.is_some() || scoped_io_methods).then(|| {
+        // (a check's blanket methods chosen by the imports in scope: what each of the crate's own items that names one
+        // of their methods sees there (Program::blanket_import_key_at_item, as its own key reads it). Not the source's
+        // text, which every edit changes: the check's memo is kept by this key. A dependency's are in its interface)
+        let blanket_check_key = (self.checking && prog.has_scoped_blanket_methods()).then(|| {
+            let mut hash = KeyHasher::new();
+            let root_items = (prog.prelude_from as usize).min(items.len()).min(prog.item_crate.len());
+            for item in (0..root_items).filter(|&item| prog.item_crate[item] == u32::MAX - 1) {
+                if items[item].idents.iter().any(|&(start, end)| prog.has_scoped_blanket_method(&src[start as usize..end as usize])) {
+                    hash.add(&item);
+                    hash.add(&prog.blanket_import_key_at_item(item));
+                }
+            }
+            hash.finish()
+        });
+        let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
+            || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
+            if !prog.borrow_mut_scopes.is_empty() {
+                hash.add(&prog.borrow_mut_scopes);
+            }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
             }
             // (and what the I/O methods' lookup reads of the own source: their traits' import scopes and the blanket
             // traits' block scopes, not the whole source, which every edit changes)
             prog.io_scope_key(None, &mut hash);
+            if let Some(key) = blanket_check_key {
+                hash.add(&key);
+            }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
         });
@@ -5600,7 +5856,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -5749,7 +6005,63 @@ fn merge_declared(prog: &Program, decl: Ty, inf: Ty) -> Ty {
 /// `unreachable!()`), with no `return` anywhere outside closures, nor a call of the fn itself (`me`): its result's uses
 /// may say what the type is (`match foo() { Subtype::Bar => () }` in `loop {}`,
 /// borrowck/opaque-types-patterns-subtyping-ice-104779.rs)
-fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
+/// A written type with no reference, trait object, fn pointer, `impl` or lifetime argument in it (`()`, `u8`,
+/// `Vec<(u8, String)>`)
+/// Whether each `let` of the fn's own call names the fn's lifetime parameters, in order, as its lifetime arguments
+/// (`bar::<'a>()` in `fn bar<'a: 'a>()`), and there is one
+fn own_lifetime_self_calls(f: &ItemFn, me: &str) -> bool {
+    use crate::parse::{Expr, GArg, GParam, Stmt};
+    let own: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+        GParam::Lifetime(l) => Some(l.as_str()),
+        _ => None,
+    }).collect();
+    let mut calls = f.block.stmts.iter().filter_map(|st| match st {
+        Stmt::Let(_, _, Some(Expr::Call(c, _)), None, _) => match &**c {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me => Some(&p.segs[0].args),
+            _ => None,
+        },
+        _ => None,
+    }).peekable();
+    !own.is_empty() && calls.peek().is_some() && calls.all(|args| {
+        let named: Vec<&str> = args.iter().filter_map(|a| match a {
+            GArg::Lifetime(l) => Some(l.as_str()),
+            _ => None,
+        }).collect();
+        named == own
+    })
+}
+
+/// Where the first `let` of the fn's own call starts
+fn first_self_call_let(f: &ItemFn, me: &str) -> Option<crate::parse::Pos> {
+    use crate::parse::{Expr, Stmt};
+    f.block.stmts.iter().find_map(|st| match st {
+        Stmt::Let(_, Some(_), Some(Expr::Call(c, _)), None, at) => match &**c {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == me && at.line != 0 => Some(*at),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn region_free(t: &crate::parse::Ty, depth: u32) -> bool {
+    use crate::parse::{GArg, Ty};
+    depth < 16
+        && match t {
+            Ty::Path(None, p) => p.segs.iter().all(|s| {
+                s.fn_args.is_none() && s.args.iter().all(|a| match a {
+                    GArg::Ty(t) | GArg::Bind(_, t) => region_free(t, depth + 1),
+                    GArg::Lifetime(_) => false,
+                    GArg::Const(_) => true,
+                })
+            }),
+            Ty::Slice(t) | Ty::Array(t, _) => region_free(t, depth + 1),
+            Ty::Tuple(ts) => ts.iter().all(|t| region_free(t, depth + 1)),
+            Ty::Never => true,
+            _ => false,
+        }
+}
+
+fn diverging_tail(b: &crate::parse::Block, me: &str, self_calls: bool) -> bool {
     use crate::parse::{Expr, Stmt};
     fn any(e: &Expr, hit: &dyn Fn(&Expr) -> bool, depth: u32) -> bool {
         if depth > 64 || hit(e) {
@@ -5770,7 +6082,7 @@ fn diverging_tail(b: &crate::parse::Block, me: &str) -> bool {
         Stmt::Item(_) => false,
     };
     let calls_me = |e: &Expr| matches!(e, Expr::Call(callee, _) if matches!(&**callee, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == me)));
-    if b.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Return(..)) || calls_me(e))) {
+    if b.stmts.iter().any(|st| stmt_any(st, &|e| matches!(e, Expr::Return(..)) || !self_calls && calls_me(e))) {
         return false;
     }
     match b.stmts.last() {
@@ -5887,10 +6199,18 @@ fn other_self_instance(f: &ItemFn, me: &str, targs: &[crate::parse::GArg], args:
 /// Whether a pattern in the block `b` (a `let`'s, an `if let`'s, a `for`'s, a `match` arm's, a closure parameter's)
 /// binds the name `n`
 fn binds_name(b: &crate::parse::Block, n: &str) -> bool {
+    binds_name_outside(b, n, std::ptr::null())
+}
+
+/// binds_name, not looking into the expression `skip` (a closure whose own bindings are not the block's)
+fn binds_name_outside(b: &crate::parse::Block, n: &str, skip: *const crate::parse::Expr) -> bool {
     use crate::parse::{Expr, Stmt};
-    fn walk(e: &Expr, n: &str, depth: u32) -> bool {
+    fn walk(e: &Expr, n: &str, skip: *const Expr, depth: u32) -> bool {
         if depth > 64 {
             return true;
+        }
+        if std::ptr::eq(e, skip) {
+            return false;
         }
         let here = match e {
             Expr::Let(p, _) | Expr::For(_, p, _, _) => crate::ast_closure::pat_binds_name_pub(p, n),
@@ -5902,26 +6222,32 @@ fn binds_name(b: &crate::parse::Block, n: &str) -> bool {
             return true;
         }
         match e {
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, depth + 1),
-            Expr::While(_, c, b) | Expr::For(_, _, c, b) => walk(c, n, depth + 1) || block(b, n, depth + 1),
-            Expr::If(c, t, x) => walk(c, n, depth + 1) || block(t, n, depth + 1) || x.as_ref().is_some_and(|x| walk(x, n, depth + 1)),
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, n, skip, depth + 1),
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => walk(c, n, skip, depth + 1) || block(b, n, skip, depth + 1),
+            Expr::If(c, t, x) => walk(c, n, skip, depth + 1) || block(t, n, skip, depth + 1) || x.as_ref().is_some_and(|x| walk(x, n, skip, depth + 1)),
             _ => {
                 let mut r = false;
-                crate::ast_closure::each_child_pub(e, &mut |x| r = r || walk(x, n, depth + 1));
+                crate::ast_closure::each_child_pub(e, &mut |x| r = r || walk(x, n, skip, depth + 1));
                 r
             }
         }
     }
-    fn block(b: &crate::parse::Block, n: &str, depth: u32) -> bool {
+    fn block(b: &crate::parse::Block, n: &str, skip: *const Expr, depth: u32) -> bool {
         b.stmts.iter().any(|st| match st {
             Stmt::Let(p, _, init, els, _) => {
-                crate::ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|e| walk(e, n, depth)) || els.as_ref().is_some_and(|b| block(b, n, depth))
+                crate::ast_closure::pat_binds_name_pub(p, n) || init.as_ref().is_some_and(|e| walk(e, n, skip, depth)) || els.as_ref().is_some_and(|b| block(b, n, skip, depth))
             }
-            Stmt::Expr(e, _) => walk(e, n, depth),
+            Stmt::Expr(e, _) => walk(e, n, skip, depth),
             Stmt::Item(_) => false,
         })
     }
-    block(b, n, 0)
+    block(b, n, skip, 0)
+}
+
+/// Whether a pattern of the fn `f`, a parameter's or one in its body (binds_name), binds the name `n`: a call `n(..)`
+/// in it may then be of the local, not of the item
+fn pattern_shadows(f: &ItemFn, n: &str) -> bool {
+    !n.contains("::") && (f.sig.params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, n)) || binds_name(&f.block, n))
 }
 
 /// The fn `f` (named `me`, generic) gives its own result for other arguments (each instance's type the next one's):
@@ -6302,7 +6628,8 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     {
         prog.opaque_ref_captures.insert(id);
     }
-    let Some(crate::parse::Ty::Impl(bs)) = ret else { return };
+    let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
     if st != 0 {
@@ -6357,6 +6684,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
     }
     if prog.opaque.is_empty() {
         return Ok(());
+    }
+    if let Some(e) = opaque_auto_trait_cycle(prog, src, items) {
+        return Err(e);
     }
     let ids = prog.opaque.clone();
     // A forward call sees an unknown result until its opaque body is inferred.
@@ -6432,9 +6762,11 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         (Some(at), m) => format!("{}:{}: {m}", it.line + at.line as usize - 1, at.col + 1),
                     });
                 }
-                let holed = f.sig.ret.as_ref().and_then(|t| match t {
-                    crate::parse::Ty::Impl(_) => crate::ast_summary::opaque_fn_type(t).map(|_| t.clone()),
-                    _ => Some(opaque_holes(t)),
+                // (an `impl` result kept as written, its bindings what each instance's body is inferred with: `fn
+                // k<T>() -> impl Iterator<Item = u8> { std::iter::empty() }` is `Empty<u8>`)
+                let holed = f.sig.ret.as_ref().map(|t| match t {
+                    crate::parse::Ty::Impl(_) => t.clone(),
+                    _ => opaque_holes(t),
                 });
                 prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
@@ -6480,6 +6812,22 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 Some(crate::parse::Stmt::Expr(crate::parse::Expr::Macro(p, _, _), _)) => {
                     matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable"))
                 }
+                // The unit fallback applies when inference has no value for
+                // the call. An explicit return can give a closure with no
+                // tail expression a concrete result.
+                Some(crate::parse::Stmt::Expr(crate::parse::Expr::Call(callee, args), false))
+                    if args.is_empty() && r.is_none_or(|ty| matches!(ty, Ty::Unit | Ty::Never) || has_hole_ty(ty)) =>
+                {
+                    let mut callee = &**callee;
+                    while let crate::parse::Expr::Paren(inner) = callee {
+                        callee = inner;
+                    }
+                    matches!(callee, crate::parse::Expr::Closure(_, params, None, body, _) if params.is_empty() && match &**body {
+                        crate::parse::Expr::Block(_, _, b) => !matches!(b.stmts.last(), Some(crate::parse::Stmt::Expr(_, false))),
+                        crate::parse::Expr::Tuple(v) => v.is_empty(),
+                        _ => false,
+                    })
+                }
                 _ => false,
             };
             let no_value = no_value || unit_tail;
@@ -6506,9 +6854,14 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 let written = (f.sig.recv.is_some(), f.sig.params.as_slice(), f.sig.ret.as_ref());
                 complete(crate::ast_infer::infer_opaque_return(prog, written, &f.block, &sig, &env, decl, id))
             };
-            let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_fn_type).is_some() {
+            // (an `Into<X>` bound gives the hidden type's untyped literals their types, `impl Into<[u8; 1]> { [99] }`:
+            // ast_infer's constrain_opaque_return)
+            let into_bound = matches!(&f.sig.ret, Some(crate::parse::Ty::Impl(bs)) if bs.iter().any(|b| {
+                matches!(b, crate::parse::Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Into" && !s.args.is_empty()))
+            })) && !prog.tdb.user.contains("Into") && !prog.tdb.user.contains("From");
+            let resolved = if f.sig.ret.as_ref().and_then(crate::ast_summary::opaque_callable_hint).is_some() {
                 infer_with_bounds()
-            } else if deref_bound.is_some() {
+            } else if deref_bound.is_some() || into_bound {
                 infer_with_bounds().or_else(|| complete(r))
             } else {
                 complete(r).or_else(infer_with_bounds)
@@ -6548,9 +6901,17 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 _ => false,
             }
         }
-        if f.block.stmts.len() == 1 && matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_)))
-            && let Some(crate::parse::Stmt::Expr(e, false)) = f.block.stmts.last()
-            && only_self(e, &me, 0)
+        // (or that binds it first, `let x = f(); x`)
+        let let_tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+            [crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, false, n, None), None, Some(init), None, _),
+                crate::parse::Stmt::Expr(crate::parse::Expr::Path(None, p), false)] => {
+                p.segs.len() == 1 && p.segs[0].name == *n && only_self(init, &me, 0)
+            }
+            _ => false,
+        };
+        if matches!(f.sig.ret, Some(crate::parse::Ty::Impl(_)))
+            && (f.block.stmts.len() == 1 && matches!(f.block.stmts.last(), Some(crate::parse::Stmt::Expr(e, false)) if only_self(e, &me, 0))
+                || let_tail(&f.block))
         {
             prog.sigs[id as usize].ret = Ty::Unit;
             done[k] = true;
@@ -6558,7 +6919,31 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         // (a body that only diverges, `loop {}` with no `break` or `panic!()` as its tail and no `return`: the
         // diverging type's fallback, `()` before edition 2024 and `!` from it (`fn f() -> impl Display { loop {} }` is
         // E0277 for `()` in 2021, accepted in 2024; impl-trait/in-trait/sibling-function-constraint.rs))
-        if !done[k] && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret && diverging_tail(&f.block, &me) {
+        // (one that diverges after a use of its own result that a written type takes, `let _: () = foo::<'a>(); loop
+        // {}`: that type (impl-trait/defining-use-uncaptured-non-universal-region.rs))
+        if !done[k] && let Some(ret @ crate::parse::Ty::Impl(_)) = &f.sig.ret
+            && diverging_tail(&f.block, &me, true)
+            && let Some(t) = self_use_hidden(&f, &me, ret)
+        {
+            // (a type that names no region, or one whose calls name the fn's own lifetimes, `let _: *mut &'a () =
+            // bar::<'a>();`; another, `let _: &'a u8 = foo(x);` with the call's lifetime inferred or `foo::<'static>()`,
+            // is rustc's "concrete type differs from previous defining opaque type use" at that `let`)
+            if region_free(&t, 0) || own_lifetime_self_calls(&f, &me) {
+                if let Ok(syn) = crate::ast_types::tysyn(&t, None)
+                    && let Ok(t) = prog.resolve_env(&syn, &TyEnv { self_sid: prog.sigs[id as usize].impl_of, params: vec![], self_ty: prog.sigs[id as usize].self_ty })
+                    && !prog.has_param(t) && !has_hole_ty(t)
+                {
+                    prog.sigs[id as usize].ret = t;
+                    done[k] = true;
+                }
+            } else if let Some(at) = first_self_call_let(&f, &me)
+                && f.sig.generics.params.iter().any(|g| matches!(g, crate::parse::GParam::Lifetime(_)))
+            {
+                let it = &items[ii as usize];
+                return Err(format!("{}:{}: concrete type differs from previous defining opaque type use", it.line + at.line as usize - 1, at.col + 1));
+            }
+        }
+        if !done[k] && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret && diverging_tail(&f.block, &me, false) {
             // (`!` implements few traits: `-> impl Add<u32>` of `unimplemented!()` is "cannot add `u32` to `!`" at the
             // signature in 2024 (impl-trait/return-never-type.rs); before 2024 the fallback is `()`, and a bound `()`
             // lacks is E0277 for it while one only `()` has (`impl Default`) is the deny-by-default lint
@@ -6643,6 +7028,2630 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
     Ok(())
 }
 
+/// The position of the `i`th argument of a call whose callee's path starts at `callee`, in the text `raw` (an item's,
+/// line 1 its first) the positions are of: the argument's first token, where rustc's span of it starts (the `(` of a
+/// tuple, the `&` of a borrow)
+fn call_arg_start(raw: &str, callee: crate::parse::Pos, i: usize) -> Option<crate::parse::Pos> {
+    let b = raw.as_bytes();
+    let line_start: usize = raw.split_inclusive('\n').take((callee.line as usize).checked_sub(1)?).map(str::len).sum();
+    let mut k = line_start + callee.col as usize;
+    // (the call's `(`, after the path and a turbofish)
+    let mut angle = 0i32;
+    loop {
+        match *b.get(k)? {
+            b'<' => angle += 1,
+            b'>' => angle -= 1,
+            b'(' if angle <= 0 => break,
+            b';' | b'{' | b'}' | b')' => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    k += 1;
+    let mut n = 0;
+    loop {
+        while b.get(k)?.is_ascii_whitespace() {
+            k += 1;
+        }
+        if n == i {
+            break;
+        }
+        // (to the `,` after this argument)
+        let mut depth = 0i32;
+        loop {
+            let c = *b.get(k)?;
+            if matches!(c, b'"' | b'\'' | b'r') && let Some(e) = literal_end(b, k) {
+                k = e;
+                continue;
+            }
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => return None,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        k += 1;
+        n += 1;
+    }
+    if matches!(b.get(k), Some(b')') | None) {
+        return None;
+    }
+    let before = raw.get(..k)?;
+    let line = before.matches('\n').count() + 1;
+    let col = k - before.rfind('\n').map_or(0, |j| j + 1);
+    Some(crate::parse::Pos { line: line as u32, col: col as u32 })
+}
+
+/// rustc's errors for an auto trait (`Send`, `Sync`, ...) of another fn's `impl Trait` result that a fn's body needs
+/// (`send(cycle2())` with `fn send<T: Send>(_: T)`): the bound leaks the hidden type, so rustc computes that result's
+/// type, which type-checks its fn's body, first. A body that needs it of a result whose fn's body needs it (directly or
+/// through a hidden type that is another fn's result) of one being computed is E0391 "cycle detected when computing
+/// type of opaque" at that result's `impl`, rustc computing the results' types in item order; a body that needs it of
+/// its own fn's result, in its defining scope, is E0283 "type annotations needed: cannot satisfy `impl Clone: Send`" at
+/// the argument (impl-trait/auto-trait-leakage/auto-trait-leak.rs). Read: the program's free fns with a plain `->
+/// impl Bounds` result, and arguments at parameters whose type is a type parameter with the auto trait as a bound or
+/// an `impl` of it, by the result's call, `.clone()`, a tuple, `Some(..)` / `Ok(..)` / `Err(..)` / `Box::new(..)`, a
+/// shared borrow (`Sync` for `Send`) or a local bound to one. A result whose bounds give the auto trait leaks nothing
+fn opaque_auto_trait_cycle(prog: &Program, src: &str, items: &[SrcItem]) -> Option<String> {
+    use crate::parse::{Bound, Expr, GParam, Pos, Stmt, Ty as P};
+    const AUTO: [&str; 5] = ["Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"];
+    if !AUTO.iter().any(|a| src.contains(a)) {
+        return None;
+    }
+    struct Op {
+        id: u32,
+        ii: usize,
+        f: ItemFn,
+        bounds: Vec<String>,
+        text: String,
+    }
+    let mut ops: Vec<Op> = prog.opaque.iter().filter_map(|&id| {
+        let sig = prog.sigs.get(id as usize)?;
+        if sig.impl_of.is_some() || sig.self_ty.is_some() {
+            return None;
+        }
+        let ii = prog.item_of.get(id as usize).copied().flatten()? as usize;
+        let f = parse_fn(src, items.get(ii)?).ok()??;
+        if f.sig.quals.iter().any(|q| q == "async" || q == crate::parse::OPAQUE_FUTURE) {
+            return None;
+        }
+        let (text, bounds) = match &f.sig.ret {
+            Some(t @ P::Impl(bs)) => (crate::parse::ty_text(t), crate::ast_summary::bound_names(bs).ok()?.iter().map(|b| {
+                let base = b.split(['<', '(']).next().unwrap_or(b).trim();
+                base.rsplit("::").next().unwrap_or(base).to_string()
+            }).collect()),
+            _ => return None,
+        };
+        Some(Op { id, ii, f, bounds, text })
+    }).collect();
+    if ops.is_empty() {
+        return None;
+    }
+    ops.sort_by_key(|o| o.ii);
+    let by_name: FxMap<&str, usize> = ops.iter().enumerate().map(|(k, o)| (prog.names[o.id as usize].as_str(), k)).collect();
+    let autos = |bs: &[Bound]| -> Vec<&'static str> {
+        bs.iter().filter_map(|b| match b {
+            Bound::Trait(_, p) => p.segs.last().and_then(|s| AUTO.iter().find(|a| **a == s.name).copied()),
+            Bound::Lifetime(_) => None,
+        }).collect()
+    };
+    // (the auto traits each parameter of the program's free fn `name` asks of its argument)
+    let auto_params = |name: &str| -> Vec<Vec<&'static str>> {
+        let Some(&g) = prog.index.get(name) else { return vec![] };
+        let Some(sig) = prog.sigs.get(g as usize) else { return vec![] };
+        let Some(it) = prog.item_of.get(g as usize).copied().flatten().and_then(|ii| items.get(ii as usize)) else { return vec![] };
+        if sig.impl_of.is_some() || sig.self_ty.is_some() {
+            return vec![];
+        }
+        let Some(f) = parse_fn(src, it).ok().flatten() else { return vec![] };
+        f.sig.params.iter().map(|(_, t)| match t {
+            P::Impl(bs) => autos(bs),
+            P::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                let n = &p.segs[0].name;
+                let mut v: Vec<&'static str> = f.sig.generics.params.iter().filter_map(|g| match g {
+                    GParam::Ty(m, bs, _) if m == n => Some(autos(bs)),
+                    _ => None,
+                }).flatten().collect();
+                for (subject, bs) in &f.sig.generics.preds {
+                    if let P::Path(None, q) = subject && q.segs.len() == 1 && q.segs[0].name == *n {
+                        v.extend(autos(bs));
+                    }
+                }
+                v
+            }
+            _ => vec![],
+        }).collect()
+    };
+    struct Walk<'a> {
+        by_name: &'a FxMap<&'a str, usize>,
+        ops: &'a [Op],
+        // (the locals in scope: a call of one's name is the local's, not the fn's)
+        bound: Vec<String>,
+        // (the fn's text, which the positions of its body are in)
+        raw: &'a str,
+        env: FxMap<String, Vec<(usize, bool)>>,
+        // (the results whose auto traits the body needs, in its order: the result, the argument, the trait)
+        sites: Vec<(usize, Pos, &'static str)>,
+        cache: FxMap<String, Vec<Vec<&'static str>>>,
+        // (the results the fn's `return`s give, the closures and `async` blocks the walk is in, and the values of
+        // blocks whose `let`s went out of scope)
+        held: Vec<(usize, bool)>,
+        closure: u32,
+        tails: FxMap<*const crate::parse::Block, Vec<(usize, bool)>>,
+    }
+    impl Walk<'_> {
+        // (the results the value of `e` holds, each with whether behind a shared borrow)
+        fn sources(&self, e: &Expr, under_ref: bool, out: &mut Vec<(usize, bool)>, depth: u32) {
+            if depth > 32 {
+                return;
+            }
+            match e {
+                Expr::Call(c, args) => {
+                    let Expr::Path(None, p) = &**c else { return };
+                    let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    if let Some(&k) = self.by_name.get(name.as_str()).filter(|_| !self.bound.contains(&name)) {
+                        out.push((k, under_ref));
+                    } else if matches!(name.as_str(), "Some" | "Ok" | "Err" | "Box::new" | "Option::Some" | "Result::Ok" | "Result::Err") {
+                        for a in args {
+                            self.sources(a, under_ref, out, depth + 1);
+                        }
+                    }
+                }
+                Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() => {
+                    let mut v = vec![];
+                    self.sources(x, false, &mut v, depth + 1);
+                    out.extend(v.into_iter().filter(|&(k, r)| !r && self.ops[k].bounds.iter().any(|b| b == "Clone")).map(|(k, _)| (k, under_ref)));
+                }
+                Expr::Paren(x) => self.sources(x, under_ref, out, depth + 1),
+                Expr::Ref(m, x) => self.sources(x, under_ref || !*m, out, depth + 1),
+                Expr::Tuple(xs) | Expr::Array(xs) => {
+                    for x in xs {
+                        self.sources(x, under_ref, out, depth + 1);
+                    }
+                }
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                    if let Some(v) = self.env.get(&p.segs[0].name) {
+                        out.extend(v.iter().map(|&(k, r)| (k, r || under_ref)));
+                    }
+                }
+                Expr::Block(None, false, b) => {
+                    // (a block whose `let`s went out of scope: its tail's, read before they did)
+                    if let Some(v) = self.tails.get(&(b as *const crate::parse::Block)) {
+                        out.extend(v.iter().map(|&(k, r)| (k, r || under_ref)));
+                    } else if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                        self.sources(t, under_ref, out, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // (the locals a pattern binds, in scope and out of the environment until `undo` puts them back)
+        fn hide(&mut self, p: &Pat, undo: &mut Vec<(String, Option<Vec<(usize, bool)>>)>) {
+            crate::ast_closure::pat_idents(p, &mut self.bound);
+            let names: Vec<String> = self.env.iter().filter(|(n, v)| !v.is_empty() && crate::ast_closure::pat_binds_name_pub(p, n)).map(|(n, _)| n.clone()).collect();
+            for n in names {
+                let old = self.env.insert(n.clone(), vec![]);
+                undo.push((n, old));
+            }
+        }
+        fn restore(&mut self, undo: Vec<(String, Option<Vec<(usize, bool)>>)>) {
+            for (n, old) in undo.into_iter().rev() {
+                match old {
+                    Some(v) => self.env.insert(n, v),
+                    None => self.env.remove(&n),
+                };
+            }
+        }
+        // (a block's statements; one nested in the body (`scoped`) takes its `let`s out of scope at its end)
+        fn block(&mut self, b: &crate::parse::Block, params: &dyn Fn(&str) -> Vec<Vec<&'static str>>, depth: u32, scoped: bool) {
+            let (mut undo, mark) = (vec![], self.bound.len());
+            for st in &b.stmts {
+                match st {
+                    Stmt::Let(pat, ty, init, els, _) => {
+                        if let Some(e) = init {
+                            self.expr(e, params, depth);
+                        }
+                        if let Some(b) = els {
+                            self.block(b, params, depth, true);
+                        }
+                        if let Pat::Ident(by_ref, m, n, None) = pat {
+                            let mut v = vec![];
+                            if ty.is_none() && let Some(e) = init {
+                                // (`let ref x = ..` binds a reference to the value)
+                                self.sources(e, *by_ref && !*m, &mut v, 0);
+                            }
+                            let old = self.env.insert(n.clone(), v);
+                            undo.push((n.clone(), old));
+                            self.bound.push(n.clone());
+                        } else {
+                            self.hide(pat, &mut undo);
+                        }
+                    }
+                    Stmt::Expr(e, _) => self.expr(e, params, depth),
+                    Stmt::Item(_) => {}
+                }
+            }
+            if scoped && !undo.is_empty() {
+                if let Some(Stmt::Expr(t, false)) = b.stmts.last() {
+                    let mut v = vec![];
+                    self.sources(t, false, &mut v, 0);
+                    if !v.is_empty() {
+                        self.tails.insert(b as *const crate::parse::Block, v);
+                    }
+                }
+                self.restore(undo);
+            }
+            if scoped {
+                self.bound.truncate(mark);
+            }
+        }
+        fn unhide(&mut self, undo: Vec<(String, Option<Vec<(usize, bool)>>)>, mark: usize) {
+            self.restore(undo);
+            self.bound.truncate(mark);
+        }
+        fn expr(&mut self, e: &Expr, params: &dyn Fn(&str) -> Vec<Vec<&'static str>>, depth: u32) {
+            if depth > 64 {
+                return;
+            }
+            match e {
+                // (an `async` block's or a closure's `return` is its own)
+                Expr::Block(_, true, b) => {
+                    self.closure += 1;
+                    self.block(b, params, depth + 1, true);
+                    self.closure -= 1;
+                    return;
+                }
+                Expr::Closure(_, ps, _, body, _) => {
+                    let (mut undo, mark) = (vec![], self.bound.len());
+                    for (p, _) in ps {
+                        self.hide(p, &mut undo);
+                    }
+                    self.closure += 1;
+                    self.expr(body, params, depth + 1);
+                    self.closure -= 1;
+                    self.unhide(undo, mark);
+                    return;
+                }
+                Expr::Block(_, false, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b, params, depth + 1, true),
+                Expr::If(c, t, x) => {
+                    // (an `if let`'s bindings, in scope in its block)
+                    let (mut undo, mark) = (vec![], self.bound.len());
+                    self.expr(c, params, depth + 1);
+                    let mut lets = vec![&**c];
+                    while let Some(c) = lets.pop() {
+                        match c {
+                            Expr::Let(p, _) => self.hide(p, &mut undo),
+                            Expr::Binary(op, l, r, _) if op == "&&" => lets.extend([&**l, &**r]),
+                            Expr::Paren(x) => lets.push(x),
+                            _ => {}
+                        }
+                    }
+                    self.block(t, params, depth + 1, true);
+                    self.unhide(undo, mark);
+                    if let Some(x) = x {
+                        self.expr(x, params, depth + 1);
+                    }
+                    return;
+                }
+                Expr::While(_, c, b) => {
+                    self.expr(c, params, depth + 1);
+                    let (mut undo, mark) = (vec![], self.bound.len());
+                    if let Expr::Let(p, _) = &**c {
+                        self.hide(p, &mut undo);
+                    }
+                    self.block(b, params, depth + 1, true);
+                    self.unhide(undo, mark);
+                    return;
+                }
+                Expr::For(_, p, c, b) => {
+                    self.expr(c, params, depth + 1);
+                    let (mut undo, mark) = (vec![], self.bound.len());
+                    self.hide(p, &mut undo);
+                    self.block(b, params, depth + 1, true);
+                    self.unhide(undo, mark);
+                    return;
+                }
+                Expr::Match(x, arms) => {
+                    self.expr(x, params, depth + 1);
+                    for a in arms {
+                        let (mut undo, mark) = (vec![], self.bound.len());
+                        self.hide(&a.pat, &mut undo);
+                        if let Some(g) = &a.guard {
+                            self.expr(g, params, depth + 1);
+                        }
+                        self.expr(&a.body, params, depth + 1);
+                        self.unhide(undo, mark);
+                    }
+                    return;
+                }
+                // (a value the fn returns, read where it does)
+                Expr::Return(Some(x), _) if self.closure == 0 => {
+                    let mut v = vec![];
+                    self.sources(x, false, &mut v, 0);
+                    self.held.extend(v);
+                }
+                Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
+                    let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    if !self.cache.contains_key(&name) {
+                        self.cache.insert(name.clone(), params(&name));
+                    }
+                    let wanted = if self.bound.contains(&name) { vec![] } else { self.cache[&name].clone() };
+                    for (i, (a, traits)) in args.iter().zip(&wanted).enumerate() {
+                        if traits.is_empty() {
+                            continue;
+                        }
+                        let mut v = vec![];
+                        self.sources(a, false, &mut v, 0);
+                        // (rustc's span: the argument's, the borrowed value's for a borrow's auto trait, `&cycle()`)
+                        let start = call_arg_start(self.raw, p.pos, i).unwrap_or_else(|| crate::parse::expr_pos(a));
+                        for (k, r) in v {
+                            for &tr in traits {
+                                // (`&T` is `Send` when `T` is `Sync`, `UnwindSafe` when it is `RefUnwindSafe`, and always `Unpin`)
+                                let tr = match (r, tr) {
+                                    (false, tr) => tr,
+                                    (true, "Send" | "Sync") => "Sync",
+                                    (true, "UnwindSafe" | "RefUnwindSafe") => "RefUnwindSafe",
+                                    (true, _) => continue,
+                                };
+                                if !self.ops[k].bounds.iter().any(|b| b == tr) {
+                                    self.sites.push((k, if r { crate::parse::expr_pos(a) } else { start }, tr));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |x| self.expr(x, params, depth + 1));
+        }
+    }
+    // (each result's needs, and the results its hidden type holds)
+    let mut sites = Vec::with_capacity(ops.len());
+    let mut leaks = Vec::with_capacity(ops.len());
+    for o in &ops {
+        let mut bound = vec![];
+        for (p, _) in &o.f.sig.params {
+            crate::ast_closure::pat_idents(p, &mut bound);
+        }
+        let mut w = Walk {
+            by_name: &by_name,
+            ops: &ops,
+            bound,
+            raw: items.get(o.ii).and_then(|it| src.get(it.start..it.end)).unwrap_or(""),
+            env: FxMap::default(),
+            sites: vec![],
+            cache: FxMap::default(),
+            held: vec![],
+            closure: 0,
+            tails: FxMap::default(),
+        };
+        w.block(&o.f.block, &auto_params, 0, false);
+        let mut held = std::mem::take(&mut w.held);
+        if let Some(Stmt::Expr(t, false)) = o.f.block.stmts.last() {
+            w.sources(t, false, &mut held, 0);
+        }
+        let mut held: Vec<usize> = held.into_iter().map(|(k, _)| k).collect();
+        held.sort_unstable();
+        held.dedup();
+        sites.push(w.sites);
+        leaks.push(held);
+    }
+    if sites.iter().all(Vec::is_empty) {
+        return None;
+    }
+    enum Found {
+        Cycle(usize),
+        Ambiguous(usize, Pos, usize, &'static str),
+    }
+    struct Dfs<'a> {
+        ops: &'a [Op],
+        sites: &'a [Vec<(usize, Pos, &'static str)>],
+        leaks: &'a [Vec<usize>],
+        state: Vec<u8>,
+    }
+    impl Dfs<'_> {
+        // (computing the type of result `o`: its fn's body's needs)
+        fn visit(&mut self, o: usize) -> Option<Found> {
+            self.state[o] = 1;
+            for &(t, at, tr) in &self.sites[o] {
+                let mut seen = vec![false; self.state.len()];
+                if let Some(x) = self.need(t, o, at, tr, &mut seen) {
+                    return Some(x);
+                }
+            }
+            self.state[o] = 2;
+            None
+        }
+        // (the auto trait `tr` of result `t`, which the body of `owner` needs at `at`; `seen`, the results whose hidden
+        // types this need has gone through)
+        fn need(&mut self, t: usize, owner: usize, at: Pos, tr: &'static str, seen: &mut Vec<bool>) -> Option<Found> {
+            if std::mem::replace(&mut seen[t], true) {
+                return None;
+            }
+            if t == owner {
+                return Some(Found::Ambiguous(owner, at, t, tr));
+            }
+            match self.state[t] {
+                1 => return Some(Found::Cycle(t)),
+                0 => {
+                    if let Some(x) = self.visit(t) {
+                        return Some(x);
+                    }
+                }
+                _ => {}
+            }
+            // (a result whose bounds give the trait leaks nothing: `-> impl Clone + Send`)
+            let ops = self.ops;
+            for &l in self.leaks[t].iter().filter(|&&l| !ops[l].bounds.iter().any(|b| b == tr)) {
+                if let Some(x) = self.need(l, owner, at, tr, seen) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+    }
+    let mut dfs = Dfs { ops: &ops, sites: &sites, leaks: &leaks, state: vec![0; ops.len()] };
+    let found = (0..ops.len()).find_map(|o| if dfs.state[o] == 0 { dfs.visit(o) } else { None })?;
+    match found {
+        Found::Ambiguous(owner, at, t, tr) => {
+            let it = &items[ops[owner].ii];
+            let line = it.line + at.line as usize - 1;
+            Some(format!("{}:{}: type annotations needed: cannot satisfy `{}: {tr}` (E0283)", crate::prep::hoisted_line(src, line).unwrap_or(line), at.col + 1, ops[t].text))
+        }
+        Found::Cycle(t) => {
+            // (at the result's `impl`: the first after the parameters' `)` and the `->`)
+            let it = &items[ops[t].ii];
+            let raw = src.get(it.start..it.end)?;
+            let head = &raw[..head_end(raw)];
+            let name_at = it.idents.iter().position(|&(a, b)| src.get(a as usize..b as usize) == Some("fn"))
+                .and_then(|k| it.idents.get(k + 1)).map(|&(_, b)| (b as usize).saturating_sub(it.start))?;
+            let hb = head.as_bytes();
+            let (mut i, mut angle, mut paren, mut close) = (name_at, 0i32, 0i32, None);
+            while i < hb.len() {
+                match hb[i] {
+                    b'-' if hb.get(i + 1) == Some(&b'>') => i += 1,
+                    b'<' if paren == 0 => angle += 1,
+                    b'>' if paren == 0 => angle -= 1,
+                    b'(' if angle == 0 => paren += 1,
+                    b')' if angle == 0 => {
+                        paren -= 1;
+                        if paren == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let arrow = close? + head[close?..].find("->")?;
+            let imp = arrow + head[arrow..].find("impl")?;
+            let abs = it.start + imp;
+            let col = abs - src[..abs].rfind('\n').map_or(0, |k| k + 1) + 1;
+            let line = it.line + raw[..imp].matches('\n').count();
+            Some(format!("{}:{col}: cycle detected when computing type of opaque `{}::{{opaque#0}}` (E0391)", crate::prep::hoisted_line(src, line).unwrap_or(line), prog.names[ops[t].id as usize]))
+        }
+    }
+}
+
+/// rustc's E0308 for an `impl Trait` result where another type is wanted: each fn's result is a type of its own,
+/// whatever its hidden type, outside the fn's body. Read: the results of the program's non-generic free fns with a
+/// plain `-> impl Bounds` result (by their calls, `.clone()` and locals bound to one), against another fn's result or a
+/// literal at `if` / `else` branches ("`if` and `else` have incompatible types", at the branch), `match` arms ("`match`
+/// arms have incompatible types", at the arm), an array's elements, a local's assignment, and against a written type
+/// at a `let`'s annotation, a fn's written result (its tail or a `return`) and an argument of a program's fn whose
+/// parameter's written type names none of its type parameters ("mismatched types", at the value) (suggestions/
+/// opaque-type-error.rs). An `async` block is a type of its own too (by its position), against another or a result
+/// at the same places; and the arguments of a fn's parameters written as one type parameter (`fun<T>(x: T, y: T)`)
+/// and a `vec![..]`'s elements are values that must have one type (async-await/coroutine-desc.rs)
+/// A type's text with the paths of std's items trimmed to their names, as rustc shows them: `impl std::fmt::Debug` is
+/// `impl Debug`
+fn trim_std_paths(s: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let rest = rest.strip_prefix("::").filter(|r| r.starts_with("std::") || r.starts_with("core::") || r.starts_with("alloc::")).unwrap_or(rest);
+        let skip = s.len() - rest.len();
+        let at_word = i == 0 || !s[..i].ends_with(|c: char| word(c) || c == ':');
+        if at_word && (rest.starts_with("std::") || rest.starts_with("core::") || rest.starts_with("alloc::")) {
+            let mut j = skip;
+            loop {
+                let end = j + s[j..].find(|c: char| !word(c)).unwrap_or(s.len() - j);
+                if s[end..].starts_with("::") {
+                    j = end + 2;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Whether a macro's arguments' text, its brackets included, has a `;` outside the brackets within it: `vec![x; n]`'s,
+/// not `vec![async { a; }]`'s
+fn top_level_semi(text: &str) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+    for c in text.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 1 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The dependencies' items (ext: their own builds checked them) are not read for an error, but their fns' results are
+/// those of the calls the program's own items make
+fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool], moved: &mut Option<String>) -> Option<String> {
+    use crate::parse::{Expr, GParam, Stmt, Ty as P};
+    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
+        return None;
+    }
+    // (the results, by the fn's name: the written result, its bounds)
+    let mut ops: FxMap<&str, (u32, String, Vec<String>)> = FxMap::default();
+    // (and the futures of `async fn`s and of fns written `-> impl Future<Output = T>`, which zustc gives one type,
+    // `__AsyncFut<T>`)
+    let futures = (0..prog.sigs.len() as u32).filter(|&id| matches!(prog.sigs[id as usize].ret, crate::types::Ty::Struct(s) if prog.is_async_fut(s)));
+    // (the words of the items read below, the program's own: a fn none of them names is not parsed, its result being
+    // of no call read)
+    let own = |ii: usize| !ext.get(ii).copied().unwrap_or(false);
+    let own_words: FxSet<&str> = items.iter().take(prog.prelude_from as usize).enumerate().filter(|&(ii, _)| own(ii))
+        .flat_map(|(_, it)| it.idents.iter().filter_map(|&(a, b)| src.get(a as usize..b as usize)))
+        .collect();
+    for id in prog.opaque.iter().copied().chain(futures) {
+        let Some(sig) = prog.sigs.get(id as usize) else { continue };
+        let name = prog.names[id as usize].as_str();
+        if sig.impl_of.is_some() || sig.self_ty.is_some() || ops.contains_key(name) || !own_words.contains(name.rsplit("::").next().unwrap_or(name)) {
+            continue;
+        }
+        let Some(ii) = prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
+        let Some(f) = items.get(ii as usize).and_then(|it| parse_fn(src, it).ok().flatten()) else { continue };
+        if f.sig.generics.params.iter().any(|g| !matches!(g, GParam::Lifetime(_))) {
+            continue;
+        }
+        let (text, bounds) = match &f.sig.ret {
+            Some(t @ P::Impl(bs)) => (crate::parse::ty_text(t), crate::ast_summary::bound_names(bs).unwrap_or_default().iter().map(|b| {
+                let base = b.split(['<', '(']).next().unwrap_or(b).trim();
+                base.rsplit("::").next().unwrap_or(base).to_string()
+            }).collect()),
+            Some(P::Path(None, p)) if p.segs.len() == 1 && p.segs[0].name == "__AsyncFut" => {
+                let out = match p.segs[0].args.first() {
+                    Some(crate::parse::GArg::Ty(t)) => crate::parse::ty_text(t),
+                    _ => "()".into(),
+                };
+                (format!("impl Future<Output = {out}>"), vec!["Future".to_string()])
+            }
+            _ => continue,
+        };
+        ops.insert(prog.names[id as usize].as_str(), (id, text, bounds));
+    }
+    // (an item that writes `async`: its `async` blocks are each a type of their own too. Only where the prelude has
+    // `async`'s items, which it takes for a program that writes the word, and then the program's text once)
+    let user_end = items[..(prog.prelude_from as usize).min(items.len())].last().map_or(0, |it| it.end);
+    let any_async = prog.index.contains_key("__exr_async") && src.get(..user_end).is_some_and(|t| memchr::memmem::find(t.as_bytes(), b"async").is_some());
+    let writes_async = |it: &SrcItem| any_async && src.get(it.start..it.end).is_some_and(|t| t.contains("async"));
+    if ops.is_empty() && !any_async {
+        return None;
+    }
+    let result_names: FxSet<_> = ops.keys().filter_map(|name| name.rsplit("::").next()).collect();
+    // (`Iterator`'s methods, stable and not, and `IntoIterator`'s, which every iterator has)
+    const ITERATOR_METHODS: &[&str] = &[
+        "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip", "intersperse", "intersperse_with",
+        "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while", "take_while", "map_while", "skip", "take", "scan",
+        "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref", "collect", "try_collect", "collect_into", "partition",
+        "partition_in_place", "is_partitioned", "try_fold", "try_for_each", "fold", "reduce", "try_reduce", "all", "any", "find", "find_map",
+        "try_find", "position", "rposition", "max", "min", "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned",
+        "cycle", "array_chunks", "sum", "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le", "gt", "ge",
+        "is_sorted", "is_sorted_by", "is_sorted_by_key", "into_iter",
+    ];
+    // (an extern crate's traits may add methods to every type, as the program's own blanket impls may)
+    let user_text = src.get(..user_end).unwrap_or(src);
+    let extern_crates = user_text.contains("extern crate");
+    #[derive(Clone, PartialEq)]
+    enum K {
+        // (the result of the fn with this id)
+        Opaque(u32),
+        // (an `async` block, by its position)
+        Async(crate::parse::Pos),
+        // (a literal, of this type)
+        Lit(String),
+        // (a shared reference to a value of this kind, `let ref x = ..`'s)
+        Ref(Box<K>),
+    }
+    struct W<'a> {
+        prog: &'a Program,
+        src: &'a str,
+        items: &'a [SrcItem],
+        ops: &'a FxMap<&'a str, (u32, String, Vec<String>)>,
+        // (the fn whose body this is, and the results' names a pattern of it binds)
+        me: u32,
+        f: &'a ItemFn,
+        shadow: Vec<&'a str>,
+        env: FxMap<String, Option<K>>,
+        // (the fn's written result, when it is a type a result cannot be: not an `impl`, `Self` or a type parameter)
+        ret: Option<String>,
+        found: Option<(crate::parse::Pos, String)>,
+        // (the program's own text, before the prelude's: a method of a blanket impl of its traits is named there)
+        user: &'a str,
+        extern_crates: bool,
+        // (the first use of a moved result: borrowck's error, after the type check's)
+        moved: Option<(crate::parse::Pos, String)>,
+    }
+    impl W<'_> {
+        // (std's words for a trait a value does not have: Display's names its path)
+        fn unmet(t: &str, tr: &str) -> String {
+            match tr {
+                "Display" => format!("`{t}` doesn't implement `std::fmt::Display`"),
+                _ => crate::traits::not_held(t, tr),
+            }
+        }
+        // (a result's type as rustc shows it: the written `impl` with std's paths trimmed, `impl Debug`)
+        fn shown(&self, k: &K) -> String {
+            match k {
+                K::Opaque(id) => self.ops.values().find(|o| o.0 == *id).map(|o| trim_std_paths(&o.1)).unwrap_or_default(),
+                K::Async(_) => "async block".into(),
+                K::Lit(t) => t.clone(),
+                K::Ref(k) => format!("&{}", self.shown(k)),
+            }
+        }
+        // (rustc's words for two values of different types where one is wanted: an `async` block is "found a
+        // different `async` block")
+        fn mismatch(&self, a: &K, b: &K) -> String {
+            match (a, b) {
+                (K::Async(_), K::Async(_)) => "mismatched types: expected `async` block, found a different `async` block (E0308)".into(),
+                _ => {
+                    let side = |k: &K| match k {
+                        K::Async(_) => "`async` block".to_string(),
+                        k => format!("`{}`", self.shown(k)),
+                    };
+                    format!("mismatched types: expected {}, found {} (E0308)", side(a), side(b))
+                }
+            }
+        }
+        fn kind(&self, e: &Expr, depth: u32) -> Option<K> {
+            self.kind_with(e, depth, &self.env)
+        }
+        // (the value's kind with these locals in scope)
+        fn kind_with(&self, e: &Expr, depth: u32, env: &FxMap<String, Option<K>>) -> Option<K> {
+            if depth > 32 {
+                return None;
+            }
+            match e {
+                Expr::Call(c, args) => {
+                    let Expr::Path(None, p) = &**c else { return None };
+                    if p.segs.iter().any(|s| !s.args.is_empty()) {
+                        return None;
+                    }
+                    let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    // (`async { .. }`, which parses as `__exr_async(|| { .. })`)
+                    if name == "__exr_async" {
+                        return match args.as_slice() {
+                            [Expr::Closure(.., at)] => Some(K::Async(*at)),
+                            _ => None,
+                        };
+                    }
+                    if self.shadow.contains(&name.as_str()) {
+                        return None;
+                    }
+                    let &(id, ..) = self.ops.get(name.as_str())?;
+                    (id != self.me).then_some(K::Opaque(id))
+                }
+                Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() => match self.kind_with(x, depth + 1, env)? {
+                    K::Opaque(id) if self.ops.values().any(|o| o.0 == id && o.2.iter().any(|b| b == "Clone")) => Some(K::Opaque(id)),
+                    _ => None,
+                },
+                Expr::Paren(x) => self.kind_with(x, depth + 1, env),
+                Expr::Unary(op, x, _) if op == "*" => match self.kind_with(x, depth + 1, env)? {
+                    K::Ref(k) => Some(*k),
+                    _ => None,
+                },
+                Expr::Block(None, false, b) => self.block_kind(b, depth + 1, env),
+                Expr::Lit(..) => lit_ty(e).map(K::Lit),
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => env.get(&p.segs[0].name).cloned().flatten(),
+                _ => None,
+            }
+        }
+        // (a block's value: its tail's, with the block's own `let`s in scope, `{ let a = b; a }` is `b`'s. None for a
+        // block with an item of its own, which may name a result's fn)
+        fn block_kind(&self, b: &crate::parse::Block, depth: u32, env: &FxMap<String, Option<K>>) -> Option<K> {
+            let Some(Stmt::Expr(t, false)) = b.stmts.last() else { return None };
+            let lets = &b.stmts[..b.stmts.len() - 1];
+            if lets.iter().all(|st| matches!(st, Stmt::Expr(..))) {
+                return self.kind_with(t, depth + 1, env);
+            }
+            let mut inner = env.clone();
+            for st in lets {
+                match st {
+                    Stmt::Let(pat, ty, init, ..) => {
+                        let k = if ty.is_none() { init.as_ref().and_then(|e| self.kind_with(e, depth + 1, &inner)) } else { None };
+                        let k = Self::bound(pat, k);
+                        Self::unbind(&mut inner, pat);
+                        if let crate::parse::Pat::Ident(_, _, name, None) = pat {
+                            inner.insert(name.clone(), k);
+                        }
+                    }
+                    Stmt::Item(_) => return None,
+                    Stmt::Expr(..) => {}
+                }
+            }
+            self.kind_with(t, depth + 1, &inner)
+        }
+        // (a written type no reference coerces to: a scalar, `String`, a tuple or an array)
+        fn plain(t: &P) -> bool {
+            match t {
+                P::Path(None, p) => !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && matches!(p.segs[0].name.as_str(),
+                    "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "char" | "String"),
+                P::Tuple(_) | P::Array(..) => true,
+                _ => false,
+            }
+        }
+        // (the kind of the local an identifier pattern binds to a value of kind `k`: `ref x` a shared reference to it,
+        // `ref mut x` none of these)
+        fn bound(p: &crate::parse::Pat, k: Option<K>) -> Option<K> {
+            match p {
+                crate::parse::Pat::Ident(false, ..) => k,
+                crate::parse::Pat::Ident(true, false, ..) => k.map(|k| K::Ref(Box::new(k))),
+                _ => None,
+            }
+        }
+        // (the locals a pattern binds again, out of scope)
+        fn unbind(env: &mut FxMap<String, Option<K>>, p: &crate::parse::Pat) {
+            for (n, k) in env.iter_mut() {
+                if k.is_some() && crate::ast_closure::pat_binds_name_pub(p, n) {
+                    *k = None;
+                }
+            }
+        }
+        // (a match arm's value, with the names its pattern binds in scope: those it binds to a part of the scrutinee's
+        // value, `a` of `a => ..` or of `Some(a)` against `Some(b)`, have that part's kind, others none)
+        fn arm_kind(&self, a: &crate::parse::Arm, x: &Expr) -> Option<K> {
+            use crate::parse::Pat;
+            if matches!(a.pat, Pat::Wild | Pat::Lit(_) | Pat::Path(_) | Pat::Range(..)) {
+                return self.kind(&a.body, 0);
+            }
+            let mut env = self.env.clone();
+            Self::unbind(&mut env, &a.pat);
+            self.bind_parts(&mut env, &a.pat, x, 0);
+            self.kind_with(&a.body, 0, &env)
+        }
+        fn bind_parts(&self, env: &mut FxMap<String, Option<K>>, p: &crate::parse::Pat, v: &Expr, depth: u32) {
+            use crate::parse::Pat;
+            if depth > 8 {
+                return;
+            }
+            match (p, v) {
+                (_, Expr::Paren(v)) => self.bind_parts(env, p, v, depth + 1),
+                // (not a unit variant's or a constant's name, `None`)
+                (Pat::Ident(false, _, n, None), v) if !n.starts_with(char::is_uppercase) => {
+                    env.insert(n.clone(), self.kind(v, 0));
+                }
+                (Pat::TupleStruct(path, ps), Expr::Call(c, args))
+                    if ps.len() == args.len() && matches!(&**c, Expr::Path(None, q) if q.segs.last().map(|s| s.name.as_str()) == path.segs.last().map(|s| s.name.as_str())) =>
+                {
+                    for (p, a) in ps.iter().zip(args) {
+                        self.bind_parts(env, p, a, depth + 1);
+                    }
+                }
+                (Pat::Tuple(ps), Expr::Tuple(xs)) if ps.len() == xs.len() => {
+                    for (p, a) in ps.iter().zip(xs) {
+                        self.bind_parts(env, p, a, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // (a value of type `!`, which takes the type the others give: `panic!()` and its kin, a `return` / `break` /
+        // `continue`, or a block with one of them as a statement of its own)
+        fn diverges(e: &Expr) -> bool {
+            match e {
+                Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "panic" | "todo" | "unimplemented" | "unreachable")),
+                Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => true,
+                Expr::Paren(x) => Self::diverges(x),
+                Expr::Block(None, false, b) => Self::block_diverges(b),
+                _ => false,
+            }
+        }
+        // (a block with a tail has the tail's type, `{ return; one() }` is `one()`'s, and is `!` when the tail is;
+        // one without a tail is `!` when a statement of its own is)
+        fn block_diverges(b: &crate::parse::Block) -> bool {
+            match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) => Self::diverges(t),
+                _ => b.stmts.iter().any(|st| matches!(st, Stmt::Expr(x, _) if Self::diverges(x))),
+            }
+        }
+        // (the traits a result's value has and the methods it has, when its bounds are all std traits whose methods
+        // are known: theirs, their supertraits', and the ones every type has (`into`, `borrow`, `type_id`); none when a
+        // bound is another trait, which may have more, or a blanket impl of the program's may add some)
+        fn known(&self, id: u32) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
+            let bounds = &self.ops.values().find(|o| o.0 == id)?.2;
+            let mut traits = vec![];
+            let mut methods = vec!["into", "try_into", "borrow", "borrow_mut", "type_id"];
+            for b in bounds {
+                if b.starts_with(['\'', '?']) || b == "use" {
+                    continue;
+                }
+                let (t, m): (&[&'static str], &[&'static str]) = match b.as_str() {
+                    "Clone" => (&["Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
+                    "Copy" => (&["Copy", "Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
+                    "Debug" => (&["Debug"], &["fmt"]),
+                    "Display" => (&["Display"], &["fmt", "to_string"]),
+                    "Hash" => (&["Hash"], &["hash"]),
+                    "PartialEq" => (&["PartialEq"], &["eq", "ne"]),
+                    "Eq" => (&["Eq", "PartialEq"], &["eq", "ne"]),
+                    "PartialOrd" => (&["PartialOrd", "PartialEq"], &["eq", "ne", "partial_cmp", "lt", "le", "gt", "ge"]),
+                    "Ord" => (&["Ord", "PartialOrd", "Eq", "PartialEq"], &["eq", "ne", "partial_cmp", "lt", "le", "gt", "ge", "cmp", "max", "min", "clamp"]),
+                    "Default" => (&["Default"], &[]),
+                    "Sized" => (&["Sized"], &[]),
+                    "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" => (&[], &[]),
+                    "Iterator" | "FusedIterator" => (&["Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "DoubleEndedIterator" => (&["DoubleEndedIterator", "Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "ExactSizeIterator" => (&["ExactSizeIterator", "Iterator", "IntoIterator"], ITERATOR_METHODS),
+                    "IntoIterator" => (&["IntoIterator"], &["into_iter"]),
+                    "Fn" => (&["Fn", "FnMut", "FnOnce"], &["call", "call_mut", "call_once"]),
+                    "FnMut" => (&["FnMut", "FnOnce"], &["call_mut", "call_once"]),
+                    "FnOnce" => (&["FnOnce"], &["call_once"]),
+                    "AsRef" => (&["AsRef"], &["as_ref"]),
+                    "AsMut" => (&["AsMut"], &["as_mut"]),
+                    "ToString" => (&["ToString"], &["to_string"]),
+                    "Error" => (&["Error", "Debug", "Display"], &["source", "description", "cause", "provide", "fmt", "to_string"]),
+                    "Future" => (&["Future", "IntoFuture"], &["poll", "into_future"]),
+                    "IntoFuture" => (&["IntoFuture"], &["into_future"]),
+                    _ => return None,
+                };
+                traits.extend_from_slice(t);
+                methods.extend_from_slice(m);
+                match b.as_str() {
+                    "DoubleEndedIterator" => methods.extend_from_slice(&["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"]),
+                    "ExactSizeIterator" => methods.extend_from_slice(&["len", "is_empty"]),
+                    _ => {}
+                }
+            }
+            Some((traits, methods))
+        }
+        // (the traits a method of `Iterator` asks of the iterator besides: `rev`'s `Self: DoubleEndedIterator`)
+        fn method_needs(name: &str) -> &'static [&'static str] {
+            match name {
+                "rev" => &["DoubleEndedIterator"],
+                "rposition" => &["ExactSizeIterator", "DoubleEndedIterator"],
+                "cycle" => &["Clone"],
+                _ => &[],
+            }
+        }
+        // (a bound of a program's fn's parameter that an argument, a result whose bounds are all known, does not have:
+        // E0277 at the argument, with std's words. Only std's traits whose impls a result has by its bounds alone; the
+        // auto traits leak the hidden type's)
+        fn unmet_bound(&self, x: &Expr, bounds: &[&crate::parse::Bound]) -> Option<String> {
+            const JUDGED: &[&str] = &["Copy", "Clone", "Debug", "Display", "Hash", "PartialEq", "Eq", "PartialOrd", "Ord", "Default", "Iterator",
+                "DoubleEndedIterator", "ExactSizeIterator", "IntoIterator", "Error", "Future", "IntoFuture", "AsRef", "AsMut", "ToString"];
+            let (id, traits, _) = self.hidden_by(x)?;
+            for b in bounds {
+                let crate::parse::Bound::Trait(false, p) = b else { continue };
+                let Some(seg) = p.segs.last() else { continue };
+                let n = seg.name.as_str();
+                if !JUDGED.contains(&n) || traits.contains(&n) || n == "ToString" && traits.contains(&"Display") || self.prog.tdb.user.contains(n) {
+                    continue;
+                }
+                let n = if n == "IntoIterator" { "Iterator" } else { n };
+                return Some(format!("{} (E0277)", Self::unmet(&self.shown(&K::Opaque(id)), n)));
+            }
+            None
+        }
+        // (the arguments a format string's `{}` / `{:?}` take, against the results' Display / Debug: E0277 at the
+        // argument, or at the string for a name it captures (`{x}`). Not a string with a `{:.*}`, which takes two)
+        fn format_args(&mut self, lit: &Expr, args: &[Expr]) {
+            let Expr::Lit(text, _) = lit else { return };
+            let Some(body) = text.strip_prefix('"').and_then(|b| b.strip_suffix('"')) else { return };
+            if body.contains(".*") {
+                return;
+            }
+            let mut positional: Vec<&Expr> = vec![];
+            let mut named: Vec<(&str, &Expr)> = vec![];
+            for a in args {
+                match a {
+                    Expr::Assign(l, r, _) if matches!(&**l, Expr::Path(None, p) if p.segs.len() == 1) => {
+                        let Expr::Path(None, p) = &**l else { continue };
+                        named.push((p.segs[0].name.as_str(), &**r));
+                    }
+                    a => positional.push(a),
+                }
+            }
+            let (mut k, mut next) = (0usize, 0usize);
+            let bytes = body.as_bytes();
+            while k < bytes.len() {
+                if bytes[k] == b'{' && bytes.get(k + 1) == Some(&b'{') || bytes[k] == b'}' && bytes.get(k + 1) == Some(&b'}') {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] != b'{' {
+                    k += 1;
+                    continue;
+                }
+                let Some(end) = body[k + 1..].find('}') else { return };
+                let inner = &body[k + 1..k + 1 + end];
+                k += end + 2;
+                let (arg, spec) = inner.split_once(':').unwrap_or((inner, ""));
+                let arg = arg.trim();
+                let need = if spec.ends_with('?') {
+                    "Debug"
+                } else if spec.ends_with(['x', 'X', 'o', 'b', 'e', 'E', 'p']) {
+                    continue;
+                } else {
+                    "Display"
+                };
+                let x = if arg.is_empty() {
+                    next += 1;
+                    positional.get(next - 1).copied()
+                } else if let Ok(n) = arg.parse::<usize>() {
+                    positional.get(n).copied()
+                } else {
+                    named.iter().find(|(n, _)| *n == arg).map(|(_, e)| *e)
+                };
+                let kind = match x {
+                    Some(x) => self.kind(x, 0),
+                    None if !arg.is_empty() && arg.chars().all(|c| c.is_alphanumeric() || c == '_') => self.env.get(arg).cloned().flatten(),
+                    None => None,
+                };
+                let Some(K::Opaque(id)) = kind else { continue };
+                let Some((traits, _)) = self.known(id) else { continue };
+                if !traits.contains(&need) {
+                    let m = format!("{} (E0277)", Self::unmet(&self.shown(&K::Opaque(id)), need));
+                    self.report(x.unwrap_or(lit), m);
+                    return;
+                }
+            }
+        }
+        // (a local holding a result whose bounds give no Copy, moved by a `let` or as a call's argument at the
+        // block's own level, and used after in the block: E0382 at the use, which rustc's borrowck has whatever the
+        // hidden type. Up to a `let` that binds the name again or an assignment to it)
+        fn moved_then_used(&mut self, b: &crate::parse::Block, j: usize) {
+            use crate::parse::Pat;
+            let path_name = |e: &Expr| match e {
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.clone()),
+                _ => None,
+            };
+            let moved = match &b.stmts[j] {
+                Stmt::Let(pat, _, Some(init), None, _) if !matches!(pat, Pat::Wild) => path_name(init).filter(|n| !crate::ast_closure::pat_binds_name_pub(pat, n)),
+                Stmt::Expr(Expr::Call(c, args), _) if matches!(&**c, Expr::Path(..)) => args.iter().find_map(path_name),
+                _ => None,
+            };
+            let Some(x) = moved else { return };
+            let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned() else { return };
+            let Some((traits, _)) = self.known(id) else { return };
+            if traits.contains(&"Copy") {
+                return;
+            }
+            // (a use, at its place, and whether it borrows: `&x`, or `x.m()` of a method that takes `&self` / `&mut self`)
+            enum U {
+                Used(crate::parse::Pos, bool),
+                Stop,
+                No,
+            }
+            fn uses(e: &Expr, x: &str, depth: u32) -> U {
+                if depth > 64 {
+                    return U::Stop;
+                }
+                let is_x = |e: &Expr| matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x);
+                const BY_REF: &[&str] = &["clone", "fmt", "eq", "ne", "partial_cmp", "cmp", "lt", "le", "gt", "ge", "hash", "next", "next_back", "to_string",
+                    "as_ref", "as_mut", "len", "is_empty", "size_hint", "by_ref", "nth", "nth_back", "poll", "borrow", "borrow_mut", "type_id", "to_owned",
+                    "try_fold", "try_for_each", "find", "find_map", "position", "rposition", "any", "all", "rfind", "try_rfold", "source"];
+                match e {
+                    Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x => return U::Used(p.pos, false),
+                    Expr::Ref(_, v) if is_x(v) => return U::Used(crate::parse::expr_pos(e), true),
+                    Expr::MethodCall(v, m, _, _, _) if is_x(v) && BY_REF.contains(&m.as_str()) => return U::Used(crate::parse::expr_pos(v), true),
+                    Expr::Assign(l, _, _) if matches!(&**l, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == x) => return U::Stop,
+                    Expr::Let(p, _) | Expr::For(_, p, _, _) if crate::ast_closure::pat_binds_name_pub(p, x) => return U::Stop,
+                    Expr::Match(_, arms) if arms.iter().any(|a| crate::ast_closure::pat_binds_name_pub(&a.pat, x)) => return U::Stop,
+                    Expr::Closure(_, ps, ..) if ps.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, x)) => return U::Stop,
+                    Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) if binds_name(b, x) => return U::Stop,
+                    Expr::While(_, _, b) | Expr::For(_, _, _, b) if binds_name(b, x) => return U::Stop,
+                    Expr::If(_, t, _) if binds_name(t, x) => return U::Stop,
+                    _ => {}
+                }
+                let mut r = U::No;
+                crate::ast_closure::each_child_pub(e, &mut |c| {
+                    if matches!(r, U::No) {
+                        r = uses(c, x, depth + 1);
+                    }
+                });
+                r
+            }
+            for st in &b.stmts[j + 1..] {
+                let (e, rebinds) = match st {
+                    Stmt::Let(pat, _, init, els, _) => {
+                        if els.as_ref().is_some_and(|b| binds_name(b, &x)) {
+                            return;
+                        }
+                        (init.as_ref(), crate::ast_closure::pat_binds_name_pub(pat, &x))
+                    }
+                    Stmt::Expr(e, _) => (Some(e), false),
+                    Stmt::Item(_) => (None, false),
+                };
+                match e.map_or(U::No, |e| uses(e, &x, 0)) {
+                    U::Used(at, borrow) => {
+                        let m = format!("{} of moved value: `{x}` (E0382)", if borrow { "borrow" } else { "use" });
+                        self.moved.get_or_insert((at, m));
+                        return;
+                    }
+                    U::Stop => return,
+                    U::No => {}
+                }
+                if rebinds {
+                    return;
+                }
+            }
+        }
+        // (the result whose value `e` is, when its bounds are all known)
+        fn hidden_by(&self, e: &Expr) -> Option<(u32, Vec<&'static str>, Vec<&'static str>)> {
+            let Some(K::Opaque(id)) = self.kind(e, 0) else { return None };
+            let (t, m) = self.known(id)?;
+            Some((id, t, m))
+        }
+        // (a pattern that only a type of its own shape matches: a literal, a tuple, a struct, a reference, ...)
+        fn shaped(p: &crate::parse::Pat) -> bool {
+            use crate::parse::Pat;
+            matches!(p, Pat::Lit(_) | Pat::Range(..) | Pat::Tuple(_) | Pat::TupleStruct(..) | Pat::Struct(..) | Pat::Path(_) | Pat::Ref(..) | Pat::Slice(_))
+        }
+        // (one of the fns itself, `hi`, where a fn pointer type t is written with another result: E0308)
+        fn fn_item_as_pointer(&self, e: &Expr, t: &P) -> Option<String> {
+            let P::Fn(_, r, _) = t else { return None };
+            if matches!(&**r, P::Infer | P::Impl(_)) {
+                return None;
+            }
+            let Expr::Path(None, p) = e else { return None };
+            let [s] = p.segs.as_slice() else { return None };
+            if p.global || !s.args.is_empty() || self.shadow.contains(&s.name.as_str()) || self.env.contains_key(&s.name) {
+                return None;
+            }
+            let (id, text, _) = self.ops.get(s.name.as_str())?;
+            if *id == self.me {
+                return None;
+            }
+            let ps: Vec<String> = self.prog.sigs[*id as usize].params.iter().map(|&t| self.prog.tn(t)).collect();
+            Some(format!("mismatched types: expected fn pointer `{}`, found fn item `fn({}) -> {text} {{{}}}` (E0308)", crate::parse::ty_text(t), ps.join(", "), s.name))
+        }
+        // (an array's or a `vec!`'s elements, which have one type: the first's that does not diverge)
+        fn elements(&mut self, xs: &[Expr]) {
+            let Some(i) = xs.iter().position(|x| !Self::diverges(x)) else { return };
+            let first = self.kind(&xs[i], 0);
+            if let Some(k0) = first.clone() && let Some((x, k)) = xs[i + 1..].iter().find_map(|x| {
+                let k = self.kind(x, 0);
+                self.differ(&first, &k).then(|| (x, k.unwrap()))
+            }) {
+                let m = self.mismatch(&k0, &k);
+                self.report(x, m);
+            }
+        }
+        fn report(&mut self, e: &Expr, message: String) {
+            if self.found.is_none() {
+                self.found = Some((crate::parse::expr_pos(e), message));
+            }
+        }
+        // (two values that must have one type: the second's place when only one is a result, or they are two results)
+        fn differ(&self, a: &Option<K>, b: &Option<K>) -> bool {
+            matches!((a, b), (Some(x), Some(y)) if x != y && (matches!(x, K::Opaque(_) | K::Async(_)) || matches!(y, K::Opaque(_) | K::Async(_))))
+        }
+        fn tail(b: &crate::parse::Block) -> Option<&Expr> {
+            match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) => Some(t),
+                _ => None,
+            }
+        }
+        fn forget(&mut self, p: &crate::parse::Pat) {
+            let names: Vec<String> = self.env.keys().filter(|n| crate::ast_closure::pat_binds_name_pub(p, n)).cloned().collect();
+            for n in names {
+                self.env.insert(n, None);
+            }
+        }
+        fn returned(&mut self, e: &Expr) {
+            if let Some(r) = self.ret.clone() && let Some(k @ K::Opaque(_)) = self.kind(e, 0) {
+                let m = format!("mismatched types: expected `{r}`, found `{}` (E0308)", self.shown(&k));
+                self.report(e, m);
+            }
+        }
+        fn block(&mut self, b: &crate::parse::Block, value: bool, depth: u32) {
+            let saved = self.env.clone();
+            let n = b.stmts.len();
+            for (j, st) in b.stmts.iter().enumerate() {
+                match st {
+                    Stmt::Let(pat, ty, init, els, _) => {
+                        if let Some(e) = init {
+                            self.expr(e, true, depth + 1);
+                            if let Some(t) = ty
+                                && !matches!(t, P::Infer)
+                                && let Some(k) = self.kind(e, 0)
+                                && (matches!(k, K::Opaque(_)) || matches!(k, K::Ref(_)) && Self::plain(t))
+                            {
+                                let m = format!("mismatched types: expected `{}`, found `{}` (E0308)", crate::parse::ty_text(t), self.shown(&k));
+                                self.report(e, m);
+                            }
+                        }
+                        if let Some(e) = init && Self::shaped(pat) && let Some(k @ K::Opaque(_)) = self.kind(e, 0) {
+                            let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                            self.report(e, m);
+                        }
+                        // (a fn pointer annotation of one of the fns itself, `let p: fn() -> u8 = hi;`: the fn item's
+                        // result is its own type, not the pointer's)
+                        if let (Some(t), Some(e)) = (ty, init) && let Some(m) = self.fn_item_as_pointer(e, t) {
+                            self.report(e, m);
+                        }
+                        if let Some(b) = els {
+                            self.block(b, false, depth + 1);
+                        }
+                        self.forget(pat);
+                        if let crate::parse::Pat::Ident(_, _, name, None) = pat {
+                            let k = if ty.is_none() { init.as_ref().and_then(|e| self.kind(e, 0)) } else { None };
+                            self.env.insert(name.clone(), Self::bound(pat, k));
+                        }
+                    }
+                    Stmt::Expr(e, semi) => {
+                        self.expr(e, value && j + 1 == n && !semi, depth + 1);
+                        if depth == 0 && j + 1 == n && !semi {
+                            self.returned(e);
+                        }
+                    }
+                    Stmt::Item(_) => {}
+                }
+                if self.found.is_none() && self.moved.is_none() {
+                    self.moved_then_used(b, j);
+                }
+            }
+            self.env = saved;
+        }
+        fn expr(&mut self, e: &Expr, value: bool, depth: u32) {
+            if depth > 96 || self.found.is_some() {
+                return;
+            }
+            match e {
+                Expr::If(c, t, x) => {
+                    self.expr(c, true, depth + 1);
+                    // (the branches of an `if` / `else if` chain, and its `else if` expressions)
+                    let mut branches: Vec<&crate::parse::Block> = vec![t];
+                    let mut elifs: Vec<&Expr> = vec![];
+                    let mut rest = x.as_deref();
+                    let mut complete = false;
+                    while let Some(r) = rest {
+                        match r {
+                            Expr::If(c2, t2, x2) if !matches!(&**c2, Expr::Let(..)) => {
+                                branches.push(t2);
+                                elifs.push(r);
+                                rest = x2.as_deref();
+                            }
+                            Expr::Block(None, false, b) => {
+                                branches.push(b);
+                                complete = true;
+                                rest = None;
+                            }
+                            _ => rest = None,
+                        }
+                    }
+                    // (rustc checks an `else if`'s own `if` first: from the last branch out, each branch against the
+                    // value of the `else` after it, at the last branch's tail or at the `else if` expression)
+                    if value && complete && !matches!(&**c, Expr::Let(..)) && let Some((last, firsts)) = branches.split_last() {
+                        let mut after = self.block_kind(last, 0, &self.env);
+                        for (k, b) in firsts.iter().enumerate().rev() {
+                            // (a branch that diverges, `{ return; }`, has the type of the `else` after it)
+                            if Self::block_diverges(b) {
+                                continue;
+                            }
+                            let here = self.block_kind(b, 0, &self.env);
+                            if self.differ(&here, &after) {
+                                let at = if k + 2 == branches.len() { Self::tail(last) } else { Some(elifs[k]) };
+                                if let Some(at) = at {
+                                    self.report(at, "`if` and `else` have incompatible types (E0308)".into());
+                                }
+                                break;
+                            }
+                            after = here;
+                        }
+                    }
+                    if let Expr::Let(p, v) = &**c && Self::shaped(p) && let Some(k @ K::Opaque(_)) = self.kind(v, 0) {
+                        let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                        self.report(v, m);
+                    }
+                    if let Expr::Let(p, _) = &**c {
+                        let saved = self.env.clone();
+                        self.forget(p);
+                        self.block(t, value, depth + 1);
+                        self.env = saved;
+                    } else {
+                        self.block(t, value, depth + 1);
+                    }
+                    if let Some(x) = x {
+                        self.expr(x, value, depth + 1);
+                    }
+                    return;
+                }
+                Expr::Match(x, arms) => {
+                    self.expr(x, true, depth + 1);
+                    if let Some(k @ K::Opaque(_)) = self.kind(x, 0) && let Some(a) = arms.iter().find(|a| Self::shaped(&a.pat)) {
+                        let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                        if self.found.is_none() {
+                            self.found = Some((a.pos, m));
+                        }
+                    }
+                    // (the arms' values against the first's that does not diverge)
+                    if value && let Some(i) = arms.iter().position(|a| !Self::diverges(&a.body)) {
+                        let first = self.arm_kind(&arms[i], x);
+                        if first.is_some() && let Some(a) = arms[i + 1..].iter().find(|a| self.differ(&first, &self.arm_kind(a, x))) {
+                            let body = match &a.body {
+                                Expr::Block(None, false, b) => Self::tail(b).unwrap_or(&a.body),
+                                b => b,
+                            };
+                            self.report(body, "`match` arms have incompatible types (E0308)".into());
+                        }
+                    }
+                    for a in arms {
+                        let saved = self.env.clone();
+                        self.forget(&a.pat);
+                        if let Some(g) = &a.guard {
+                            self.expr(g, true, depth + 1);
+                        }
+                        self.expr(&a.body, value, depth + 1);
+                        self.env = saved;
+                    }
+                    return;
+                }
+                Expr::Block(_, _, b) | Expr::Const(b) => return self.block(b, value, depth + 1),
+                Expr::Loop(_, b) => return self.block(b, false, depth + 1),
+                Expr::While(_, c, b) => {
+                    self.expr(c, true, depth + 1);
+                    let saved = self.env.clone();
+                    if let Expr::Let(p, _) = &**c {
+                        self.forget(p);
+                    }
+                    self.block(b, false, depth + 1);
+                    self.env = saved;
+                    return;
+                }
+                Expr::For(_, p, c, b) => {
+                    self.expr(c, true, depth + 1);
+                    let saved = self.env.clone();
+                    self.forget(p);
+                    self.block(b, false, depth + 1);
+                    self.env = saved;
+                    return;
+                }
+                Expr::Closure(_, ps, _, body, _) => {
+                    let (saved, ret) = (self.env.clone(), self.ret.take());
+                    for (p, _) in ps {
+                        self.forget(p);
+                    }
+                    self.expr(body, true, depth + 1);
+                    self.env = saved;
+                    self.ret = ret;
+                    return;
+                }
+                Expr::Return(Some(x), _) => self.returned(x),
+                Expr::Binary(op, l, r, _) => {
+                    let tr = match op.as_str() {
+                        "+" => "Add",
+                        "-" => "Sub",
+                        "*" => "Mul",
+                        "/" => "Div",
+                        "%" => "Rem",
+                        "&" => "BitAnd",
+                        "|" => "BitOr",
+                        "^" => "BitXor",
+                        "<<" => "Shl",
+                        ">>" => "Shr",
+                        "==" | "!=" => "PartialEq",
+                        "<" | ">" | "<=" | ">=" => "PartialOrd",
+                        _ => "",
+                    };
+                    if !tr.is_empty() && let Some((id, traits, _)) = self.hidden_by(l) && !traits.contains(&tr) {
+                        let m = format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.shown(&K::Opaque(id)));
+                        self.report(e, m);
+                    }
+                    // (a comparison of a result with a value of another type, where the result's bound compares it
+                    // with itself alone (`impl PartialEq`, not `impl PartialEq<u8>`), or a typed literal's type with
+                    // a result: E0308 at the right side)
+                    if matches!(tr, "PartialEq" | "PartialOrd") {
+                        let (lk, rk) = (self.kind(l, 0), self.kind(r, 0));
+                        let typed_lit = |x: &Expr| match x {
+                            Expr::Lit(t, _) => !t.starts_with(|c: char| c.is_ascii_digit()) || ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"].iter().any(|s| t.ends_with(s)),
+                            _ => false,
+                        };
+                        let wrong = match (&lk, &rk) {
+                            (Some(K::Opaque(a)), Some(b @ (K::Opaque(_) | K::Lit(_)))) if K::Opaque(*a) != *b => {
+                                let text = self.ops.values().find(|o| o.0 == *a).map(|o| o.1.as_str()).unwrap_or("");
+                                self.known(*a).is_some_and(|(t, _)| t.contains(&tr)) && !text.contains("PartialEq<") && !text.contains("PartialOrd<")
+                            }
+                            (Some(K::Lit(_)), Some(K::Opaque(_))) => typed_lit(l),
+                            _ => false,
+                        };
+                        if wrong && let (Some(a), Some(b)) = (lk, rk) {
+                            let m = self.mismatch(&a, &b);
+                            self.report(r, m);
+                        }
+                    }
+                }
+                Expr::AssignOp(op, l, _, _) => {
+                    if let Some((id, ..)) = self.hidden_by(l) {
+                        let op = if op.ends_with('=') { op.clone() } else { format!("{op}=") };
+                        let m = format!("binary assignment operation `{op}` cannot be applied to type `{}` (E0368)", self.shown(&K::Opaque(id)));
+                        self.report(e, m);
+                    }
+                }
+                Expr::Unary(op, x, _) if matches!(op.as_str(), "-" | "!" | "*") => {
+                    if let Some((id, ..)) = self.hidden_by(x) {
+                        let t = self.shown(&K::Opaque(id));
+                        let m = if op == "*" { format!("type `{t}` cannot be dereferenced (E0614)") } else { format!("cannot apply unary operator `{op}` to type `{t}` (E0600)") };
+                        self.report(e, m);
+                    }
+                }
+                Expr::MethodCall(x, name, _, _, sp) => {
+                    if let Some((id, traits, methods)) = self.hidden_by(x)
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("fn {name}"))
+                    {
+                        let t = self.shown(&K::Opaque(id));
+                        let m = if !methods.contains(&name.as_str()) {
+                            // (std's words for an iterator's method of a value that is not one, and for `to_string`
+                            // without Display)
+                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "max" | "min");
+                            Some(if !shared && ITERATOR_METHODS.contains(&name.as_str()) && !traits.contains(&"Iterator") {
+                                format!("`{t}` is not an iterator (E0599)")
+                            } else if name == "to_string" && !traits.contains(&"Display") {
+                                format!("`{t}` doesn't implement `std::fmt::Display` (E0599)")
+                            } else {
+                                format!("no method named `{name}` found for opaque type `{t}` in the current scope (E0599)")
+                            })
+                        } else {
+                            Self::method_needs(name).iter().find(|n| !traits.contains(n)).map(|n| format!("{} (E0277)", Self::unmet(&t, n)))
+                        };
+                        // (at the method's name)
+                        if let Some(m) = m && self.found.is_none() {
+                            self.found = Some((if sp.at.line != 0 { sp.at } else { crate::parse::expr_pos(e) }, m));
+                        }
+                    }
+                }
+                // (a cast of a result: no result is a primitive type to rustc)
+                Expr::Cast(x, t) if !matches!(&**t, P::Infer) => {
+                    if let Some(k @ K::Opaque(_)) = self.kind(x, 0) {
+                        let m = format!("non-primitive cast: `{}` as `{}` (E0605)", self.shown(&k), crate::parse::ty_text(t));
+                        self.report(e, m);
+                    }
+                }
+                Expr::Field(x, name, _) if name != "await" => {
+                    if let Some((id, ..)) = self.hidden_by(x) {
+                        let m = format!("no field `{name}` on type `{}` (E0609)", self.shown(&K::Opaque(id)));
+                        self.report(e, m);
+                    }
+                }
+                Expr::Index(x, _, _) => {
+                    if let Some((id, ..)) = self.hidden_by(x) {
+                        let m = format!("cannot index into a value of type `{}` (E0608)", self.shown(&K::Opaque(id)));
+                        self.report(e, m);
+                    }
+                }
+                Expr::Call(c, _) if !matches!(&**c, Expr::Path(..)) || matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && self.env.contains_key(&p.segs[0].name)) => {
+                    if let Some((id, traits, _)) = self.hidden_by(c) && !traits.iter().any(|t| t.starts_with("Fn")) {
+                        let m = format!("expected function, found `{}` (E0618)", self.shown(&K::Opaque(id)));
+                        self.report(e, m);
+                    }
+                }
+                Expr::Array(xs) if xs.len() > 1 => self.elements(xs),
+                // (`vec![a, b]`, not `vec![x; n]`)
+                Expr::Macro(p, g, sp) if p.segs.last().is_some_and(|s| s.name == "vec") && !top_level_semi(&g.text) => {
+                    if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) && xs.len() > 1 {
+                        self.elements(&xs);
+                    }
+                }
+                // (std's format macros: the arguments' Display / Debug)
+                Expr::Macro(p, g, sp) if p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "println" | "print" | "eprintln" | "eprint" | "format" | "panic" | "write" | "writeln" | "format_args" | "todo" | "unimplemented" | "unreachable" | "assert") => {
+                    let n = p.segs[0].name.as_str();
+                    if let Some(xs) = crate::ast_closure::macro_args_in(g, sp.at) {
+                        let skip = match n {
+                            "write" | "writeln" | "assert" => 1,
+                            _ => 0,
+                        };
+                        // (before 2021 a lone string of `panic!` and its kin is no format string)
+                        let lone = matches!(n, "panic" | "assert" | "todo" | "unimplemented" | "unreachable");
+                        if let Some((lit, rest)) = xs.get(skip..).and_then(|r| r.split_first()) && !(lone && rest.is_empty()) {
+                            self.format_args(lit, rest);
+                        }
+                        for x in &xs {
+                            self.expr(x, true, depth + 1);
+                        }
+                    }
+                    return;
+                }
+                // (`matches!(x, pat)`: a pattern of a shape against a result)
+                Expr::Macro(p, g, sp) if p.segs.len() == 1 && p.segs[0].name == "matches" => {
+                    let text = g.text.as_str();
+                    if let Some(inner) = text.get(1..text.len().saturating_sub(1)) {
+                        let mut depth_b = 0i32;
+                        let comma = inner.char_indices().find(|&(_, c)| {
+                            match c {
+                                '(' | '[' | '{' => depth_b += 1,
+                                ')' | ']' | '}' => depth_b -= 1,
+                                _ => {}
+                            }
+                            c == ',' && depth_b == 0
+                        }).map(|(k, _)| k);
+                        if let Some(c) = comma
+                            && !inner[..c].contains(['"', '\''])
+                            && let Ok(x) = crate::parse::parse_expr(&inner[..c])
+                            && let Some(k @ K::Opaque(_)) = self.kind(&x, 0)
+                            && let Some((pat, _)) = crate::parse::parse_pat_guard(inner[c + 1..].trim())
+                            && Self::shaped(&pat)
+                        {
+                            let lead = inner[c + 1..].len() - inner[c + 1..].trim_start().len();
+                            let at = crate::parse::pos_at(text, 1 + c + 1 + lead, sp.at);
+                            let m = format!("mismatched types: expected `{}`, found a pattern of another type (E0308)", self.shown(&k));
+                            if self.found.is_none() {
+                                self.found = Some((at, m));
+                            }
+                        }
+                    }
+                }
+                Expr::Assign(l, r, _) => {
+                    if let Expr::Path(None, p) = &**l
+                        && p.segs.len() == 1
+                        && let Some(Some(k)) = self.env.get(&p.segs[0].name).cloned()
+                    {
+                        let rk = self.kind(r, 0);
+                        if self.differ(&Some(k.clone()), &rk) && let Some(rk) = rk {
+                            let m = self.mismatch(&k, &rk);
+                            self.report(r, m);
+                        }
+                    }
+                }
+                Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
+                    let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
+                        && !pattern_shadows(self.f, &name)
+                        && let Some(&g) = self.prog.index.get(name.as_str())
+                        && let Some(sig) = self.prog.sigs.get(g as usize)
+                        && sig.impl_of.is_none() && sig.self_ty.is_none()
+                        && let Some(it) = self.prog.item_of.get(g as usize).copied().flatten().and_then(|ii| self.items.get(ii as usize))
+                        && let Some(f) = parse_fn(self.src, it).ok().flatten()
+                    {
+                        let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+                            GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
+                            GParam::Lifetime(_) => None,
+                        }).collect();
+                        // (the arguments of parameters written as one type parameter, `fn fun<T>(x: T, y: T)`, have
+                        // one type: the first's, when the call does not write the type arguments)
+                        let mut by_param: Vec<(String, Option<K>)> = vec![];
+                        // (`fun::<_>(..)` writes none of them)
+                        let turbofish = p.segs.iter().any(|s| s.args.iter().any(|a| !matches!(a, crate::parse::GArg::Ty(P::Infer))));
+                        // (a type parameter's bounds: its own and its where clauses')
+                        let bounds_of = |n: &str| -> Vec<&crate::parse::Bound> {
+                            let mut out: Vec<&crate::parse::Bound> = vec![];
+                            for g in &f.sig.generics.params {
+                                if let GParam::Ty(m, bs, _) = g && m == n {
+                                    out.extend(bs.iter());
+                                }
+                            }
+                            for (t, bs) in &f.sig.generics.preds {
+                                if let P::Path(None, q) = t && q.segs.len() == 1 && q.segs[0].name == n && q.segs[0].args.is_empty() {
+                                    out.extend(bs.iter());
+                                }
+                            }
+                            out
+                        };
+                        for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
+                            if turbofish {
+                                break;
+                            }
+                            let unmet = match pt {
+                                P::Impl(bs) => self.unmet_bound(a, &bs.iter().collect::<Vec<_>>()),
+                                P::Path(None, q) if q.segs.len() == 1 && q.segs[0].args.is_empty() && tps.contains(&q.segs[0].name.as_str()) => self.unmet_bound(a, &bounds_of(&q.segs[0].name)),
+                                P::Ref(_, m, inner) => match (&**inner, a) {
+                                    (P::Path(None, q), Expr::Ref(am, x)) if am == m && q.segs.len() == 1 && q.segs[0].args.is_empty() && tps.contains(&q.segs[0].name.as_str()) => self.unmet_bound(x, &bounds_of(&q.segs[0].name)),
+                                    (P::Impl(bs), Expr::Ref(am, x)) if am == m => self.unmet_bound(x, &bs.iter().collect::<Vec<_>>()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(m) = unmet {
+                                self.report(a, m);
+                                break;
+                            }
+                        }
+                        if self.found.is_some() {
+                            return;
+                        }
+                        for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
+                            let text = crate::parse::ty_text(pt);
+                            if !turbofish && tps.contains(&text.as_str()) {
+                                let k = self.kind(a, 0);
+                                match by_param.iter().find(|(n, _)| *n == text) {
+                                    Some((_, k0)) if self.differ(k0, &k) && let (Some(k0), Some(k)) = (k0, &k) => {
+                                        let m = self.mismatch(k0, k);
+                                        self.report(a, m);
+                                        break;
+                                    }
+                                    Some(_) => {}
+                                    // (an argument that diverges takes the type the next gives)
+                                    None if Self::diverges(a) => {}
+                                    None => by_param.push((text, k)),
+                                }
+                                continue;
+                            }
+                            let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+                            if text.contains("impl") || text.contains('_') && words.contains(&"_") || words.iter().any(|w| tps.contains(w) || *w == "Self") {
+                                continue;
+                            }
+                            // (`g(hi)` for `fn g(f: fn() -> u8)`)
+                            if let Some(m) = self.fn_item_as_pointer(a, pt) {
+                                self.report(a, m);
+                                break;
+                            }
+                            if let Some(k @ K::Opaque(_)) = self.kind(a, 0) {
+                                let m = format!("mismatched types: expected `{text}`, found `{}` (E0308)", self.shown(&k));
+                                self.report(a, m);
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |x| self.expr(x, true, depth + 1));
+        }
+    }
+    // (the program's items' sigs: an item's closures and `async` blocks have sigs of their own, and each item is read
+    // once, as the fn's own)
+    let mut sigs_of: FxMap<u32, Vec<u32>> = FxMap::default();
+    for id in 0..prog.sigs.len() {
+        if let Some(ii) = prog.item_of.get(id).copied().flatten().filter(|&ii| ii < prog.prelude_from) {
+            sigs_of.entry(ii).or_default().push(id as u32);
+        }
+    }
+    let mut order: Vec<(u32, Vec<u32>)> = sigs_of.into_iter().collect();
+    order.sort_unstable_by_key(|(_, ids)| ids[0]);
+    for (ii, ids) in order {
+        let Some(it) = items.get(ii as usize).filter(|_| own(ii as usize)) else { continue };
+        // (only a body that names one of the results or writes `async`)
+        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) && !writes_async(it) {
+            continue;
+        }
+        let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
+        let id = ids.iter().copied().find(|&j| prog.names[j as usize].rsplit("::").next() == Some(f.sig.name.as_str())).unwrap_or(ids[0]) as usize;
+        let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+            GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
+            GParam::Lifetime(_) => None,
+        }).collect();
+        let ret = match &f.sig.ret {
+            Some(r) => Some(crate::parse::ty_text(r)),
+            None => Some("()".to_string()),
+        }.filter(|t| {
+            let words: Vec<&str> = t.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+            !words.iter().any(|w| matches!(*w, "impl" | "Self" | "_" | "__AsyncFut") || tps.contains(w))
+        });
+        let shadow = ops.keys().copied().filter(|n| pattern_shadows(&f, n)).collect();
+        let mut w = W { prog, src, items, ops: &ops, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
+        w.block(&f.block, true, 0);
+        // (an item hoisted out of a fn body: at the line it was written on)
+        let at = |p: crate::parse::Pos, m: String| {
+            let line = it.line + p.line as usize - 1;
+            format!("{}:{}: {m}", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1)
+        };
+        if let Some((p, m)) = w.found {
+            return Some(at(p, m));
+        }
+        if moved.is_none() && let Some((p, m)) = w.moved {
+            *moved = Some(at(p, m));
+        }
+    }
+    None
+}
+
+/// rustc's E0282 "type annotations needed" at the first `Ok(..)` (a `return`'s, or the tail) of a closure or an
+/// `async` block whose result's error type nothing gives: `?` converts an error with `From`, which does not choose
+/// the type it converts into (inference/cannot-infer-closure.rs, cannot-infer-async.rs). Read: a `let` binds the
+/// closure (its result not written) or the block to a name with no annotation, and the rest of the block names it
+/// nowhere (but `let _ = x;`); its body's tail is `Ok(..)`, each `return` in it returns `Ok(..)`, and it applies `?`
+/// (not in a closure or block of its own) to values of a known error type only: `Err(..)` and calls of the program's
+/// non-generic fns written `-> Result<..>`
+/// Of the program's own items: not the dependencies' (ext), which their own builds checked
+fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Block, Expr, GParam, Pat, Stmt};
+    // (`Ok(..)` or `Result::Ok(..)`, with no type arguments; not `Result::Ok` where the program has a `Result` of its
+    // own, an alias that may fix the error type)
+    fn ok_call(e: &Expr, own_result: bool) -> bool {
+        let Expr::Call(c, a) = e else { return false };
+        let Expr::Path(None, p) = &**c else { return false };
+        let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+        let std_ok = match names.as_slice() {
+            ["Ok"] => !p.global,
+            ["Result", "Ok"] => !own_result,
+            ["std" | "core", "result", "Result", "Ok"] => true,
+            _ => false,
+        };
+        a.len() == 1 && p.segs.iter().all(|s| s.args.is_empty()) && std_ok
+    }
+    // (the expression names n: a path, or a word of a macro's arguments)
+    fn names(e: &Expr, n: &str) -> bool {
+        match e {
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => return true,
+            Expr::Macro(_, g, _) if g.text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || names(x, n));
+        found
+    }
+    fn stmt_names(st: &Stmt, n: &str) -> bool {
+        match st {
+            Stmt::Let(_, _, init, els, _) => init.as_ref().is_some_and(|e| names(e, n)) || els.as_ref().is_some_and(|b| b.stmts.iter().any(|s| stmt_names(s, n))),
+            Stmt::Expr(e, _) => names(e, n),
+            Stmt::Item(_) => false,
+        }
+    }
+    struct C<'a> {
+        prog: &'a Program,
+        src: &'a str,
+        items: &'a [SrcItem],
+        f: &'a ItemFn,
+        own_result: bool,
+    }
+    impl C<'_> {
+        // (a value `?` applies to whose error type is known)
+        fn known(&self, e: &Expr) -> bool {
+            let Expr::Call(c, _) = e else { return false };
+            let Expr::Path(None, p) = &**c else { return false };
+            if p.segs.iter().any(|s| !s.args.is_empty()) {
+                return false;
+            }
+            if p.segs.len() == 1 && p.segs[0].name == "Err" {
+                return true;
+            }
+            let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+            if pattern_shadows(self.f, &name) {
+                return false;
+            }
+            let Some(&g) = self.prog.index.get(name.as_str()) else { return false };
+            let Some(sig) = self.prog.sigs.get(g as usize) else { return false };
+            if sig.impl_of.is_some() || sig.self_ty.is_some() {
+                return false;
+            }
+            let Some(it) = self.prog.item_of.get(g as usize).copied().flatten().filter(|&ii| ii < self.prog.prelude_from).and_then(|ii| self.items.get(ii as usize)) else { return false };
+            let Some(callee) = parse_fn(self.src, it).ok().flatten() else { return false };
+            !callee.sig.generics.params.iter().any(|g| !matches!(g, GParam::Lifetime(_)))
+                && callee.sig.ret.as_ref().is_some_and(|r| crate::parse::ty_text(r).starts_with("Result<"))
+        }
+        // (the body's own `?`s and `return`s, not those of a closure or block of its own: (`?`s, all known and
+        // every `return` `Ok(..)`))
+        fn scan(&self, e: &Expr, tries: &mut u32, ok: &mut bool, first: &mut Option<crate::parse::Pos>) {
+            if !*ok {
+                return;
+            }
+            match e {
+                Expr::Closure(..) => return,
+                Expr::Try(x) => {
+                    if self.known(x) {
+                        *tries += 1;
+                    } else {
+                        *ok = false;
+                        return;
+                    }
+                }
+                Expr::Return(v, _) => match v.as_deref() {
+                    Some(v) if ok_call(v, self.own_result) => {
+                        first.get_or_insert(crate::parse::expr_pos(v));
+                    }
+                    _ => {
+                        *ok = false;
+                        return;
+                    }
+                },
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |x| self.scan(x, tries, ok, first));
+        }
+        // (where the error is: the tail of a closure or block a `let` of b binds)
+        fn block(&self, b: &Block, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 64 {
+                return None;
+            }
+            for (j, st) in b.stmts.iter().enumerate() {
+                let init = match st {
+                    Stmt::Let(_, _, Some(e), els, _) => {
+                        if let Some(p) = self.expr(e, depth + 1).or_else(|| els.as_ref().and_then(|b| self.block(b, depth + 1))) {
+                            return Some(p);
+                        }
+                        e
+                    }
+                    Stmt::Expr(e, _) => {
+                        if let Some(p) = self.expr(e, depth + 1) {
+                            return Some(p);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Stmt::Let(Pat::Ident(_, _, name, None), None, _, None, _) = st else { continue };
+                // (a closure with no written result, or an `async` block)
+                let body = match init {
+                    Expr::Closure(_, _, None, body, _) => &**body,
+                    Expr::Call(c, a) if matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "__exr_async") => match a.as_slice() {
+                        [Expr::Closure(_, _, None, body, _)] => &**body,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let tail = match body {
+                    Expr::Block(None, false, bb) => match bb.stmts.last() {
+                        Some(Stmt::Expr(t, false)) => t,
+                        _ => continue,
+                    },
+                    t => t,
+                };
+                if !ok_call(tail, self.own_result) {
+                    continue;
+                }
+                let used = b.stmts[j + 1..].iter().any(|s| match s {
+                    Stmt::Let(Pat::Wild, None, Some(Expr::Path(None, p)), None, _) if p.segs.len() == 1 && p.segs[0].name == *name => false,
+                    s => stmt_names(s, name),
+                });
+                if used {
+                    continue;
+                }
+                let (mut tries, mut ok, mut first) = (0, true, None);
+                self.scan(body, &mut tries, &mut ok, &mut first);
+                // (at the first `Ok(..)`: a `return`'s, or the tail)
+                if ok && tries > 0 {
+                    return Some(first.unwrap_or(crate::parse::expr_pos(tail)));
+                }
+            }
+            None
+        }
+        fn expr(&self, e: &Expr, depth: u32) -> Option<crate::parse::Pos> {
+            if depth > 64 {
+                return None;
+            }
+            match e {
+                Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b, depth + 1),
+                Expr::While(_, c, b) | Expr::For(_, _, c, b) => return self.expr(c, depth + 1).or_else(|| self.block(b, depth + 1)),
+                Expr::If(c, t, x) => return self.expr(c, depth + 1).or_else(|| self.block(t, depth + 1)).or_else(|| x.as_deref().and_then(|x| self.expr(x, depth + 1))),
+                _ => {}
+            }
+            let mut found = None;
+            crate::ast_closure::each_child_pub(e, &mut |x| {
+                if found.is_none() {
+                    found = self.expr(x, depth + 1);
+                }
+            });
+            found
+        }
+    }
+    // (the program's text first, once: a `?`, and a closure after `= ` or `= move `, or `= async` where the prelude
+    // has `async`'s items)
+    let user_end = items[..(prog.prelude_from as usize).min(items.len())].last().map_or(0, |it| it.end);
+    let user = src.get(..user_end).unwrap_or_default().as_bytes();
+    if memchr::memchr(b'?', user).is_none() {
+        return None;
+    }
+    let closure = memchr::memchr_iter(b'|', user).any(|at| user[..at].ends_with(b"= ") || user[..at].ends_with(b"= move "));
+    if !closure && !(prog.index.contains_key("__exr_async") && memchr::memmem::find(user, b"= async").is_some()) {
+        return None;
+    }
+    // (a program's own item by a name, or one it imports by it: an identifier token of the program's items, not a
+    // word of a string or a comment, after an item's keyword or on a `use` line)
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let own_items = || items.iter().take(prog.prelude_from as usize).enumerate().filter(|&(ii, _)| !ext.get(ii).copied().unwrap_or(false)).map(|(_, it)| it);
+    let declares = |name: &str| {
+        own_items().any(|it| {
+            it.idents.iter().any(|&(a, b)| {
+                if src.get(a as usize..b as usize) != Some(name) {
+                    return false;
+                }
+                let before = &src[..a as usize];
+                let line = before.rsplit('\n').next().unwrap_or(before).trim_start();
+                let line = line.strip_prefix("pub").map_or(line, |l| l.trim_start_matches(|c: char| c != ' ' && c != '\t').trim_start());
+                line.starts_with("use ") || ["fn", "struct", "enum", "union", "const", "static", "type", "mod", "macro_rules!"].iter().any(|k| before.trim_end().ends_with(k) && !before.trim_end()[..before.trim_end().len() - k.len()].ends_with(word))
+            })
+        })
+    };
+    // (its `Ok(..)` is not `Result`'s)
+    if declares("Ok") {
+        return None;
+    }
+    let own_result = declares("Result");
+    let bound = |t: &str| t.contains("= |") || t.contains("= move |") || t.contains("= async");
+    for it in own_items() {
+        let Some(t) = src.get(it.start..it.end) else { continue };
+        if !(t.contains('?') && t.contains("Ok(") && bound(t)) {
+            continue;
+        }
+        let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
+        let c = C { prog, src, items, f: &f, own_result };
+        if let Some(p) = c.block(&f.block, 0) {
+            let line = it.line + p.line as usize - 1;
+            return Some(format!("{}:{}: type annotations needed (E0282)", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
+        }
+    }
+    None
+}
+
+/// E0277 "future cannot be sent between threads safely": an `async fn`'s or `async` block's future where a bound
+/// asks Send of it. zustc gives every such future one type, `__AsyncFut<T>`, which the prelude makes Send; rustc's
+/// future is a type of its own that holds what it captures (an `async fn` its parameters, an `async` block the
+/// fn's locals it names: by value when `move`) and the values its body keeps across an `.await`, and is Send only
+/// when they are (a value held by shared reference: Sync). Where the bound is asked:
+/// - an argument for a parameter whose type is a type parameter bounded by Send (`fn is_send<T: Send>(_: T)`,
+///   `_: impl Send`), the callee a free fn of the program;
+/// - the tail of a fn whose result is written with `Send` (`-> impl Future<Output = T> + Send`);
+/// - `Box::pin(..)` / `Box::new(..)` at the tail of a fn whose result is written `Pin<Box<dyn Future<..> + Send>>`.
+/// The future there is an `async` block, a call of the program's `async fn` (or of a fn written `-> impl Future`,
+/// by its tail), a call of a trait's `async fn` through a type parameter (`T::m()`: with no auto trait the trait
+/// does not write), or a local a `let` binds to one. What a body keeps across an `.await`: a local a `let` binds in
+/// scope there that is named after it (or in a loop around it), or whose type needs drop and is not named between
+/// the `let` and it; the future awaited; the operands before it of the tuple, array, call or struct it is in; and
+/// the iterator of a `for` whose body awaits. A type parameter of the fn where the bound is asked is Send or Sync
+/// only by its bounds; one of a callee's whose argument is not known is taken to be both. A capture's type is its
+/// parameter's written type, or another's at its first use in the block; a capture of a block without `move` (by
+/// value or by reference, as the block uses it) is taken to fail only when its type is neither Send nor Sync. A
+/// local of a pattern other than a name and a name bound twice in the body are not looked into
+/// At the program's own fns: not the dependencies' (ext), which their own builds checked; their fns are called
+fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Block, Bound, Expr, GArg, Pat, Pos, Stmt, TokKind, Ty as WrittenTy};
+    use std::rc::Rc;
+    let user_item = |id: u32| prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from).map(|ii| ii as usize);
+    // (the program's free fns by name, and the parameters of each whose type is a type parameter bounded by Send)
+    let mut free: FxMap<&str, u32> = FxMap::default();
+    let mut sends: FxMap<&str, Vec<usize>> = FxMap::default();
+    for id in 0..prog.sigs.len() as u32 {
+        let sig = &prog.sigs[id as usize];
+        if sig.impl_of.is_some() || sig.self_ty.is_some() || sig.trait_of.is_some() || prog.closures.contains_key(&id) || user_item(id).is_none() {
+            continue;
+        }
+        let name = prog.names[id as usize].as_str();
+        if free.insert(name, id).is_some() {
+            continue;
+        }
+        let v: Vec<usize> = sig.params.iter().enumerate().filter(|&(_, &t)| {
+            matches!(t, Ty::Param(k) if sig.generics.get(k as usize).is_some_and(|(_, bs)| bs.iter().any(|b| b.trim() == "Send")))
+        }).map(|(i, _)| i).collect();
+        if !v.is_empty() {
+            sends.insert(name, v);
+        }
+    }
+    // (the `async fn`s of the program's traits, by trait and name: the future's `impl Future<Output = T>`, unless the
+    // declaration writes Send)
+    let mut rpitit: FxMap<(String, String), String> = FxMap::default();
+    for it in items.iter().take(prog.prelude_from as usize) {
+        let crate::lexer::ItemKind::TraitMember(h) = it.kind else { continue };
+        let text = &src[it.start..it.end];
+        let Some(k) = text.find("async fn ") else { continue };
+        let rest = &text[k + 9..];
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let head = &rest[..head_end(rest).min(rest.find(';').unwrap_or(rest.len()))];
+        if name.is_empty() || head.contains("Send") {
+            continue;
+        }
+        let out = head.rfind("->").map(|a| head[a + 2..].split(" where").next().unwrap_or("").trim().to_string()).filter(|o| !o.is_empty()).unwrap_or_else(|| "()".into());
+        let Some(hd) = items.get(h as usize) else { continue };
+        let ht = &src[hd.start..hd.end];
+        let Some(t) = ht.find("trait ") else { continue };
+        let tn: String = ht[t + 6..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        rpitit.insert((tn, name), format!("impl Future<Output = {out}>"));
+    }
+    // (the fns that may ask Send of a future: a call of one of `sends`, or a result written with Send)
+    // Only bounds on the written return type constrain its hidden future.
+    let ret_send = |text: &str| -> Option<(usize, bool)> {
+        let head = &text[..head_end(text)];
+        if !head.contains("Send") || !(head.contains("impl") || head.contains("dyn")) {
+            return None;
+        }
+        let tokens = crate::parse::tokenize(head).ok()?;
+        let (mut groups, mut angles) = (0usize, 0usize);
+        let mut arrow = None;
+        let mut end = head.len();
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind {
+                TokKind::Open => groups += 1,
+                TokKind::Close => groups = groups.saturating_sub(1),
+                _ if groups > 0 => {}
+                _ if token.text == "<" => angles += 1,
+                _ if token.text == ">" && i > 0 && tokens[i - 1].text == "-" && tokens[i - 1].joint => {}
+                _ if token.text == ">" => angles = angles.saturating_sub(1),
+                _ if angles == 0 && token.text == "-" && token.joint
+                    && tokens.get(i + 1).is_some_and(|next| next.text == ">") =>
+                {
+                    arrow = Some(token.lo as usize);
+                }
+                _ if angles == 0 && token.text == "where" && !token.joint => {
+                    end = token.lo as usize;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let arrow = arrow?;
+        let parsed = crate::parse::parse_file(&format!("type __Return = {};", &head[arrow + 2..end])).ok()?;
+        let crate::parse::ItemKind::Type(_, _, _, Some(mut ty)) = parsed.items.into_iter().next()?.kind else { return None };
+        let has_bound = |bounds: &[Bound], name: &str| bounds.iter().any(|bound| {
+            matches!(bound, Bound::Trait(false, path) if path.segs.last().is_some_and(|seg| seg.name == name))
+        });
+        if let WrittenTy::Impl(bounds) = &ty {
+            return has_bound(bounds, "Send").then_some((arrow, false));
+        }
+        while let WrittenTy::Path(None, path) = ty {
+            let last = path.segs.into_iter().last()?;
+            if !matches!(last.name.as_str(), "Pin" | "Box") || last.args.len() != 1 {
+                return None;
+            }
+            let GArg::Ty(inner) = last.args.into_iter().next()? else { return None };
+            ty = inner;
+        }
+        let WrittenTy::Dyn(bounds) = ty else { return None };
+        (has_bound(&bounds, "Future") && has_bound(&bounds, "Send")).then_some((arrow, true))
+    };
+    let mut sites_in: Vec<(u32, usize)> = vec![];
+    for id in 0..prog.sigs.len() as u32 {
+        let Some(ii) = user_item(id).filter(|&ii| !ext.get(ii).copied().unwrap_or(false)) else { continue };
+        if prog.closures.contains_key(&id) {
+            continue;
+        }
+        let it = &items[ii];
+        let text = &src[it.start..it.end];
+        if !text.contains("fn ") || !(text.contains("Send") || sends.keys().any(|n| text.contains(n.rsplit("::").next().unwrap_or(n)))) {
+            continue;
+        }
+        sites_in.push((id, ii));
+    }
+    if sites_in.is_empty() {
+        return None;
+    }
+    #[derive(Clone)]
+    enum W {
+        // (a value of this type, held by value (0), by shared reference (1) or by either (2))
+        Held(Ty, u8),
+        // (a trait's `async fn`'s future, as rustc names it)
+        Opaque(String),
+    }
+    struct Body {
+        f: ItemFn,
+        lets: crate::ast_infer::LetTypes,
+        texts: FxMap<u64, Option<Ty>>,
+        // (names a `let` binds to one value in the body, and their values)
+        env: FxMap<String, *const Expr>,
+    }
+    struct Cx<'a> {
+        prog: &'a Program,
+        src: &'a str,
+        items: &'a [SrcItem],
+        free: &'a FxMap<&'a str, u32>,
+        rpitit: &'a FxMap<(String, String), String>,
+        bodies: FxMap<u32, Option<Rc<Body>>>,
+        fns: FxMap<u32, Option<Rc<Vec<W>>>>,
+    }
+    fn strip(e: &Expr) -> &Expr {
+        match e {
+            Expr::Paren(x) => strip(x),
+            _ => e,
+        }
+    }
+    // (the type parameters in t; none for one in an associated type or a trait object, which has_param sees)
+    fn params_in(prog: &Program, t: Ty, out: &mut Vec<u8>, d: u32) {
+        if d > 32 {
+            return;
+        }
+        match t {
+            Ty::Param(k) => out.push(k),
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => params_in(prog, *i, out, d + 1),
+            Ty::Struct(s) => {
+                for &a in &prog.structs[s as usize].args {
+                    params_in(prog, a, out, d + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn pos_lt(a: Pos, b: Pos) -> bool {
+        (a.line, a.col) < (b.line, b.col)
+    }
+    // (an expression's children, with their lifetime)
+    fn children<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
+        fn block<'b>(b: &'b Block, out: &mut Vec<&'b Expr>) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let(_, _, init, els, _) => {
+                        out.extend(init.iter());
+                        if let Some(b) = els {
+                            block(b, out);
+                        }
+                    }
+                    Stmt::Expr(e, _) => out.push(e),
+                    Stmt::Item(_) => {}
+                }
+            }
+        }
+        match e {
+            Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, _, _) | Expr::Cast(x, _) | Expr::Let(_, x) => out.push(x),
+            Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
+                out.push(l);
+                out.push(r);
+            }
+            Expr::Call(x, a) | Expr::MethodCall(x, _, _, a, _) => {
+                out.push(x);
+                out.extend(a.iter());
+            }
+            Expr::Range(a, b, _) => {
+                out.extend(a.as_deref());
+                out.extend(b.as_deref());
+            }
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, out),
+            Expr::If(c, t, e) => {
+                out.push(c);
+                block(t, out);
+                out.extend(e.as_deref());
+            }
+            Expr::Match(x, arms) => {
+                out.push(x);
+                for a in arms {
+                    out.extend(a.guard.iter());
+                    out.push(&a.body);
+                }
+            }
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => {
+                out.push(c);
+                block(b, out);
+            }
+            Expr::Break(_, v, _) | Expr::Return(v, _) => out.extend(v.as_deref()),
+            Expr::Closure(_, _, _, b, _) => out.push(b),
+            Expr::Tuple(v) | Expr::Array(v) => out.extend(v.iter()),
+            Expr::Struct(_, fs, base) => {
+                out.extend(fs.iter().map(|f| &f.1));
+                out.extend(base.as_deref());
+            }
+            _ => {}
+        }
+    }
+    // (whether e awaits, not in a closure or `async` block of its own)
+    fn awaits(e: &Expr) -> bool {
+        if matches!(e, Expr::Unary(op, ..) if op == "await") {
+            return true;
+        }
+        if matches!(e, Expr::Closure(..)) {
+            return false;
+        }
+        let mut v = vec![];
+        children(e, &mut v);
+        v.into_iter().any(awaits)
+    }
+    // (where the expression names n: its paths, and the macros whose arguments have the word)
+    fn mentions(e: &Expr, n: &str, out: &mut Vec<Pos>) {
+        match e {
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == n => out.push(p.pos),
+            Expr::Macro(_, args, sp) => {
+                if args.text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n) {
+                    out.push(sp.start);
+                }
+            }
+            _ => {}
+        }
+        let mut v = vec![];
+        children(e, &mut v);
+        for c in v {
+            mentions(c, n, out);
+        }
+    }
+    // (an `async` block's closure, `__exr_async(|| ..)`)
+    fn async_block(e: &Expr) -> Option<&Expr> {
+        match strip(e) {
+            Expr::Call(c, args) if args.len() == 1 && matches!(&**c, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "__exr_async") && matches!(args[0], Expr::Closure(..)) => Some(&args[0]),
+            _ => None,
+        }
+    }
+    // (what a body keeps across its `.await`s: Hold's walk)
+    struct Hold<'b> {
+        prog: &'b Program,
+        lets: &'b crate::ast_infer::LetTypes,
+        texts: &'b FxMap<u64, Option<Ty>>,
+        root: &'b Expr,
+        scopes: Vec<Vec<(&'b str, Ty, Pos)>>,
+        loops: Vec<Pos>,
+        dup: Vec<&'b str>,
+        held: Vec<W>,
+        awaited: Vec<&'b Expr>,
+        seen: FxMap<&'b str, Vec<Pos>>,
+    }
+    impl<'b> Hold<'b> {
+        fn ty(&self, e: &Expr) -> Option<Ty> {
+            self.texts.get(&crate::ast_closure::expr_hash(e)).copied().flatten()
+        }
+        fn uses(&mut self, n: &'b str) -> Vec<Pos> {
+            if let Some(v) = self.seen.get(n) {
+                return v.clone();
+            }
+            let mut v = vec![];
+            mentions(self.root, n, &mut v);
+            self.seen.insert(n, v.clone());
+            v
+        }
+        fn block(&mut self, b: &'b Block) {
+            self.scopes.push(vec![]);
+            for st in &b.stmts {
+                match st {
+                    Stmt::Let(p, _, init, els, pos) => {
+                        if let Some(e) = init {
+                            self.expr(e);
+                        }
+                        if let Some(b) = els {
+                            self.block(b);
+                        }
+                        if let Pat::Ident(false, _, n, None) = p
+                            && let Some(&t) = self.lets.get(&crate::ast_infer::stmt_key(st))
+                        {
+                            self.scopes.last_mut().unwrap().push((n.as_str(), t, *pos));
+                        }
+                    }
+                    Stmt::Expr(e, _) => self.expr(e),
+                    Stmt::Item(_) => {}
+                }
+            }
+            self.scopes.pop();
+        }
+        fn at_await(&mut self, at: Pos) {
+            let locals: Vec<(&'b str, Ty, Pos)> = self.scopes.iter().flatten().copied().collect();
+            for (n, t, decl) in locals {
+                if self.dup.contains(&n) {
+                    continue;
+                }
+                let uses = self.uses(n);
+                let after = uses.iter().any(|&u| pos_lt(at, u)) || self.loops.iter().any(|&l| pos_lt(decl, l) && uses.iter().any(|&u| pos_lt(l, u)));
+                let unnamed = self.prog.needs_drop(t) && !uses.iter().any(|&u| pos_lt(decl, u) && pos_lt(u, at));
+                if after || unnamed {
+                    self.held.push(W::Held(t, 0));
+                }
+            }
+        }
+        fn operands(&mut self, xs: &[&'b Expr]) {
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 && awaits(x) {
+                    for y in &xs[..i] {
+                        if let Some(t) = self.ty(y) {
+                            self.held.push(W::Held(t, 0));
+                        }
+                    }
+                }
+                self.expr(x);
+            }
+        }
+        fn expr(&mut self, e: &'b Expr) {
+            match e {
+                Expr::Closure(..) => {}
+                Expr::Unary(op, x, sp) if op == "await" => {
+                    self.expr(x);
+                    self.awaited.push(x);
+                    self.at_await(sp.at);
+                }
+                Expr::Block(_, _, b) => self.block(b),
+                Expr::Loop(_, b) => {
+                    self.loops.push(crate::parse::expr_pos(e));
+                    self.block(b);
+                    self.loops.pop();
+                }
+                Expr::While(_, c, b) => {
+                    self.loops.push(crate::parse::expr_pos(c));
+                    self.expr(c);
+                    self.block(b);
+                    self.loops.pop();
+                }
+                Expr::For(_, _, it, b) => {
+                    self.expr(it);
+                    if b.stmts.iter().any(|s| matches!(s, Stmt::Expr(x, _) | Stmt::Let(_, _, Some(x), _, _) if awaits(x))) {
+                        if let Some(t) = self.ty(it) {
+                            self.held.push(W::Held(t, 0));
+                        }
+                    }
+                    self.loops.push(crate::parse::expr_pos(it));
+                    self.block(b);
+                    self.loops.pop();
+                }
+                Expr::If(c, t, x) => {
+                    self.expr(c);
+                    self.block(t);
+                    if let Some(x) = x {
+                        self.expr(x);
+                    }
+                }
+                Expr::Tuple(xs) | Expr::Array(xs) => self.operands(&xs.iter().collect::<Vec<_>>()),
+                Expr::Call(_, args) => self.operands(&args.iter().collect::<Vec<_>>()),
+                Expr::MethodCall(x, _, _, args, _) => {
+                    self.expr(x);
+                    self.operands(&args.iter().collect::<Vec<_>>());
+                }
+                Expr::Struct(_, fs, base) => {
+                    self.operands(&fs.iter().map(|f| &f.1).collect::<Vec<_>>());
+                    if let Some(b) = base {
+                        self.expr(b);
+                    }
+                }
+                _ => {
+                    let mut v = vec![];
+                    children(e, &mut v);
+                    for c in v {
+                        self.expr(c);
+                    }
+                }
+            }
+        }
+    }
+    impl Cx<'_> {
+        fn body(&mut self, id: u32) -> Option<Rc<Body>> {
+            if let Some(b) = self.bodies.get(&id) {
+                return b.clone();
+            }
+            let prog = self.prog;
+            let b = (|| {
+                let it = self.items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
+                let f = parse_fn(self.src, it).ok()??;
+                let sig = prog.sigs[id as usize].clone();
+                let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
+                let _scope = prog.scope_guard(id);
+                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None);
+                let mut env: FxMap<String, *const Expr> = FxMap::default();
+                let mut twice: Vec<String> = vec![];
+                fn lets_of<'b>(e: &'b Expr, env: &mut FxMap<String, *const Expr>, twice: &mut Vec<String>) {
+                    if let Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::While(_, _, b) | Expr::For(_, _, _, b) = e {
+                        for s in &b.stmts {
+                            if let Stmt::Let(p, _, init, _, _) = s {
+                                match (p, init) {
+                                    (Pat::Ident(false, _, n, None), Some(x)) if !twice.contains(n) => {
+                                        if env.insert(n.clone(), x as *const Expr).is_some() {
+                                            env.remove(n);
+                                            twice.push(n.clone());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    let mut v = vec![];
+                    children(e, &mut v);
+                    for c in v {
+                        lets_of(c, env, twice);
+                    }
+                }
+                for s in &f.block.stmts {
+                    let x = match s {
+                        Stmt::Let(p, _, Some(x), _, _) => {
+                            if let Pat::Ident(false, _, n, None) = p {
+                                if env.insert(n.clone(), x as *const Expr).is_some() {
+                                    env.remove(n);
+                                    twice.push(n.clone());
+                                }
+                            }
+                            x
+                        }
+                        Stmt::Expr(x, _) => x,
+                        _ => continue,
+                    };
+                    lets_of(x, &mut env, &mut twice);
+                }
+                for n in &twice {
+                    env.remove(n);
+                }
+                env.retain(|n, _| !f.sig.params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, n)));
+                Some(Rc::new(Body { f, lets, texts: texts.types, env }))
+            })();
+            self.bodies.insert(id, b.clone());
+            b
+        }
+        // (the auto traits each type parameter of the fn id has by its bounds)
+        fn params(&self, id: u32) -> Vec<(bool, bool)> {
+            let prog = self.prog;
+            prog.sigs[id as usize].generics.iter().map(|(_, bs)| {
+                let gives = |tr: &str| bs.iter().any(|b| b.trim() == tr || prog.tdb.gives_auto(prog, b, tr) == Some(true));
+                (gives("Send"), gives("Sync"))
+            }).collect()
+        }
+        // (what the future of the program's fn g holds, in g's terms)
+        fn fn_witness(&mut self, g: u32, d: u32) -> Rc<Vec<W>> {
+            if let Some(w) = self.fns.get(&g) {
+                return w.clone().unwrap_or_default();
+            }
+            self.fns.insert(g, None);
+            let w = self.fn_witness_of(g, d).unwrap_or_default();
+            let w = Rc::new(w);
+            self.fns.insert(g, Some(w.clone()));
+            w
+        }
+        fn fn_witness_of(&mut self, g: u32, d: u32) -> Option<Vec<W>> {
+            let b = self.body(g)?;
+            let prog = self.prog;
+            let tail = match b.f.block.stmts.last() {
+                Some(Stmt::Expr(e, false)) => e,
+                _ => return None,
+            };
+            if b.f.sig.quals.iter().any(|q| q == "async") {
+                let Expr::Closure(_, _, _, body, _) = async_block(tail)? else { return None };
+                let mut w: Vec<W> = prog.sigs[g as usize].params.iter().map(|&t| W::Held(t, 0)).collect();
+                w.extend(self.held_witness(g, &b, body, d));
+                return Some(w);
+            }
+            if let Some(w) = self.witness(g, &b, tail, d + 1) {
+                return Some(w);
+            }
+            let t = b.texts.get(&crate::ast_closure::expr_hash(tail)).copied().flatten()?;
+            let fut = matches!(t, Ty::Struct(s) if prog.is_async_fut(s));
+            (!fut && t != Ty::Never).then(|| vec![W::Held(t, 0)])
+        }
+        // (what the future e (an expression of the fn c, whose body is b) holds, in c's terms; None: e is no future
+        // of the program's this looks into)
+        fn witness(&mut self, c: u32, b: &Body, e: &Expr, d: u32) -> Option<Vec<W>> {
+            if d > 16 {
+                return None;
+            }
+            let prog = self.prog;
+            if let Some(clo @ Expr::Closure(mv, _, _, body, _)) = async_block(e) {
+                let mut w = vec![];
+                for n in crate::ast_closure::free_vars(clo) {
+                    if !pattern_shadows(&b.f, &n) {
+                        continue;
+                    }
+                    let mut at = vec![];
+                    fn first_path<'b>(e: &'b Expr, n: &str) -> Option<&'b Expr> {
+                        if matches!(e, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == n) {
+                            return Some(e);
+                        }
+                        let mut v = vec![];
+                        children(e, &mut v);
+                        v.into_iter().find_map(|c| first_path(c, n))
+                    }
+                    at.extend(first_path(body, &n));
+                    // (a parameter of c's by its written type, which inference leaves out where it has c's type
+                    // parameters; another by its type at its first use in the block)
+                    let skip = b.f.sig.recv.is_some() as usize;
+                    let param = (!binds_name_outside(&b.f.block, &n, clo as *const Expr)).then(|| b.f.sig.params.iter().position(|(p, _)| matches!(p, Pat::Ident(_, _, m, None) if *m == n)).and_then(|i| prog.sigs[c as usize].params.get(i + skip).copied())).flatten();
+                    if let Some(t) = param.or_else(|| at.first().and_then(|p| b.texts.get(&crate::ast_closure::expr_hash(p)).copied().flatten())) {
+                        w.push(W::Held(t, if *mv { 0 } else { 2 }));
+                    }
+                }
+                w.extend(self.held_witness(c, b, body, d));
+                return Some(w);
+            }
+            match strip(e) {
+                Expr::Call(callee, args) => {
+                    let Expr::Path(None, p) = &**callee else { return None };
+                    if p.segs.len() == 1 {
+                        let name = p.segs[0].name.as_str();
+                        let &g = self.free.get(name).filter(|_| !pattern_shadows(&b.f, name))?;
+                        let gs = &prog.sigs[g as usize];
+                        if !matches!(gs.ret, Ty::Struct(s) if prog.is_async_fut(s)) {
+                            return None;
+                        }
+                        // (g's type parameters by its arguments' types here)
+                        let mut args_of: Vec<Option<Ty>> = vec![None; gs.generics.len()];
+                        for (a, &pt) in args.iter().zip(&gs.params) {
+                            if let Ty::Param(k) = pt
+                                && let Some(slot) = args_of.get_mut(k as usize)
+                            {
+                                *slot = b.texts.get(&crate::ast_closure::expr_hash(a)).copied().flatten();
+                            }
+                        }
+                        let fw = self.fn_witness(g, d + 1);
+                        let known: Vec<Ty> = args_of.iter().map(|a| a.unwrap_or(Ty::Unit)).collect();
+                        let mut w = vec![];
+                        for x in fw.iter() {
+                            match x {
+                                W::Held(t, m) if prog.has_param(*t) => {
+                                    let mut ks = vec![];
+                                    params_in(prog, *t, &mut ks, 0);
+                                    if !ks.is_empty() && ks.iter().all(|&k| args_of.get(k as usize).is_some_and(|a| a.is_some())) {
+                                        w.push(W::Held(prog.subst(*t, &known), *m));
+                                    }
+                                }
+                                x => w.push(x.clone()),
+                            }
+                        }
+                        return Some(w);
+                    }
+                    // (`T::m()` of a type parameter T whose bound's trait declares `async fn m`)
+                    if p.segs.len() == 2 {
+                        let sig = &prog.sigs[c as usize];
+                        let (_, bs) = sig.generics.iter().find(|(n, _)| *n == p.segs[0].name)?;
+                        let m = &p.segs[1].name;
+                        return bs.iter().find_map(|bnd| {
+                            let tr = bnd.split('<').next().unwrap_or(bnd).trim();
+                            let tr = tr.rsplit("::").next().unwrap_or(tr);
+                            self.rpitit.get(&(tr.to_string(), m.clone()))
+                        }).map(|shown| vec![W::Opaque(shown.clone())]);
+                    }
+                    None
+                }
+                Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                    let &x = b.env.get(&p.segs[0].name)?;
+                    // SAFETY: the value is in b's body, which b keeps
+                    let x = unsafe { &*x };
+                    self.witness(c, b, x, d + 1)
+                }
+                _ => None,
+            }
+        }
+        // (what the body of an `async` block or fn of the fn c keeps across its `.await`s)
+        fn held_witness(&mut self, c: u32, b: &Body, body: &Expr, d: u32) -> Vec<W> {
+            let mut names: Vec<&str> = vec![];
+            let mut dup: Vec<&str> = vec![];
+            fn binds<'b>(e: &'b Expr, names: &mut Vec<&'b str>, dup: &mut Vec<&'b str>) {
+                let mut add = |p: &'b Pat| {
+                    if let Pat::Ident(_, _, n, _) = p {
+                        if names.contains(&n.as_str()) {
+                            dup.push(n);
+                        }
+                        names.push(n);
+                    }
+                };
+                match e {
+                    Expr::Block(_, _, bl) | Expr::Loop(_, bl) => {
+                        for s in &bl.stmts {
+                            if let Stmt::Let(p, ..) = s {
+                                add(p);
+                            }
+                        }
+                    }
+                    Expr::For(_, p, _, bl) => {
+                        add(p);
+                        for s in &bl.stmts {
+                            if let Stmt::Let(p, ..) = s {
+                                add(p);
+                            }
+                        }
+                    }
+                    Expr::While(_, _, bl) => {
+                        for s in &bl.stmts {
+                            if let Stmt::Let(p, ..) = s {
+                                add(p);
+                            }
+                        }
+                    }
+                    Expr::If(_, bl, _) => {
+                        for s in &bl.stmts {
+                            if let Stmt::Let(p, ..) = s {
+                                add(p);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let mut v = vec![];
+                children(e, &mut v);
+                for c in v {
+                    binds(c, names, dup);
+                }
+            }
+            binds(body, &mut names, &mut dup);
+            let mut h = Hold { prog: self.prog, lets: &b.lets, texts: &b.texts, root: body, scopes: vec![], loops: vec![], dup, held: vec![], awaited: vec![], seen: FxMap::default() };
+            h.expr(body);
+            let (mut held, awaited) = (h.held, h.awaited);
+            for x in awaited {
+                if let Some(w) = self.witness(c, b, x, d + 1) {
+                    held.extend(w);
+                } else if let Some(t) = b.texts.get(&crate::ast_closure::expr_hash(x)).copied().flatten()
+                    && !matches!(t, Ty::Struct(s) if self.prog.is_async_fut(s))
+                    && t != Ty::Never
+                {
+                    held.push(W::Held(t, 0));
+                }
+            }
+            held
+        }
+        // (the first of what the future e of the fn c holds that is not Send there: rustc's message)
+        fn not_send(&mut self, c: u32, b: &Body, e: &Expr) -> Option<String> {
+            let w = self.witness(c, b, e, 0)?;
+            let params = self.params(c);
+            let prog = self.prog;
+            let direct = matches!(strip(e), Expr::Call(callee, _) if matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 2));
+            for x in &w {
+                let fails = match *x {
+                    W::Held(t, 0) => crate::acg::auto_fails_with_params(prog, t, false, &params),
+                    W::Held(t, 1) => crate::acg::auto_fails_with_params(prog, t, true, &params),
+                    W::Held(t, _) => crate::acg::auto_fails_with_params(prog, t, false, &params) && crate::acg::auto_fails_with_params(prog, t, true, &params),
+                    W::Opaque(_) => true,
+                };
+                if fails {
+                    return Some(match x {
+                        W::Opaque(s) if direct => format!("`{s}` cannot be sent between threads safely (E0277)"),
+                        _ => "future cannot be sent between threads safely (E0277)".to_string(),
+                    });
+                }
+            }
+            None
+        }
+    }
+    let mut cx = Cx { prog, src, items, free: &free, rpitit: &rpitit, bodies: FxMap::default(), fns: FxMap::default() };
+    for (id, ii) in sites_in {
+        let it = &items[ii];
+        let text = &src[it.start..it.end];
+        let Some(b) = cx.body(id) else { continue };
+        let mut found: Option<(Pos, String)> = None;
+        // (the tail of a fn whose result is written with Send, at the result's line; one of `Box::pin(..)` there)
+        if let Some((a, dynamic)) = ret_send(text) && let Some(Stmt::Expr(tail, false)) = b.f.block.stmts.last() {
+            let boxed = match strip(tail) {
+                Expr::Call(callee, args) if args.len() == 1 && matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "pin" | "new")) => Some(&args[0]),
+                _ => None,
+            };
+            if let Some(x) = boxed {
+                if dynamic && let Some(m) = cx.not_send(id, &b, x) {
+                    found = Some((crate::parse::expr_pos(tail), m));
+                }
+            } else if !dynamic && let Some(m) = cx.not_send(id, &b, tail) {
+                let line = text[..a].matches('\n').count() as u32 + 1;
+                let col = text[..a].rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32 + 3;
+                found = Some((Pos { line, col }, m));
+            }
+        }
+        // (arguments of calls of `sends`)
+        if found.is_none() {
+            fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<usize>>, f: &ItemFn, out: &mut Vec<&'b Expr>) {
+                if let Expr::Call(callee, args) = e
+                    && let Expr::Path(None, p) = &**callee
+                    && p.segs.len() == 1
+                    && let Some(ks) = sends.get(p.segs[0].name.as_str()).filter(|_| !pattern_shadows(f, &p.segs[0].name))
+                {
+                    out.extend(ks.iter().filter_map(|&k| args.get(k)));
+                }
+                let mut v = vec![];
+                children(e, &mut v);
+                for c in v {
+                    calls(c, sends, f, out);
+                }
+            }
+            let mut args = vec![];
+            for s in &b.f.block.stmts {
+                match s {
+                    Stmt::Let(_, _, init, els, _) => {
+                        if let Some(x) = init {
+                            calls(x, &sends, &b.f, &mut args);
+                        }
+                        if let Some(bl) = els {
+                            for s in &bl.stmts {
+                                if let Stmt::Expr(x, _) = s {
+                                    calls(x, &sends, &b.f, &mut args);
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Expr(x, _) => calls(x, &sends, &b.f, &mut args),
+                    Stmt::Item(_) => {}
+                }
+            }
+            for a in args {
+                if let Some(m) = cx.not_send(id, &b, a) {
+                    found = Some((crate::parse::expr_pos(a), m));
+                    break;
+                }
+            }
+        }
+        if let Some((p, m)) = found {
+            let line = it.line + p.line as usize - 1;
+            return Some(format!("{}:{}: {m}", crate::prep::hoisted_line(src, line).unwrap_or(line), p.col + 1));
+        }
+    }
+    None
+}
+
 /// The tail of an `impl Trait` result's body that calls a method of the program's trait through the trait's path
 /// with a borrow of `self` (`MyTrait::foo(&self)` in `impl dyn MyTrait`): the method's `&Self` makes `Self` the
 /// receiver's type, and with no impl for it rustc's E0277 is at the argument, not an inference error at the fn
@@ -6670,9 +9679,24 @@ fn opaque_tail_ufcs_unmet(prog: &Program, src: &str, items: &[SrcItem], id: u32)
     if prog.has_param(st) || prog.tdb.holds(prog, st, tr) != crate::traits::Ans::No {
         return None;
     }
-    // (the `&`, one column before `self`, which the borrow's position is)
+    // (at the `&`, which the borrow's position is: the source's last character before `self`, on its line or an
+    // earlier one; one column before `self` where that is not a `&`)
     let at = crate::parse::expr_pos(arg);
-    Some(format!("{}:{}: the trait bound `{}: {tr}` is not satisfied (E0277)", it.line + at.line as usize - 1, at.col.max(1), prog.tn(st)))
+    let line = it.line + at.line as usize - 1;
+    let (line, col) = amp_before(src, line, at.col as usize).unwrap_or((line, (at.col as usize).max(1)));
+    Some(format!("{line}:{col}: the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(st)))
+}
+
+/// The line and column (from 1) of the `&` that is the last character of src before line `line`'s (from 1) column
+/// `col` (from 0) but for white space, if it is one
+fn amp_before(src: &str, line: usize, col: usize) -> Option<(usize, usize)> {
+    let start = if line <= 1 { 0 } else { src.match_indices('\n').nth(line - 2)?.0 + 1 };
+    let before = src.get(..start + col)?.trim_end();
+    if !before.ends_with('&') {
+        return None;
+    }
+    let k = before.len() - 1;
+    Some((before.matches('\n').count() + 1, k - before.rfind('\n').map_or(0, |i| i + 1) + 1))
 }
 
 /// `fn foo() -> impl for<'a> MyTrait<&'a str> { bar() }` with `fn bar<Input>() -> impl MyTrait<Input>`: the tail's
@@ -6839,15 +9863,332 @@ fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool 
     }
 }
 
+/// An iterator item type to compare with the one an `impl Iterator<Item = X>` result names: written of primitives,
+/// references, slices, arrays and the program's or std's named types over them. No closures, trait objects or fn
+/// pointers (a coercion may stand between them), and, for the hidden type's (`!written`), no `i32` / `f64`: a literal's
+/// default, where rustc infers the integer type from the bound (`-> impl Iterator<Item = u8> { 0..3 }`)
+fn plain_item(prog: &Program, t: Ty, written: bool, depth: u32) -> bool {
+    depth < 16
+        && match t {
+            Ty::I32 | Ty::F64 => written,
+            Ty::I8 | Ty::I16 | Ty::I64 | Ty::Isize | Ty::I128 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize
+            | Ty::U128 | Ty::Bool | Ty::Unit | Ty::Char | Ty::F32 | Ty::Str => true,
+            Ty::Ref(_, t) | Ty::Array(t, _) | Ty::Slice(t) => plain_item(prog, *t, written, depth + 1),
+            Ty::Struct(sid) => {
+                // (by its definition's name: an instance's is its type's, `Option<u8>`)
+                let name = &prog.structs[prog.base_of(sid) as usize].name;
+                (prog.is_tuple(sid) || !name.contains(['{', '#']) && !name.starts_with("__"))
+                    && prog.structs[sid as usize].args.iter().all(|&a| plain_item(prog, a, written, depth + 1))
+            }
+            _ => false,
+        }
+}
+
+/// The types rustc's untyped literals may take: `{integer}`'s and `{float}`'s candidates
+const INT_TYS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"];
+const FLOAT_TYS: &[&str] = &["f32", "f64"];
+
+/// What a body's value at its tail says of its type, for a number: an untyped literal's (`1`, `-1.5`, `(2)`, `{ 3 }`;
+/// a float's or an integer's), a type of its own (`1u8`, `x as u64`, `true`), or nothing
+#[derive(Clone, Copy, PartialEq)]
+enum TailNumber {
+    Untyped(bool),
+    Typed,
+    Other,
+}
+
+fn tail_number(b: &crate::parse::Block) -> TailNumber {
+    use crate::parse::{Expr, Stmt};
+    let Some(Stmt::Expr(e, false)) = b.stmts.last() else { return TailNumber::Other };
+    let mut e = e;
+    for _ in 0..16 {
+        match e {
+            Expr::Paren(x) => e = x,
+            Expr::Unary(op, x, _) if op == "-" => e = x,
+            Expr::Block(None, false, inner) if inner.stmts.len() == 1 => match inner.stmts.last() {
+                Some(Stmt::Expr(x, false)) => e = x,
+                _ => return TailNumber::Other,
+            },
+            Expr::Cast(..) => return TailNumber::Typed,
+            Expr::Lit(s, _) => {
+                let s = s.replace('_', "");
+                if !s.starts_with(|c: char| c.is_ascii_digit()) {
+                    return TailNumber::Typed;
+                }
+                let radix = s.len() > 1 && matches!(&s[..2], "0x" | "0o" | "0b");
+                if INT_TYS.iter().any(|x| s.ends_with(x)) || !radix && FLOAT_TYS.iter().any(|x| s.ends_with(x)) {
+                    return TailNumber::Typed;
+                }
+                return TailNumber::Untyped(!radix && s.contains(['.', 'e', 'E']));
+            }
+            _ => return TailNumber::Other,
+        }
+    }
+    TailNumber::Other
+}
+
+/// The untyped literal tail_number reads at a body's tail: its text (without `_`), its place, and the place of the
+/// `-` before it, where rustc reports what the literal's type makes of it. None for two `-`
+fn tail_literal(b: &crate::parse::Block) -> Option<(String, crate::parse::Pos, Option<crate::parse::Pos>)> {
+    use crate::parse::{Expr, Stmt};
+    let Some(Stmt::Expr(e, false)) = b.stmts.last() else { return None };
+    let (mut e, mut neg) = (e, None);
+    for _ in 0..16 {
+        match e {
+            Expr::Paren(x) => e = x,
+            Expr::Unary(op, x, s) if op == "-" && neg.is_none() => {
+                e = x;
+                neg = Some(s.start);
+            }
+            Expr::Block(None, false, inner) if inner.stmts.len() == 1 => match inner.stmts.last() {
+                Some(Stmt::Expr(x, false)) => e = x,
+                _ => return None,
+            },
+            Expr::Lit(s, at) => return Some((s.replace('_', ""), *at, neg)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// rustc's overflowing_literals of an untyped literal (tail_literal's text, negated or not) that has the type `t`:
+/// an integer above the type's largest (a negated one may be one more for a signed type), a float infinite as `t`.
+/// A literal this cannot read is not judged
+fn literal_out_of_range(text: &str, neg: bool, t: Ty) -> bool {
+    if t.is_float() {
+        return if t == Ty::F32 { text.parse::<f32>().is_ok_and(f32::is_infinite) } else { text.parse::<f64>().is_ok_and(f64::is_infinite) };
+    }
+    let (digits, radix) = match text.get(..2) {
+        Some("0x") => (&text[2..], 16),
+        Some("0o") => (&text[2..], 8),
+        Some("0b") => (&text[2..], 2),
+        _ => (text, 10),
+    };
+    let Ok(v) = u128::from_str_radix(digits, radix) else { return false };
+    let bits = if matches!(t, Ty::Isize | Ty::Usize) { 64 } else { t.bits() };
+    let limit = if t.signed() {
+        (1u128 << (bits - 1)) - 1 + u128::from(neg)
+    } else if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    v > limit
+}
+
+/// std's `impl From<src> for dst` between the scalar primitives (`From<bool>` for the floats too, which
+/// program::prim_from leaves out)
+fn scalar_from(dst: Ty, src: Ty) -> bool {
+    crate::program::prim_from(src, dst) || src == Ty::Bool && dst.is_float()
+}
+
+/// std's impls of its conversion, comparison, operator and borrowing traits for the scalar primitives, which std has
+/// exactly: whether `t` (an integer, float, `bool` or `char`) has the bound `b` (`Into<u64>`, `Add<u64, Output = u64>`,
+/// `PartialEq<String>`), with rustc's words where it does not, `shown` for `t` (`{integer}` for an untyped literal's).
+/// `None` where this does not judge: another trait, or a bound naming a type of another kind (`Add<&u64>`,
+/// `From<NonZeroU8>`); an argument `String`, `str` or `[u8]` (behind references too) is one no such impl takes
+fn scalar_bound(t: Ty, shown: &str, b: &str) -> Option<Result<(), String>> {
+    let scalar = |x: Ty| x.is_int() || x.is_float() || matches!(x, Ty::Bool | Ty::Char);
+    if !scalar(t) {
+        return None;
+    }
+    // (`& 'static str` of the tokens is rustc's `&'static str`)
+    let b = trim_std_paths(&crate::traits::bound_text(b).replace(" ::", "::").replace(":: ", "::")).replace("& '", "&'").replace("& ", "&");
+    let (head, inner) = match b.find('<') {
+        Some(k) => (&b[..k], b[k + 1..].trim_end().strip_suffix('>')?),
+        None => (b.as_str(), ""),
+    };
+    let name = head.rsplit("::").next().unwrap_or(head).trim();
+    // (its type arguments, split at depth 0, bindings apart: `Add<u64, Output = u64>` asks `Add<u64>`)
+    let mut args: Vec<String> = vec![];
+    let (mut depth, mut cur) = (0i32, String::new());
+    for c in inner.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    args.push(cur);
+    let args: Vec<String> = args.into_iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty() && !a.contains('=')).collect();
+    if args.len() > 1 {
+        return None;
+    }
+    let arg = args.first();
+    let rhs_ty = arg.map_or(Some(t), |a| Ty::prim(a));
+    let textual = arg.is_some_and(|a| {
+        let mut y = a.trim_start_matches('&').trim_start();
+        if y.starts_with('\'') {
+            y = y.split_once(' ').map_or("", |p| p.1);
+        }
+        matches!(y.trim_start_matches("mut ").trim(), "String" | "str" | "[u8]")
+    });
+    let rhs = arg.cloned().unwrap_or_else(|| shown.to_string());
+    let same = rhs_ty == Some(t);
+    let num = t.is_int() || t.is_float();
+    let op = |sym: &str| format!("no implementation for `{shown} {sym} {rhs}`");
+    let (ok, msg) = match name {
+        "From" => {
+            let x = Ty::prim(arg?).filter(|&x| scalar(x));
+            if x.is_none() && !textual {
+                return None;
+            }
+            (x.is_some_and(|x| scalar_from(t, x)), format!("the trait bound `{shown}: From<{rhs}>` is not satisfied"))
+        }
+        "Into" => {
+            let a = arg?;
+            let ok = match Ty::prim(a).filter(|&x| scalar(x)) {
+                Some(x) => scalar_from(x, t),
+                None if a == "String" => t == Ty::Char,
+                None => return None,
+            };
+            (ok, format!("the trait bound `{rhs}: From<{shown}>` is not satisfied"))
+        }
+        // (no scalar is `AsRef` / `AsMut` of anything)
+        "AsRef" | "AsMut" if arg.is_some() => (false, format!("the trait bound `{shown}: {name}<{rhs}>` is not satisfied")),
+        _ if rhs_ty.is_none() && !textual => return None,
+        "PartialEq" | "PartialOrd" => (same, format!("can't compare `{shown}` with `{rhs}`")),
+        "Add" => (num && same, format!("cannot add `{rhs}` to `{shown}`")),
+        "Sub" => (num && same, format!("cannot subtract `{rhs}` from `{shown}`")),
+        "Mul" => (num && same, format!("cannot multiply `{shown}` by `{rhs}`")),
+        "Div" => (num && same, format!("cannot divide `{shown}` by `{rhs}`")),
+        "Rem" => (num && same, format!("cannot calculate the remainder of `{shown}` divided by `{rhs}`")),
+        "AddAssign" => (num && same, format!("cannot add-assign `{rhs}` to `{shown}`")),
+        "SubAssign" => (num && same, format!("cannot subtract-assign `{rhs}` from `{shown}`")),
+        "MulAssign" => (num && same, format!("cannot multiply-assign `{shown}` by `{rhs}`")),
+        "DivAssign" => (num && same, format!("cannot divide-assign `{shown}` by `{rhs}`")),
+        "RemAssign" => (num && same, format!("cannot calculate and assign the remainder of `{shown}` divided by `{rhs}`")),
+        "BitAnd" | "BitOr" | "BitXor" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" => {
+            let sym = match name {
+                "BitAnd" => "&",
+                "BitOr" => "|",
+                "BitXor" => "^",
+                "BitAndAssign" => "&=",
+                "BitOrAssign" => "|=",
+                _ => "^=",
+            };
+            ((t.is_int() || t == Ty::Bool) && same, op(sym))
+        }
+        "Shl" | "Shr" | "ShlAssign" | "ShrAssign" => {
+            let sym = match name {
+                "Shl" => "<<",
+                "Shr" => ">>",
+                "ShlAssign" => "<<=",
+                _ => ">>=",
+            };
+            (t.is_int() && rhs_ty.is_some_and(|x| x.is_int()), op(sym))
+        }
+        "Neg" if arg.is_none() => (t.signed() || t.is_float(), format!("the trait bound `{shown}: Neg` is not satisfied")),
+        "Not" if arg.is_none() => (t.is_int() || t == Ty::Bool, format!("the trait bound `{shown}: Not` is not satisfied")),
+        "Borrow" | "BorrowMut" if arg.is_some() => (same, format!("the trait bound `{shown}: {name}<{rhs}>` is not satisfied")),
+        _ => return None,
+    };
+    Some(if ok { Ok(()) } else { Err(msg) })
+}
+
+/// scalar_bound of a hidden type, an untyped literal's (`lit`, tail_number) by rustc's rule for it: the one
+/// type of the literal's kind that has the bound is the literal's (`impl Into<u8>` of `1` is u8); none is the error
+/// for `{integer}` (`impl Into<String>` of `1`); several leave the literal its fallback, `i32` / `f64` (`impl
+/// Into<u16>` of `1` is "the trait bound `u16: From<i32>` is not satisfied")
+/// (a hidden `i32` or `f64` of another body may be a literal's fallback too, `{ let x = 1; x }`, which zustc's type
+/// check gives before the bounds: where one type of its kind has the bound, rustc's literal is that type, and this
+/// does not judge)
+fn hidden_scalar_bound(t: Ty, shown: &str, b: &str, lit: TailNumber) -> Option<Result<(), String>> {
+    let float = match lit {
+        TailNumber::Untyped(f) if (if f { t.is_float() } else { t.is_int() }) => f,
+        TailNumber::Untyped(_) | TailNumber::Typed => return scalar_bound(t, shown, b),
+        TailNumber::Other => {
+            let r = scalar_bound(t, shown, b)?;
+            if r.is_err() && matches!(t, Ty::I32 | Ty::F64) {
+                let kinds = if t == Ty::F64 { FLOAT_TYS } else { INT_TYS };
+                let held = kinds.iter().filter(|&&k| Ty::prim(k).and_then(|k| scalar_bound(k, "", b)).is_some_and(|r| r.is_ok())).count();
+                if held == 1 {
+                    return None;
+                }
+            }
+            return Some(r);
+        }
+    };
+    let (kinds, fallback, kind) = if float { (FLOAT_TYS, "f64", "{float}") } else { (INT_TYS, "i32", "{integer}") };
+    let mut held = 0;
+    for &k in kinds {
+        if scalar_bound(Ty::prim(k)?, k, b)?.is_ok() {
+            held += 1;
+        }
+    }
+    match held {
+        0 => scalar_bound(Ty::prim(fallback)?, kind, b),
+        1 => Some(Ok(())),
+        _ => scalar_bound(Ty::prim(fallback)?, fallback, b),
+    }
+}
+
 /// (a dependency's fns (ext) are not looked at: they were checked when it was)
 fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]) -> R<Option<String>> {
     // (a bound as a goal the solver may answer: the program's traits, the auto traits, and std's for the types
     // `implements` judges exactly (the solver believes its no only there); a std bound whose arguments are all
     // bindings (`Iterator<Item = &u32>`) is asked without them, which is weaker: its no stands)
+    // (what the top-level result's value says of a number's type: tail_number)
+    let lit: std::cell::Cell<TailNumber> = std::cell::Cell::new(TailNumber::Other);
+    // (that literal's text, and the places of it and of its `-` as error prefixes: tail_literal)
+    let lit_at: std::cell::RefCell<Option<(String, String, Option<String>)>> = std::cell::RefCell::new(None);
+    // (the one type of an untyped literal's kind with the bound is the literal's type (`held`): `-> impl Into<u8>` of
+    // `256` is "literal out of range for `u8`", of `-1` "the trait bound `u8: Neg` is not satisfied" at the `-`, as
+    // rustc's check of the literal as that type)
+    let as_selected = |t: Ty, held: &dyn Fn(Ty) -> bool| -> Option<String> {
+        let TailNumber::Untyped(float) = lit.get() else { return None };
+        if !(if float { t.is_float() } else { t.is_int() }) {
+            return None;
+        }
+        let mut one = (if float { FLOAT_TYS } else { INT_TYS }).iter().filter_map(|k| Ty::prim(k)).filter(|&k| held(k));
+        let (Some(k), None) = (one.next(), one.next()) else { return None };
+        let lit_at = lit_at.borrow();
+        let (text, at, neg) = lit_at.as_ref()?;
+        if let Some(neg) = neg
+            && !k.signed()
+            && !k.is_float()
+        {
+            return Some(format!("{neg}the trait bound `{}: Neg` is not satisfied (E0277)", prog.tn(k)));
+        }
+        // (a negated literal's at its `-`)
+        (!prog.allow_overflowing_literals && literal_out_of_range(text, neg.is_some(), k))
+            .then(|| format!("{}literal out of range for `{}`", neg.as_ref().unwrap_or(at), prog.tn(k)))
+    };
     let check = |t: Ty, b: &str, at: &str| -> Option<String> {
         let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
         let n = n.rsplit("::").next().unwrap_or(n);
         let user = prog.tdb.user.contains(n);
+        // (std's conversion, comparison and operator traits of a scalar, with their arguments: `-> impl Into<u64>` of
+        // `1i32` is "the trait bound `u64: From<i32>` is not satisfied" at the signature, `-> impl PartialEq<String>`
+        // of `1` "can't compare `{integer}` with `String`")
+        // (std has no `AsRef` / `AsMut` of a scalar, but the program may: `impl AsRef<Local> for u8` of its own type
+        // `Local`, or a blanket `impl<T> AsRef<Local> for T`; those the solver judges. One for the hidden type, or for
+        // any type of its kind where the value is an untyped literal. And for the bound's argument, when it is one
+        // zustc reads: `impl AsRef<Local> for u8` is no `AsRef<str>`)
+        let want_arg = crate::ast_summary::bound_args(b)
+            .and_then(|(_, args)| args.first().and_then(|a| prog.resolve_g(a, &[]).ok()));
+        let own_impl = matches!(n, "AsRef" | "AsMut")
+            && prog.impl_targs.get(n).is_some_and(|v| v.iter().any(|(s, targs, _)| {
+                let s = *s;
+                (s == t || matches!(s, Ty::Param(_))
+                    || matches!(lit.get(), TailNumber::Untyped(_)) && (s.is_int() && t.is_int() || s.is_float() && t.is_float()))
+                    && (want_arg.is_none() || targs.first().is_none_or(|&a| Some(a) == want_arg || prog.has_param(a)))
+            }));
+        if !user
+            && !own_impl
+            && !prog.tdb.user.contains("From")
+            && let Some(r) = hidden_scalar_bound(t, &crate::traits::display_ty(prog, t), b, lit.get())
+        {
+            return match r {
+                Err(m) => Some(format!("{at}{m} (E0277)")),
+                Ok(()) => as_selected(t, &|k| scalar_bound(k, "", b).is_some_and(|r| r.is_ok())),
+            };
+        }
         let goal = if !user && b.contains('<') {
             let inner = b[b.find('<')? + 1..].trim_end().strip_suffix('>')?;
             if inner.split(',').all(|a| a.contains('=')) { n.to_string() } else { return None }
@@ -6857,18 +10198,105 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             n.to_string()
         };
         let tn = crate::traits::display_ty(prog, t);
+        // (std's Termination, of a type of the program's that no impl of it names: std's own impls are for `()`, `!`,
+        // `Infallible`, `ExitCode` and `Result` (rfcs/rfc-1937-termination-trait/issue-103052-2.rs))
+        if !user && n == "Termination" && !src.contains("Termination for")
+            && matches!(t, Ty::Struct(s) if prog.struct_item.get(s as usize).is_some_and(|&i| i < prog.prelude_from))
+        {
+            return Some(format!("{at}{} (E0277)", crate::traits::not_held(&tn, "Termination")));
+        }
+        // (std's `Iterator<Item = X>` of a hidden type whose items are another type, `-> impl Iterator<Item = &mut str>`
+        // of `self.0.iter_mut()` on a `Box<[u8]>` (iterators/rpit-method-chain-no-ice.rs))
+        if !user
+            && n == "Iterator"
+            && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
+            && let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
+            && name == "Item"
+            && let Ok(want) = prog.resolve_g(want, &[])
+            && plain_item(prog, want, true, 0)
+            // (a type that is no iterator is E0277 below, whatever `Item` another trait of it has)
+            && prog.tdb.holds(prog, t, "Iterator") != crate::traits::Ans::No
+            && let Some(got) = prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
+            && plain_item(prog, got, false, 0)
+            && got != want
+        {
+            return Some(format!(
+                "{at}expected `{tn}` to be an iterator that yields `{}`, but it yields `{}` (E0271)",
+                crate::traits::display_ty(prog, want),
+                crate::traits::display_ty(prog, got)
+            ));
+        }
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
                 return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
             }
         }
-        (prog.tdb.holds(prog, t, &goal) == crate::traits::Ans::No).then(|| format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
+        // (an untyped literal's, of a trait of the program's: its type is the one type of its kind with the bound
+        // (as_selected), its fallback where several have it (`impl Tag for u8` and `for u16`: "the trait bound `i32:
+        // Tag` is not satisfied"), `{integer}`'s where none does. Each type asked by itself (holds_exact): `holds` takes
+        // an `i32` for a defaulted literal, any integer. An answer the solver cannot give leaves this to the below)
+        if user
+            && let TailNumber::Untyped(float) = lit.get()
+            && (if float { t.is_float() } else { t.is_int() })
+        {
+            let (kinds, kind, fallback) = if float { (FLOAT_TYS, "{float}", Ty::F64) } else { (INT_TYS, "{integer}", Ty::I32) };
+            let answers: Vec<(Ty, crate::traits::Ans)> = kinds.iter().filter_map(|k| Ty::prim(k)).map(|k| (k, prog.tdb.holds_exact(prog, k, &goal))).collect();
+            if answers.iter().all(|&(_, a)| a != crate::traits::Ans::Overflow) {
+                let held: Vec<Ty> = answers.iter().filter(|&&(_, a)| a == crate::traits::Ans::Yes).map(|&(k, _)| k).collect();
+                return match held.as_slice() {
+                    [] => Some(format!("{at}{} (E0277)", crate::traits::not_held(kind, &goal))),
+                    &[one] => as_selected(t, &|k| k == one),
+                    _ if !held.contains(&fallback) => Some(format!("{at}{} (E0277)", crate::traits::not_held(&prog.tn(fallback), &goal))),
+                    _ => None,
+                };
+            }
+        }
+        if prog.tdb.holds(prog, t, &goal) != crate::traits::Ans::No {
+            return None;
+        }
+        // (an untyped literal's: `{integer}` where no type of its kind has the bound (`-> impl Iterator` of `1`), none
+        // where one has it, which rustc makes its type)
+        let mut tn = tn;
+        if let TailNumber::Untyped(float) = lit.get()
+            && (if float { t.is_float() } else { t.is_int() })
+        {
+            let (kinds, kind) = if float { (FLOAT_TYS, "{float}") } else { (INT_TYS, "{integer}") };
+            match kinds.iter().filter_map(|k| Ty::prim(k)).filter(|&k| prog.tdb.holds(prog, k, &goal) != crate::traits::Ans::No).count() {
+                0 => tn = kind.to_string(),
+                1 => return as_selected(t, &|k| prog.tdb.holds(prog, k, &goal) != crate::traits::Ans::No),
+                _ => {}
+            }
+        }
+        Some(format!("{at}{} (E0277)", crate::traits::not_held(&tn, &goal)))
     };
     let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0);
+    // (a generic fn's, or a trait's default method's (`fn f(&self) -> impl Foo { 1u8 }`): the hidden type its body
+    // gives with the type parameters as they are written. One that names none of them is the hidden type of every
+    // instance, so its bounds are asked of it as of a non-generic fn's (rustc's E0277 at the signature). One that
+    // names them is left to the instances)
+    let generic_hidden = |id: u32| -> Option<Ty> {
+        let body = prog.opaque_generic.get(&id)?;
+        let written @ crate::parse::Ty::Impl(_) = body.3.as_ref()? else { return None };
+        let sig = &prog.sigs[id as usize];
+        let args: Vec<Ty> = (0..sig.generics.len()).map(|k| Ty::Param(k as u8)).collect();
+        let env = TyEnv {
+            self_sid: sig.impl_of,
+            params: sig.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
+            self_ty: if sig.trait_of.is_some() { args.first().copied() } else { sig.self_ty },
+        };
+        crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, sig, &env, None, id).filter(|&t| ground(t))
+    };
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
-        let t = sig.ret;
-        if sig.is_generic() || !ground(t) {
+        let t = if sig.is_generic() {
+            match generic_hidden(id) {
+                Some(t) => t,
+                None => continue,
+            }
+        } else {
+            sig.ret
+        };
+        if !ground(t) {
             continue;
         }
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
@@ -6904,11 +10332,19 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 continue;
             }
         }
+        // (a body whose value is an untyped literal and that has no `return` of another)
+        lit.set(if whole_word(src.get(items[ii].start..items[ii].end).unwrap_or(""), "return").is_none() { tail_number(&f.block) } else { TailNumber::Other });
+        if matches!(lit.get(), TailNumber::Untyped(_)) {
+            let place = |p: crate::parse::Pos| relocate(format!("{}:{}: ", p.line, p.col + 1), &items[ii], src);
+            *lit_at.borrow_mut() = tail_literal(&f.block).map(|(text, at, neg)| (text, place(at), neg.map(place)));
+        }
         for b in &names {
             if let Some(e) = check(t, b, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
+        lit.set(TailNumber::Other);
+        *lit_at.borrow_mut() = None;
     }
     // (a trait's method declared `-> impl Tr` (its declaration's type is a placeholder): each impl's method returns
     // a type that is Tr, `impl Foo for () { fn bar() -> () {} }` with `fn bar() -> impl Display`)
@@ -7300,6 +10736,37 @@ fn deferred_after_parse(e: String, src: &str, later: &[SrcItem]) -> String {
     e
 }
 
+/// text writes `dyn` as a binding's value or a default (after a `=`, through parentheses, brackets and raw pointers:
+/// `Item = dyn Bar`, `Item = *const dyn Bar`): what may be the value of an associated type's binding to a trait given
+/// a lifetime argument (E0228, ast_summary::indeterminate_object_lifetimes)
+fn bound_dyn(text: &str) -> bool {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut from = 0;
+    while let Some(k) = text[from..].find("dyn").map(|k| k + from) {
+        from = k + 3;
+        if (k > 0 && word(b[k - 1])) || b.get(k + 3).is_some_and(|&c| word(c)) {
+            continue;
+        }
+        let mut j = k;
+        loop {
+            while j > 0 && (b[j - 1].is_ascii_whitespace() || matches!(b[j - 1], b'(' | b'[' | b'*')) {
+                j -= 1;
+            }
+            let before = &text[..j];
+            if let Some(r) = before.strip_suffix("const").or_else(|| before.strip_suffix("mut")).filter(|r| r.ends_with(|c: char| c.is_whitespace() || c == '*')) {
+                j = r.len();
+                continue;
+            }
+            break;
+        }
+        if j > 0 && b[j - 1] == b'=' && !(j > 1 && matches!(b[j - 2], b'=' | b'!' | b'<' | b'>')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The names text writes generic arguments starting with a lifetime to, `Name<'`
 fn lifetime_args_of(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices("<'").filter_map(|(at, _)| {
@@ -7669,9 +11136,45 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         })?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
-    // (the fn written at `a` has what is written at `b` in its body: no `}` closes the body between them)
+    // Index matching braces once the enclosure checks would otherwise
+    // tokenize more bytes than the entire original source.
+    let brace_index = std::cell::OnceCell::new();
+    let examined = std::cell::Cell::new(0usize);
     let encloses = |a: usize, b: usize| {
         let Some(seg) = orig.as_bytes().get(a..b) else { return false };
+        examined.set(examined.get().saturating_add(seg.len()));
+        if examined.get() >= orig.len() {
+            let (starts, braces) = brace_index.get_or_init(|| {
+                let mut starts = vec![];
+                let mut braces = Vec::<(usize, usize)>::new();
+                let mut open = vec![];
+                for (kind, pos, _) in crate::lexer::tokenize(orig.as_bytes()) {
+                    starts.push(pos);
+                    if kind != 1 {
+                        continue;
+                    }
+                    match orig.as_bytes()[pos] {
+                        b'{' => {
+                            open.push(braces.len());
+                            braces.push((pos, usize::MAX));
+                        }
+                        b'}' => {
+                            if let Some(index) = open.pop() {
+                                braces[index].1 = pos;
+                            }
+                            braces.push((pos, pos));
+                        }
+                        _ => {}
+                    }
+                }
+                (starts, braces)
+            });
+            if starts.binary_search(&a).is_ok() && starts.binary_search(&b).is_ok() {
+                return braces.get(braces.partition_point(|&(start, _)| start < a))
+                    .is_some_and(|&(start, end)| start < b && b <= end);
+            }
+        }
+        // Textual matches inside tokens still need the local enclosure check.
         let mut d = 0i32;
         for &(k, s, _) in &crate::lexer::tokenize(seg) {
             if k == 1 && seg[s] == b'{' {
@@ -11127,7 +14630,7 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     read_program(&b, key).map(|p| (key, p))
 }
 
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool]) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -11137,6 +14640,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&deny_bare);
     h.add(&allow_overflowing_literals);
     h.add(&ext_items);
+    h.add(&target.id());
     let mut first: FxMap<usize, u32> = FxMap::default();
     // (each item's kind, owner and the first item of its line, hashed at once: tens of thousands of items)
     let mut all: Vec<u32> = Vec::with_capacity(items.len() * 3);
@@ -16140,12 +19644,22 @@ impl Session {
         let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
+        let blanket_scopes = a.prog.has_scoped_blanket_methods();
+        let borrow_mut_scopes = !a.prog.borrow_mut_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
+            if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
+                a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
+            }) {
+                // Keep a dependency's cached body reusable when unrelated source
+                // edits shift its position within the combined program.
+                h.add(&a.prog.blanket_import_key_at_item(item));
+            }
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
+                    || borrow_mut_scopes && source.contains("borrow_mut")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),
@@ -16458,7 +19972,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -16476,14 +19990,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
@@ -16738,6 +20252,25 @@ fn leading_attrs(t: &str) -> &str {
     }
     &t[..i]
 
+}
+
+fn wasm_link_module(item: &str) -> Option<String> {
+    let attrs = leading_attrs(item);
+    let bytes = attrs.as_bytes();
+    let mut cursor = 0;
+    while let Some((open, false)) = attribute_open(bytes, cursor) {
+        let close = attr_close(bytes, open)?;
+        cursor = skip_space(bytes, close + 1);
+        let attr = crate::cfg::blank_comments(&attrs[open + 1..close]);
+        let Some(arguments) = attr.trim().strip_prefix("link").and_then(|tail| tail.trim_start().strip_prefix('('))
+            .and_then(|tail| tail.strip_suffix(')')) else { continue };
+        for argument in crate::cfg::attr_entries(arguments) {
+            if let Some((name, value)) = argument.split_once('=') && name.trim() == "wasm_import_module" {
+                return crate::macro_text::literal_string(value);
+            }
+        }
+    }
+    None
 }
 
 /// The lint attributes of an item's text that name the lint n of the `unused` group (`unused_variables`; or `unused`,
@@ -17923,6 +21456,10 @@ fn hoisted_err_holds(msg: &str) -> bool {
     // (a derive's field or a field's type without the bound it needs (derive_field_error, wf_error): a local
     // `#[derive(Eq)] struct S(f64);` too)
     let bounds = ["the trait bound `", "binary operation `==` cannot be applied to type `", "can't compare `"].iter().any(|n| msg.starts_with(n))
+        // (a local fn's `impl Trait` result against std's operator traits, `-> impl Add<u64>` of `1u8`
+        // (opaque_bound_error's scalar_bound), and the literal it makes of the one type with the bound)
+        || (msg.ends_with("(E0277)") && ["cannot add", "cannot subtract", "cannot multiply", "cannot divide", "cannot calculate ", "no implementation for `"].iter().any(|n| msg.starts_with(n)))
+        || msg.starts_with("literal out of range for `")
         || (msg.starts_with('`') && (msg.contains("` doesn't implement `Debug`") || msg.contains("` is not an iterator")
             // (std's messages of an unmet Send or Sync: `fn inner<F: Copy>(_: X<F>)` of a `struct X<T: Send>`)
             || msg.contains("` cannot be sent between threads safely") || msg.contains("` cannot be shared between threads safely")));
@@ -21909,6 +25446,7 @@ impl Session {
                             let bo = g.body_of(id);
                             let clo_facts = if g.kind_free.contains(&bo) || g.fnonce_clo.contains(&bo) || g.closure_rg.contains_key(&bo)
                                 || g.closure_param_bounds.contains_key(&bo)
+                                || g.kind_want.contains_key(&bo)
                             {
                                 g.facts_of(bo)
                             } else {
@@ -21972,7 +25510,17 @@ struct CheckedBodies {
 fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     for c in named.chain(&a.prog.anonymous_consts) {
-        if a.ext_items.get(c.item as usize) == Some(&true) || c.name.contains("::") { continue; }
+        if a.ext_items.get(c.item as usize) == Some(&true) { continue; }
+        // (an associated constant's value too, `impl S { const N: u32 = u32::NOPE; }`: rustc checks each body. Not one
+        // a fn's use reported already (`in constant `X`: ..`), which rustc reports once)
+        if c.expr.contains("::")
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| missing_prim_const(&a.prog, expr))
+        {
+            let used = format!("in constant `{}`: ", c.name);
+            if !errors.iter().any(|e| e == &error || e.contains(&used)) { errors.push(error); }
+            continue;
+        }
+        if c.name.contains("::") { continue; }
         if let Some(error) = static_initializer_error(a, src, c) {
             errors.push(error);
             continue;
@@ -22022,6 +25570,32 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
         let diagnostic = place_const_error(a, src, root, msg);
         if !errors.contains(&diagnostic) { errors.push(diagnostic); }
     }
+}
+
+/// `const N: usize = usize::BYTES;` (E0599 at `BYTES`): a primitive's constant std does not have, in a constant's
+/// value that no fn uses (a used one is checked where it is compiled)
+#[cold]
+fn missing_prim_const(prog: &Program, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::parse::Expr;
+    if let Expr::Path(None, p) = expr
+        && !p.global
+        && let [prim, name] = p.segs.as_slice()
+        && prim.args.is_empty() && name.args.is_empty()
+        && prog.prim_lacks_const(&prim.name, &name.name)
+    {
+        let col = p.pos.col as usize + prim.name.len() + 3;
+        return Some(format!(
+            "{}:{col}: no associated function or constant named `{}` found for type `{}` in the current scope (E0599)",
+            p.pos.line, name.name, prim.name
+        ));
+    }
+    let mut found = None;
+    crate::ast_closure::each_child_pub(expr, &mut |x| {
+        if found.is_none() {
+            found = missing_prim_const(prog, x);
+        }
+    });
+    found
 }
 
 fn const_path_def<'a>(prog: &'a Program, path: &crate::parse::Path) -> Option<&'a crate::program::ConstDef> {
@@ -22853,6 +26427,20 @@ fn bound_names_lt(b: &str) -> bool {
     false
 }
 
+/// Whether a fn's text ends its body with a literal value, `{ .. () }` / `{ 0 }` / `{ "s" }`: one whose type no type
+/// parameter is
+fn literal_tail(text: &str) -> bool {
+    let Some(inner) = text.trim_end().strip_suffix('}') else { return false };
+    // (the lines' comments left out, `() //~ ERROR mismatched types`)
+    let inner: Vec<&str> = inner.lines().map(|line| line.split("//").next().unwrap_or("")).collect();
+    let inner = inner.join("\n");
+    let inner = inner.trim_end();
+    let tail = inner[inner.rfind([';', '{', '}']).map_or(0, |k| k + 1)..].trim();
+    matches!(tail, "()" | "true" | "false")
+        || tail.len() > 1 && tail.starts_with('"') && tail.ends_with('"') && !tail[1..tail.len() - 1].contains('"')
+        || tail.bytes().next().is_some_and(|b| b.is_ascii_digit()) && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// The program's generic fns (not a trait's default methods, not a closure's body, not a dependency's) that no
 /// instance was requested of: one instance of each with a placeholder for each type parameter (Program::placeholder),
 /// as `zustc check` checks every fn. The ids requested
@@ -22989,7 +26577,13 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     }))
                 })
             });
-        let (recheck, mut recheck_static, recheck_env) = match made.get(&(id as u32)) {
+        // (or one whose result is a type parameter its body gives a literal for, `-> T { () }`: an instance with `()`
+        // for T hides rustc's E0308 of the body (return/return-impl-trait.rs))
+        let literal_ret = || {
+            matches!(sig.ret, Ty::Param(_))
+                && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
+        };
+        let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -23001,15 +26595,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 let env = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
-                if !moves && !statics && !env && !checks_unsized_result {
+                let literal = literal_ret();
+                if !moves && !statics && !env && !checks_unsized_result && !literal {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics, env)
+                (moves, statics, env, literal)
             }
-            None => (false, false, false),
+            None => (false, false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -23053,7 +26648,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         let free_ret_ref = sig.impl_of.is_none() && sig.trait_of.is_none() && written_ref(p, sig.ret, 0);
         let calls_bound = sig.generics.iter().flat_map(|(_, bs)| bs.iter()).any(|b| {
             // (`Fn(..)` / `FnMut(..)` / `FnOnce(..)`: a call of the parameter is checked against the bound itself)
-            if matches!(b.as_str(), "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
+            // (by a path too, `std::marker::Sync`)
+            let marker = b.rsplit("::").next().unwrap_or(b).trim();
+            if matches!(marker, "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin") || crate::ast_summary::parse_fn_bound(b).is_some() {
                 return false;
             }
             // (nor where the bound's arguments name lifetimes (`F: FnLike<&'a isize, &'a isize>`): the call's types are
@@ -23270,7 +26867,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             _ => "",
         };
         let wheres = body.contains("where") || header.contains("where");
+        g.opaque_fallback = true;
         let r = g.request(p, id as u32, args);
+        g.opaque_fallback = false;
         if let Ok(iid) = r {
             if skipped {
                 g.record_only.insert(iid);
@@ -23284,6 +26883,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
             }
             if recheck_env {
                 g.recheck_env.insert(iid);
+            }
+            if recheck_ret {
+                g.recheck_ret.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);
@@ -27651,17 +31253,18 @@ fn fnptr_trait_error(sums: &[Summary], user: usize, q: &crate::parse::Ty, tr: &c
 /// rustc's refining_impl_trait lint (warn by default), where the crate denies it (both its parts, or `warnings`): a
 /// method of an impl of the program's trait whose result is more specific than the trait's `-> impl Trait`: a written
 /// type, no result (`()`), or an `impl` with a trait that the declaration's bounds do not name ("impl trait in impl
-/// method signature does not match trait method signature"). The bounds are told apart by their traits' names, so an
-/// argument (`Iterator<Item = ()>` for `Iterator<Item = Self::Item>`) is not compared; an `async fn` on either side, a
+/// method signature does not match trait method signature"). The bounds are told apart by their traits' names (and a
+/// trait the declaration bounds more than once by the texts of its type arguments), so an associated type's value
+/// (`Iterator<Item = ()>` for `Iterator<Item = Self::Item>`) is not compared; an `async fn` on either side, a
 /// trait two items declare, and an impl or a method that names the lint (`#[expect(refining_impl_trait)]`) are left
 /// out
-fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize) -> Option<String> {
-    use crate::parse::{Bound, Ty as PTy};
+fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext_items: &[bool]) -> Option<String> {
+    use crate::parse::{Bound, GArg, Ty as PTy};
     let user = user.min(sums.len()).min(items.len());
     // (a fn item's text with comments blanked, its signature parsed from its head, and whether it is async)
     let parsed = |it: &SrcItem| -> Option<(String, crate::parse::FnSig)> {
         let text = blank_comments(src.get(it.start..it.end)?);
-        let head = text.split('{').next().unwrap_or("");
+        let head = &text[..head_end(&text)];
         let file = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))).ok()?;
         let crate::parse::ItemKind::Fn(fs, _) = file.items.into_iter().next()?.kind else { return None };
         (!fs.quals.iter().any(|q| q == "async" || q == crate::parse::OPAQUE_FUTURE)).then_some((text, fs))
@@ -27672,15 +31275,26 @@ fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], use
     };
     let traits: Vec<&str> = sums[..user].iter().filter_map(|s| s.trait_decl.as_deref()).collect();
     let once = |tr: &str| traits.iter().filter(|t| tail(t) == tr).count() == 1;
-    // (the trait names of an `impl`'s bounds, `?Sized` and lifetimes left out)
-    let names = |bs: &[Bound]| -> Vec<(String, crate::parse::Pos)> {
+    // (the trait names of an `impl`'s bounds with the associated types they bind and the texts of their type arguments,
+    // `?Sized` and lifetimes left out)
+    let names = |bs: &[Bound]| -> Vec<(String, crate::parse::Pos, Vec<String>, Vec<String>)> {
         bs.iter().filter_map(|b| match b {
-            Bound::Trait(false, p) => p.segs.last().map(|s| (s.name.clone(), p.pos)),
+            Bound::Trait(false, p) => p.segs.last().map(|s| {
+                let binds = s.args.iter().filter_map(|a| match a {
+                    GArg::Bind(n, _) => Some(n.clone()),
+                    _ => None,
+                }).collect();
+                let args = s.args.iter().filter_map(|a| match a {
+                    GArg::Ty(t) => Some(crate::parse::ty_text(t)),
+                    _ => None,
+                }).collect();
+                (s.name.clone(), p.pos, binds, args)
+            }),
             _ => None,
         }).collect()
     };
-    // (the trait's declarations of `-> impl Trait` methods: (trait, method) and their bounds' traits)
-    let mut decls: Vec<(String, String, Vec<String>)> = vec![];
+    // (the trait's declarations of `-> impl Trait` methods: (trait, method) and their bounds' traits and bindings)
+    let mut decls: Vec<(String, String, Vec<(String, Vec<String>, Vec<String>)>)> = vec![];
     for (ii, it) in items.iter().enumerate().take(user) {
         let ItemKind::TraitMember(owner) = it.kind else { continue };
         let Some(tr) = sums.get(owner as usize).and_then(|s| s.trait_decl.as_deref()) else { continue };
@@ -27689,13 +31303,17 @@ fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
         let Some((_, fs)) = parsed(it) else { continue };
         let Some(PTy::Impl(bs)) = &fs.ret else { continue };
-        decls.push((tail(tr), fs.name.clone(), names(bs).into_iter().map(|(n, _)| n).collect()));
+        decls.push((tail(tr), fs.name.clone(), names(bs).into_iter().map(|(n, _, binds, args)| (n, binds, args)).collect()));
     }
     if decls.is_empty() {
         return None;
     }
     for (ii, it) in items.iter().enumerate().take(user) {
+        // (a dependency's impls keep the lint levels of their own crate)
         let ItemKind::ImplMember(h) = it.kind else { continue };
+        if ext_items.get(ii).copied().unwrap_or(false) {
+            continue;
+        }
         let Some(hd) = sums.get(h as usize) else { continue };
         let Some(tr) = hd.impl_trait.as_deref().map(tail) else { continue };
         if sums[ii].fns.is_empty() || !decls.iter().any(|d| d.0 == tr) || !once(&tr) {
@@ -27703,20 +31321,49 @@ fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
         let Some((text, fs)) = parsed(it) else { continue };
         let Some((_, _, want)) = decls.iter().find(|d| d.0 == tr && d.1 == fs.name) else { continue };
-        // (an impl or a method that sets the lint's level for itself)
-        let header = items.get(h as usize).and_then(|hi| src.get(hi.start..hi.end)).unwrap_or("");
-        if text.contains("refining_impl_trait") || header.contains("refining_impl_trait") {
+        // (an impl or a method that sets the lint's level for itself, by its attributes)
+        const LINTS: [&str; 3] = ["refining_impl_trait", "refining_impl_trait_reachable", "refining_impl_trait_internal"];
+        let header = items.get(h as usize).and_then(|hi| src.get(hi.start..hi.end)).map(blank_comments).unwrap_or_default();
+        if lint_relaxed(&text, &LINTS) || lint_relaxed(&header, &LINTS) {
             continue;
         }
-        // (where: the first trait the declaration lacks, else the written result, else the fn)
-        let head = text.split('{').next().unwrap_or("");
+        // (where: the first trait the declaration lacks, else the first associated type it does not bind
+        // (`impl Iterator<Item = u8>` for `impl Iterator`: at `Item`), else the written result, else the fn)
+        let head = &text[..head_end(&text)];
+        let line_at = |l: usize| -> usize {
+            let mut o = 0;
+            for _ in 1..l.max(1) {
+                o += head[o..].find('\n').map_or(head.len() - o, |n| n + 1);
+            }
+            o
+        };
+        let bind_at = |(l, c): (usize, usize), name: &str| -> Option<(usize, usize)> {
+            let from = (line_at(l) + c).min(head.len());
+            let b = head.as_bytes();
+            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            let k = head[from..].match_indices(name).map(|(k, _)| from + k).find(|&k| {
+                (k == 0 || !word(b[k - 1])) && b.get(k + name.len()).is_none_or(|&c| !word(c)) && head[k + name.len()..].trim_start().starts_with('=')
+            })?;
+            Some((head[..k].matches('\n').count() + 1, k - head[..k].rfind('\n').map_or(0, |n| n + 1)))
+        };
         let at_ret = || -> (usize, usize) {
             let k = head.find("->").map(|k| k + 2 + (head[k + 2..].len() - head[k + 2..].trim_start().len())).unwrap_or(0);
             (head[..k].matches('\n').count() + 1, k - head[..k].rfind('\n').map_or(0, |n| n + 1))
         };
         let pos = match &fs.ret {
             None => Some((1, 0)),
-            Some(PTy::Impl(bs)) => names(bs).into_iter().find(|(n, _)| !want.contains(n)).map(|(_, p)| (p.line as usize, p.col as usize)),
+            // (a trait the declaration bounds more than once, `Mark<u8> + Mark<u16, Assoc = u8>`: the bound with the same
+            // type arguments, else any that binds the associated types)
+            Some(PTy::Impl(bs)) => names(bs).into_iter().find_map(|(n, p, binds, args)| {
+                let same: Vec<&Vec<String>> = want.iter().filter(|w| w.0 == n).map(|w| &w.1).collect();
+                let given = want.iter().find(|w| w.0 == n && w.2 == args).map(|w| &w.1)
+                    .or_else(|| same.iter().copied().find(|given| binds.iter().all(|b| given.contains(b))))
+                    .or_else(|| same.first().copied());
+                match given {
+                    None => Some((p.line as usize, p.col as usize)),
+                    Some(given) => binds.iter().find(|b| !given.contains(b)).map(|b| bind_at((p.line as usize, p.col as usize), b).unwrap_or((p.line as usize, p.col as usize))),
+                }
+            }),
             Some(_) => Some(at_ret()),
         };
         let Some((l, c)) = pos else { continue };
@@ -28778,28 +32425,86 @@ fn bounded_struct_at(sums: &[Summary], user: usize, text: &str) -> Option<usize>
 /// ext: the dependencies' items (ext_items): their types and traits are read, their fns not checked (their own builds
 /// did)
 fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext: &[bool]) -> Option<String> {
-    use crate::parse::{GArg, Ty as PTy};
+    use crate::parse::{Bound, GArg, GParam, Ty as PTy};
     let user = user.min(sums.len()).min(items.len());
-    // (the bounded structs and enums of the program's by name: None for a name two of them have)
-    let mut adts: std::collections::HashMap<&str, Option<&Summary>> = std::collections::HashMap::new();
-    for sm in &sums[..user] {
-        if sm.adt_bounds.is_empty() {
+    // (the bounded structs and enums of the program's by name, with their items: None for a name two of them have.
+    // Bounded by adt_bounds, or by a bound with arguments, which it leaves out, `struct W<T: Mark<u8>>`: the head
+    // writes a `:` or a where clause)
+    let mut adts: std::collections::HashMap<&str, Option<(usize, &Summary)>> = std::collections::HashMap::new();
+    for (k, sm) in sums[..user].iter().enumerate() {
+        if sm.adt_bounds.is_empty()
+            && (sm.adt_generics.is_empty() || !src.get(items[k].start..items[k].end).is_some_and(|t| t.split(['{', '(', ';']).next().is_some_and(|h| h.contains(':')) || t.contains("where")))
+        {
             continue;
         }
         let Some(name) = sm.structs.first().map(|x| x.0.as_str()).or_else(|| sm.enums.first().map(|x| x.0.as_str())) else { continue };
         let name = name.rsplit("::").next().unwrap_or(name);
-        adts.entry(name).and_modify(|e| *e = None).or_insert(Some(sm));
+        adts.entry(name).and_modify(|e| *e = None).or_insert(Some((k, sm)));
     }
     if adts.is_empty() {
         return None;
     }
     const STD: [&str; 15] = ["Send", "Sync", "Unpin", "Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Sized", "Error"];
     let own_traits: Vec<&str> = sums[..user].iter().filter_map(|s| s.trait_decl.as_deref()).collect();
-    // (a trait of the program's that an impl for a parameter has: `impl<T: Clone> Tr for T`)
+    // (a trait of the program's by its name, generic or not: `Mark` of `trait Mark<X>`)
+    let own_trait = |n: &str| own_traits.iter().any(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(n));
+    // (a trait of the program's that an impl for a parameter has: `impl<T: Clone> Tr for T`. Not one for `&T`, whose
+    // impl_self is `T` too)
     let blanket = |tr: &str| sums[..user].iter().any(|s| {
         s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
             && s.impl_self.as_deref().is_some_and(|n| s.impl_generics.iter().any(|g| g.0 == n))
+            && s.impl_self_ty.as_ref().is_none_or(|t| matches!(t, crate::types::TySyn::Named(n) if s.impl_self.as_deref() == Some(n.as_str())))
     });
+    // (an ADT item's parameters' bounds with type arguments, `T: Mark<u8>`: (parameter, trait, the arguments' texts);
+    // not those whose arguments name the ADT's parameters, `Self` or `_`)
+    let param_bounds = |k: usize| -> Vec<(String, String, Vec<String>)> {
+        let Some(text) = src.get(items[k].start..items[k].end).map(blank_comments) else { return vec![] };
+        let Ok(file) = crate::parse::parse_file(&text) else { return vec![] };
+        let Some(g) = file.items.into_iter().next().and_then(|i| match i.kind {
+            crate::parse::ItemKind::Struct(_, g, _) | crate::parse::ItemKind::Enum(_, g, _) => Some(g),
+            _ => None,
+        }) else {
+            return vec![];
+        };
+        let own: Vec<String> = g.params.iter().filter_map(|p| match p {
+            GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.clone()),
+            GParam::Lifetime(_) => None,
+        }).collect();
+        let mut out = vec![];
+        let mut add = |n: &str, bs: &[Bound]| {
+            for b in bs {
+                let Bound::Trait(false, bp) = b else { continue };
+                let Some(last) = bp.segs.last() else { continue };
+                if last.fn_args.is_some() || last.args.is_empty() || !last.args.iter().all(|a| matches!(a, GArg::Ty(_))) {
+                    continue;
+                }
+                let args: Vec<String> = last.args.iter().filter_map(|a| match a {
+                    GArg::Ty(t) => Some(crate::parse::ty_text(t)),
+                    _ => None,
+                }).collect();
+                let names_param = args.iter().any(|a| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "Self" || w == "_" || w == "impl" || own.iter().any(|o| o == w)));
+                if !names_param {
+                    out.push((n.to_string(), last.name.clone(), args));
+                }
+            }
+        };
+        for p in &g.params {
+            if let GParam::Ty(n, bs, _) = p {
+                add(n, bs);
+            }
+        }
+        for (t, bs) in &g.preds {
+            if let PTy::Path(None, tp) = t
+                && let [seg] = tp.segs.as_slice()
+                && seg.args.is_empty()
+                && own.contains(&seg.name)
+            {
+                add(&seg.name, bs);
+            }
+        }
+        out
+    };
+    let mut param_bounds_of: std::collections::HashMap<usize, Vec<(String, String, Vec<String>)>> = std::collections::HashMap::new();
     // (the first `S<.., impl B, ..>` whose parameter's bound B does not imply: the path, the `impl`'s text, the bound)
     fn walk<'t>(t: &'t PTy, hit: &mut dyn FnMut(&'t crate::parse::Path) -> Option<String>, depth: u32) -> Option<String> {
         if depth > 32 {
@@ -28836,20 +32541,61 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
             continue;
         }
         let text = blank_comments(raw);
-        let head = text.split('{').next().unwrap_or("");
-        let has_body = text.len() > head.len();
+        let end = head_end(&text);
+        let head = &text[..end];
+        let has_body = end < text.len();
         let Ok(file) = crate::parse::parse_file(&format!("{} {{}}", head.trim_end().trim_end_matches(';'))) else { continue };
         let Some(crate::parse::ItemKind::Fn(fs, _)) = file.items.first().map(|i| &i.kind) else { continue };
         let Some(ret) = &fs.ret else { continue };
+        let at = |p: &crate::parse::Path| -> (usize, usize) {
+            let line = item.line + (p.pos.line as usize).max(1) - 1;
+            let col = if p.pos.line <= 1 { item.start - src[..item.start].rfind('\n').map_or(0, |n| n + 1) } else { 0 } + p.pos.col as usize + 1;
+            (line, col)
+        };
         let found = walk(ret, &mut |p| {
             let sg = p.segs.last()?;
-            let sm = (*adts.get(sg.name.as_str())?)?;
+            let (adt_item, sm) = (*adts.get(sg.name.as_str())?)?;
             let written: Vec<&GArg> = sg.args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..))).collect();
             for (k, a) in written.iter().enumerate() {
                 let GArg::Ty(it @ PTy::Impl(bs)) = a else { continue };
                 let Some(pn) = sm.adt_generics.get(k) else { continue };
+                // (a bound with type arguments, `T: Mark<u8>`: an `impl` bound of that trait with those arguments,
+                // when the trait is the program's with no blanket impl and no other bound of the `impl` is a trait
+                // of the program's, whose supertraits could give it)
+                let pbs = param_bounds_of.entry(adt_item).or_insert_with(|| param_bounds(adt_item));
+                for (_, tr, args) in pbs.iter().filter(|x| &x.0 == pn) {
+                    if !own_trait(tr) || blanket(tr) {
+                        continue;
+                    }
+                    let other = bs.iter().any(|b| matches!(b, Bound::Trait(false, ob) if ob.segs.last().is_some_and(|s| s.name != *tr && own_trait(&s.name))));
+                    // (an `impl` bound that writes no argument has the trait's defaults, `impl Mark` of `trait Mark<A =
+                    // u8>`. The never type stands in for `Self`: a default that is `Self` is the `impl` itself, not the
+                    // bound's argument, and one that names it otherwise may be, left to the solver)
+                    let defaults = || -> Option<Vec<String>> {
+                        let mut vals = vec![];
+                        prog.fill_trait_type_defaults(tr, Ty::Never, &mut vals).ok()?;
+                        let shown: Vec<String> = vals.iter().map(|&v| prog.tn(v)).collect();
+                        (!shown.is_empty()).then_some(shown)
+                    };
+                    let held = bs.iter().any(|b| matches!(b, Bound::Trait(false, ob) if ob.segs.last().is_some_and(|s| s.name == *tr && {
+                        let written: Vec<String> = s.args.iter().filter_map(|a| match a {
+                            GArg::Ty(t) => Some(crate::parse::ty_text(t)),
+                            _ => None,
+                        }).collect();
+                        written == *args || written.is_empty() && defaults().is_some_and(|d| d == *args || d.iter().any(|x| x.contains('!') && x != "!"))
+                    })));
+                    if !other && !held {
+                        let (line, col) = at(p);
+                        let need = format!("{tr}<{}>", args.join(", "));
+                        return Some(format!("{line}:{col}: {} (E0277)", crate::traits::not_held(&crate::parse::ty_text(it), &need)));
+                    }
+                }
                 let Some((_, needs)) = sm.adt_bounds.iter().find(|(n, _)| n == pn) else { continue };
-                let has: Vec<String> = crate::ast_summary::bound_names(bs).ok()?;
+                // (`impl PartialEq<u8>` compares with u8 only: not the `PartialEq` (`PartialEq<Self>`) a bound asks)
+                let has: Vec<String> = crate::ast_summary::bound_names(bs).ok()?.into_iter().filter(|b| {
+                    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                    !(b.starts_with("PartialEq<") || b.starts_with("PartialOrd<")) || b.ends_with("<Self>")
+                }).collect();
                 for tr in needs {
                     // (`std::fmt::Debug` as `Debug`)
                     let tr = tr.rsplit("::").next().unwrap_or(tr);
@@ -28860,8 +32606,7 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
                     if has.iter().any(|b| prog.bound_implies(b, &[tr], false, 0)) {
                         continue;
                     }
-                    let line = item.line + (p.pos.line as usize).max(1) - 1;
-                    let col = if p.pos.line <= 1 { item.start - src[..item.start].rfind('\n').map_or(0, |n| n + 1) } else { 0 } + p.pos.col as usize + 1;
+                    let (line, col) = at(p);
                     return Some(format!("{line}:{col}: {} (E0277)", crate::traits::not_held(&crate::parse::ty_text(it), tr)));
                 }
             }
@@ -30061,6 +33806,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
+        | (p.allow_arithmetic_overflow as u16) << 8
         | (p.deny_unused_mut as u16) << 8
         | (p.allow_implicit_autorefs as u16) << 9
         | (p.deny_late_bound_args as u16) << 10
@@ -31539,6 +35285,11 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
     fn returned(locals: &Locals<'_>, e: &Expr) -> bool {
         matches!(local(e).and_then(|n| lookup(locals, n)), Some(Local::Returned))
     }
+    // (a call of the fn itself, not shadowed by a local)
+    fn calls_me(locals: &Locals<'_>, e: &Expr, me: &str) -> bool {
+        matches!(e, Expr::Call(c, _) if matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == me))
+            && lookup(locals, me).is_none()
+    }
     fn condition_bindings<'a>(e: &'a Expr, locals: &mut Locals<'a>) {
         match e {
             Expr::Let(p, _) => locals.push((p, Local::Other)),
@@ -31560,7 +35311,8 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
             match st {
                 Stmt::Let(pat, ty, init, els, _) => {
                     if let (Some(t), Some(e)) = (ty, init) {
-                        if returned(locals, e) {
+                        // (a local holding the fn's result, or the call itself: `let x: Box<dyn A> = me();`)
+                        if returned(locals, e) || calls_me(locals, e, me) {
                             coerce(ret, t, binds);
                         } else if let (Expr::Ref(false, x), P::Ref(_, false, b)) = (e, t)
                             && returned(locals, x)
@@ -31569,9 +35321,7 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
                         }
                     }
                     let kind = match (pat, ty, init, els) {
-                        (Pat::Ident(false, _, _, None), None, Some(Expr::Call(c, _)), None)
-                            if matches!(&**c, Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == me)
-                                && lookup(locals, me).is_none() => Local::Returned,
+                        (Pat::Ident(false, _, _, None), None, Some(e), None) if calls_me(locals, e, me) => Local::Returned,
                         (Pat::Ident(false, _, _, None), Some(t), _, _) => Local::Written(t),
                         _ => Local::Other,
                     };

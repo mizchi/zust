@@ -60,8 +60,8 @@ impl Cx<'_> {
         let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
         let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
         let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
-        let p = self.b.ins().load(PTR, mf(), v, 0);
-        let len = self.b.ins().load(types::I64, mf(), v, 8);
+        let p = self.load_pointer_word(v, 0);
+        let len = self.load_fat_metadata(v, 0);
         let out = self.temp(Ty::Struct(rs));
         let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
         let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -91,8 +91,8 @@ impl Cx<'_> {
         let okv = vs.iter().position(|v| v.name == "Ok").ok_or("internal: no Ok")?;
         let errv = vs.iter().position(|v| v.name == "Err").ok_or("internal: no Err")?;
         let (ok_off, err_off) = (vs[okv].fields[0].2, vs[errv].fields[0].2);
-        let p = self.b.ins().load(PTR, mf(), v, po as i32);
-        let len = self.b.ins().load(types::I64, mf(), v, lo as i32);
+        let p = self.load_pointer_word(v, po as i32);
+        let len = self.load_pointer_word(v, lo as i32);
         let out = self.temp(Ty::Struct(rs));
         let c = self.b.ins().icmp_imm_u(IntCC::Equal, len, n as i64);
         let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -102,7 +102,7 @@ impl Cx<'_> {
         let dst = self.addr_plus(out, ok_off as i32);
         self.copy(dst, p, Ty::Array(intern(et), n));
         let z = self.b.ins().iconst(types::I64, 0);
-        self.b.ins().store(mf(), z, v, lo as i32);
+        self.store_scalar(Ty::Usize, z, v, lo as i32);
         self.drop_in_place(v, vt);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(no);
@@ -754,8 +754,10 @@ impl Cx<'_> {
                 let ot = opt(self, st)?;
                 let Ty::Struct(oi) = ot else { unreachable!() };
                 let out = self.temp(ot);
-                let vpos = |this: &Self, n: &str| this.prog.structs[oi as usize].variants.iter().position(|v| v.name == n).unwrap();
-                let (some_vi, none_vi) = (vpos(self, "Some"), vpos(self, "None"));
+                // (an error, not a panic: a panic here ended `zago check` of all of gpui's graph)
+                let vpos = |this: &Self, n: &str| this.prog.structs[oi as usize].variants.iter().position(|v| v.name == n)
+                    .ok_or_else(|| format!("`{}` has no variant `{n}`", this.prog.structs[oi as usize].name));
+                let (some_vi, none_vi) = (vpos(self, "Some")?, vpos(self, "None")?);
                 let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
                 let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
                 let c = self.b.ins().band(c1, c2);
@@ -814,9 +816,9 @@ impl Cx<'_> {
                         .variants
                         .iter()
                         .position(|v| v.name == n)
-                        .unwrap()
+                        .ok_or_else(|| format!("`{}` has no variant `{n}`", this.prog.structs[oi as usize].name))
                 };
-                let (some_vi, none_vi) = (vpos(self, "Some"), vpos(self, "None"));
+                let (some_vi, none_vi) = (vpos(self, "Some")?, vpos(self, "None")?);
                 let inb = self.b.create_block();
                 let outb = self.b.create_block();
                 let done = self.b.create_block();
@@ -1045,7 +1047,7 @@ impl Cx<'_> {
                 break;
             }
             if !i.is_fat() {
-                fat = self.b.ins().load(PTR, mf(), fat, 0);
+                fat = self.load_pointer_word(fat, 0);
             }
             t = *i;
         }
@@ -1057,7 +1059,7 @@ impl Cx<'_> {
                 a => self.range_of_value(a).map(|r| &*self.keep_expr(r)),
             };
             if let Some(rg) = rg {
-                let len = self.b.ins().load(types::I64, mf(), fat, 8);
+                let len = self.load_fat_metadata(fat, 0);
                 let (lo, hi) = self.range_bounds(rg, len)?;
                 // (`..=usize::MAX`: its end + 1 wraps to 0; out of bounds, None, as an empty range from 1 gives)
                 let (lo, hi) = if matches!(rg, Expr::Range(_, Some(_), true)) {
@@ -1072,9 +1074,9 @@ impl Cx<'_> {
             }
         }
         Ok(Some(match crate::prelude::str_method_name(mc_name) {
-            "len" => (Some(self.b.ins().load(types::I64, mf(), fat, 8)), Ty::Usize),
+            "len" => (Some(self.load_fat_metadata(fat, 0)), Ty::Usize),
             "is_empty" => {
-                let l = self.b.ins().load(types::I64, mf(), fat, 8);
+                let l = self.load_fat_metadata(fat, 0);
                 (Some(self.b.ins().icmp_imm_u(IntCC::Equal, l, 0)), Ty::Bool)
             }
             "make_ascii_uppercase" | "make_ascii_lowercase" if mc_args.is_empty() && mc_tf.is_empty() => {
@@ -1088,7 +1090,7 @@ impl Cx<'_> {
                 (Some(fat), Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8)))))
             }
             "as_ptr" => (
-                Some(self.b.ins().load(PTR, mf(), fat, 0)),
+                Some(self.load_pointer_word(fat, 0)),
                 Ty::Ptr(false, intern(Ty::U8)),
             ),
             "starts_with" | "ends_with"
@@ -1325,7 +1327,7 @@ impl Cx<'_> {
         while let Ty::Ref(_, inner) = ty {
             ty = *inner;
             if !ty.is_fat() {
-                value = self.b.ins().load(PTR, mf(), value, 0);
+                value = self.load_pointer_word(value, 0);
             }
         }
         Ok(Some(value))
@@ -1377,7 +1379,7 @@ impl Cx<'_> {
                 return Ok(Some((Some(value), referent)));
             }
             // Only the data pointer determines nullness of a pointer to a DST.
-            let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), value, 0) } else { value };
+            let address = if pt.is_fat() { self.load_pointer_word(value, 0) } else { value };
             let null = self.b.ins().icmp_imm_u(IntCC::Equal, address, 0);
             return self.option_if(value, referent, null).map(Some);
         }
@@ -1393,8 +1395,8 @@ impl Cx<'_> {
             }
             let Some(pointer) = self.ptr_receiver(mc_recv, pt)? else { return Ok(Some((None, Ty::Never))) };
             let (address, metadata) = if pt.is_fat() {
-                let data = self.b.ins().load(PTR, mf(), pointer, 0);
-                let metadata = self.b.ins().load(PTR, mf(), pointer, 8);
+                let data = self.load_pointer_word(pointer, 0);
+                let metadata = self.load_fat_metadata(pointer, 0);
                 (data, Some(metadata))
             } else {
                 (pointer, None)
@@ -1559,7 +1561,7 @@ impl Cx<'_> {
                     return err(span.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(to)));
                 }
                 let Ty::Ptr(m, _) = pt else { unreachable!() };
-                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                 (Some(address), Ty::Ptr(m, intern(to)))
             }
             // (`p.cast_mut()` / `p.cast_const()`: the same pointer, of the other mutability)
@@ -1614,7 +1616,7 @@ impl Cx<'_> {
             // (`p.len()` / `p.is_empty()` of a `*const [T]` / `*mut [T]`: the length its fat pointer carries, as std's
             // since 1.79 (zerocopy's `pointer_to_metadata`))
             "len" | "is_empty" if args.is_empty() && matches!(elem, Ty::Slice(_)) && pt.is_fat() => {
-                let n = self.b.ins().load(PTR, mf(), p, 8);
+                let n = self.load_fat_metadata(p, 0);
                 if name == "len" {
                     (Some(n), Ty::Usize)
                 } else {
@@ -1623,7 +1625,7 @@ impl Cx<'_> {
             }
             // (`p.addr()`: the address as a usize; `p.is_aligned()`: whether it is a multiple of the pointee's alignment)
             "addr" if args.is_empty() => {
-                let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                 (Some(address), Ty::Usize)
             }
             "with_addr" | "map_addr" => {
@@ -1634,11 +1636,11 @@ impl Cx<'_> {
                     return err(span.at, format!("this method takes 1 argument but {} arguments were supplied (E0061)", args.len()));
                 };
                 // A wide pointer keeps its original metadata when its data address changes.
-                let metadata = pt.is_fat().then(|| self.b.ins().load(PTR, mf(), p, 8));
+                let metadata = pt.is_fat().then(|| self.load_fat_metadata(p, 0));
                 let (address, ty) = if name == "with_addr" {
                     self.expr(arg, Some(Ty::Usize))?
                 } else {
-                    let address = if pt.is_fat() { self.b.ins().load(PTR, mf(), p, 0) } else { p };
+                    let address = if pt.is_fat() { self.load_pointer_word(p, 0) } else { p };
                     let Some(&id) = self.prog.index.get("__exr_ptr_map_addr") else {
                         return err(span.at, "pointer address mapping helper is missing");
                     };
@@ -1856,7 +1858,7 @@ impl Cx<'_> {
         };
         let mut at = a_ty;
         while let Ty::Ref(_, i) = at {
-            a = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), a, 0);
+            a = self.load_scalar(*i, clif_ty(*i).unwrap_or(PTR), a, 0);
             at = *i;
         }
         if let Some(op) = unchecked {
@@ -1882,9 +1884,16 @@ impl Cx<'_> {
         let r: V = match name {
             "cast_unsigned" => (Some(a), crate::ast_infer::unsigned_of(t)),
             "cast_signed" => (Some(a), crate::ast_infer::signed_of(t)),
-            "wrapping_add" => {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 let b = arg(self, 0, t)?;
-                (Some(self.b.ins().iadd(a, b)), t)
+                let value = match name {
+                    "wrapping_add" => self.b.ins().iadd(a, b),
+                    "wrapping_sub" => self.b.ins().isub(a, b),
+                    _ => self.b.ins().imul(a, b),
+                };
+                let value = self.scalar_to_storage(t, value);
+                let storage_type = self.scalar_storage_type(t, ct);
+                (Some(self.scalar_from_storage(t, ct, storage_type, value)), t)
             }
             // (unsigned: `sum.wrapping_add_signed(isize::from(d))`, unicode-width's; the bits of the signed one added)
             // (and `i.checked_add_signed(offset)`, matchit's: None below 0 or past MAX, where the sum's bits are past
@@ -1902,7 +1911,7 @@ impl Cx<'_> {
                     let past = self.b.ins().icmp(IntCC::UnsignedLessThan, v, a);
                     let of = self.b.ins().select(neg, below, past);
                     if name == "saturating_add_signed" {
-                        let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                        let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                         let limit = self.b.ins().select(neg, z, max);
                         (Some(self.b.ins().select(of, limit, v)), t)
                     } else {
@@ -1918,7 +1927,7 @@ impl Cx<'_> {
             "checked_add_unsigned" | "checked_sub_unsigned" => {
                 let b = arg(self, 0, crate::ast_infer::unsigned_of(t))?;
                 let add = name == "checked_add_unsigned";
-                let edge = self.int_const(t, crate::program::prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
+                let edge = self.int_const(t, self.prog.prim_assoc_const(t, if add { "MAX" } else { "MIN" }).unwrap());
                 // The distance from a to the signed limit fits in its unsigned counterpart.
                 let (value, distance) = if add {
                     (self.b.ins().iadd(a, b), self.b.ins().isub(edge, a))
@@ -1928,21 +1937,13 @@ impl Cx<'_> {
                 let overflow = self.b.ins().icmp(IntCC::UnsignedGreaterThan, b, distance);
                 self.option_if(value, t, overflow)?
             }
-            "wrapping_sub" => {
-                let b = arg(self, 0, t)?;
-                (Some(self.b.ins().isub(a, b)), t)
-            }
-            "wrapping_mul" => {
-                let b = arg(self, 0, t)?;
-                (Some(self.b.ins().imul(a, b)), t)
-            }
             "wrapping_neg" => (Some(self.b.ins().ineg(a)), t),
             "wrapping_abs" => (Some(if s { self.b.ins().iabs(a) } else { a }), t),
             // (MIN saturates to MAX)
             "saturating_abs" | "saturating_neg" if s => {
                 let v = if name == "saturating_abs" { self.b.ins().iabs(a) } else { self.b.ins().ineg(a) };
-                let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                 let bad = self.b.ins().icmp(IntCC::Equal, a, min);
                 (Some(self.b.ins().select(bad, max, v)), t)
             }
@@ -1950,7 +1951,7 @@ impl Cx<'_> {
             "overflowing_neg" | "overflowing_abs" => {
                 let v = if name == "overflowing_abs" { if s { self.b.ins().iabs(a) } else { a } } else { self.b.ins().ineg(a) };
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::Equal, a, min)
                 } else if name == "overflowing_neg" {
                     self.b.ins().icmp_imm_u(IntCC::NotEqual, a, 0)
@@ -1973,7 +1974,7 @@ impl Cx<'_> {
             "abs" => {
                 // (as in debug, abs of MIN panics)
                 if self.overflow_checks && s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let bad = self.b.ins().icmp(IntCC::Equal, a, min);
                     self.ovf_panic(bad, 6, expr_start(mc));
                 }
@@ -1996,7 +1997,7 @@ impl Cx<'_> {
             "checked_abs" | "checked_neg" => {
                 let v = if name == "checked_abs" { self.b.ins().iabs(a) } else { self.b.ins().ineg(a) };
                 let bad = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::Equal, a, min)
                 } else if name == "checked_neg" {
                     // (for unsigned, only 0)
@@ -2065,12 +2066,14 @@ impl Cx<'_> {
             }
             "rotate_left" | "rotate_right" => {
                 let b = arg(self, 0, Ty::U32)?;
+                let word_type = self.scalar_storage_type(t, ct);
+                let a = self.scalar_to_storage(t, a);
                 let v = if name == "rotate_left" {
                     self.b.ins().rotl(a, b)
                 } else {
                     self.b.ins().rotr(a, b)
                 };
-                (Some(v), t)
+                (Some(self.scalar_from_storage(t, ct, word_type, v)), t)
             }
             // (x86-64 is little-endian: `to_le` is the value, `to_be` swaps its bytes)
             "to_le" => (Some(a), t),
@@ -2144,9 +2147,9 @@ impl Cx<'_> {
                     }
                     "saturating_pow" => {
                         // MIN for an odd power of a negative base, MAX otherwise
-                        let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                        let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                         let sat = if s {
-                            let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                            let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                             let z = self.iconst_t(ct, 0);
                             let nb = self.b.ins().icmp(IntCC::SignedLessThan, a, z);
                             let odd = self.b.ins().band_imm_u(e0, 1);
@@ -2171,8 +2174,8 @@ impl Cx<'_> {
                     (false, false) => self.b.ins().usub_overflow(a, b),
                     (false, true) => self.b.ins().ssub_overflow(a, b),
                 };
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
-                let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
+                let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                 let sat = if s {
                     // overflows downward if the number added is negative, upward if the number subtracted is negative
                     let z = self.iconst_t(ct, 0);
@@ -2188,10 +2191,10 @@ impl Cx<'_> {
             // (MAX on an overflow, or MIN when the signs differ)
             "saturating_mul" => {
                 let b = arg(self, 0, t)?;
-                let (v, of) = self.arith_ovf(2, s, a, b, t);
-                let max = self.int_const(t, crate::program::prim_assoc_const(t, "MAX").unwrap());
+                let (v, of) = self.integer_method_overflow(2, s, a, b, t);
+                let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
                 let sat = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let x = self.b.ins().bxor(a, b);
                     let z = self.iconst_t(ct, 0);
                     let neg = self.b.ins().icmp(IntCC::SignedLessThan, x, z);
@@ -2204,14 +2207,14 @@ impl Cx<'_> {
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" => {
                 let b = arg(self, 0, t)?;
                 let (v, of) = match name {
-                    "checked_add" => self.arith_ovf(0, s, a, b, t),
-                    "checked_sub" => self.arith_ovf(1, s, a, b, t),
-                    "checked_mul" => self.arith_ovf(2, s, a, b, t),
+                    "checked_add" => self.integer_method_overflow(0, s, a, b, t),
+                    "checked_sub" => self.integer_method_overflow(1, s, a, b, t),
+                    "checked_mul" => self.integer_method_overflow(2, s, a, b, t),
                     _ => {
                         // division by 0 (and signed MIN / -1) is None. Replace with a safe divisor before dividing
                         let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                         let bad = if s {
-                            let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                            let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                             let am = self.b.ins().icmp(IntCC::Equal, a, min);
                             let bm = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                             let both = self.b.ins().band(am, bm);
@@ -2292,7 +2295,7 @@ impl Cx<'_> {
                 let rem = name.ends_with("rem");
                 self.ovf_panic(zero, if rem { 4 } else { 3 }, SP);
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let a_min = self.b.ins().icmp(IntCC::Equal, a, min);
                     let m1 = self.iconst_t(ct, -1);
                     let b_m1 = self.b.ins().icmp(IntCC::Equal, b, m1);
@@ -2318,9 +2321,9 @@ impl Cx<'_> {
             "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
                 let b = arg(self, 0, t)?;
                 let (v, of) = match name {
-                    "overflowing_add" => self.arith_ovf(0, s, a, b, t),
-                    "overflowing_sub" => self.arith_ovf(1, s, a, b, t),
-                    _ => self.arith_ovf(2, s, a, b, t),
+                    "overflowing_add" => self.integer_method_overflow(0, s, a, b, t),
+                    "overflowing_sub" => self.integer_method_overflow(1, s, a, b, t),
+                    _ => self.integer_method_overflow(2, s, a, b, t),
                 };
                 self.pair_with_bool(v, t, of)?
             }
@@ -2370,7 +2373,7 @@ impl Cx<'_> {
                 let b = arg(self, 0, t)?;
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 let bad = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let am = self.b.ins().icmp(IntCC::Equal, a, min);
                     let bm = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                     let both = self.b.ins().band(am, bm);
@@ -2390,7 +2393,7 @@ impl Cx<'_> {
                 let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
                 self.ovf_panic(zero, if rem { 4 } else { 3 }, SP);
                 let of = if s {
-                    let min = self.int_const(t, crate::program::prim_assoc_const(t, "MIN").unwrap());
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
                     let a_min = self.b.ins().icmp(IntCC::Equal, a, min);
                     let m1 = self.iconst_t(ct, -1);
                     let b_m1 = self.b.ins().icmp(IntCC::Equal, b, m1);
@@ -2530,7 +2533,7 @@ impl Cx<'_> {
                 let lo_ok = if s && !dt.signed() {
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, z)
                 } else if s {
-                    let lo = self.int_const(Ty::I128, crate::program::prim_assoc_const(dt, "MIN").unwrap());
+                    let lo = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MIN").unwrap());
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, lo)
                 } else {
                     self.b.ins().iconst(types::I8, 1)
@@ -2538,7 +2541,7 @@ impl Cx<'_> {
                 let hi_ok = if dt == Ty::U128 {
                     self.b.ins().iconst(types::I8, 1)
                 } else {
-                    let hi = self.int_const(Ty::I128, crate::program::prim_assoc_const(dt, "MAX").unwrap());
+                    let hi = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MAX").unwrap());
                     if t == Ty::U128 {
                         self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, w, hi)
                     } else {

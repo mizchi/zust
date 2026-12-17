@@ -6,6 +6,8 @@ use crate::types::{Ty, intern};
 
 pub type R<T> = Result<T, String>;
 
+const FUTURE_OUTPUT: &str = "#tr:Future:Output";
+
 thread_local! {
     /// how deep the typing of generic `impl Trait` fns' bodies is nested (Solver::apply_self)
     static OPAQUE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -105,6 +107,21 @@ pub struct Solver<'p> {
     pub defer: u32,
     /// Opaque calls whose results may become known after checking deferred closure arguments.
     pub(crate) pending_opaque: Vec<(u32, Vec<Option<u32>>, u32)>,
+    /// The last call of a generic fn with an `impl Trait` result that has bounds (the fn, its type arguments'
+    /// variables): what `foo(42).into()` of a `foo<T>(t: T) -> impl Into<[T; 1]>` gives, `[T; 1]` with them
+    pub(crate) last_opaque_call: Option<(u32, Vec<Option<u32>>)>,
+    /// The fn of a `foo(7).into()` receiver being inferred: its integer literal arguments wait for the conversion's
+    /// expected type (`let a: [u8; 1] = foo(7).into()`) rather than become i32 at the call
+    pub(crate) conversion_callee: Option<u32>,
+    /// Such calls: the callee's expression, the fn, the result's variable, the type arguments' variables
+    /// (finish_waiting_opaque)
+    pub(crate) waiting_opaque: Option<Box<Vec<(usize, u32, u32, Vec<Option<u32>>)>>>,
+    /// A type parameter's Fn bound whose value is no callable yet: the value's variable, and the variables of the
+    /// bound's parameters and result (finish_fn_bound_waits)
+    pub(crate) fn_bound_waits: Vec<(u32, Vec<u32>, u32)>,
+    /// An `AsyncFn` bound's result and the result of its value, a callable whose body is not inferred yet
+    /// (unify_async_fn_bound)
+    pub(crate) async_out_waits: Vec<(u32, u32)>,
     /// Calls with a declared trait bound whose hidden type still needs inference.
     pub(crate) deferred_opaque: Option<Box<Vec<DeferredOpaque>>>,
     /// Unifying with a type the program writes (a turbofish): it is the type, whatever the value's arguments say
@@ -127,7 +144,7 @@ pub struct Solver<'p> {
     /// (the last: the closure's expression, which lives as long as the inference does)
     pub clo_info: crate::fxhash::FxMap<u32, (u32, Vec<u32>, Vec<usize>, *const crate::parse::Expr)>,
     /// 後でもう一度見る関連型の境界 (呼び先, 型パラメータの型変数)
-    pub late: Vec<(u32, Vec<Option<u32>>)>,
+    pub late: Vec<(u32, Vec<Option<u32>>, bool)>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
     /// known yet (finish_bound_hints)
     pub bound_hints: Vec<(u32, Vec<Option<u32>>)>,
@@ -193,6 +210,11 @@ impl<'p> Solver<'p> {
             rver: 0,
             defer: 0,
             pending_opaque: vec![],
+            last_opaque_call: None,
+            conversion_callee: None,
+            waiting_opaque: None,
+            fn_bound_waits: vec![],
+            async_out_waits: vec![],
             deferred_opaque: None,
             written: 0,
             brk: vec![],
@@ -1260,6 +1282,11 @@ impl<'p> Solver<'p> {
             return None;
         }
         let r = self.find(v);
+        if let (member, Some(tr)) = crate::ast_types::split_trait_assoc(name)
+            && let Some(component) = self.future_projection_component(v, tr, member, depth)
+        {
+            return Some(component);
+        }
         match self.shape[r as usize] {
             Some(Shape::Known(t)) => {
                 let a = self.prog.assoc_of(t, name)?;
@@ -1267,6 +1294,19 @@ impl<'p> Solver<'p> {
             }
             Some(Shape::Adt(b, st, l)) => {
                 let prog = self.prog;
+                let standard_future = name == FUTURE_OUTPUT
+                    && !prog.user_traits.contains("Future");
+                if standard_future && l == 1 {
+                    if prog.is_std_ready(b) || prog.is_async_fut(b) {
+                        return Some(self.adt_args[st as usize]);
+                    }
+                    if prog.is_prelude_pin(b) {
+                        let pointer = self.find(self.adt_args[st as usize]);
+                        if let Some(Shape::Bx(pointee) | Shape::Ref(true, pointee)) = self.shape[pointer as usize] {
+                            return self.assoc_var_at(pointee, name, depth + 1);
+                        }
+                    }
+                }
                 if let Some(qualified) = name.strip_prefix(crate::ast_types::TARGS_PREFIX)
                     && let Some((tr, member)) = qualified.split_once('#')
                     && prog.is_tuple(b)
@@ -1375,6 +1415,32 @@ impl<'p> Solver<'p> {
                 {
                     pv[output as usize] = Some(result);
                 }
+                if standard_future || tr.is_none() && name == "Output" && def.trait_name == "Future"
+                    && !prog.user_traits.contains("Future")
+                {
+                    let (source, inputs) = prog.future_output_bounds(def);
+                    if !inputs.is_empty() && defs.next().is_none() && vars.len() == sargs.len()
+                        && sargs.iter().enumerate().all(|(i, ty)| matches!(ty, Ty::Param(_)) && !sargs[..i].contains(ty))
+                    {
+                        let output = source.and_then(|index| pv[index as usize])
+                            .and_then(|source| self.assoc_var_at(source, FUTURE_OUTPUT, depth + 1))
+                            .unwrap_or_else(|| self.known_g(value, &mut pv));
+                        let mut outputs = Vec::with_capacity(inputs.len());
+                        for &input in inputs {
+                            let Some(other) = pv[input as usize].and_then(|v| self.assoc_var_at(v, FUTURE_OUTPUT, depth + 1)) else { continue };
+                            if !self.fit_compat(FitBind::Var(output), FitBind::Var(other), 0)
+                                || outputs.iter().any(|&out| !self.fit_compat(FitBind::Var(out), FitBind::Var(other), 0))
+                            {
+                                return None;
+                            }
+                            outputs.push(other);
+                        }
+                        for other in outputs {
+                            self.unify(output, other);
+                        }
+                        return Some(output);
+                    }
+                }
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
@@ -1413,6 +1479,46 @@ impl<'p> Solver<'p> {
             }
             _ => None,
         }
+    }
+
+    /// A unique blanket impl exposes a component of its receiver's Future::Output.
+    fn future_projection_component(&mut self, subject: u32, tr: &str, member: &str, depth: u8) -> Option<u32> {
+        let (count, receiver, pattern, component) = self.prog.tdb.future_projection_pattern(tr, member)?;
+        let Ty::Struct(pattern_id) = pattern else { return None };
+        let pattern_base = self.prog.base_of(pattern_id);
+        let [Ty::Param(ok), Ty::Param(error)] = self.prog.structs[pattern_id as usize].args.as_slice() else { return None };
+        if !matches!(self.prog.structs[pattern_base as usize].name.as_str(), "Result" | "__p_Result")
+            || self.prog.struct_item.get(pattern_base as usize).is_none_or(|&item| item < self.prog.std_items_from)
+            || ok == error || *ok == receiver || *error == receiver || component != *ok && component != *error
+        {
+            return None;
+        }
+        let member = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
+        let root = self.find(subject);
+        let shape = self.shape[root as usize];
+        // The receiver can contain a closure whose signature and captures are
+        // already known. Resolve such a receiver without defaulting literals.
+        let concrete = match shape {
+            Some(Shape::Known(t)) => Some(t),
+            Some(Shape::Adt(..)) if self.known_in_full_m::<true>(subject, 0, &mut Default::default()) => self.resolve(subject),
+            _ => None,
+        };
+        let normalized = concrete.and_then(|t| self.prog.future_output(t)).map(|ty| self.known(ty));
+        let output = normalized.or_else(|| self.assoc_var_at(subject, &member, depth + 1))?;
+        let root = self.find(output);
+        let base = match self.shape[root as usize]? {
+            Shape::Adt(base, ..) => base,
+            Shape::Known(Ty::Struct(id)) => self.prog.base_of(id),
+            _ => return None,
+        };
+        if base != pattern_base {
+            return None;
+        }
+        let mut vars = vec![None; count];
+        vars[receiver as usize] = Some(subject);
+        let expected = self.known_g(pattern, &mut vars);
+        self.unify(expected, output);
+        vars[component as usize]
     }
 
     /// The output of the standard iterator's `map` adapter, even before its type is known.
@@ -1495,10 +1601,17 @@ impl<'p> Solver<'p> {
 
     /// 型パラメータの関連型の制約 (`Self: Iterator<Item = S>`) で単一化する
     pub fn unify_assoc_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
+        self.unify_assoc_bounds_for(generics, pv, false);
+    }
+
+    fn unify_assoc_bounds_for(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>, future_projections_only: bool) {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
         for (g, (_, bounds)) in generics.iter().enumerate() {
             let Some(v) = pv.get(g).copied().flatten() else { continue };
             for b in bounds {
+                if future_projections_only && !self.is_future_projection_bound(b) {
+                    continue;
+                }
                 // (`B: Into<Vec<u8>>` given a Vec whose element is not known yet, `vec![]` (regex-syntax's
                 // `Literal::exact(vec![])`): std's `From<T> for T`, so that Vec)
                 if let Some(x) = b.trim_start().strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
@@ -1546,7 +1659,7 @@ impl<'p> Solver<'p> {
                     let complete = self.known_in_full(v, 0);
                     let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
                         !self.prog.holds_placeholder(ty, 0) && !matches!(ty, Ty::Dyn(_))
-                            && self.prog.callable_sig(ty).is_none()
+                            && (matches!(ty, Ty::Fn(_)) || self.prog.callable_sig(ty).is_none())
                     });
                     if !complete || subject.is_some() {
                         let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
@@ -1556,11 +1669,20 @@ impl<'p> Solver<'p> {
                             self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
                         }).collect::<Option<Vec<_>>>() else { continue };
                         for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
-                            let Ok(wanted) = self.prog.resolve_g(&wanted, &names) else { continue };
-                            let actual = match subject {
-                                Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
-                                None => self.projection_var(v, tr, &args, &member),
+                            let project_future = args.is_empty() && self.prog.tdb.future_projection_pattern(tr, &member).is_some();
+                            let wanted = if project_future {
+                                self.prog.resolve_callable_bound_type(&wanted, &names, generics, None)
+                            } else {
+                                self.prog.resolve_g(&wanted, &names)
                             };
+                            let Ok(wanted) = wanted else { continue };
+                            let actual = project_future.then(|| self.future_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
+                                match subject {
+                                    Some(ty @ Ty::Fn(_)) => self.prog.tdb.infer_closed_fn_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
+                                    Some(ty) => self.prog.tdb.infer_binding(self.prog, ty, tr, &member, &args).map(|ty| self.known(ty)),
+                                    None => self.projection_var(v, tr, &args, &member),
+                                }
+                            });
                             if let Some(actual) = actual {
                                 let bound = self.known_g(wanted, pv);
                                 self.unify(bound, actual);
@@ -1685,26 +1807,111 @@ impl<'p> Solver<'p> {
         self.unify_range_bound_endpoints(generics, pv);
         self.int_lit_by_bounds(generics, pv);
         self.int_lit_by_borrow(generics, pv);
+        let mut waiting = vec![];
         for (g, (_, bounds)) in generics.iter().enumerate() {
             if !bounds.iter().any(|b| b.starts_with("Fn")) {
+                if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
+                    self.unify_async_fn_bound(generics, self_ty, pv, g);
+                }
                 continue;
             }
-            let Some(v) = pv.get(g).copied().flatten() else { continue };
             let Some((_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else {
                 continue;
             };
-            let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-            let Some((cps, cr)) = self.callable(v, ps.len()) else { continue };
-            for (t, c) in ps.iter().zip(cps) {
-                if let Ok(t) = self.prog.resolve_bound_g(t, &names, self_ty) {
-                    let k = self.known_g(t, pv);
-                    self.unify(c, k);
-                }
+            let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else {
+                waiting.push((g, ps, r));
+                continue;
+            };
+            self.unify_fn_bound(generics, self_ty, pv, &ps, &r, cps, cr);
+        }
+        // (a parameter that another's bound made a callable after its turn (`fn mk<U, B: Fn(u8) -> U, F: Fn() -> B>`:
+        // B is what F returns), or that the body of a closure argument, inferred after the call, makes one (`mk(|| |x|
+        // x + 1)`: B is the inner closure only then, finish_fn_bound_waits): its bound once it is)
+        for (g, ps, r) in waiting {
+            let Some(v) = pv.get(g).copied().flatten() else { continue };
+            if let Some((cps, cr)) = self.callable(v, ps.len()) {
+                self.unify_fn_bound(generics, self_ty, pv, &ps, &r, cps, cr);
+            } else if self.defer > 0 && self.fn_bound_waits.len() < 64 {
+                let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+                let Some(ks) = ps.iter().map(|t| self.prog.resolve_callable_bound_type(t, &names, generics, self_ty).ok().map(|t| self.known_g(t, pv))).collect::<Option<Vec<u32>>>() else { continue };
+                let Ok(rt) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) else { continue };
+                let kr = self.known_g(rt, pv);
+                self.fn_bound_waits.push((v, ks, kr));
             }
-            if let Ok(t) = self.prog.resolve_bound_g(&r, &names, self_ty) {
+        }
+    }
+    /// The Fn bound (parameters ps, result r) of a type parameter whose value is a callable with parameters cps and
+    /// result cr: one with the other
+    #[allow(clippy::too_many_arguments)]
+    fn unify_fn_bound(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>, ps: &[crate::types::TySyn], r: &crate::types::TySyn, cps: Vec<u32>, cr: u32) {
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        for (t, c) in ps.iter().zip(cps) {
+            if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
                 let k = self.known_g(t, pv);
-                self.unify(cr, k);
+                self.unify(c, k);
             }
+        }
+        if let Ok(t) = self.prog.resolve_callable_bound_type(r, &names, generics, self_ty) {
+            let k = self.known_g(t, pv);
+            self.unify(cr, k);
+        }
+    }
+    /// An `AsyncFn(A) -> R` bound (`AsyncFnMut`, `AsyncFnOnce`) of a type parameter whose value is a callable: its
+    /// parameters are A, and the output of the `__AsyncFut<T>` it returns (an async closure's) is R, once its body is
+    /// inferred (finish_fn_bound_waits): `need(async || 1)` of `F: AsyncFn() -> u8` gives a u8, as rustc's
+    fn unify_async_fn_bound(&mut self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, pv: &mut Vec<Option<u32>>, g: usize) {
+        let Some((_, ps, r)) = generics[g].1.iter().filter(|b| b.starts_with("AsyncFn")).find_map(|b| crate::ast_summary::parse_async_fn_bound(b)) else { return };
+        let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else { return };
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        for (t, c) in ps.iter().zip(cps) {
+            if let Ok(t) = self.prog.resolve_callable_bound_type(t, &names, generics, self_ty) {
+                let k = self.known_g(t, pv);
+                self.unify(c, k);
+            }
+        }
+        let Ok(t) = self.prog.resolve_callable_bound_type(&r, &names, generics, self_ty) else { return };
+        let k = self.known_g(t, pv);
+        if !self.async_output(cr, k) && self.defer > 0 && self.async_out_waits.len() < 64 {
+            self.async_out_waits.push((cr, k));
+        }
+    }
+    /// The output T of `__AsyncFut<T>`, the value of variable f, with variable k: false while f is not known yet
+    fn async_output(&mut self, f: u32, k: u32) -> bool {
+        let root = self.find(f);
+        match self.shape[root as usize] {
+            None => false,
+            Some(Shape::Adt(b, st, 1)) if self.prog.is_async_fut(b) => {
+                let t = self.adt_args[st as usize];
+                self.unify(t, k);
+                true
+            }
+            _ => true,
+        }
+    }
+    /// The Fn bounds that wait for their value to be a callable (unify_fn_bounds), once the closures of a call's
+    /// arguments are inferred: those whose value is one now
+    pub fn finish_fn_bound_waits(&mut self) {
+        let mut k = 0;
+        while k < self.async_out_waits.len() {
+            let (f, t) = self.async_out_waits[k];
+            if self.async_output(f, t) {
+                self.async_out_waits.swap_remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        let mut k = 0;
+        while k < self.fn_bound_waits.len() {
+            let (v, n) = (self.fn_bound_waits[k].0, self.fn_bound_waits[k].1.len());
+            let Some((cps, cr)) = self.callable(v, n) else {
+                k += 1;
+                continue;
+            };
+            let (_, ks, kr) = self.fn_bound_waits.swap_remove(k);
+            for (c, t) in cps.into_iter().zip(ks) {
+                self.unify(c, t);
+            }
+            self.unify(cr, kr);
         }
     }
     /// A range's endpoints meet its bound before integer fallback.
@@ -2033,14 +2240,14 @@ impl<'p> Solver<'p> {
     /// resolve would make an i32 (depth stops a cycle of shapes)
     pub fn known_in_full(&mut self, v: u32, depth: u32) -> bool {
         let mut memo = crate::fxhash::FxMap::default();
-        self.known_in_full_m(v, depth, &mut memo)
+        self.known_in_full_m::<false>(v, depth, &mut memo)
     }
 
     /// known_in_full, each type variable once per question: shapes share their parts (`pair(pair(..))` gives both
     /// arguments one variable), which a walk without it would go through as a tree, in steps exponential in the
     /// nesting. A part is kept known in full, or not, only where the depth cut off nothing below it: a true, or the
     /// answer of its own shape
-    fn known_in_full_m(&mut self, v: u32, depth: u32, memo: &mut crate::fxhash::FxMap<u32, bool>) -> bool {
+    fn known_in_full_m<const CALLABLES: bool>(&mut self, v: u32, depth: u32, memo: &mut crate::fxhash::FxMap<u32, bool>) -> bool {
         if depth > 64 {
             return false;
         }
@@ -2050,11 +2257,26 @@ impl<'p> Solver<'p> {
         }
         let (k, own) = match self.shape[r as usize] {
             Some(Shape::Known(t)) => (!self.prog.has_param(t), true),
-            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i) | Shape::Ptr(_, i)) => (self.known_in_full_m(i, depth + 1, memo), false),
+            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i) | Shape::Ptr(_, i)) => (self.known_in_full_m::<CALLABLES>(i, depth + 1, memo), false),
             Some(Shape::Adt(_, st, l)) => (
                 (st..st + l).all(|k| {
                     let a = self.adt_args[k as usize];
-                    self.known_in_full_m(a, depth + 1, memo)
+                    self.known_in_full_m::<CALLABLES>(a, depth + 1, memo)
+                }),
+                false,
+            ),
+            Some(Shape::Clo(start, count)) if CALLABLES => {
+                let Some((id, captures, _, _)) = self.clo_info.get(&start) else { return false };
+                let parents = self.prog.closures[id].n_parent;
+                let variables: Vec<_> = captures.iter().copied()
+                    .chain(self.adt_args[start as usize..(start + count + 1) as usize].iter().copied()).collect();
+                (self.env.params.iter().take(parents).all(|(_, ty)| !self.prog.has_param(*ty))
+                    && variables.into_iter().all(|var| self.known_in_full_m::<CALLABLES>(var, depth + 1, memo)), false)
+            }
+            Some(Shape::Fnp(start, count, _)) if CALLABLES => (
+                (start..start + count + 1).all(|index| {
+                    let var = self.adt_args[index as usize];
+                    self.known_in_full_m::<CALLABLES>(var, depth + 1, memo)
                 }),
                 false,
             ),
@@ -2144,11 +2366,17 @@ impl<'p> Solver<'p> {
                 // SAFETY: cexpr points into the body the inference runs over.
                 let closure = unsafe { &*cexpr };
                 let explicit_move = matches!(closure, crate::parse::Expr::Closure(true, ..));
+                let receiver_call = (!explicit_move).then(|| crate::ast_closure::direct_self_field_call(closure)).flatten();
+                let consumes_receiver = receiver_call.is_some_and(|(field, method)|
+                    self.prog.consumes_generic_receiver_field(cd.parent, field, method));
                 for (i, cv) in caps.into_iter().enumerate() {
                     let t = self.resolve(cv)?;
                     if fields.peek().is_some_and(|(index, _)| *index == i) {
                         let (_, field) = fields.next().unwrap();
-                        if let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move) {
+                        let field_call = cd.captures[i] == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
+                        if (!field_call || consumes_receiver)
+                            && let Some(projected) = self.prog.owning_capture_field(t, field, explicit_move || consumes_receiver && field_call)
+                        {
                             markers.push(Ty::Bool);
                             args.push(projected);
                             continue;
@@ -2158,6 +2386,7 @@ impl<'p> Solver<'p> {
                     // (one the body gives away by its name, moved for its type: held by value, as the lowering
                     // decides it (Program::moved_by_name))
                     let by_value = moved.get(i).copied().unwrap_or(false)
+                        || consumes_receiver && cd.captures[i] == "self"
                         || cd.captures.get(i).is_some_and(|n| self.prog.capture_moves_by_value(closure, n, t));
                     args.push(if by_value { t } else { Ty::Ptr(true, intern(t)) });
                 }
@@ -2554,13 +2783,20 @@ impl<'p> Solver<'p> {
     /// 関連型の境界 (`U: __Flat<Item = B>`) は、クロージャの本体を推論した後でもう一度見る
     pub fn late_bounds(&mut self, id: u32, pv: Vec<Option<u32>>) {
         let gs = &self.prog.sigs[id as usize].generics;
-        if gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('='))) {
-            self.late.push((id, pv));
+        let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
+        if general || self.prog.has_future_output_equalities()
+            && gs.iter().any(|g| g.1.iter().any(|b| self.is_future_projection_bound(b)))
+        {
+            self.late.push((id, pv, !general));
         }
     }
 
+    fn is_future_projection_bound(&self, bound: &str) -> bool {
+        bound.contains('=') && self.prog.tdb.has_future_projection(crate::traits::trait_name(bound))
+    }
+
     /// `<v as Future>::Output`: of Future's impl only, not another trait's `Output` the type has too
-    fn future_output_var(&mut self, v: u32) -> Option<u32> {
+    pub(crate) fn future_output_var(&mut self, v: u32) -> Option<u32> {
         let mut future = self.find(v);
         for _ in 0..8 {
             let Some(Shape::Adt(base, start, 1)) = self.shape[future as usize] else { break };
@@ -2673,13 +2909,22 @@ impl<'p> Solver<'p> {
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
-                if ret == Ty::Param(crate::program::HOLE) && let Some(ty) = self.opaque_call_return(id, &pv) {
+                if ret == Ty::Param(crate::program::HOLE)
+                    && (self.conversion_callee != Some(id) || self.defer == 0 || !self.opaque_waits_for_literals(id, &pv))
+                    && let Some(ty) = self.opaque_call_return(id, &pv)
+                {
+                    if prog.opaque_return_bounds.contains_key(&id) {
+                        self.last_opaque_call = Some((id, pv.clone()));
+                    }
                     self.late_bounds(id, pv);
                     return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
                 if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
                     self.queue_opaque_call(id, r, &mut pv);
+                }
+                if ret == Ty::Param(crate::program::HOLE) && prog.opaque_return_bounds.contains_key(&id) {
+                    self.last_opaque_call = Some((id, pv.clone()));
                 }
                 if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
                     self.bound_hints.push((id, pv.clone()));
@@ -2689,6 +2934,25 @@ impl<'p> Solver<'p> {
             }
             None => self.var(),
         }
+    }
+
+    /// Whether the call of generic fn id, a `.into()` / `.as_ref()` receiver (conversion_callee), waits for its
+    /// arguments' literals: its `impl Trait` result's one bound is `Into<X>` / `AsRef<X>`, and an argument is a literal
+    /// of no type yet. rustc types it by what the conversion's X is expected to be (`let a: [u8; 1] = foo(7).into()`
+    /// of a `foo<T>(t: T) -> impl Into<[T; 1]>`), not as an i32 (waiting_opaque, finished at the end of the body)
+    pub(crate) fn opaque_waits_for_literals(&mut self, id: u32, args: &[Option<u32>]) -> bool {
+        let prog = self.prog;
+        let Some(bounds) = prog.opaque_return_bounds.get(&id) else { return false };
+        let mut bounds = bounds.iter()
+            .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe"));
+        let (Some(bound), None) = (bounds.next(), bounds.next()) else { return false };
+        if !crate::ast_summary::bound_args(bound).is_some_and(|(name, arguments)| matches!(name.as_str(), "Into" | "AsRef") && arguments.len() == 1) {
+            return false;
+        }
+        args.iter().flatten().any(|&var| {
+            let root = self.find(var) as usize;
+            self.shape[root].is_none() && (self.int_lit[root] || self.float_lit[root])
+        })
     }
 
     pub(crate) fn queue_opaque_call(&mut self, id: u32, result: u32, arguments: &mut [Option<u32>]) {
@@ -3644,8 +3908,8 @@ impl<'p> Solver<'p> {
     pub fn retry_late_bounds(&mut self, from: usize) {
         let prog = self.prog;
         for i in from..self.late.len() {
-            let (id, mut pv) = self.late[i].clone();
-            self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+            let (id, mut pv, future_projections_only) = self.late[i].clone();
+            self.unify_assoc_bounds_for(&prog.sigs[id as usize].generics, &mut pv, future_projections_only);
             if let Some(slot) = self.late.get_mut(i) {
                 slot.1 = pv;
             }
@@ -3654,9 +3918,9 @@ impl<'p> Solver<'p> {
 
     pub fn finish_late_bounds(&mut self) {
         let ls = std::mem::take(&mut self.late);
-        for (id, mut pv) in ls {
+        for (id, mut pv, future_projections_only) in ls {
             let prog = self.prog;
-            self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+            self.unify_assoc_bounds_for(&prog.sigs[id as usize].generics, &mut pv, future_projections_only);
         }
     }
 

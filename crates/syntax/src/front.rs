@@ -49,9 +49,12 @@ pub struct DepMemo {
     pub used: crate::fxhash::FxSet<crate::key::Key>,
     /// A result was made that was not kept: the record is to be written
     pub fresh: bool,
+    /// The compiler's identity (the session's): a record another compiler wrote is not read, as its results are of
+    /// that compiler's scans
+    pub compiler: crate::key::Key,
 }
 
-const DEP_RECORD_MAGIC: &[u8] = b"zust-front-deps-1\n";
+const DEP_RECORD_MAGIC: &[u8] = b"zust-front-deps-2\n";
 
 impl DepMemo {
     /// Whether a source of this many newlines has a dependencies' part (newlines: the count before preprocessing)
@@ -96,6 +99,7 @@ impl DepMemo {
     /// The record of what was asked for in this build
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = DEP_RECORD_MAGIC.to_vec();
+        b.extend_from_slice(&self.compiler.to_le_bytes());
         let mut keys: Vec<_> = self.used.iter().filter(|k| self.kept.contains_key(*k)).collect();
         keys.sort();
         b.extend_from_slice(&(keys.len() as u64).to_le_bytes());
@@ -118,7 +122,11 @@ impl DepMemo {
             Some(a)
         };
         let mut kept = crate::fxhash::FxMap::default();
+        let compiler = self.compiler;
         let ok = (|| -> Option<()> {
+            if crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) != compiler {
+                return None;
+            }
             let n = u64::from_le_bytes(take(8)?.try_into().ok()?);
             for _ in 0..n {
                 let k = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);

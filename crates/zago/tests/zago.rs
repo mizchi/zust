@@ -86,6 +86,98 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn primitive_try_from_resolves_a_dependency_impl() {
+    let project = Scratch::new("primitive-try-from-dependency");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "convert-app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+convert-value = { path = "value" }
+[workspace]
+"#),
+        ("value/Cargo.toml", r#"[package]
+name = "convert-value"
+version = "0.1.0"
+edition = "2021"
+"#),
+        ("value/src/lib.rs", r#"
+pub struct Value(pub i64);
+
+impl TryFrom<Value> for i64 {
+    type Error = Value;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        if value.0 > 0 { Ok(value.0) } else { Err(value) }
+    }
+}
+"#),
+        ("src/main.rs", r#"
+use convert_value::Value;
+
+struct BigInt(Value);
+
+impl From<BigInt> for Value {
+    fn from(value: BigInt) -> Self { value.0 }
+}
+
+impl TryFrom<BigInt> for i64 {
+    type Error = BigInt;
+
+    fn try_from(value: BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(Value::from(value)).map_err(BigInt)
+    }
+}
+
+fn main() {
+    assert_eq!(i64::try_from(BigInt(Value(3))).ok(), Some(3));
+    assert_eq!(i64::try_from(BigInt(Value(-2))).err().unwrap().0.0, -2);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let (ok, _, err) = zago(&["run", "--offline", "--locked"], &manifest, &project.0);
+    assert!(ok, "zago run: {err}");
+}
+
+#[test]
+fn tokio_framed_read_polls_with_a_discarded_ready_value() {
+    let project = Scratch::new("tokio-framed-read");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-codec-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+tokio-util = { version = "=0.7.20", features = ["codec"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::StreamExt;
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+fn main() {
+    let data: &[u8] = b"ab\ncd\n";
+    let mut lines = FramedRead::new(data, LinesCodec::new());
+    println!("{:?}", futures::executor::block_on(lines.next()));
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "Some(Ok(\"ab\"))\n");
+}
+
+#[test]
 fn path_workspace() {
     let m = fixture("path-ws/Cargo.toml");
     let t = tdir("path-ws");
@@ -201,6 +293,142 @@ fn main() {
     let (ok, out, err) = zago(&args, &manifest, &target);
     assert!(ok, "{err}");
     assert_eq!(out, "47\n");
+}
+
+#[test]
+fn wasm_static_archive_resolves_calls_and_exports_forwarders() {
+    let sc = Scratch::new("wasm-archives");
+    let probe = sc.0.join("probe.o");
+    if !Command::new("clang").args(["--target=wasm32-unknown-unknown", "-x", "c", "-c", "/dev/null", "-o"])
+        .arg(probe).output().is_ok_and(|o| o.status.success())
+        || !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"archive-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[workspace]\n"),
+        ("src/lib.rs", r#"
+unsafe extern "C" {
+    fn bridge(value: u32) -> u32;
+    fn address_only(value: u32) -> u32;
+    fn unused(ptr: *const i32) -> i32;
+}
+#[used]
+static ARCHIVE_REF: unsafe extern "C" fn(u32) -> u32 = address_only;
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_length(value: usize) -> u32 { value as u32 + 1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn entry(value: u32) -> u32 { unsafe { bridge(value) } }
+pub unsafe fn dead_code(ptr: *const i32) -> i32 { unsafe { unused(ptr) } }
+"#),
+        ("bridge.c", r#"
+extern unsigned int inner(unsigned int);
+__attribute__((weak, export_name("exposed_bridge")))
+unsigned int bridge(unsigned int value) { return inner(value); }
+"#),
+        ("inner.c", "extern unsigned int rust_length(unsigned int);\nunsigned int inner(unsigned int value) { return rust_length(value); }\n"),
+        ("address_only.c", "__attribute__((export_name(\"used_bridge\"))) unsigned int address_only(unsigned int value) { return value * 2; }\n"),
+        ("unused.c", "int unused(int *ptr) { return *ptr; }\n"),
+        ("build.rs", r#"
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut ar = Command::new("ar");
+    ar.arg("crs").arg(dir.join("libhelpers.a"));
+    for source in ["bridge.c", "inner.c", "address_only.c", "unused.c"] {
+        let object = dir.join(format!("{source}.o"));
+        assert!(Command::new("clang").args(["--target=wasm32-unknown-unknown", "-O2", "-c", source, "-o"])
+            .arg(&object).status().unwrap().success());
+        ar.arg(object);
+        println!("cargo:rerun-if-changed={source}");
+    }
+    assert!(ar.status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=helpers");
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let args = ["build", "--release", "--offline", "--target", "wasm32-unknown-unknown", "--build-script-compiler", "rustc"];
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    let module = target.join("zust/wasm32-unknown-unknown/release/archive_client.wasm");
+    let run_module = |expected: &str| {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(r#"
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+if (WebAssembly.Module.imports(m).length) throw new Error('archive functions must be linked');
+const e = new WebAssembly.Instance(m).exports;
+const expected = Number(process.argv[2]);
+const got = [e.entry(41), e.exposed_bridge(41), e.used_bridge(21)];
+if (got[0] !== expected || got[1] !== expected || got[2] !== 42 || 'unused' in e) {
+    throw new Error(`archive results ${got}, expected ${expected},${expected},42. Exports ${Object.keys(e)}`);
+}
+"#).arg(&module).arg(expected));
+        assert!(ok, "{err}");
+    };
+    run_module("42");
+    sc.write(&[("inner.c", "extern unsigned int rust_length(unsigned int);\nunsigned int inner(unsigned int value) { return rust_length(value) + 5; }\n")]);
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    run_module("47");
+}
+
+#[test]
+fn wasm_component_runtime_keeps_explicit_host_imports() {
+    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let sc = Scratch::new("wasm-component-runtime");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"component-runtime\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[workspace]\n"),
+        ("src/lib.rs", r#"
+#[used]
+#[unsafe(link_section = "component-type:runtime-fixture")]
+static METADATA: [u8; 1] = [0];
+
+#[link(wasm_import_module = "host")]
+unsafe extern "C" {
+    #[link_name = "write"]
+    fn explicit_write() -> u32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn probe() -> u32 {
+    println!("stdout");
+    eprintln!("stderr");
+    unsafe { explicit_write() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn stop() {
+    std::process::abort();
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let (ok, _, err) = zago(&["build", "--offline", "--target", "wasm32-unknown-unknown"], &manifest, &target);
+    assert!(ok, "{err}");
+    let module = target.join("zust/wasm32-unknown-unknown/debug/component_runtime.wasm");
+    let (ok, _, err) = run(Command::new("node").arg("-e").arg(r#"
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+const imports = WebAssembly.Module.imports(m).map(({module, name}) => `${module}.${name}`);
+if (imports.join() !== 'host.write') throw new Error(`unexpected imports: ${imports}`);
+const e = new WebAssembly.Instance(m, {host: {write: () => 42}}).exports;
+if (e.probe() !== 42) throw new Error('explicit host import did not run');
+try { e.stop(); } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) process.exit(0);
+    throw error;
+}
+throw new Error('abort returned');
+"#).arg(module));
+    assert!(ok, "{err}");
 }
 
 /// The same programs built for wasm32 and run under the repository's sandbox host print what their native builds print:
@@ -1550,10 +1778,16 @@ fn wasm32_runs_like_native() {
     // runs, so a checkout under a directory with a space works)
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let host = "node tests/wasm/run.mjs";
+    let wasi = Command::new("rustc").args(["--print", "target-libdir", "--target", "wasm32-wasip1"]).output()
+        .is_ok_and(|out| out.status.success() && Path::new(String::from_utf8_lossy(&out.stdout).trim()).is_dir());
     let bs = Scratch::new("build-script-wasm");
     copy_dir(&fixture("build-script"), &bs.0);
     let mut cases: Vec<(String, std::path::PathBuf)> = vec![("path-ws".into(), fixture("path-ws/Cargo.toml")), ("build-script".into(), bs.0.join("Cargo.toml"))];
     for n in ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"] {
+        if n == "rustc-hash" && !wasi {
+            eprintln!("note: install wasm32-wasip1 to compare rustc-hash against a 32-bit build");
+            continue;
+        }
         let m = fixture(&format!("{n}/Cargo.toml"));
         let (ok, _, err) = cargo(&["fetch", "--locked"], &m, &tdir(n));
         assert!(ok, "cargo fetch {n}: {err}");
@@ -1561,8 +1795,18 @@ fn wasm32_runs_like_native() {
     }
     // (the crates on every core: each builds twice and runs under node)
     let bad: Vec<String> = par::par_map(&cases, |(n, m)| -> Option<String> {
-        let (ok, want, err) = zago(&["run"], m, &tdir(&format!("{n}-native")));
-        assert!(ok, "zago run {n}: {err}");
+        let (ok, want, err) = if n == "rustc-hash" {
+            // FxHasher selects its mixing constants and rotations by pointer width.
+            run(Command::new("cargo")
+                .args(["run", "--quiet", "--locked", "--offline", "--target", "wasm32-wasip1", "--manifest-path"])
+                .arg(m)
+                .env("CARGO_TARGET_DIR", tdir("rustc-hash-wasi"))
+                .env("CARGO_TARGET_WASM32_WASIP1_RUNNER", "node tests/wasm/wasi.mjs")
+                .current_dir(&root))
+        } else {
+            zago(&["run"], m, &tdir(&format!("{n}-native")))
+        };
+        assert!(ok, "reference run {n}: {err}");
         // (what depends on the target: the build script reads `CARGO_CFG_*` for wasm32; `cfg(unix)` is off there)
         let want = match n.as_str() {
             "build-script" => want.replace("cfg x86_64 linux 64", "cfg wasm32 unknown 32"),
@@ -1581,6 +1825,122 @@ fn wasm32_runs_like_native() {
     .flatten()
     .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn wasm_cdylib_links_the_library_and_its_dependencies() {
+    let project = Scratch::new("wasm-cdylib");
+    project.write(&[
+        ("Cargo.toml", r#"
+[package]
+name = "wasm-plugin"
+version = "0.0.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+helper = { path = "helper" }
+[workspace]
+"#),
+        ("src/lib.rs", r#"
+#[no_mangle]
+pub extern "C" fn answer(input: u32) -> u32 {
+    Some(helper::next(input)).filter(|value| *value != 0).unwrap()
+}
+"#),
+        ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
+        ("helper/src/lib.rs", "pub fn next(input: u32) -> u32 { input.wrapping_add(1) }"),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let output = target.join("zust/wasm32-unknown-unknown/debug/wasm_plugin.wasm");
+    let build = || {
+        let (ok, _, err) = zago(&["build", "--locked", "--offline", "--target", "wasm32-unknown-unknown"], &manifest, &target);
+        assert!(ok, "zago build: {err}");
+        assert!(output.is_file(), "missing Wasm module at {}", output.display());
+    };
+    build();
+    std::fs::remove_file(&output).unwrap();
+    build();
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(
+            "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+             const env = Object.fromEntries(WebAssembly.Module.imports(module).map(({name}) => [name, () => { throw new Error(name) }]));
+             const instance = new WebAssembly.Instance(module, { env });
+             if (instance.exports.answer(41) !== 42 || 'main' in instance.exports) throw new Error('incorrect library exports');"
+        ).arg(output));
+        assert!(ok, "Wasm cdylib: {err}");
+    }
+}
+
+#[test]
+fn wasm_bindgen_library_checks_and_builds() {
+    let manifest = fixture("wasm-bindgen/Cargo.toml");
+    let target = Scratch::new("wasm-bindgen-library");
+    let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
+    assert!(ok, "cargo fetch wasm-bindgen: {err}");
+    for phase in ["check", "build"] {
+        let (ok, _, err) = zago(&[phase, "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+        assert!(ok, "zago {phase} wasm-bindgen: {err}");
+    }
+    let output = target.0.join("zust/wasm32-unknown-unknown/debug/app-wasm-bindgen.wasm");
+    assert!(output.is_file(), "missing Wasm module at {}", output.display());
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let (ok, _, err) = run(Command::new("node").arg("-e").arg(
+            "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+             const names = WebAssembly.Module.exports(module).map(e => e.name);
+             const binding = names.find(name => name.startsWith('answer_'));
+             if (!binding || !names.includes('__wbindgen_describe_' + binding)) {
+                 throw new Error('missing the wasm-bindgen export or its descriptor');
+             }"
+        ).arg(output));
+        assert!(ok, "wasm-bindgen module exports: {err}");
+    }
+}
+
+#[test]
+fn wasm_bindgen_runs_with_node_glue() {
+    let Some(cli) = std::env::var_os("ZUST_WASM_BINDGEN_CLI") else {
+        eprintln!("set ZUST_WASM_BINDGEN_CLI to the wasm-bindgen CLI pinned by the fixture");
+        return;
+    };
+    let manifest = fixture("wasm-bindgen-runtime/Cargo.toml");
+    let target = Scratch::new("wasm-bindgen-runtime");
+    let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
+    assert!(ok, "cargo fetch wasm-bindgen runtime fixture: {err}");
+    let (ok, _, err) = cargo(&["build", "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+    assert!(ok, "cargo build wasm-bindgen runtime fixture: {err}");
+    let (ok, _, err) = zago(
+        &["build", "--offline", "--locked", "--target", "wasm32-unknown-unknown", "--proc-macro-compiler", "rustc", "-j", "2"],
+        &manifest,
+        &target.0,
+    );
+    assert!(ok, "zago build wasm-bindgen runtime fixture: {err}");
+
+    let module = "wasm32-unknown-unknown/debug/wasm_bindgen_runtime.wasm";
+    let run_bindings = |label, module: PathBuf| {
+        let output = target.0.join(label);
+        let (ok, _, err) = run(Command::new(&cli)
+            .arg(module)
+            .args(["--target", "nodejs", "--out-name", "probe", "--out-dir"])
+            .arg(&output));
+        assert!(ok, "{label}: generate wasm-bindgen JavaScript: {err}");
+        let (ok, out, err) = run(Command::new("node").arg("-e").arg(
+            "const assert = require('node:assert/strict');
+             const { add, utf16_len, echo } = require(process.argv[1]);
+             const text = 'hé🙂';
+             const values = [add(19, 23), utf16_len(text), echo(text)];
+             assert.deepEqual(values, [42, text.length, text]);
+             console.log(JSON.stringify(values));"
+        ).arg(output.join("probe.js")));
+        assert!(ok, "{label}: run generated wasm-bindgen JavaScript: {err}");
+        out
+    };
+    let reference = run_bindings("rustc-node", target.0.join(module));
+    let actual = run_bindings("zust-node", target.0.join("zust").join(module));
+    assert_eq!(actual, reference);
 }
 
 #[test]

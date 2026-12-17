@@ -1176,12 +1176,12 @@ impl Cx<'_> {
             };
             let ptr_off = off + ptr_off as i32;
             let len_off = off + len_off as i32;
-            let ptr = self.b.ins().load(PTR, mf(), base, ptr_off);
-            let len = self.b.ins().load(types::I64, mf(), base, len_off);
+            let ptr = self.load_pointer_word(base, ptr_off);
+            let len = self.load_pointer_word(base, len_off);
             // Transfer the allocation and elements to the loop. The emptied Vec's drop is a no-op.
             let zero = self.b.ins().iconst(PTR, 0);
-            self.b.ins().store(mf(), zero, base, ptr_off);
-            self.b.ins().store(mf(), zero, base, len_off);
+            self.store_scalar(Ty::Usize, zero, base, ptr_off);
+            self.store_scalar(Ty::Usize, zero, base, len_off);
             (ptr, len, elem)
         } else {
             self.indexable(if sub { e } else { base_e })?
@@ -1227,7 +1227,7 @@ impl Cx<'_> {
                 if let (Some((_, lo, _)), true) = (vec, is_place_expr(base_e)) {
                     if let Place::Mem(a, o, _) = self.place(base_e)? {
                         let z = self.b.ins().iconst(types::I64, 0);
-                        self.b.ins().store(mf(), z, a, o + lo as i32);
+                        self.store_scalar(Ty::Usize, z, a, o + lo as i32);
                     }
                 } else if self.needs_drop(elem) {
                     self.mark_moved(base_e);
@@ -1396,7 +1396,7 @@ impl Cx<'_> {
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
         // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
-        let t_rest = self.temps.len();
+        let (t_rest, bk_rest) = (self.temps.len(), self.bk.stmt_temps.len());
         self.scopes.push(vec![]);
         let to_place = |this: &mut Self, val: Option<Value>, vt: Ty| match val {
             Some(a) if vt.is_agg() => Place::Mem(a, 0, vt),
@@ -1457,6 +1457,7 @@ impl Cx<'_> {
             // break drops the scope of the pattern's bindings too
             depth: self.scopes.len() - 1,
             temps: t_rest,
+            borrow_temps: bk_rest,
             no_value: Some("for"),
         });
         let (_, bt) = self.block(fbody, Some(Ty::Unit))?;
@@ -1531,7 +1532,7 @@ impl Cx<'_> {
                 self.same(SP, ht, lt)?;
                 (hi.unwrap(), *closed)
             }
-            None => (self.int_const(lt, crate::program::prim_assoc_const(lt, "MAX").unwrap()), true),
+            None => (self.int_const(lt, self.prog.prim_assoc_const(lt, "MAX").unwrap()), true),
         };
         let s = lt.signed();
         let ct = clif_ty(lt).unwrap();
@@ -1711,8 +1712,8 @@ impl Cx<'_> {
                 let at = self.elem_addr(pb, iv, pe);
                 let dummy = self.temp(pe);
                 let addr = self.b.ins().select(ok, at, dummy);
-                let rb = self.b.ins().load(PTR, mf(), addr, po as i32);
-                let rl = self.b.ins().load(types::I64, mf(), addr, lo as i32);
+                let rb = self.load_pointer_word(addr, po as i32);
+                let rl = self.load_pointer_word(addr, lo as i32);
                 self.hoisted.push((key.clone(), rb, rl, ee, Some((ok, pl, iv))));
                 done.insert(key);
             }
@@ -1941,12 +1942,12 @@ impl Cx<'_> {
             if let (Some(xv), Ty::Struct(vsid)) = (xv, vt) {
                 if let Some((po, lo, _)) = self.vec_fields(vsid) {
                     let (es, _) = self.prog.size_align(xt);
-                    let p = self.b.ins().load(PTR, mf(), v, po as i32);
+                    let p = self.load_pointer_word(v, po as i32);
                     // (1-byte elements (`vec![true; n]` / `vec![0u8; n]`) use memset)
                     if es == 1 && clif_ty(xt) == Some(types::I8) && self.prog.index.contains_key("__exr_memset") {
                         let c = self.b.ins().uextend(types::I32, xv);
                         self.call_named("__exr_memset", vec![], &[(p, Ty::Ptr(true, intern(Ty::U8))), (c, Ty::I32), (nv, Ty::Usize)], span)?;
-                        self.b.ins().store(mf(), nv, v, lo as i32);
+                        self.store_scalar(Ty::Usize, nv, v, lo as i32);
                         return Ok((Some(v), vt));
                     }
                     let i = self.b.declare_var(types::I64);
@@ -1970,7 +1971,7 @@ impl Cx<'_> {
                     self.b.def_var(i, next);
                     self.b.ins().jump(head, &[]);
                     self.b.switch_to_block(done);
-                    self.b.ins().store(mf(), nv, v, lo as i32);
+                    self.store_scalar(Ty::Usize, nv, v, lo as i32);
                     return Ok((Some(v), vt));
                 }
             }
@@ -2325,7 +2326,7 @@ impl Cx<'_> {
                     // macro, not at the message built below, whose positions are its own text's)
                     for x in [a, b] {
                         if let Some(l) = self.peek(x).and_then(|t| self.debug_lacking(t, false, 0)) {
-                            return Err(self.at(self.mstart, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(l))));
+                            return Err(self.at(self.mstart, self.debug_lacking_error(l)));
                         }
                     }
                     let op = if name.ends_with("_eq") { "==" } else { "!=" };
@@ -2940,7 +2941,7 @@ impl Cx<'_> {
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
         if sd.nullable_fn_pointer {
-            let pointer = self.b.ins().load(PTR, mf(), addr, offset);
+            let pointer = self.load_pointer_word(addr, offset);
             return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
         }
         self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
@@ -2954,7 +2955,7 @@ impl Cx<'_> {
             if discr != 0 {
                 return;
             }
-            PTR
+            self.scalar_storage_type(Ty::Usize, PTR)
         } else {
             clif_ty(sd.tag).unwrap()
         };
@@ -3140,7 +3141,7 @@ impl Cx<'_> {
         let Expr::Try(texpr) = t else { unreachable!() };
         let prog = self.prog;
         if (prog.struct_index.contains_key("Poll") || prog.struct_index.contains_key("__p_Poll"))
-            && let Some((output, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
+            && let Some((_, optional)) = self.peek(texpr).and_then(|ty| prog.poll_try_output(ty))
         {
             let source = if optional {
                 "match () {
@@ -3158,7 +3159,9 @@ impl Cx<'_> {
             };
             let Expr::Match(_, arms) = crate::parse::parse_expr_at(source, expr_start(texpr))? else { unreachable!() };
             let expression = self.keep_expr(Expr::Match(texpr.clone(), arms));
-            return self.expr(expression, Some(output));
+            // The operand's inferred payload can still reflect the enclosing function's result.
+            // Use the actual match binding to infer the Ready arm's type.
+            return self.expr(expression, expected);
         }
         let operand_hint = match self.try_operand_hint(texpr, expected) {
             None => self.try_fallback_hint(texpr, expected),
@@ -3483,7 +3486,7 @@ impl Cx<'_> {
             let storage = match t {
                 Ty::F32 => types::I32,
                 Ty::F64 => types::I64,
-                _ => result,
+                _ => self.scalar_storage_type(t, result),
             };
             let n = storage.bytes();
             let (v, _) = self.expr(input, Some(Ty::Array(intern(Ty::U8), n)))?;
@@ -3492,7 +3495,11 @@ impl Cx<'_> {
             flags.set_notrap();
             let bits = self.b.ins().load(storage, flags, a, 0);
             let bits = if name == "from_be_bytes" && n > 1 { self.b.ins().bswap(bits) } else { bits };
-            let value = if t.is_float() { self.b.ins().bitcast(result, MemFlagsData::new(), bits) } else { bits };
+            let value = if t.is_float() {
+                self.b.ins().bitcast(result, MemFlagsData::new(), bits)
+            } else {
+                self.scalar_from_storage(t, result, storage, bits)
+            };
             return Ok(Some((Some(value), t)));
         }
         // `u32::from_be(x)` / `from_le` (x86-64 is little-endian)
@@ -3809,9 +3816,10 @@ impl Cx<'_> {
         {
             return self.raw_value_layout(p, cargs).map(Some);
         }
-        // (`ptr::without_provenance(n)` / `_mut`: the address n as a pointer; `ptr::dangling()` / `_mut`: the pointee's
-        // alignment, as std's. Of `ptr` (or imported); the pointee from the turbofish or the use)
-        let provenance = matches!(name.as_str(), "without_provenance" | "without_provenance_mut" | "dangling" | "dangling_mut")
+        // Pointer construction uses the given address or the pointee's alignment.
+        let from_address = matches!(name.as_str(),
+            "without_provenance" | "without_provenance_mut" | "with_exposed_provenance" | "with_exposed_provenance_mut");
+        let provenance = (from_address || matches!(name.as_str(), "dangling" | "dangling_mut"))
             && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "ptr");
         if !provenance && !matches!(name.as_str(), "size_of" | "align_of" | "null" | "null_mut" | "needs_drop" | "__exr_is_copy" | "__exr_int_kind" | "zeroed") {
             return Ok(None);
@@ -3913,20 +3921,18 @@ impl Cx<'_> {
                         _ => Ty::U8,
                     },
                 };
-                let v = match name.as_str() {
-                    "without_provenance" | "without_provenance_mut" => {
-                        if cargs.len() != 1 {
-                            return err(SP, format!("`{name}` takes 1 argument"));
-                        }
-                        let (a, at) = self.expr(&cargs[0], Some(Ty::Usize))?;
-                        self.same(SP, at, Ty::Usize)?;
-                        a.unwrap()
+                let v = if from_address {
+                    if cargs.len() != 1 {
+                        return err(SP, format!("`{name}` takes 1 argument"));
                     }
-                    "dangling" | "dangling_mut" => {
-                        let (_, al) = self.prog.size_align(elem);
-                        self.b.ins().iconst(PTR, al.max(1) as i64)
-                    }
-                    _ => self.b.ins().iconst(PTR, 0),
+                    let (a, at) = self.expr(&cargs[0], Some(Ty::Usize))?;
+                    self.same(SP, at, Ty::Usize)?;
+                    a.unwrap()
+                } else if provenance {
+                    let (_, al) = self.prog.size_align(elem);
+                    self.b.ins().iconst(PTR, al.max(1) as i64)
+                } else {
+                    self.b.ins().iconst(PTR, 0)
                 };
                 (Some(v), Ty::Ptr(name.ends_with("_mut"), intern(elem)))
             }
@@ -3968,7 +3974,7 @@ impl Cx<'_> {
         }
         let size = last.name == "size_of_val_raw";
         let value = if pointee.is_unsized() {
-            let metadata = self.b.ins().load(types::I64, mf(), ptr, 8);
+            let metadata = self.load_fat_metadata(ptr, 0);
             let (s, a) = self.unsized_size_align(metadata, pointee);
             if size { s } else { a }
         } else {
@@ -4091,10 +4097,46 @@ impl Cx<'_> {
                     && matches_call(signature)
             }).then_some((bound, can_qualify))
         });
-        let (selected, can_qualify) = candidates.next()?;
-        if !can_qualify || candidates.next().is_some() {
-            return None;
-        }
+        let selected = if let Some((selected, can_qualify)) = candidates.next() {
+            if !can_qualify || candidates.next().is_some() {
+                return None;
+            }
+            selected.as_str()
+        } else {
+            // A supertrait can supply the function without relying on any particular impl of the bound.
+            if bounds.is_empty() || parameter.name == "Self" {
+                return None;
+            }
+            fn name_of(bound: &str) -> &str {
+                bound.split('<').next().unwrap_or(bound).trim()
+            }
+            let supers = |name: &str| self.prog.trait_supers.get(name).into_iter().flatten().map(String::as_str);
+            let mut pending: Vec<&str> = bounds.iter().flat_map(|bound| supers(name_of(bound))).collect();
+            let mut seen = Vec::new();
+            let mut selected = None;
+            while let Some(bound) = pending.pop() {
+                let owner = name_of(bound);
+                if seen.contains(&owner) {
+                    continue;
+                }
+                seen.push(owner);
+                pending.extend(supers(owner));
+                if self.prog.trait_ngen.get(owner) == Some(&1)
+                    && self.prog.tdb.user.contains(owner)
+                    && self.prog.trait_lt_supers.get(owner).is_none_or(|(parameters, _)| parameters.is_empty())
+                    && self.prog.traits.get(owner).is_some_and(|methods| methods.iter().any(|&id| {
+                        let signature = &self.prog.sigs[id as usize];
+                        !signature.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                            && call_args.is_none_or(|args| signature.params.len() == args.len())
+                    }))
+                {
+                    if selected.replace(owner).is_some() {
+                        return None;
+                    }
+                }
+            }
+            selected?
+        };
         let Expr::Path(owner, mut path) = crate::parse::parse_expr_at(
             &format!("<{} as {selected}>::{}", parameter.name, method.name), p.pos,
         ).ok()? else { return None };
@@ -4443,7 +4485,12 @@ impl Cx<'_> {
             self.check_alias_self(&sig, alias, p.pos)?;
         }
         // An externally defined C function uses the same aggregate classification for either kind of call.
+        // Wasm can also pass its function table index as an opaque address.
+        let wasm_address = self.prog.target.is_wasm()
+            && matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized());
         if sig.is_extern != sig.foreign_abi
+            && !wasm_address
+            && wasm_c_result(self.prog, &sig).is_none()
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
@@ -5079,19 +5126,40 @@ impl Cx<'_> {
             && member.name == "clone" && member.args.is_empty()
             && !self.prog.user_traits.contains("Clone")
             && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
-            && let Some(ty @ Ty::Struct(sid)) = self.path_self_ty(p)
-            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
-            && self.prog.implements(ty, "Clone")
             && let Some(&id) = self.prog.index.get("__exr_clone")
         {
-            let mut glue = p.clone();
-            glue.global = false;
-            let owner = crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() });
-            glue.segs = vec![crate::parse::Seg {
-                name: "__exr_clone".to_string(), args: vec![GArg::Ty(owner)], fn_args: None, text: "__exr_clone".to_string(),
-            }];
-            let glue = self.keep_expr(Expr::Path(None, glue));
-            return self.fn_value(glue, id, _expected);
+            let owner_path = Path { segs: vec![owner.clone()], ..p.clone() };
+            let inferred = if owner.args.is_empty() {
+                let receiver = match _expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
+                    Some(Ty::Fn(signature)) => signature.params.first().copied(),
+                    _ => self.fn_value_bound.as_ref().and_then(|args| args.first().copied()),
+                };
+                match receiver {
+                    Some(Ty::Ref(false, value @ Ty::Struct(sid)))
+                        if !self.prog.has_param(*value)
+                            && self.prog.struct_by_p(&PPath::of(&owner_path), self.self_sid)
+                                .is_some_and(|owner| self.prog.base_of(owner) == self.prog.base_of(*sid)) => Some(*value),
+                    _ => None,
+                }
+            } else { None };
+            if let Some(ty @ Ty::Struct(sid)) = inferred.or_else(|| self.path_self_ty(p))
+                && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|traits| traits.iter().any(|name| name == "Clone"))
+                && self.prog.implements(ty, "Clone")
+            {
+                let mut glue = path_of("__exr_clone");
+                glue.pos = p.pos;
+                let expected = if inferred.is_some() {
+                    Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                        foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
+                    })))
+                } else {
+                    let owner = crate::parse::Ty::Path(None, owner_path);
+                    glue.segs[0].args.push(GArg::Ty(owner));
+                    _expected
+                };
+                let glue = self.keep_expr(Expr::Path(None, glue));
+                return self.fn_value(glue, id, expected);
+            }
         }
         // (and by its qualified path, `v.iter().map(<X as Clone>::clone)`: the same glue for X, and for a primitive,
         // `<u8 as Clone>::clone`, whose clone is a copy)
@@ -5138,7 +5206,7 @@ impl Cx<'_> {
         // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
         if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
             if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char)
-                && (crate::program::prim_assoc_const(*t, &segs[1]).is_some() || Self::float_inherent_const(*t, &segs[1]).is_some())) {
+                && (self.prog.prim_assoc_const(*t, &segs[1]).is_some() || Self::float_inherent_const(*t, &segs[1]).is_some())) {
                 let mut np = p.clone();
                 np.segs[0].name = self.prog.tn(t);
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
@@ -5205,7 +5273,7 @@ impl Cx<'_> {
                 Ty::from_suffix(&prim).or_else(|| crate::ast_types::ffi_alias(&prim).filter(|t| t.is_int() && !self.prog.struct_index.contains_key(prim.as_str())))
             };
             if let Some(t) = Ty::from_suffix(&segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }).or_else(alias) {
-                if let Some(v) = crate::program::prim_assoc_const(t, &segs[1]) {
+                if let Some(v) = self.prog.prim_assoc_const(t, &segs[1]) {
                     let t = if segs[1] == "BITS" { Ty::U32 } else { t };
                     let c = self.int_const(t, v);
                     return Ok((Some(c), t));
@@ -5222,7 +5290,7 @@ impl Cx<'_> {
             && q.is_none()
             && p.segs.iter().all(|segment| segment.args.is_empty())
             && let Some(item) = segs.last()
-            && let Some(value) = crate::program::prim_assoc_const(t, item)
+            && let Some(value) = self.prog.prim_assoc_const(t, item)
         {
             let ty = if item == "BITS" { Ty::U32 } else { t };
             return Ok((Some(self.int_const(ty, value)), ty));
@@ -5424,33 +5492,11 @@ impl Cx<'_> {
             .then(|| format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(t)))
     }
 
-    /// `i32::ID` / `<i32>::ID` (E0599): a constant's name (`SCREAMING_CASE`) that std's primitive does not have
-    /// and no constant of the program (an impl's, a trait's default) is named, of a primitive type the program does
-    /// not shadow. Not a method's name: zustc's prelude does not have each of std's
+    /// `i32::ID` / `<i32>::ID` (E0599): a constant std's primitive does not have (Program::prim_lacks_const)
     #[cold]
     fn no_prim_assoc_const(&self, prim: &str, name: &str, p: &Path) -> Option<String> {
-        let t = crate::types::Ty::prim(prim)?;
-        if p.segs.iter().any(|s| !s.args.is_empty())
-            || !name.starts_with(|c: char| c.is_ascii_uppercase())
-            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            || self.prog.const_by_last.get(name).is_some_and(|v| !v.is_empty())
-            || self.prog.struct_index.contains_key(prim)
-            || self.prog.aliases.contains_key(prim)
-            || self.prog.traits.contains_key(prim)
-        {
-            return None;
-        }
-        let std_has = match t {
-            Ty::F32 | Ty::F64 => matches!(
-                name,
-                "RADIX" | "MANTISSA_DIGITS" | "DIGITS" | "EPSILON" | "MIN" | "MIN_POSITIVE" | "MAX" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" | "NAN" | "INFINITY" | "NEG_INFINITY"
-            ),
-            Ty::Char => matches!(name, "MIN" | "MAX" | "REPLACEMENT_CHARACTER" | "UNICODE_VERSION"),
-            t if t.is_int() => matches!(name, "MIN" | "MAX" | "BITS"),
-            Ty::Bool | Ty::Str => false,
-            _ => return None,
-        };
-        (!std_has).then(|| format!("no associated function or constant named `{name}` found for type `{prim}` in the current scope (E0599)"))
+        (!p.segs.iter().any(|s| !s.args.is_empty()) && self.prog.prim_lacks_const(prim, name))
+            .then(|| format!("no associated function or constant named `{name}` found for type `{prim}` in the current scope (E0599)"))
     }
 
     /// The integer type the first two segments of a three-segment path name as an associated type (`Self::Value`
@@ -5532,7 +5578,7 @@ impl Cx<'_> {
         if let (None, [s0, s1]) = (qself, p.segs.as_slice()) {
             if s0.args.is_empty() && (s0.name == "Self" || crate::types::Ty::prim(&s0.name).is_some()) {
                 if let Some(t) = self.path_self_ty(p).filter(|t| t.is_int() || t.is_float() || *t == Ty::Char) {
-                    if crate::program::prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
+                    if self.prog.prim_assoc_const(t, &s1.name).is_some() || Self::float_inherent_const(t, &s1.name).is_some() {
                         return None;
                     }
                 }
@@ -5540,7 +5586,7 @@ impl Cx<'_> {
         }
         if let (Some(owner), [member]) = (qself.as_deref(), p.segs.as_slice())
             && let Some(t) = written_float(owner)
-            && (Self::float_inherent_const(t, &member.name).is_some() || crate::program::prim_assoc_const(t, &member.name).is_some())
+            && (Self::float_inherent_const(t, &member.name).is_some() || self.prog.prim_assoc_const(t, &member.name).is_some())
         {
             return None;
         }
@@ -5611,11 +5657,10 @@ impl Cx<'_> {
         Some(if names(g) || names("Self") { Err(()) } else { Ok(ci) })
     }
 
-    /// A slice or array impl is indexed by its synthetic owner, so the concrete type and
-    /// the trait arguments are needed to select even a single constant of that name.
+    /// Select a constant for an impl indexed under a synthetic type name.
     #[cold]
-    fn collection_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
-        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..)) {
+    fn unnamed_owner_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
+        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_)) {
             return None;
         }
         let candidates = self.prog.const_by_last.get(name)?;
@@ -5704,7 +5749,7 @@ impl Cx<'_> {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
                 let qualifier = p.segs.len().checked_sub(2).map(|i| &p.segs[i]);
-                if let Some(ci) = self.collection_const(t0, n, qualifier, None) {
+                if let Some(ci) = self.unnamed_owner_const(t0, n, qualifier, None) {
                     return Some(ci);
                 }
                 let mut t = t0;
@@ -5748,8 +5793,8 @@ impl Cx<'_> {
             } else {
                 alias_bounds.as_ref().map(|(bounds, environment)| (*bounds, environment))
             };
-            if let Some(t) = ty.filter(|t| matches!(self.strip_refs(*t), Ty::Slice(_) | Ty::Array(..)))
-                && let Some(ci) = self.collection_const(t, &n, None, bounds)
+            if let Some(t) = ty
+                && let Some(ci) = self.unnamed_owner_const(t, &n, None, bounds)
             {
                 return Some(ci);
             }
@@ -5802,7 +5847,7 @@ impl Cx<'_> {
             // constant or an enum's variant of the name, only when one trait has it, and not when an impl of no
             // named type has one of the name: a blanket impl's own `impl<T> Tr for T { const N }`, whose value
             // is not the default's)
-            if let Some(t) = ty.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none() && Self::float_inherent_const(t, &n).is_none()) {
+            if let Some(t) = ty.filter(|&t| self.prog.prim_assoc_const(t, &n).is_none() && Self::float_inherent_const(t, &n).is_none()) {
                 if let Ty::Struct(sid) = t {
                     if self.prog.structs[sid as usize].variants.iter().any(|v| v.name == n) {
                         return None;
@@ -5850,7 +5895,7 @@ impl Cx<'_> {
             // (a type named as written, `u8::C` / `S::C`, of a blanket impl's const: as for a type parameter's)
             if ty.is_none() && !self.prog.blanket_consts.is_empty() {
                 let t = Ty::prim(&a).or_else(|| self.prog.struct_index.get(&a).map(|&sid| Ty::Struct(sid)));
-                if let Some(t) = t.filter(|&t| crate::program::prim_assoc_const(t, &n).is_none()) {
+                if let Some(t) = t.filter(|&t| self.prog.prim_assoc_const(t, &n).is_none()) {
                     return self.blanket_const(t, None, None, &n).and_then(|b| b.ok());
                 }
             }

@@ -293,6 +293,8 @@ pub struct Bk {
     /// of their reservations: two-phase borrows (rustc's), taken once the arguments are evaluated (call_fn). `f(x, *x)`
     /// reads `*x` while it is reserved; `f(x, &*x)` conflicts when it is taken (E0502)
     pub arg_acts: Vec<(Ev, u32)>,
+    /// The receiver place of an implicit autoref spelled out by method lowering.
+    pub method_autoref: Option<usize>,
     /// The call being lowered takes its `&mut self` once its arguments are evaluated (activate): what the arguments
     /// borrow, shared loans too, is held until then (`s.take(s.get())`: E0502)
     pub hold_args: bool,
@@ -360,6 +362,9 @@ pub struct Bk {
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
+    /// The `Fn` / `FnMut` bound of the result's `impl Trait`: the closure the body returns must be that kind
+    /// (Cx::ret_closure_kind)
+    pub ret_fn_kind: Option<&'static str>,
     /// The result's type holds by value no closure, trait object, `impl Trait` or type parameter (`Option<&str>`,
     /// `Vec<&Arg>`): a closure's borrow of a local that is a shared reference (`|s| s.starts_with(arg)` with
     /// `arg: &str`) cannot be in it, only what that reference points to, which is not the function's own
@@ -421,6 +426,12 @@ pub struct Bk {
     /// with the copied type: they hold what r holds, with each loan of a place that holds such values replaced by
     /// what that place's local holds (copy_masks, made by bk_check)
     copy_out: Vec<(u32, Ty, BorrowedContents)>,
+    /// Region of the autoref loan for a standard `Pin::as_mut` call.
+    pub pin_reborrows: Vec<(u32, u32)>,
+    /// Region tree of a pinned receiver whose pointee supplies the call result.
+    pin_copy_regions: Vec<(u32, Vec<u32>)>,
+    /// Access loans that can be replaced by their contents when polling a pin.
+    pin_access_loans: HashMap<u32, Vec<u32>>,
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
@@ -476,6 +487,16 @@ pub struct Bk {
     pub fnonce_sure: Vec<usize>,
     /// The types of such closures
     pub fnonce: Vec<Ty>,
+    /// The async closures (by address) whose future's body moves a capture that is not `Copy` (`async move ||
+    /// drop(v)`), with that capture: `AsyncFnOnce` only. fnonce_sure has each `async move` closure that holds such a
+    /// value, its future taking it by value (Cx::bk_capture)
+    pub async_once: Vec<(usize, String)>,
+    /// The kinds of the async closures made (their types, `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`), as rustc's
+    /// would be: for E0525 where a bound or an `impl AsyncFn..` result wants more
+    pub async_kinds: Vec<(Ty, &'static str)>,
+    /// The async closures (their types) whose future borrows from the closure's own captures: an `async move` one
+    /// with a capture its future does not move, another that mutates one. rustc's is no `Fn` / `FnMut` then
+    pub async_lends: Vec<Ty>,
     /// Bindings whose opaque return type exposes only FnOnce, even when the hidden closure implements Fn.
     pub opaque_once: Vec<Loc>,
     /// Where the closures of fnmut / fnonce are written
@@ -1795,14 +1816,21 @@ impl Bk {
         let mut drop_moved: Vec<u64> = vec![];
         if evs.iter().flatten().any(|e| matches!(e, Ev::Acc(_, Acc::Drop, _))) {
             let words = nl.div_ceil(64).max(1);
+            // A statement temporary can be absent on a branch that skips its initializer.
+            // Its conditional drop keeps loans live only after it was actually created.
+            let mut statement_drops = vec![0u64; words];
+            for &local in &self.drop_temps {
+                statement_drops[local as usize / 64] |= 1 << (local % 64);
+            }
             let step = |m: &mut Vec<u64>, e: &Ev| match e {
                 Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => m[p.local as usize / 64] |= 1 << (p.local % 64),
                 Ev::Acc(p, Acc::Write, _) if p.proj.is_empty() => m[p.local as usize / 64] &= !(1 << (p.local % 64)),
                 Ev::Bind(l, _) | Ev::Def(l, _) => m[*l as usize / 64] &= !(1 << (l % 64)),
+                Ev::Dead(l, _) => m[*l as usize / 64] |= statement_drops[*l as usize / 64] & (1 << (l % 64)),
                 _ => {}
             };
             let mut min: Vec<Option<Vec<u64>>> = vec![None; n];
-            min[0] = Some(vec![0u64; words]);
+            min[0] = Some(statement_drops.clone());
             let mut work = vec![0usize];
             let mut rounds = 0usize;
             let mut converged = true;
@@ -1851,7 +1879,7 @@ impl Bk {
                 }
                 evs[b] = keep;
             }
-            let mut moves = vec![0u64; words];
+            let mut moves = statement_drops;
             let mut drops = vec![0u64; words];
             for e in evs.iter().flatten() {
                 match e {
@@ -2122,6 +2150,7 @@ impl Bk {
                         Ev::Acc(p, Acc::Move, _) if p.proj.is_empty() => m[p.local as usize / 64] |= 1 << (p.local % 64),
                         Ev::Acc(p, Acc::Write, _) if p.proj.is_empty() => m[p.local as usize / 64] &= !(1 << (p.local % 64)),
                         Ev::Bind(l, _) | Ev::Def(l, _) => m[*l as usize / 64] &= !(1 << (l % 64)),
+                        Ev::Dead(l, _) if dm(*l) => m[*l as usize / 64] |= 1 << (l % 64),
                         _ => {}
                     }
                     moved_after.extend_from_slice(&m);
@@ -2437,8 +2466,9 @@ impl Bk {
                     // { next } => *next }` of `r = &mut self.state`))
                     if let Some((BorrowedContents::Pin, mask)) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut contents = Vec::new();
+                        let access = self.pin_access_loans.get(l).map_or(&[][..], Vec::as_slice);
                         ls.retain(|&loan| {
-                            if !mask[loan as usize] {
+                            if !mask[loan as usize] && !access.contains(&loan) {
                                 return true;
                             }
                             // A returned loan may point to another value of the future's type.
@@ -3735,14 +3765,14 @@ impl Cx<'_> {
         }
     }
 
-    /// A jump out of the scopes from `depth` on (`break` / `continue` out of a loop's body): their locals go out of
-    /// scope there, innermost first, as at their ends (bk_dead_scope). The scopes stay: the code after the jump is
-    /// not reached
-    pub(crate) fn bk_dead_exit(&mut self, depth: usize, sp: Sp) {
-        if !self.bk_on() || depth >= self.scopes.len() {
+    /// A jump drops locals and temporaries created after entering its target scope.
+    /// Keep the lists intact for other control-flow paths that can still use them.
+    pub(crate) fn bk_dead_exit(&mut self, depth: usize, borrow_temps: usize, sp: Sp) {
+        if !self.bk_on() {
             return;
         }
-        let ids: Vec<(u32, Ty)> = self.scopes[depth..].iter().rev().flat_map(|s| s.iter().rev()).filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
+        let ids: Vec<(u32, Ty)> = self.scopes.iter().skip(depth).rev().flat_map(|s| s.iter().rev())
+            .filter_map(|(_, l, t)| self.bk.by_loc.get(l).map(|&id| (id, *t))).collect();
         for (id, t) in ids {
             if self.bk.locals[id as usize].refs && self.bk.level >= 2 && (self.dropck(t, 0) || self.bk.dropck_locals.contains(&id)) {
                 self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Drop, sp));
@@ -3751,6 +3781,12 @@ impl Cx<'_> {
                 }
             }
             self.bk_ev(Ev::Dead(id, sp));
+        }
+        if let Some(temporaries) = self.bk.stmt_temps.get(borrow_temps..).filter(|temps| !temps.is_empty()) {
+            let temporaries = temporaries.to_vec();
+            for local in temporaries.into_iter().rev() {
+                self.bk_end_statement_temp(local, sp);
+            }
         }
         let temps: Vec<u32> = self.bk.scope_temps.iter().rev().filter(|x| x.0 >= depth).map(|x| x.1).collect();
         for id in temps {
@@ -4047,9 +4083,17 @@ impl Cx<'_> {
         let inherits = self.bk.locals[l as usize].refs
             && (quiet || !self.bk_owned_field_without_references(&p, t))
             && !self.bk.static_rooted(&p);
-        self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
-        if !quiet {
-            self.bk.src(Src::Loan(ln));
+        let event = Ev::Acc(p, Acc::Borrow(ln), sp);
+        if m && self.bk.method_autoref == Some(e as *const Expr as usize)
+            && let Some(reservation) = self.reserve_method_receiver(&event)
+        {
+            self.bk.add_activation(ln);
+            self.bk.arg_acts.push((event, reservation));
+        } else {
+            self.bk_ev(event);
+            if !quiet {
+                self.bk.src(Src::Loan(ln));
+            }
         }
         // (reborrowing through a reference also carries the loans the reference holds)
         if inherits {
@@ -4137,7 +4181,29 @@ impl Cx<'_> {
 
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
-        self.bk_borrowed_contents(pin, future, BorrowedContents::Pin)
+        let copy = self.bk_borrowed_contents(pin, future, BorrowedContents::Pin);
+        if !self.bk.pin_reborrows.is_empty()
+            && let Some(regions) = self.bk.by_loc.iter().find_map(|(loc, &local)| {
+                (local == pin).then(|| self.rg.locals.get(loc)).flatten()
+            })
+            && !regions.is_empty()
+        {
+            self.bk.pin_copy_regions.push((copy, regions.clone()));
+        }
+        copy
+    }
+
+    pub(crate) fn bk_pin_reborrow(&mut self, call: &Expr) {
+        if !self.rg.on || self.rg.rerun || self.rg.closure.is_some() {
+            return;
+        }
+        let key = call as *const Expr as usize;
+        if let Some(&loan) = self.bk.recv_loans.get(&key)
+            && let Some(&(_, region)) = self.rg.owned_borrows.iter().chain(&self.rg.reborrows)
+                .find(|&&(source, _)| source == (key | super::regionck::RECV_KEY))
+        {
+            self.bk.pin_reborrows.push((loan, region));
+        }
     }
 
     /// A closure (instance sid) that only polls the pinned future `pin` (of type `Pin<&mut future>`) it captures by
@@ -4574,11 +4640,15 @@ impl Cx<'_> {
         }
         let ts: Vec<u32> = self.bk.stmt_temps.drain(mark..).collect();
         for t in ts {
-            if self.bk.drop_temps.contains(&t) {
-                self.bk_ev(Ev::Acc(BPlace { local: t, proj: vec![] }, Acc::Drop, super::SP));
-            }
-            self.bk_ev(Ev::Dead(t, super::SP));
+            self.bk_end_statement_temp(t, super::SP);
         }
+    }
+
+    fn bk_end_statement_temp(&mut self, local: u32, sp: Sp) {
+        if self.bk.drop_temps.contains(&local) {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Drop, sp));
+        }
+        self.bk_ev(Ev::Dead(local, sp));
     }
 
     /// Before a `for` loop's pattern is bound to an item: when it binds by `ref` (`for ref x in 0..3`), the item is a
@@ -5556,11 +5626,21 @@ impl Cx<'_> {
         // may be `FnOnce` and for the one that surely is)
         let prog = self.prog;
         if (by_move || move_kw) && !self.bk_ty(t).0 {
-            let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &|e, names, pat| {
+            let takes = |e: &Expr, names: &[String], pat: Option<&crate::parse::Pat>| {
                 if names.is_empty() { return false; }
                 let (place, method) = match strip_paren(e) {
                     Expr::Call(..) => return self.call_moves_capture(e, n),
-                    Expr::MethodCall(recv, m, ..) => (&**recv, Some(m)),
+                    Expr::MethodCall(recv, m, _, args, _) => {
+                        // Method arguments, unlike the receiver, consume owned
+                        // non-Copy values without an implicit borrow.
+                        if args.iter().any(|arg| self.bk_rooted_at(arg, n).is_some_and(|(place, ty)| {
+                            place.proj.iter().all(|p| matches!(p, Proj::Field(_)))
+                                && ty.is_some_and(|ty| prog.moved_by_name(ty))
+                        })) {
+                            return true;
+                        }
+                        (&**recv, Some(m))
+                    }
                     place @ (Expr::Path(..) | Expr::Field(..)) => (place, None),
                     // (`for x in v`: the loop's `into_iter(v)` takes the iterable by value)
                     Expr::For(_, _, it, _) if matches!(strip_paren(it), Expr::Path(..) | Expr::Field(..)) => (strip_paren(it), None),
@@ -5576,15 +5656,24 @@ impl Cx<'_> {
                     };
                     let moves_receiver = match prog.self_method_of(sid, m) {
                         Some(id) => by_value(id),
+                        None if m == "into" => prog.method_takes_self(pt, m),
                         None => prog.pinned_method_takes_self(pt, m)
                             || prog.self_default_method(sid, m).is_some_and(by_value),
                     };
                     if !moves_receiver { return false; }
                 }
                 pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0))
+            };
+            let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &takes);
+            // (an `async move` closure: rustc's lends its captures to the future it makes, so it is `AsyncFnOnce` only
+            // where that future's body moves one. Its kind for the calls zustc makes stays fnonce_sure's: the inner
+            // `move ||` takes the capture by value)
+            let async_moves = crate::ast_closure::async_closure_inner(c).is_some_and(|inner| {
+                if move_kw { matches!(inner, Expr::Closure(true, ..)) && crate::ast_closure::moves_capture_places(inner, &[n.to_string()], &takes) } else { moves }
             });
             if !self.bk.fnonce_exprs.contains(&ca) && (moves || self.bk_may_consume(body, n)) { self.bk.fnonce_exprs.push(ca); }
             if moves && !self.bk.fnonce_sure.contains(&ca) { self.bk.fnonce_sure.push(ca); }
+            if async_moves && !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == n) { self.bk.async_once.push((ca, n.to_string())); }
         }
         for (p, pt, mode, _) in &mut paths {
             // (stop at an index, and a move closure at a deref: it captures the reference. So does a shared reference held by
@@ -6027,8 +6116,8 @@ impl Cx<'_> {
                     }
                 }
             }
-            Expr::Macro(_, g, _) => {
-                for a in crate::ast_closure::macro_args(g).unwrap_or_default() {
+            Expr::Macro(path, g, _) => {
+                for a in crate::ast_closure::macro_value_args(path, g).unwrap_or_default() {
                     self.bk_cap_muts(&a, n, out, calls);
                 }
                 return;
@@ -7582,6 +7671,34 @@ impl Cx<'_> {
         }
         let mut bk = std::mem::take(&mut self.bk);
         bk.edges = self.b.cfg_edges();
+        if self.rg.on && !self.rg.rerun && !bk.pin_copy_regions.is_empty() {
+            for &(loan, region) in &bk.pin_reborrows {
+                let mut reached = vec![region];
+                let mut index = 0;
+                while reached.len() <= 64 && let Some(&r) = reached.get(index) {
+                    for next in self.rg.edges.iter().filter(|edge| edge.0 == r).map(|edge| edge.1)
+                        .chain(self.rg.known.iter().filter(|edge| edge.0 == r).map(|edge| edge.1))
+                    {
+                        if !reached.contains(&next) {
+                            reached.push(next);
+                        }
+                    }
+                    index += 1;
+                }
+                if reached.len() > 64 || reached.contains(&super::regionck::STATIC) {
+                    continue;
+                }
+                for (copy, regions) in &bk.pin_copy_regions {
+                    // Pin's reference region comes first. Keep every loan that
+                    // also reaches the pointee, which may carry it into the output.
+                    if let [access, contents @ ..] = regions.as_slice()
+                        && reached.contains(access) && !contents.iter().any(|r| reached.contains(r))
+                    {
+                        bk.pin_access_loans.entry(*copy).or_default().push(loan);
+                    }
+                }
+            }
+        }
         // (one mask for each copied type: it depends on the type and the loans only)
         let mut by_ty = Vec::new();
         for &(c, u, kind) in &bk.copy_out {

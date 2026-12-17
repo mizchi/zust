@@ -2,7 +2,7 @@
 //! with only the imports tests/wasm/run.mjs gives. Needs node (skipped without it) and rustc (the oracle).
 //!
 //! - `wasm_runs_like_rustc`: examples/*.rs and the runtime cases of tests/security (the std CVE cases among them)
-//!   build as modules and print what rustc's builds print, with the same exit codes (a panic is 101 in both).
+//!   match rustc's output and exit codes. Pointer-width-sensitive examples use rustc's wasm32-wasip1 target.
 //! - `wasm_module_shape`: a module imports only functions of `env`, and exports only `memory` and `main`.
 //! - `wasm_host_denies`: tests/wasm/deny/*.rs ask for what the host does not give (processes, files, the
 //!   environment) and get nothing: a module that imports fork / exec is not run, file access fails, no host file is
@@ -128,6 +128,119 @@ fn wasm_process_abort_terminates_without_running_drops() {
     assert_eq!(stderr, "before abort\n");
 }
 
+#[test]
+fn wasm_overaligned_allocations_use_the_module_heap() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_aligned_alloc");
+    let module = dir.0.join("aligned-alloc.wasm");
+    build_wasm(Path::new("tests/wasm/aligned_alloc.rs"), &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("aligned allocation probe timed out");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_aggregate_function_address");
+    let src = Path::new("tests/wasm/aggregate_function_address.rs");
+    let module = dir.0.join("aggregate_function_address.wasm");
+    build_wasm(src, &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("function address probe timed out");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn wasm_c_scalar_abi() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_c_scalar_result");
+    let module = dir.0.join("scalar-result.wasm");
+    build_wasm(Path::new("tests/wasm/c_scalar_result.rs"), &module).unwrap();
+    let output = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         let hostCalls = 0;
+         const host = {
+             give: value => value + 1,
+             bump_wrapped: value => {
+                 if (value !== 41) throw new Error('wrong scalar record on host import');
+                 return value + 1;
+             },
+             make_pair(result, value) {
+                 if (value !== 42) throw new Error('wrong argument after hidden result pointer');
+                 const pair = new DataView(instance.exports.memory.buffer, result, 8);
+                 pair.setUint32(0, value, true);
+                 pair.setUint32(4, 1, true);
+             },
+             adjust(pointer, count, offset, wide) {
+                 hostCalls++;
+                 if (pointer >>> 0 !== 0x80000000 || count !== 7 || offset !== -2 || wide !== 0x100000017n) {
+                     throw new Error('wrong memory32 argument on host import');
+                 }
+                 return -42;
+             },
+         };
+         const instance = new WebAssembly.Instance(m, { env, host });
+         const { bump_nested, call_aggregate_imports, pair_address, export_pair, sum_pair } = instance.exports;
+         if (bump_nested.length !== 1 || bump_nested(41) !== 42 || call_aggregate_imports() !== 43) {
+             throw new Error('wrong ABI for a scalar record argument or result');
+         }
+         const address = pair_address();
+         if (export_pair.length !== 2 || sum_pair.length !== 1) throw new Error('wrong pair ABI');
+         export_pair(address, 41);
+         if (sum_pair(address) !== 83) throw new Error('wrong indirect pair argument or result');
+         for (const name of ['export', 'direct', 'imported', 'via_pointer']) {
+             if (instance.exports[name].length !== 1 || instance.exports[name](41) !== 42) {
+                 throw new Error(`wrong ABI for ${name}`);
+             }
+         }
+         if (instance.exports.memory32(19, -1, 0x80000000, 0x100000017n) !== 42
+             || instance.exports.call_memory32_from_rust() !== 42) {
+             throw new Error('wrong memory32 ABI at the module boundary or in the Rust call');
+         }
+         if (instance.exports.call_memory32_import(0x80000000n) !== 42 || hostCalls !== 1) {
+             throw new Error('wrong memory32 return on host import');
+         }
+         require('node:assert/strict').throws(
+             () => instance.exports.call_memory32_import(0x180000000n), WebAssembly.RuntimeError
+         );
+         if (hostCalls !== 1) {
+             throw new Error('out-of-range pointer reached the host');
+         }"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn wasm_preserves_custom_sections_and_import_modules() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_module_metadata");
+    let src = Path::new("tests/wasm/module_metadata.rs");
+    let module = dir.0.join("metadata.wasm");
+    build_wasm(src, &module).unwrap();
+
+    let (imports, _, _) = interface(&std::fs::read(&module).unwrap());
+    assert!(imports.iter().all(|(_, name, _)| name != "__wasm_call_ctors"));
+    let named: Vec<_> = imports.into_iter().filter(|(_, name, _)| name == "same").collect();
+    assert_eq!(named, vec![("alpha".into(), "same".into(), 0), ("beta".into(), "same".into(), 0)]);
+
+    let output = Command::new("node").arg("-e").arg(
+        "const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const sections = WebAssembly.Module.customSections(module, 'fixture_metadata');
+         if (sections.length !== 1) throw new Error('expected one combined custom section');
+         process.stdout.write(new Uint8Array(sections[0]));"
+    ).arg(module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"sectionfallback");
+}
+
 fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
@@ -138,12 +251,19 @@ fn files(dir: &str, prefix: &str) -> Vec<PathBuf> {
     v
 }
 
-/// (program, edition flags for rustc, the runs' arguments, the cases where rustc may also panic)
+#[derive(Clone, Copy)]
+enum Reference {
+    Native,
+    Wasi,
+    Diagnostic(&'static str),
+}
+
 struct Prog {
     path: PathBuf,
     edition: Option<&'static str>,
     args: Vec<String>,
     safe: bool,
+    reference: Reference,
 }
 
 #[test]
@@ -151,13 +271,24 @@ fn wasm_runs_like_rustc() {
     if !ready() {
         return;
     }
+    let wasi = have_wasip1();
+    if !wasi {
+        eprintln!("wasm_runs_like_rustc: install wasm32-wasip1 to compare the pointer-width fixtures with rustc");
+    }
     let mut progs: Vec<Prog> = vec![];
     for p in files("examples", "") {
         // (no_std programs have no `main` of the usual kind: they are native only)
         if std::fs::read_to_string(&p).unwrap().contains("#![no_std]") {
             continue;
         }
-        progs.push(Prog { path: p, edition: None, args: vec![], safe: false });
+        let reference = match p.file_stem().and_then(|name| name.to_str()) {
+            Some("dst_review" | "dst_structs") if wasi => Reference::Wasi,
+            Some("dst_review" | "dst_structs") => continue,
+            Some("generic_args") => Reference::Diagnostic("attempt to shift left"),
+            Some("literal_inference") => Reference::Diagnostic("literal out of range for `isize`"),
+            _ => Reference::Native,
+        };
+        progs.push(Prog { path: p, edition: None, args: vec![], safe: false, reference });
     }
     // the runtime cases of the security tests (the CVE cases among them), except the TODOs (a `todo(valgrind)` one is
     // run: its failure is a leak, which nothing here sees)
@@ -172,7 +303,7 @@ fn wasm_runs_like_rustc() {
             continue;
         }
         let args = src.lines().find_map(|l| l.strip_prefix("//@ args:")).map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
-        progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe" });
+        progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe", reference: Reference::Native });
     }
     let dir = private_dir("wasm_cmp");
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -184,7 +315,7 @@ fn wasm_runs_like_rustc() {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(p) = progs.get(i) else { break };
-                    if let Err(e) = compare(p, &dir.0) {
+                    if let Err(e) = compare(p, &dir.0, wasi) {
                         bad.lock().unwrap().push(format!("{}: {e}", p.path.display()));
                     }
                 }
@@ -196,24 +327,48 @@ fn wasm_runs_like_rustc() {
     assert!(bad.is_empty(), "{} of {} differ from rustc:\n{}", bad.len(), progs.len(), bad.join("\n"));
 }
 
-fn compare(p: &Prog, dir: &Path) -> Result<(), String> {
+fn compare(p: &Prog, dir: &Path, wasi: bool) -> Result<(), String> {
     let name = p.path.file_stem().unwrap().to_string_lossy().into_owned();
     let rbin = dir.join(format!("{name}.rustc"));
+    let module = dir.join(format!("{name}.wasm"));
     let mut rc = Command::new("rustc");
     rc.arg("-Awarnings");
+    if !matches!(p.reference, Reference::Native) {
+        rc.args(["--target", "wasm32-wasip1"]);
+    }
     if let Some(e) = p.edition {
         rc.args(["--edition", e]);
+    }
+    if let Reference::Diagnostic(expected) = p.reference {
+        match build_wasm(&p.path, &module) {
+            Err(e) if e.contains(expected) => {}
+            Err(e) => return Err(format!("zustc: expected {expected:?}, got {e}")),
+            Ok(()) => return Err(format!("zustc: expected {expected:?}, compilation succeeded")),
+        }
+        if wasi {
+            let reference = rc.arg(&p.path).arg("-o").arg(&rbin).output().unwrap();
+            let errors = String::from_utf8_lossy(&reference.stderr);
+            if reference.status.success() || !errors.contains(expected) {
+                return Err(format!("rustc: expected {expected:?}, got {errors}"));
+            }
+        }
+        return Ok(());
     }
     let r = rc.arg(&p.path).arg("-o").arg(&rbin).output().unwrap();
     if !r.status.success() {
         return Err(format!("rustc: {}", String::from_utf8_lossy(&r.stderr)));
     }
-    let module = dir.join(format!("{name}.wasm"));
     build_wasm(&p.path, &module).map_err(|e| format!("zustc: {e}"))?;
     let runs: Vec<Vec<&str>> = if p.args.is_empty() { vec![vec![]] } else { p.args.iter().map(|a| vec![a.as_str()]).collect() };
     for a in runs {
         let want = run_limited({
-            let mut c = Command::new(&rbin);
+            let mut c = if matches!(p.reference, Reference::Wasi) {
+                let mut c = Command::new("node");
+                c.arg(WASI_RUNNER).arg(&rbin);
+                c
+            } else {
+                Command::new(&rbin)
+            };
             c.args(&a).current_dir(dir);
             c
         }, Duration::from_secs(60))
@@ -354,6 +509,43 @@ fn wasm_workspace_runs_like_native() {
         assert_eq!(String::from_utf8_lossy(&wasm.stdout), String::from_utf8_lossy(&native.stdout), "args {n}");
         assert_eq!(wasm.status.code(), native.status.code(), "args {n}: {}", String::from_utf8_lossy(&wasm.stderr));
     }
+}
+
+#[test]
+fn wasm_workspace_keeps_explicit_exports_and_removes_unreachable_imports() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_export_roots");
+    std::fs::write(dir.0.join("library.rs"), r#"
+unsafe extern "C" { fn unused_import() -> u32; }
+pub fn unused() -> u32 { unsafe { unused_import() } }
+fn value() -> u32 { 42 }
+static CALLBACK: fn() -> u32 = value;
+pub fn from_rust() -> u32 { CALLBACK() }
+#[unsafe(export_name = "linked_shim")]
+pub extern "C" fn from_host() -> u32 { from_rust() }
+"#).unwrap();
+    std::fs::write(dir.0.join("main.rs"), "fn main() { let _ = library::from_rust(); }").unwrap();
+    let workspace = dir.0.join("workspace.txt");
+    std::fs::write(&workspace, "lib library library.rs\nbin app main.rs library\n").unwrap();
+    let out = dir.0.join("out");
+    let built = Command::new(env!("CARGO_BIN_EXE_zustc")).arg("build").arg(&workspace)
+        .args(["--target", "wasm32-unknown-unknown", "-o"]).arg(&out).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let module = out.join("app.wasm");
+    let (imports, exports, _) = interface(&std::fs::read(&module).unwrap());
+    assert!(!imports.iter().any(|(_, name, _)| name == "unused_import"), "{imports:?}");
+    let mut names: Vec<_> = exports.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["linked_shim", "main", "memory"]);
+    let run = Command::new("node").arg("-e").arg(
+        "const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+         const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+         const instance = new WebAssembly.Instance(m, { env });
+         if (instance.exports.linked_shim() !== 42) throw new Error('wrong linked result');"
+    ).arg(module).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
 #[test]

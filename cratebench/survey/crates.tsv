@@ -167,7 +167,7 @@
 166	ring	0.17.14	249497861	lib	crypto-hash	
 167	zerocopy-derive	0.8.66	248470312	lib	helpers	
 168	rustc_version	0.4.1	247524310	lib	build-macro	
-169	r-efi	7.2.0	247431517	other-platform	system	
+169	r-efi	7.2.0	247431517	lib	system
 170	unicode-width	0.2.3	247356949	lib	text	
 171	sha1	0.11.0	246575429	lib	crypto-hash	
 172	hyper-rustls	0.27.10	244868251	lib	crypto-hash	
@@ -213,7 +213,7 @@
 212	utf8parse	0.2.2	218731622	lib	text	
 213	mime	0.3.18	217967275	lib	network	
 214	spin	0.12.3	217422833	lib	async	
-215	windows-link	0.100.0	216597379	other-platform	system	
+215	windows-link	0.100.0	216597379	lib	system
 216	openssl-probe	0.2.2	216389722	lib	system	
 217	is_terminal_polyfill	1.70.2	215633098	lib	cli-log-errors	
 218	jobserver	0.1.35	214565690	lib	build-macro	
@@ -237,7 +237,7 @@
 236	quick-xml	0.42.0	193159974	lib	serialization	
 237	wasm-bindgen	0.2.130	192943344	other-platform	other	
 238	wasm-bindgen-macro-support	0.2.130	192784751	other-platform	other	
-239	wasm-bindgen-shared	0.2.130	192450938	other-platform	other	
+239	wasm-bindgen-shared	0.2.130	192450938	lib	other
 240	wasm-bindgen-macro	0.2.130	192364717	other-platform	other	
 241	nu-ansi-term	0.50.3	190218551	lib	cli-log-errors	
 242	proc-macro-crate	3.5.0	190130635	lib	build-macro	
@@ -258,7 +258,7 @@
 257	vcpkg	0.2.15	178899000	lib	build-macro	
 258	rayon-core	1.13.0	178229742	lib	async	
 259	axum-core	0.5.6	177905361	lib	network	
-260	windows-result	0.100.0	175062508	other-platform	system	
+260	windows-result	0.100.0	175062508	lib	system
 261	libloading	0.9.1	173473010	lib	system	
 262	ident_case	1.0.1	172430332	lib	build-macro	
 263	matchers	0.2.0	172326723	lib	text	
@@ -281,7 +281,7 @@
 280	unicode-normalization	0.1.26	164559477	lib	text	
 281	static_assertions	1.1.0	164319016	lib	helpers	
 282	memoffset	0.9.1	164024864	lib	helpers	
-283	windows-strings	0.100.0	163555509	other-platform	system	
+283	windows-strings	0.100.0	163555509	lib	system
 284	md-5	0.11.0	163308261	lib	crypto-hash	
 285	fixedbitset	0.5.9	161683745	lib	data-structures	
 286	spki	0.8.1	161240874	lib	crypto-hash	

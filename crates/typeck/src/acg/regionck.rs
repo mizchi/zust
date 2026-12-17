@@ -51,13 +51,42 @@ pub struct Rg {
     pub force: bool,
     /// The result is `impl Trait + 'static`: its hidden type's regions are 'static whatever the parameters are
     pub static_opaque: bool,
+    /// The result is `impl Trait + 'a` of a lifetime other than 'static (`+ '_` too): its hidden type outlives 'a, so
+    /// each region of a value returned must (rustc's E0309 / E0311 of a type parameter in it, `fn f<'a, T>(x: T, r:
+    /// &'a u8) -> impl Sized + 'a { (x, r) }`, suggestions/lifetimes/issue-105544.rs). The lifetime as written, and
+    /// its region (rg_begin: the elision's for `'_`); each of them where it writes more than one (`+ 'a + 'b`: the
+    /// hidden type outlives both, so returning a `&'a u8` needs 'a: 'b)
+    pub opaque_lt: Vec<String>,
+    pub opaque_lt_r: Vec<u32>,
+    /// That `'_` is 'static: of a free fn whose one parameter with lifetimes writes only `'static` (`fn f<T>(x: T, r:
+    /// &'static ()) -> impl Sized + '_`; rustc's elision takes each parameter's lifetimes, not a `Box<dyn Tr>`'s
+    /// default): its hidden type outlives 'static, as of `+ 'static` (rg_begin, E0310)
+    pub opaque_anon_static: bool,
     /// Before edition 2024, the lifetimes an `impl Trait` result's bounds name (opaque_captures): each region of its
-    /// hidden type must be one of them or 'static (rustc's member constraints, E0700)
+    /// hidden type must be one of them or 'static (rustc's member constraints, E0700). Those a `use<..>` list names;
+    /// "*" for every lifetime in scope (edition 2024, a trait's method or its impl's)
     pub member_lts: Option<Vec<String>>,
+    /// With member_lts, bounds that name no lifetime, written or elided (`-> impl Tr`): the hidden type's regions are
+    /// none the signature's elision gives, of `&self` (`fn f(&self, b: &u8) -> impl Tr { b }`)
+    pub member_unwritten: bool,
     /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
     /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
     /// lifetime (rg_opaque_obligations)
     pub opaque_hr: Vec<String>,
+    /// The associated type bindings of an `impl Trait` result whose values name regions (`-> impl Iterator<Item =
+    /// &'static u8>`, `Item = Box<dyn Foo>`): the trait, the associated type, the value as written. The value of the
+    /// hidden type's impl must be the same type, region for region (rg_opaque_bindings)
+    pub opaque_binds: Vec<(String, String, PTy)>,
+    /// What those bindings make equal: a region of the impl's value (of the result's tree) and one of the value
+    /// written, related at each value returned (rg_ret_at), where rustc reports them
+    pub opaque_eqs: Vec<(u32, u32)>,
+    /// What the header of that impl declares of its type parameters, `T: 'a` and `T::Item: 'a`
+    /// (Program::assoc_ty_outlives): a region of the parameter's type in the hidden type (or of what its projection
+    /// gives) and the region it must outlive, related where those pairs are
+    pub opaque_outs: Vec<(u32, u32)>,
+    /// The hidden type's own regions, fresh, which those pairs are of, where the result's tree is not (one the
+    /// signature's codes give, `'_` for each region of `-> impl Trait + '_`): each value returned flows to it too
+    pub opaque_tree: Option<RT>,
     pub began_late: bool,
     /// An error of the signature's well-formedness found at the start (rg_adt_bounds): reported at the fn
     pub early_err: Option<String>,
@@ -94,6 +123,12 @@ pub struct Rg {
     /// An `async fn`'s body, the closure its future runs (async_body): its address. Its result is the fn's written
     /// output, of the fn's regions (rg_closure_sig)
     pub async_body: usize,
+    /// That `async fn`'s output is an `impl Trait` (CloRg::opaque, rg_closure_sig): before edition 2024 for a fn that
+    /// is not generic, the lifetimes its bounds name (opaque_captures); the `+ 'a` bounds' lifetimes ('static too)
+    pub async_opaque: Option<(Option<Vec<String>>, Vec<String>)>,
+    /// Within that body's closure: where the flows of its result are, the fn's body (rustc's span of the errors of
+    /// its hidden type)
+    pub opaque_at: Option<Sp>,
     /// The state of the check (RgSt), read through Deref: a function that never writes it reads an empty one
     pub st: Option<Box<RgSt>>,
 }
@@ -233,6 +268,8 @@ pub struct RgSt {
     /// lifetimes its bounds name, and 'static
     pub members: Vec<u32>,
     pub member_choices: Vec<u32>,
+    /// Where their errors are, if not at the latest flow into them: an `async fn`'s body (Rg::opaque_at)
+    pub member_at: Option<Sp>,
     /// How deep rel is in fn pointer types (rel_fn)
     pub fn_depth: u32,
     /// The pairs of regions (the value's, the place's, the variance) rel_fn relates within the outermost fn pointer
@@ -2822,20 +2859,22 @@ impl RgSt {
                     radj[b as usize].push((a, sp));
                 }
             }
-            // (the universal regions (and 'static) first met from r along g, with the edge that meets each)
+            // (the universal regions (and 'static) first met from r along g, with the edge from r on the way to each:
+            // the value returned, `pick(a, b)`, as rustc's hidden type's span)
             let first_univ = |r: u32, g: &[Vec<(u32, Sp)>]| -> Vec<(usize, Sp)> {
                 let mut seen = vec![false; n];
                 seen[r as usize] = true;
-                let (mut st, mut out) = (vec![r], vec![]);
-                while let Some(x) = st.pop() {
+                let (mut st, mut out) = (vec![(r, None)], vec![]);
+                while let Some((x, from)) = st.pop() {
                     for &(y, sp) in &g[x as usize] {
                         if seen[y as usize] {
                             continue;
                         }
                         seen[y as usize] = true;
+                        let from = from.unwrap_or(sp);
                         match ix(y) {
-                            Some(j) => out.push((j, sp)),
-                            None => st.push(y),
+                            Some(j) => out.push((j, from)),
+                            None => st.push((y, Some(from))),
                         }
                     }
                 }
@@ -2858,7 +2897,8 @@ impl RgSt {
                 // (impl-trait/member-constraints/min-choice-reject-ambiguous.rs))
                 let fit: Vec<usize> = choices.iter().copied().filter(|&c| fits(c)).collect();
                 if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c])) {
-                    if let Some(&(_, sp)) = lower.iter().max_by_key(|x| (x.1.line, x.1.col)) {
+                    // (an `async fn`'s output: at its body, as rustc)
+                    if let Some(sp) = self.member_at.or_else(|| lower.iter().map(|x| x.1).max_by_key(|sp| (sp.line, sp.col))) {
                         errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));
                     }
                 }
@@ -3032,6 +3072,7 @@ impl Cx<'_> {
                 me.univ.push((v, "'_".to_string()));
                 v
             };
+            let universals = rg.univ.len();
             let mut tr = rg.instantiate(prog, t, codes(i), &lts, &targs, &mut el);
             // (a receiver of an impl whose self type has regions its header does not name (`impl<T: Buf> Buf for &mut
             // T`, whose `&'b self` is `&'b &'_ mut T`): `Self` is the receiver type's innermost, so its regions are
@@ -3049,6 +3090,16 @@ impl Cx<'_> {
                         rg.univ.truncate(u0);
                     }
                 }
+            }
+            // A generic pinned receiver can contain an associated type, as in
+            // `Pin<&mut State<F, F::Output>>`. When there are no written region
+            // codes, the normalized receiver supplies its implicit input slots.
+            if tr.is_none() && i == 0 && gsig.has_self && generic && codes(i).is_none()
+                && matches!(prog.pinned_reference(t), Some((true, _)))
+                && let Some(n) = count(prog, params[i].1, 0)
+            {
+                rg.univ.truncate(universals);
+                tr = Some((0..n).map(|_| el(&mut rg)).collect());
             }
             if let Some(tr) = &tr {
                 inputs.extend(tr.iter().copied().filter(|&v| v != STATIC && rg.univ.iter().any(|u| u.0 == v)));
@@ -3083,12 +3134,14 @@ impl Cx<'_> {
             (r, _) => r,
         };
         rg.implied_partial = trees.iter().any(|t| t.is_none()) || ret.is_none();
-        rg.ret = ret.filter(|_| !bad);
+        rg.ret = ret.filter(|_| !bad && !(rg.member_unwritten && rg.member_lts.is_some()));
         // (an `impl Trait` result with no region among the parameters: its hidden type's regions are 'static)
         // (or one written `+ 'static`: `fn f<T>(x: T) -> impl Any + 'static`, its hidden type T must be 'static (E0310))
         // (not a closure, nor what holds one: its tree is of the variables it captures, not of the places it uses (RFC
         // 2229: `|| drop(&m.a.0)` through a `&'static` field borrows for 'static), which would be required for no reason)
-        let static_opaque = rg.static_opaque && !holds_closure(prog, ret_t, 0);
+        // (and `+ '_` that is 'static (Rg::opaque_anon_static): no region of the parameters is another)
+        let anon_static = rg.opaque_anon_static && self_r.or(one).is_none() && inputs.is_empty();
+        let static_opaque = (rg.static_opaque || anon_static) && !holds_closure(prog, ret_t, 0);
         let opaque = (inputs.is_empty() && !generic && rs.is_none() || static_opaque) && prog.opaque.contains(&rg.base);
         if opaque {
             rg.ret = count(prog, ret_t, 0).filter(|&c| c > 0).map(|c| vec![STATIC; c]);
@@ -3159,7 +3212,7 @@ impl Cx<'_> {
         // (or a parameter's type that names a struct of the program's bounding its parameter by a trait whose impls
         // relate regions, given a type with regions: rg_adt_bounds)
         let adt_bounded = || params_adt_bounded(prog, params.iter().map(|p| p.1));
-        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty()
+        rg.on = force || adt_bounded() || nuniv >= 2 || (nuniv >= 1 && (rs.is_some() || has_dyn(prog, ret_t, 0) || placeholder_static_bounds(prog, &rg.inst_args))) || rs.is_some_and(Self::needs_static) || (opaque && rg.ret.is_some()) || rs.is_some_and(names_bound_twice) || !rg.opaque_hr.is_empty() || !rg.opaque_binds.is_empty()
             // (or an `async fn`'s with a region: its body's closure is checked against it, rg_closure_sig, and an `async`
             // block given for a 'static bound there holds what it captures, rg_static_async_block)
             || (rg.async_body != 0 && nuniv >= 1);
@@ -3196,7 +3249,13 @@ impl Cx<'_> {
             // each to be one of those lifetimes or 'static (`impl Trait<'y>` of a `Cell<&'x u32>`: 'x must be 'y,
             // impl-trait/region-escape-via-bound.rs). Not of a closure, whose tree is of its captures)
             if let Some(names) = rg.member_lts.take().filter(|_| rg.ret.is_none() && !holds_closure(prog, ret_t, 0)) {
-                let choices: Option<Vec<u32>> = names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                // ("*": every lifetime in scope, edition 2024's capture of them all: the universal regions so far, those
+                // of the fn's lifetimes and of the elided ones of its parameters)
+                let choices: Option<Vec<u32>> = if names.len() == 1 && names[0] == "*" {
+                    Some(rg.univ.iter().filter(|u| u.1.starts_with('\'')).map(|u| u.0).collect())
+                } else {
+                    names.iter().map(|l| if l == "'static" { Some(STATIC) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect()
+                };
                 if let Some(mut choices) = choices {
                     if let Some(tr) = rg.fresh(prog, ret_t).filter(|t| !t.is_empty()) {
                         choices.push(STATIC);
@@ -3204,6 +3263,16 @@ impl Cx<'_> {
                         rg.member_choices = choices;
                         rg.ret = Some(tr);
                     }
+                }
+            }
+            // (an `impl Trait + 'a` result (Rg::opaque_lt): 'a's region, each region of the result's tree outlives at
+            // each value returned (rg_ret_at). A result with no tree (a generic fn's hidden type, which the signature's
+            // codes do not describe) is given a fresh one. Not one that holds a closure, whose tree is of its captures)
+            if !rg.opaque_lt.is_empty() && prog.opaque.contains(&rg.base) && !holds_closure(prog, ret_t, 0) {
+                let rs: Vec<u32> = rg.opaque_lt.iter().filter_map(|l| if l == "'_" { self_r.or(one) } else { rg.lt_names.iter().position(|x| x == l).and_then(|p| lts.get(p).copied()) }).collect();
+                rg.opaque_lt_r = rs;
+                if !rg.opaque_lt_r.is_empty() && rg.ret.as_ref().is_none_or(|t| t.is_empty()) {
+                    rg.ret = rg.fresh(prog, ret_t).filter(|t| !t.is_empty());
                 }
             }
         }
@@ -5155,6 +5224,149 @@ impl Cx<'_> {
         }
     }
 
+    /// The associated type bindings of an `impl Trait` result (Rg::opaque_binds), against the one impl of the
+    /// binding's trait whose self type the hidden type t is: the impl's lifetimes are the regions of t's tree where
+    /// its self type has them (proj_split), and its value of those is the value written, region for region
+    /// (`-> impl Iterator<Item = &'static u8> + 'x` of a `W<'x>` whose impl says `type Item = &'a u8`: 'x must
+    /// outlive 'static). A value of a different type is E0271 of the type check; an impl the summaries keep no
+    /// regions of, or one of several that fit, is not followed
+    pub(crate) fn rg_opaque_bindings(&mut self, t: Ty) {
+        let prog = self.prog;
+        let binds = std::mem::take(&mut self.rg.opaque_binds);
+        if prog.has_param(t) || prog.holds_placeholder(t, 0) || holds_closure(prog, t, 0) {
+            return;
+        }
+        let Some(tree) = self.rg.fresh(prog, t).filter(|tr| !tr.is_empty() && count(prog, t, 0) == Some(tr.len())) else { return };
+        let (mut eqs, mut outs) = (vec![], vec![]);
+        for (tr_name, name, val) in &binds {
+            let mut found = None;
+            let mut several = false;
+            for (i, a) in prog.assocs.iter().enumerate() {
+                if a.name != *name || a.ngat != 0 || a.trait_name.rsplit("::").next() != Some(tr_name.as_str()) {
+                    continue;
+                }
+                let mut sol = vec![None; a.ngen];
+                if prog.match_ty(a.self_ty, t, &mut sol) {
+                    several |= found.is_some();
+                    found = Some((i as u32, sol));
+                }
+            }
+            let (Some((ai, sol)), false) = (found, several) else { continue };
+            let a = &prog.assocs[ai as usize];
+            let Some(all) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
+            let Ok(wty) = self.parse_ty(val) else { continue };
+            if prog.subst(a.value, &all) != wty {
+                continue;
+            }
+            let Some((vt, lts, targs)) = self.rg_impl_value(ai, &all, t, &tree) else { continue };
+            // (what the impl's header declares of its type parameters, `T::Item: Foo + 'a`: their regions, or those of
+            // the projection's value, outlive 'a (suggestions/lifetimes/trait-object-nested-in-impl-trait.rs))
+            for (k, assoc, c) in prog.assoc_ty_outlives.get(&ai).into_iter().flatten() {
+                let (k, c) = (*k as usize, *c);
+                let y = if c == R_STATIC { STATIC } else if let Some(&y) = lts.get(c as usize) { y } else { continue };
+                let (Some(&pt), Some(Some(ptr))) = (all.get(k), targs.get(k)) else { continue };
+                let rs = match assoc {
+                    None => ptr.clone(),
+                    Some((name, traits)) => {
+                        let ptr = ptr.clone();
+                        let Some(rs) = self.rg_proj_value(name, traits, pt, &ptr) else { continue };
+                        rs
+                    }
+                };
+                outs.extend(rs.into_iter().map(|x| (x, y)));
+            }
+            let mut sl = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut written = vec![];
+            sl.slots(val, false, &mut written);
+            let fl = self.rg.lts.clone();
+            let Some(wt) = self.rg.instantiate(prog, wty, Some(&written), &fl, &[], &mut |me| me.var()) else { continue };
+            if vt.len() != wt.len() || count(prog, wty, 0) != Some(wt.len()) {
+                continue;
+            }
+            if debug() {
+                eprintln!("regionck: opaque binding {tr_name}::{name} of {}: tree {tree:?} value {vt:?} written {wt:?}", prog.tn(t));
+            }
+            eqs.extend(vt.into_iter().zip(wt));
+        }
+        if eqs.is_empty() && outs.is_empty() {
+            return;
+        }
+        self.rg.opaque_eqs = eqs;
+        self.rg.opaque_outs = outs;
+        if self.rg.ret.as_ref().is_none_or(|r| r.is_empty()) {
+            self.rg.ret = Some(tree);
+        } else {
+            self.rg.opaque_tree = Some(tree);
+        }
+    }
+
+    /// The regions of associated type ai's value for the self type t of tree tree, which matches the impl's with its
+    /// type parameters all: the value's tree, the impl's lifetimes (those t has where the impl's self type writes
+    /// them, else fresh), and its type parameters' trees (t's parts, else fresh)
+    fn rg_impl_value(&mut self, ai: u32, all: &[Ty], t: Ty, tree: &RT) -> Option<(RT, Vec<u32>, Vec<Option<RT>>)> {
+        let prog = self.prog;
+        let a = &prog.assocs[ai as usize];
+        // (a value that names no region of its own keeps no codes (`type Item = T` of `impl<'a, T> Iterator for
+        // Q<'a, T>`): its regions are its type arguments', and the self type's regions are none of its)
+        let (codes, self_slots) = match prog.assoc_regions.get(&ai) {
+            Some((c, s, _, _)) => (c.clone(), s.clone()),
+            None if count(prog, a.value, 0) == Some(0) => (vec![], vec![R_STATIC; count(prog, a.self_ty, 0)?]),
+            None => return None,
+        };
+        // (and the lifetimes its header's `T: 'a` names)
+        let tyo = prog.assoc_ty_outlives.get(&ai).into_iter().flatten().map(|x| &x.2);
+        let n = codes.iter().chain(&self_slots).chain(tyo).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
+        let mut found_l: Vec<Option<u32>> = vec![None; n];
+        let mut found_t: Vec<Option<RT>> = vec![None; all.len()];
+        // (the self type's codes as proj_impl reads them)
+        let want = count(prog, a.self_ty, 0);
+        let ss: Vec<u8> = self_slots.iter().copied().filter(|&c| c != R_FN).collect();
+        let ss: Vec<u8> = if want == Some(ss.len()) { ss } else { ss.into_iter().filter(|&c| c != R_ELIDED_ADT).collect() };
+        let (mut at, mut si) = (0, 0);
+        if want != Some(ss.len()) {
+            return None;
+        }
+        proj_split(prog, a.self_ty, t, tree, &mut at, &ss, &mut si, &mut found_l, &mut found_t, 0)?;
+        let mut targs: Vec<Option<RT>> = vec![];
+        for (k, &st) in all.iter().enumerate() {
+            let tr = match found_t[k].take() {
+                Some(tr) => Some(tr),
+                None => self.rg.fresh(prog, st),
+            };
+            targs.push(tr);
+        }
+        let lts: Vec<u32> = found_l.into_iter().map(|v| v.unwrap_or_else(|| self.rg.var())).collect();
+        let vt = self.rg.instantiate(prog, a.value, Some(&codes), &lts, &targs, &mut |me| me.var())?;
+        Some((vt, lts, targs))
+    }
+
+    /// The regions of `<t as Tr>::name` for t of tree tree, Tr one of traits (any, where there are none): the value
+    /// of the one impl's associated type of the name whose self type t matches (`&'a T` of `impl<'a, T> Iterator for
+    /// Iter<'a, T>`, for `Iter<'s, Box<dyn Foo>>`: 's and the object's)
+    fn rg_proj_value(&mut self, name: &str, traits: &[String], t: Ty, tree: &RT) -> Option<RT> {
+        let prog = self.prog;
+        if prog.has_param(t) || count(prog, t, 0) != Some(tree.len()) {
+            return None;
+        }
+        let mut found = None;
+        for (i, a) in prog.assocs.iter().enumerate() {
+            if a.name != name || a.ngat != 0 || !traits.is_empty() && !traits.iter().any(|tr| a.trait_name.rsplit("::").next() == Some(tr.as_str())) {
+                continue;
+            }
+            let mut sol = vec![None; a.ngen];
+            if prog.match_ty(a.self_ty, t, &mut sol) && !matches!((a.self_ty, t), (Ty::Ref(m1, _), Ty::Ref(m2, _)) if m1 != m2) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((i as u32, sol));
+            }
+        }
+        let (ai, sol) = found?;
+        let all = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+        let vt = self.rg_impl_value(ai, &all, t, tree)?.0;
+        (count(prog, prog.subst(prog.assocs[ai as usize].value, &all), 0) == Some(vt.len())).then_some(vt)
+    }
+
     /// A path to an item of a trait on a type it writes (`<fn(&u8) as Foo>::ASSOC`, `<&'a u8 as Foo>::f()`): the
     /// type must implement the trait, an obligation as a call's bound makes (rg_obligation), of the regions the
     /// type writes (a fn pointer type's binder, a lifetime of the function's). Only a trait an impl of which has
@@ -5439,7 +5651,34 @@ impl Cx<'_> {
         }
         let e0 = self.rg.edges.len();
         self.rg_constrain_dyn_local(e, t, sp);
-        self.rg.flow(prog, et, t, &tr, &rt, sp);
+        // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
+        let fsp = self.rg.opaque_at.unwrap_or(sp);
+        self.rg.flow(prog, et, t, &tr, &rt, fsp);
+        for k in 0..self.rg.opaque_lt_r.len() {
+            let a = self.rg.opaque_lt_r[k];
+            for &r in &rt {
+                self.rg.edge(r, a, fsp);
+            }
+        }
+        if !self.rg.opaque_eqs.is_empty() || !self.rg.opaque_outs.is_empty() {
+            if let Some(ot) = self.rg.opaque_tree.clone() {
+                self.rg.flow(prog, et, t, &tr, &ot, fsp);
+                // (the hidden type outlives the result's `+ 'x` as well: a binding equal to 'y needs 'y: 'x)
+                for k in 0..self.rg.opaque_lt_r.len() {
+                    let a = self.rg.opaque_lt_r[k];
+                    for &r in &ot {
+                        self.rg.edge(r, a, fsp);
+                    }
+                }
+            }
+            for (x, y) in self.rg.opaque_eqs.clone() {
+                self.rg.edge(x, y, fsp);
+                self.rg.edge(y, x, fsp);
+            }
+            for (x, y) in self.rg.opaque_outs.clone() {
+                self.rg.edge(x, y, fsp);
+            }
+        }
         let e1 = self.rg.edges.len();
         if e1 > e0 {
             self.rg.ret_edges.push((e0, e1));
@@ -6540,7 +6779,7 @@ impl Cx<'_> {
     /// the callee's lifetimes and type parameters) or else its annotations: kept with the instances (Insts::closure_rg)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rg_closure_sig(&mut self, c: &Expr, cid: u32, params: &[Ty], ret: Ty, bound: Option<(String, Vec<String>, Vec<String>)>) {
-        let Expr::Closure(_, inputs, ret_ann, body, _) = c else { return };
+        let Expr::Closure(_, inputs, ret_ann, body, cpos) = c else { return };
         let prog = self.prog;
         // (an `async fn`'s body: its result is the fn's output as written, `-> &'a u8` of `async fn f<'a, 'b>(..)`, whose
         //  regions are the fn's own; rustc checks the body as the fn's)
@@ -6551,6 +6790,14 @@ impl Cx<'_> {
             .filter(|r| count(prog, ret, 0) == Some(r.len()) && !r.is_empty());
         // (its captures' regions that are universal here: the function's own, related as it knows)
         let (caps, known, lts, self_tree, async_codes, ph) = self.rg_capture_codes(cid, async_ret.as_ref(), is_async_body);
+        // (an `async fn`'s `impl Trait` output (Rg::async_opaque): the codes of the lifetimes it names; not followed
+        // where one is not the fn's)
+        let opaque = is_async_body.then(|| self.rg.async_opaque.clone()).flatten().and_then(|(names, outlives)| {
+            let code = |l: &str| if l == "'static" { Some(R_STATIC) } else { lts.iter().find(|(n, _)| n == l).map(|x| x.1) };
+            let choices = names.and_then(|ns| ns.iter().map(|l| code(l)).collect::<Option<Vec<u8>>>());
+            let outlives: Vec<u8> = outlives.iter().filter_map(|l| code(l)).collect();
+            (choices.is_some() || !outlives.is_empty()).then_some(crate::program::CloOpaque { choices, outlives, at: *cpos })
+        });
         let any_cap = caps.iter().any(|cs| cap_split(cs.clone()).1.is_some_and(|tr| tr.iter().any(|&c| c >= CLO_U || c < CAP_BOUND_END)));
         // (nothing to check when no region is in its signature nor its captures are this function's, unless its
         // body writes `'static` (what it reaches through its environment is borrowed from outside, for less))
@@ -6649,7 +6896,7 @@ impl Cx<'_> {
         }
         let mut g = self.insts.lock().unwrap();
         let async_body = is_async_body;
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph, opaque }));
         g.fx_log.push(cid);
     }
 
@@ -7101,6 +7348,25 @@ impl Cx<'_> {
         }
         if count(prog, self.ret, 0) == Some(rtr.len()) {
             rg.ret = Some(rtr);
+        }
+        // (an `async fn`'s body whose output is an `impl Trait` (CloRg::opaque): its result is the hidden type, of
+        // regions of its own, not the fn's: before edition 2024 each is one of the lifetimes the bounds name or
+        // 'static (rustc's member constraints, E0700: `async fn f(x: &u8) -> impl Sized { x }`), and each outlives a
+        // `+ 'a` bound's region (E0309 of a type parameter); reported at the fn's body, as rustc does. Not one that
+        // holds a closure, whose tree is of its captures)
+        if let Some(op) = clo.opaque.as_ref().filter(|_| !holds_closure(prog, self.ret, 0)) {
+            if let Some(tr) = rg.fresh(prog, self.ret).filter(|t| !t.is_empty()) {
+                if let Some(cs) = &op.choices {
+                    let mut choices: Vec<u32> = cs.iter().map(|&c| reg(&mut rg, c)).collect();
+                    choices.push(STATIC);
+                    rg.members = tr.clone();
+                    rg.member_choices = choices;
+                    rg.member_at = Some(op.at);
+                }
+                rg.opaque_lt_r = op.outlives.iter().map(|&c| reg(&mut rg, c)).collect();
+                rg.opaque_at = Some(op.at);
+                rg.ret = Some(tr);
+            }
         }
         // (regions from outside the closure: what the caller knows of them is not known here, nor needed; but the
         // function's own regions are related as it knows)

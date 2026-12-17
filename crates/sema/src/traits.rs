@@ -17,6 +17,7 @@
 //! model's theorem still covers what is reported. The traits that are not the program's (std's) are asked of
 //! `Program::implements`, and believed only where it judges exactly.
 
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use crate::fxhash::{FxMap, FxSet};
@@ -131,13 +132,21 @@ pub struct TraitDb {
     assoc_supers: FxMap<String, Vec<String>>,
     /// Defaulted associated types also participate in projection name lookup.
     default_assoc_types: FxSet<(String, String)>,
+    /// By impl item, the generic associated types whose value names none of their own parameters (`type Y<T> =
+    /// bool;`): that value for any arguments. Read only for a binding the value does not meet (closed_gat_value)
+    closed_gats: FxMap<usize, Vec<(String, Ty)>>,
     /// Lazily narrow goals on nominal types in large impl groups.
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
+    projected_subject_traits: FxSet<String>,
     /// Qualified projections written as trait arguments in concrete impl headers.
     impl_projections: Vec<ImplProjection>,
     /// Projected trait arguments whose bounds can be proved after matching a concrete impl.
     overlap_projections: FxMap<usize, Vec<OverlapProjection>>,
     pub clauses: FxMap<String, Vec<Clause>>,
+    /// Nominal std Future impls indexed for Output normalization alone.
+    future_output_clauses: FxMap<u32, Vec<Clause>>,
+    /// Additional outlives obligations of those Future impls, by impl item.
+    future_static_parameters: FxMap<usize, Vec<usize>>,
     /// Signatures demanded by a blanket impl's bound on its callable Self.
     callable_signatures: FxMap<usize, &'static crate::types::FnTy>,
     /// Callable parameter signatures on nominal impls, indexed by trait and impl item.
@@ -778,6 +787,13 @@ pub fn bound_text(b: &str) -> String {
 /// its bounds
 const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 
+/// std's traits, written without arguments, none of whose supertraits (all the way up) is one of STD_EXACT nor a
+/// formatting trait: `T: ToString` gives no Display (std's blanket impl is the other way), `T: Iterator` no Debug
+const NO_EXACT_SUPERS: &[&str] = &[
+    "ToString", "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "FromStr", "Any", "LowerHex", "UpperHex", "Binary", "Octal",
+    "LowerExp", "UpperExp", "Pointer",
+];
+
 /// The iterator traits' declared supertraits. This describes bounds on a
 /// generic parameter, independently of which iterator impls the prelude loads.
 pub(crate) fn iterator_supertraits(tr: &str) -> Option<&'static [&'static str]> {
@@ -790,8 +806,21 @@ pub(crate) fn iterator_supertraits(tr: &str) -> Option<&'static [&'static str]> 
 
 /// The recursion limit (rustc's is 128; zustc's goals are smaller)
 const FUEL: u32 = 48;
+const NORMALIZATION_DEPTH: u32 = 8;
+const FUTURE_LAYOUT_DEPTH: u32 = 32;
+const FUTURE_LAYOUT_FUEL: u32 = 192;
+const AUTO_TRAIT_DEPTH: u32 = 24;
+const FUTURE_LAYOUT_AUTO_DEPTH: u32 = 48;
+const FUTURE_LAYOUT_AUTO_FUEL: u32 = 4096;
 /// The most goals one question may visit
 const BUDGET: u32 = 20_000;
+
+struct FutureLayoutSearch {
+    fuel: Cell<u32>,
+    outputs: RefCell<FxMap<Ty, Ty>>,
+    auto_fuel: Cell<u32>,
+    auto_proofs: RefCell<FxSet<(Ty, bool)>>,
+}
 
 /// An exact goal, using the trait name already owned by the database.
 type Key<'a> = (Ty, &'a str, Vec<Ty>);
@@ -806,6 +835,7 @@ struct Search<'a> {
     rigid_parameters: Option<&'a Substitution<'a>>,
     expand_trait_defaults: bool,
     region_free: bool,
+    future_layout: Option<&'a FutureLayoutSearch>,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -819,7 +849,9 @@ impl TraitDb {
         let layout_markers = p.has_layout_projections();
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
-            standard_impls |= s.impl_trait.as_deref().is_some_and(|name| matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom"));
+            standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
+                matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom" | "Future" | "Unpin")
+            });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
             }
@@ -868,8 +900,12 @@ impl TraitDb {
             // (`impl a::Tr<u8> for S`: the trait's own name)
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.path_tail().unwrap_or(tr).to_string();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom")
-                || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr))
+            let future_static = (tr == "Future" && !db.user.contains("Future")
+                && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
+                .then(|| future_static_parameters(s)).flatten();
+            let future_binding = future_static.is_some();
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom" | "Unpin")
+                || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
             }
@@ -878,7 +914,11 @@ impl TraitDb {
                 continue;
             }
             let gn: Vec<&str> = s.impl_generics.iter().map(|g| g.0.as_str()).collect();
-            let self_ty = s.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
+            let self_ty = s.impl_self_ty.as_ref().and_then(|t| if future_binding {
+                p.resolve_impl_bound_ty(t, &gn, &s.impl_generics, None).ok()
+            } else {
+                p.resolve_g(t, &gn).ok()
+            });
             let mut args = Some(Vec::new());
             for a in &s.impl_trait_args {
                 match (p.resolve_g(a, &gn), args.as_mut()) {
@@ -927,8 +967,9 @@ impl TraitDb {
                         return None;
                     }
                     let (_, params, ret) = crate::ast_summary::parse_fn_bound(&predicate.raw)?;
-                    let params = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect::<Option<Vec<_>>>()?;
-                    let ret = p.resolve_g(&ret, &gn).ok()?;
+                    let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
+                    let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                    let ret = resolve(&ret)?;
                     Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
@@ -938,7 +979,14 @@ impl TraitDb {
             let mut assocs = vec![];
             for a in defs.get(&ii).into_iter().flatten() {
                 // (a generic associated type is not normalized here)
-                if a.generics.iter().any(|g| g == "#gat") {
+                if let Some(k) = a.generics.iter().position(|g| g == "#gat") {
+                    let text = format!("{:?}", a.value);
+                    if a.generics[..k].iter().map(String::as_str).eq(gn.iter().copied())
+                        && !a.generics[k + 1..].iter().any(|g| text.contains(&format!("\"{g}\"")))
+                        && let Ok(v) = p.resolve_impl_bound_ty(&a.value, &gn, &s.impl_generics, s.impl_self_ty.as_ref())
+                    {
+                        db.closed_gats.entry(ii).or_default().push((a.name.clone(), v));
+                    }
                     continue;
                 }
                 let agn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
@@ -963,7 +1011,7 @@ impl TraitDb {
             {
                 db.overlap_projections.insert(ii, projections);
             }
-            if self_projection || arg_projection {
+            if self_projection && !future_binding || arg_projection {
                 exact = false;
             }
             // A symbolic Cow head can change representation when its borrowed type
@@ -979,7 +1027,12 @@ impl TraitDb {
                 exact = false;
             }
             let alias = aliased_head(p, s, &gn, user, &own);
-            let head = s.impl_head.clone();
+            // A layout clause checks explicit static bounds on its substituted parameters.
+            let head = if future_static.as_ref().is_some_and(|parameters| !parameters.is_empty()) {
+                None
+            } else {
+                s.impl_head.clone()
+            };
             if let Some(regions) = &head {
                 db.lt_traits.insert(tr.clone());
                 db.has_trait_arg_regions |= !regions.trait_lts.is_empty() || regions.trait_args.iter().any(|arg| !arg.is_empty());
@@ -989,10 +1042,38 @@ impl TraitDb {
             let maybe_unsized = gn.iter().take(64).enumerate()
                 .filter(|(_, g)| s.adt_unsized.iter().any(|u| u == *g))
                 .fold(0u64, |bits, (i, _)| bits | 1 << i);
-            db.clauses.entry(tr).or_default().push(Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose, where_ok: s.where_types.is_empty(), assocs, alias, head, maybe_unsized });
+            // Layout proofs also require the where predicates on projected types.
+            let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose,
+                where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
+            if let Some(static_parameters) = future_static {
+                // These clauses are used only to normalize the shape of Future::Output.
+                // The normalization path proves the standard output equality it reads.
+                if db.has_only_future_output_equalities(&clause) {
+                    clause.exact = true;
+                }
+                if let Some(Ty::Struct(id)) = clause.self_ty
+                    && clause.exact && clause.assocs.iter().any(|(member, _)| member == "Output")
+                {
+                    db.future_output_clauses.entry(p.base_of(id)).or_default().push(clause);
+                    if !static_parameters.is_empty() {
+                        db.future_static_parameters.insert(ii, static_parameters);
+                    }
+                }
+            } else {
+                db.clauses.entry(tr).or_default().push(clause);
+            }
         }
         db.close_lt_traits();
         db
+    }
+
+    /// The layout solver can prove these standard equalities as ordinary goals.
+    fn has_only_future_output_equalities(&self, clause: &Clause) -> bool {
+        clause.loose && clause.body.iter().filter(|predicate| {
+            predicate.raw.contains('=') && !self.user.contains(&predicate.tr)
+        }).all(|predicate| predicate.tr == "Future" && predicate.eqs_read && predicate.hr.is_none()
+            && predicate.args.as_deref() == Some(&[])
+            && matches!(predicate.eqs.as_slice(), [(name, _)] if name == "Output"))
     }
 
     /// Read the projection's written owner before resolving the type can erase it.
@@ -1105,9 +1186,12 @@ impl TraitDb {
             e.0.extend(preds);
             e.1 = all;
         }
-        for cs in self.clauses.values_mut() {
+        for (trait_name, cs) in &mut self.clauses {
             for c in cs.iter_mut() {
                 if let Some((preds, all)) = by_item.get(&c.item) {
+                    if preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))) {
+                        self.projected_subject_traits.insert(trait_name.clone());
+                    }
                     c.body.extend(preds.iter().cloned());
                     c.where_ok = *all;
                 }
@@ -1116,6 +1200,21 @@ impl TraitDb {
         if lt {
             self.close_lt_traits();
         }
+    }
+
+    /// Complete a Future impl after reading its written where clauses.
+    pub fn add_future_where(&mut self, base: u32, item: usize, predicates: &[Pred], all: bool) {
+        let Some(clauses) = self.future_output_clauses.get_mut(&base) else { return };
+        let Some(clause) = clauses.iter_mut().find(|clause| clause.item == item) else { return };
+        clause.body.extend(predicates.iter().cloned().map(|mut predicate| {
+            if predicate.hr.as_deref().is_some_and(|(regions, binders)| binders.is_empty()
+                && regions.iter().all(|&region| region == crate::types::R_ELIDED_ADT))
+            {
+                predicate.hr = None;
+            }
+            predicate
+        }));
+        clause.where_ok = all;
     }
 
     /// lt_traits with every trait an impl of which has a where clause of such a trait (`impl<T> DeserializeOwned for T
@@ -1161,6 +1260,10 @@ impl TraitDb {
         cx.normalize(t, name, tr, args)
     }
 
+    pub(crate) fn has_future_output_binding(&self, p: &Program, ty: Ty) -> bool {
+        matches!(ty, Ty::Struct(id) if self.future_output_clauses.contains_key(&p.base_of(id)))
+    }
+
     pub(crate) fn normalize_open_projection(&self, p: &Program, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
         if !self.lt_traits.contains(tr) {
             return self.normalize_with_args(p, t, name, Some(tr), args);
@@ -1169,7 +1272,13 @@ impl TraitDb {
     }
 
     pub(crate) fn normalize_layout_projection(&self, p: &Program, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
-        let search = Search { region_free: true, ..Search::default() };
+        let layout = (tr == "Future" && name == "Output" && self.has_future_output_binding(p, t)).then(|| FutureLayoutSearch {
+            fuel: Cell::new(FUTURE_LAYOUT_FUEL),
+            outputs: RefCell::new(FxMap::default()),
+            auto_fuel: Cell::new(FUTURE_LAYOUT_AUTO_FUEL),
+            auto_proofs: RefCell::new(FxSet::default()),
+        });
+        let search = Search { region_free: true, future_layout: layout.as_ref(), ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize(t, name, Some(tr), args)
     }
@@ -1180,6 +1289,36 @@ impl TraitDb {
         let search = Search { expand_trait_defaults: true, ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
+    }
+
+    /// Resolve a binding of a concrete function pointer when no region information is needed.
+    pub(crate) fn infer_closed_fn_binding(&self, p: &Program, t: Ty, tr: &str, name: &str, args: &[Ty]) -> Option<Ty> {
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.closed_fn_binding(t, name, tr, args)
+    }
+
+    pub(crate) fn has_future_projection(&self, tr: &str) -> bool {
+        let Some([clause]) = self.clauses.get(tr).map(Vec::as_slice) else { return false };
+        clause.assocs.iter().any(|(member, _)| self.future_projection_pattern(tr, member).is_some())
+    }
+
+    pub(crate) fn future_projection_pattern(&self, tr: &str, member: &str) -> Option<(usize, u8, Ty, u8)> {
+        let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
+        if !(clause.exact || clause.loose) || !clause.where_ok || clause.args.as_deref() != Some(&[]) || self.user.contains("Future") {
+            return None;
+        }
+        let Some(Ty::Param(receiver)) = clause.self_ty else { return None };
+        let Ty::Param(component) = clause.assocs.iter().find(|(name, _)| name == member)?.1 else { return None };
+        // This path applies only when a single Future output equality is the
+        // impl's whole predicate. Leave general loose clauses to trait solving.
+        let [pred] = clause.body.as_slice() else { return None };
+        if pred.ty != Ty::Param(receiver) || pred.tr != "Future" || pred.hr.is_some()
+            || !pred.eqs_read || pred.args.as_deref() != Some(&[]) || pred.raw.contains('\'')
+        {
+            return None;
+        }
+        let [(name, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
+        (name == "Output").then_some((clause.n, receiver, *pattern, component))
     }
 
     fn nominal_impl_indexes(&self, p: &Program) -> &FxMap<String, NominalImpls> {
@@ -1200,6 +1339,24 @@ impl TraitDb {
                 })
                 .collect()
         })
+    }
+
+    /// The nominal impl table only checks bounds on its parameters. Consult the
+    /// complete clauses when a where predicate names a concrete projection.
+    pub(crate) fn excludes_projected_nominal_impl(&self, p: &Program, ty: Ty, tr: &str) -> bool {
+        if !self.projected_subject_traits.contains(tr) {
+            return false;
+        }
+        let Ty::Struct(id) = ty else { return false };
+        let base = p.base_of(id);
+        if base == id || !ground(p, ty, 0) || p.names_placeholder(ty, 0) {
+            return false;
+        }
+        let Some(clauses) = self.clauses.get(tr) else { return false };
+        let mut candidates = clauses.iter().filter(|clause| matches!(clause.self_ty, Some(Ty::Struct(owner)) if p.base_of(owner) == base));
+        candidates.any(|clause| clause.exact && clause.where_ok && clause.args.as_deref() == Some(&[])
+            && clause.body.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))))
+            && self.holds_exact(p, ty, tr) == Ans::No
     }
 
     /// Whether an associated type can be unsized given its declared bounds.
@@ -1564,12 +1721,27 @@ impl TraitDb {
     /// knows the supertraits of, and none of them gives tr (Copy gives Clone, Eq PartialEq, Ord Eq and PartialOrd,
     /// PartialOrd PartialEq; the program's traits their recorded supertraits). Its bounds are its whole environment,
     /// so this holds whatever the parameter is
+    /// An associated type's placeholder of a trait of the program's: the trait's where clauses on it, `for<'a>
+    /// Self::Gat<'a>: Debug`, are not read into its bounds (associated-types/imply-relevant-nested-item-bounds-for-gat.rs),
+    /// so what they lack is not known (placeholder_lacks_own's rule)
+    pub fn user_assoc_placeholder(&self, p: &Program, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))))
+    }
+
     pub fn placeholder_lacks(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        STD_EXACT.contains(&tr) && self.placeholder_lacks_std(p, t, tr)
+    }
+
+    /// placeholder_lacks of a formatting trait too (`LowerHex` for `{:x}`, `Pointer` for `{:p}`): no std trait has one
+    /// as a supertrait, and a bound that is one is a std trait it does not judge
+    pub fn placeholder_lacks_fmt(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        const FMT: [&str; 7] = ["LowerHex", "UpperHex", "Binary", "Octal", "LowerExp", "UpperExp", "Pointer"];
+        if FMT.contains(&tr) { self.placeholder_lacks_std(p, t, tr) } else { self.placeholder_lacks(p, t, tr) }
+    }
+
+    fn placeholder_lacks_std(&self, p: &Program, t: Ty, tr: &str) -> bool {
         let Ty::Struct(sid) = t else { return false };
         let Some(bs) = &p.structs[sid as usize].placeholder else { return false };
-        if !STD_EXACT.contains(&tr) {
-            return false;
-        }
         let std_gives = |b: &str, tr: &str| {
             b == tr
                 || (b == "Copy" && tr == "Clone")
@@ -1588,6 +1760,9 @@ impl TraitDb {
                 return false;
             }
             let n = b.path_tail().unwrap_or(&b).to_string();
+            if n == tr {
+                return false;
+            }
             if STD_EXACT.contains(&n.as_str()) {
                 if std_gives(&n, tr) {
                     return false;
@@ -1599,7 +1774,10 @@ impl TraitDb {
                         todo.push(sup.trim().to_string());
                     }
                 }
-            } else if !matches!(n.as_str(), "Sized" | "Send" | "Sync" | "Unpin") {
+            } else if !matches!(n.as_str(), "Sized" | "Send" | "Sync" | "Unpin")
+                // (std's traits whose supertraits give none of STD_EXACT: `T: ToString` has no Display)
+                && !NO_EXACT_SUPERS.contains(&n.as_str())
+            {
                 // (a std trait zustc does not know the supertraits of)
                 return false;
             }
@@ -1710,7 +1888,7 @@ impl TraitDb {
 
     /// Tests an integer candidate against all the arguments written on a bound. Here i32 is
     /// a specific candidate, so it cannot stand for another integer as a defaulted literal can.
-    pub(crate) fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
+    pub fn holds_exact(&self, p: &Program, t: Ty, bound: &str) -> Ans {
         let Some(pr) = pred_of(p, t, bound, &[]) else { return Ans::Overflow };
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
@@ -2408,10 +2586,12 @@ impl TraitDb {
         (!p.has_param(ty)).then_some(ty)
     }
 
-    /// Inputs can be known even when the impl leaves the output to the closure body.
-    pub fn closure_input_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static [Ty]> {
+    /// A callable impl can fix the inputs while leaving the output to the closure body.
+    pub fn closure_type_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<(&'static [Ty], Option<Ty>)> {
         let signature = self.partial_closure_signature(p, tr, args)?;
-        signature.params.iter().all(|&ty| !p.has_param(ty) && !p.names_placeholder(ty, 0)).then_some(signature.params.as_slice())
+        let known = |ty| !p.has_param(ty) && !p.names_placeholder(ty, 0);
+        signature.params.iter().all(|&ty| known(ty))
+            .then(|| (signature.params.as_slice(), known(signature.ret).then_some(signature.ret)))
     }
 
     fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
@@ -2432,6 +2612,13 @@ impl TraitDb {
             if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
                 continue;
             }
+            // Matching a blanket identity impl can bind Self to an existing
+            // trait object. The closure itself has a distinct anonymous type.
+            if let Some(Ty::Param(index)) = clause.self_ty
+                && matches!(types.get(index as usize), Some(Some(Ty::Dyn(_))))
+            {
+                continue;
+            }
             if signature.is_some() || !clause.exact || !clause.where_ok {
                 return None;
             }
@@ -2450,6 +2637,11 @@ impl TraitDb {
         }
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
+    }
+
+    pub(crate) fn holds_borrow_mut(&self, p: &Program, receiver: Ty, target: Ty) -> Ans {
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.solve(FUEL, receiver, "BorrowMut", "BorrowMut", Some(&[target]))
     }
 
     /// A default method still requires an impl of the trait with its inferred arguments.
@@ -3308,8 +3500,7 @@ fn pred_with_resolved_types(t: Ty, b: &str, resolve: impl Fn(&TySyn) -> Option<T
         return None;
     }
     let path = b.split('<').next().unwrap_or(b);
-    let head = path.split('(').next().unwrap_or(path).trim();
-    let tr = head.path_tail().unwrap_or(head).to_string();
+    let tr = trait_name(b).to_string();
     let args = if path.contains('(') {
         None
     } else {
@@ -3338,6 +3529,29 @@ fn pred_with_resolved_types(t: Ty, b: &str, resolve: impl Fn(&TySyn) -> Option<T
 /// A where clause's bound on a type that is not a bare parameter, as predicates (pub for the driver)
 pub fn preds_of(p: &Program, t: Ty, bounds: &[&str], gn: &[&str]) -> Vec<Pred> {
     bounds.iter().filter_map(|b| pred_of(p, t, b, gn)).collect()
+}
+
+/// Resolve the associated type owners in an impl's where predicates.
+pub fn impl_where_preds(p: &Program, t: Ty, bounds: &[&str], gn: &[&str], header: &Summary) -> Vec<Pred> {
+    bounds.iter().filter_map(|bound| pred_with_resolved_types(t, bound, |ty| {
+        p.resolve_impl_bound_ty(ty, gn, &header.impl_generics, header.impl_self_ty.as_ref()).ok()
+    })).collect()
+}
+
+/// Accept only nameable type parameters that must outlive 'static.
+fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
+    let Some(regions) = &summary.hdr_regions else { return Some(Vec::new()) };
+    if !regions.lts.is_empty() || !regions.outlives.is_empty() || !regions.trait_lts.is_empty()
+        || regions.self_slots.iter().any(|&slot| slot != crate::types::R_ELIDED_ADT)
+    {
+        return None;
+    }
+    regions.ty_outlives.iter().map(|(name, code)| {
+        if *code != crate::types::R_STATIC {
+            return None;
+        }
+        summary.impl_generics.iter().position(|(parameter, _)| parameter == name)
+    }).collect()
 }
 
 struct Cx<'a> {
@@ -3410,6 +3624,7 @@ impl Cx<'_> {
             if !clause.exact || !clause.where_ok {
                 return None;
             }
+            self.infer_projection_parameters(clause, &mut substitutions);
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -3507,21 +3722,27 @@ impl Cx<'_> {
         if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
             && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
         {
-            let (Some(formal), Ty::Fn(actual)) = (self.db.callable_signatures.get(&clause.item), subject) else {
-                return Ans::Overflow;
+            let Some(formal) = self.db.callable_signatures.get(&clause.item) else { return Ans::Overflow };
+            let inferred;
+            let (params, ret) = match subject {
+                Ty::Fn(actual) if actual.implements_call_traits() => (actual.params.as_slice(), actual.ret),
+                Ty::Fn(_) => return Ans::No,
+                Ty::Struct(id) if pred.tr == "FnOnce" && self.p.is_closure(self.p.base_of(id)) => {
+                    let Some((params, ret)) = self.p.callable_sig(subject) else { return Ans::Overflow };
+                    inferred = params;
+                    (inferred.as_slice(), ret)
+                }
+                _ => return Ans::Overflow,
             };
-            if !actual.implements_call_traits() {
-                return Ans::No;
-            }
-            if formal.params.len() != actual.params.len() {
+            if formal.params.len() != params.len() {
                 return Ans::No;
             }
             // Types with borrowed inputs may need a higher-ranked signature comparison.
-            if actual.params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(
-                formal.params.iter().copied().zip(actual.params.iter().copied()).chain([(formal.ret, actual.ret)]),
+                formal.params.iter().copied().zip(params.iter().copied()).chain([(formal.ret, ret)]),
                 sol,
             );
         }
@@ -3537,7 +3758,7 @@ impl Cx<'_> {
             let call_trait_known = match subject {
                 Ty::Fn(actual) => actual.implements_call_traits(),
                 Ty::Struct(id) => self.p.closure_of_struct.get(&self.p.base_of(id))
-                    .is_some_and(|closure| self.p.closures[closure].captures.is_empty()),
+                    .is_some_and(|closure| pred.tr == "FnOnce" || self.p.closures[closure].captures.is_empty()),
                 _ => false,
             };
             if !call_trait_known {
@@ -3547,7 +3768,7 @@ impl Cx<'_> {
             if formal.params.len() != params.len() {
                 return Ans::No;
             }
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0)) {
+            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(formal.params.iter().copied().zip(params).chain([(formal.ret, ret)]), sol);
@@ -3828,6 +4049,11 @@ impl Cx<'_> {
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
             return self.auto_goal(t, tr, &[]);
         }
+        if tr == "Unpin" && self.search.future_layout.is_some() && !self.db.user.contains(tr)
+            && raw.path_tail().is_some_and(|tail| tail.trim() == tr)
+        {
+            return if self.proves_layout_unpin(fuel, t) { Ans::Yes } else { Ans::Overflow };
+        }
         let standard_as_ref = tr == "AsRef" && !self.db.user.contains(tr);
         if standard_as_ref && let Some([want]) = args {
             let mut source = t;
@@ -3858,10 +4084,12 @@ impl Cx<'_> {
         }
         let explicit_as_ref = standard_as_ref && self.db.clauses.contains_key(tr);
         let borrow_query = match args {
-            Some([query]) if tr == "Borrow" && !self.db.user.contains(tr) => Some(*query),
+            Some([query]) if matches!(tr, "Borrow" | "BorrowMut") && !self.db.user.contains(tr) => Some(*query),
             _ => None,
         };
-        if let Some(query) = borrow_query && (t == query || standard_borrows(self.p, t, query)) {
+        if let Some(query) = borrow_query
+            && (t == query || if tr == "Borrow" { standard_borrows(self.p, t, query) } else { standard_borrows_mutably(self.p, t, query) })
+        {
             return Ans::Yes;
         }
         let layout_marker = self.search.region_free && matches!(tr, "Clone" | "Default") && !self.db.user.contains(tr)
@@ -3954,12 +4182,12 @@ impl Cx<'_> {
                         };
                     }
                     rigid |= !(self.rigid_env && bs.iter().all(|b| {
-                        self.known(b) || self.known_associated_bindings(t, b)
+                        self.known(b) || self.known_associated_bindings(t, b) || self.closure_bound_for_user_trait(b, tr)
                     }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
                 } else {
-                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b)));
+                    rigid |= !(self.rigid_env && bs.iter().all(|b| self.known(b) || self.closure_bound_for_user_trait(b, tr)));
                 }
             }
         }
@@ -4065,7 +4293,8 @@ impl Cx<'_> {
             }
         }
         // (arguments not matched (not read, or not as many): any. Then a `Yes` is a weakened one)
-        let mut weak = !c.exact || !c.where_ok;
+        let exact_layout = self.search.future_layout.is_some() && self.db.has_only_future_output_equalities(c);
+        let mut weak = !(c.exact || exact_layout) || !c.where_ok;
         let head = c.args.as_deref();
         // Keep written impl arguments in the database. Some queries identify
         // the defining impl by that exact spelling.
@@ -4088,7 +4317,24 @@ impl Cx<'_> {
             _ => weak = true,
         }
         self.infer_projection_parameters(c, &mut sol);
-        let r = self.body(fuel, c, &sol);
+        if self.norm_depth > 0 && self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
+            && self.future_projection_value(t, tr, "Ok").is_some()
+        {
+            return Ans::Yes;
+        }
+        // Projection normalization can require a forwarded callable predicate
+        // whose signature determines an impl parameter absent from its head.
+        let mut r = Ans::Overflow;
+        if self.norm_depth > 0 && !weak
+            && let [predicate] = c.body.as_slice()
+            && self.db.callable_signatures.contains_key(&c.item)
+            && Some(predicate.ty) == c.self_ty
+        {
+            r = self.infer_builtin_bound(tr, c, predicate, t, &mut sol);
+        }
+        if r == Ans::Overflow {
+            r = self.body(fuel, c, &sol);
+        }
         if self.strict && weak && r == Ans::Yes {
             return Ans::Overflow;
         }
@@ -4097,7 +4343,7 @@ impl Cx<'_> {
 
     /// The where clauses of a candidate under what matching its head found
     fn body(&mut self, fuel: u32, c: &Clause, sol: &[Option<Ty>]) -> Ans {
-        if self.search.region_free && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
+        if self.search.region_free && !self.can_prove_layout_regions(c, sol) {
             return Ans::Overflow;
         }
         let mut r = Ans::Yes;
@@ -4136,6 +4382,39 @@ impl Cx<'_> {
             }
         }
         r
+    }
+
+    fn can_prove_layout_regions(&self, clause: &Clause, sol: &[Option<Ty>]) -> bool {
+        use crate::types::{R_ELIDED_ADT, R_STATIC};
+        let future_layout = self.search.future_layout.is_some();
+        let elided_paths = |slots: &[u8]| slots.iter().all(|&slot| slot == R_ELIDED_ADT);
+        if let Some(head) = &clause.head {
+            // A lifetime absent from an Unpin impl's head can be chosen when
+            // its only uses are in structural Unpin obligations.
+            if future_layout && !head.lts.is_empty() && head.outlives.is_empty() && head.ty_outlives.is_empty()
+                && elided_paths(&head.self_slots) && head.trait_lts.is_empty() && head.trait_args.is_empty()
+                && !self.db.user.contains("Unpin")
+                && clause.body.iter().all(|predicate| predicate.tr == "Unpin"
+                    && predicate.args.as_deref() == Some(&[]) && predicate.eqs.is_empty()
+                    && !predicate.raw.contains('\'')
+                    && predicate.hr.as_deref().is_none_or(|(slots, binders)| {
+                        binders.is_empty() && slots.iter().all(|&slot| slot == R_ELIDED_ADT || usize::from(slot) < head.lts.len())
+                    }))
+                && self.db.clauses.get("Unpin").is_some_and(|clauses| clauses.iter().any(|item| item.item == clause.item))
+            {
+                return true;
+            }
+            if !future_layout || !head.lts.is_empty() || !head.outlives.is_empty() || !head.trait_lts.is_empty()
+                || head.ty_outlives.is_empty() || !elided_paths(&head.self_slots)
+                || !head.trait_args.iter().all(|slots| elided_paths(slots))
+                || !head.ty_outlives.iter().all(|&(index, region)| region == R_STATIC
+                    && sol.get(index as usize).copied().flatten().is_some_and(|ty| self.p.types_without_lifetimes(ty, 0)))
+            {
+                return false;
+            }
+        }
+        clause.body.iter().all(|predicate| !predicate.raw.contains('\'')
+            && predicate.hr.as_deref().is_none_or(|(slots, binders)| future_layout && binders.is_empty() && elided_paths(slots)))
     }
 
     /// A where clause of an impl on a projection of one of its parameters (`<P as Process<'b>>::Item: Iterator`), the
@@ -4207,11 +4486,36 @@ impl Cx<'_> {
     fn solve_pred(&mut self, fuel: u32, w: &Pred) -> Ans {
         let defaults = w.args.as_deref().and_then(|args| self.supertrait_default_args(&w.tr, w.ty, args));
         let args = defaults.as_deref().or(w.args.as_deref());
+        if self.search.region_free && self.norm_depth > 0 && w.tr == "Future" && !self.db.user.contains("Future")
+            && w.eqs_read && args == Some(&[])
+            && let [(name, expected)] = w.eqs.as_slice() && name == "Output"
+            && let Some(actual) = self.normalize(w.ty, name, Some("Future"), args)
+        {
+            return if actual == *expected { Ans::Yes } else { Ans::No };
+        }
         let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, args);
         if r == Ans::No || w.eqs.is_empty() {
             return r;
         }
         if !self.db.user.contains(&w.tr) || !w.eqs_read {
+            // (an iterator's binding of std's that normalizes to another type, `IntoIter<u8>: Iterator<Item = i32>`, of a
+            // type whose Item zustc knows: no. A blanket impl with that bound, `impl<T: Iterator<Item = i32>> M for T`,
+            // is not the type's, nor are its methods (E0599). Not of a parameter's, a placeholder's or an opaque
+            // value's, which other bounds may decide. Nor one a reference to the type meets, `&Vec<u8>: IntoIterator<Item =
+            // &u8>`: a method call's receiver `v: &Vec<u8>` may be the impl's Self, which zustc's probe does not try
+            // after Vec<u8>)
+            let by_ref = |x: Ty| w.tr == "IntoIterator" && !matches!(w.ty, Ty::Ref(..))
+                && [false, true].iter().any(|&m| self.std_iterator_item(Ty::Ref(m, crate::types::intern(w.ty)), "IntoIterator") == Some(x));
+            if w.eqs_read && matches!(w.tr.as_str(), "Iterator" | "IntoIterator") && !self.db.user.contains(&w.tr)
+                && self.concrete(w.ty)
+                && w.eqs.iter().any(|(n, x)| n == "Item" && self.concrete(*x)
+                    && self.normalize_binding(w.ty, n, &w.tr, args).map(|(u, _)| u)
+                        .or_else(|| args.is_none_or(<[Ty]>::is_empty).then(|| self.std_iterator_item(w.ty, &w.tr)).flatten())
+                        .is_some_and(|u| u != *x && self.concrete(u))
+                    && !by_ref(*x))
+            {
+                return Ans::No;
+            }
             return if self.strict && r == Ans::Yes { Ans::Overflow } else { r };
         }
         let mut bindings = Ans::Yes;
@@ -4222,19 +4526,77 @@ impl Cx<'_> {
             }
             match self.normalize_binding(w.ty, n, &w.tr, args) {
                 Some((u, owner)) if u == *x => {
-                    // An equality for the trait's own item also proves its trait reference
-                    // when normalization used the rigid caller's assumptions.
+                    // A proven associated item establishes its declaring trait reference.
                     if matches!(owner, BindingOwner::Written(_)) && r == Ans::Overflow
-                        && self.search.rigid_parameters.is_some_and(|(_, args)| args.contains(&w.ty))
+                        && (self.norm_depth > 0 || self.search.rigid_parameters.is_some_and(|(_, args)| args.contains(&w.ty)))
                     {
                         r = Ans::Yes;
                     }
                 }
                 Some(_) => return Ans::No,
+                // (a generic associated type's binding, `X<Y<i32> = i32>`, which the parser reads as `Y = i32`, of
+                // an impl whose value names none of its parameters, `type Y<T> = bool;`: another type, no)
+                None if self.concrete(*x)
+                    && self.closed_gat_value(w.ty, n, &w.tr, args).is_some_and(|u| u != *x && self.concrete(u)) =>
+                {
+                    return Ans::No;
+                }
                 None => bindings = Ans::Overflow,
             }
         }
         r.and(bindings)
+    }
+
+    /// The Item of std's Iterator / IntoIterator for t as the program knows it, where the solver's clauses (the
+    /// program's traits only) give none: an impl of the program's for its type (`impl Iterator for C { type Item = u8;
+    /// }`), the prelude's (`IntoIter<u8>`), or std's IntoIterator of a collection or an array (`Vec<u8>`, `[u8; 2]`)
+    fn std_iterator_item(&self, t: Ty, tr: &str) -> Option<Ty> {
+        let item = self.p.normalize(t, tr, "Item");
+        if tr != "IntoIterator" {
+            return item;
+        }
+        item.or_else(|| self.p.normalize(t, "Iterator", "Item")).or_else(|| self.p.std_into_iter_assoc(t, "Item"))
+    }
+
+    /// The value of generic associated type `name` of the one impl of tr for t, where it names none of its own
+    /// parameters (TraitDb::closed_gats). None where no impl or more than one may be t's, or one is not fully read
+    fn closed_gat_value(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if self.db.closed_gats.is_empty() || !self.concrete(t) {
+            return None;
+        }
+        let mut found = None;
+        for c in self.db.clauses.get(tr)? {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            if !mtch(self.p, c.self_ty?, t, &mut sol, false, 0) {
+                continue;
+            }
+            let head_args = c.args.as_deref()?;
+            match args {
+                Some(args) if head_args.len() == args.len() => {
+                    if !head_args.iter().zip(args).all(|(&pattern, &arg)| mtch(self.p, pattern, arg, &mut sol, false, 0)) {
+                        continue;
+                    }
+                }
+                None if head_args.is_empty() => {}
+                _ => return None,
+            }
+            if found.is_some() || !c.exact || !c.where_ok {
+                return None;
+            }
+            let &(_, v) = self.db.closed_gats.get(&c.item)?.iter().find(|g| g.0 == name)?;
+            // (a value over the impl's parameters, `impl<U> X for W<U> { type Y<T> = U; }`: of the ones t gives them)
+            let v = if self.p.has_param(v) { self.isubst(v, &sol, 0)? } else { v };
+            if self.p.has_param(v) {
+                return None;
+            }
+            found = Some(v);
+        }
+        found
+    }
+
+    /// t names no parameter, placeholder, associated type or opaque type: a type whose impls are known
+    fn concrete(&self, t: Ty) -> bool {
+        ground(self.p, t, 0) && !self.p.names_placeholder(t, 0) && !self.p.mentions_assoc(t)
     }
 
     /// A binding on a subtrait can name an inherited item. A qualified projection
@@ -4392,13 +4754,90 @@ impl Cx<'_> {
         owner
     }
 
+    /// A blanket impl whose whole predicate equates Future::Output with a
+    /// concrete shape projects a component of that output.
+    fn future_projection_value(&self, subject: Ty, tr: &str, member: &str) -> Option<Ty> {
+        let (count, receiver, pattern, component) = self.db.future_projection_pattern(tr, member)?;
+        let sub = Cx {
+            db: self.db, p: self.p, search: Search {
+                region_free: true,
+                future_layout: self.search.future_layout,
+                ..Search::default()
+            }, steps: 0,
+            strict: true, rigid_env: false, norm_depth: self.norm_depth + 1,
+        };
+        let output = sub.normalize(subject, "Output", Some("Future"), Some(&[]))?;
+        let mut solution = vec![None; count];
+        solution[receiver as usize] = Some(subject);
+        if !self.p.match_ty_exact(pattern, output, &mut solution) || sub.isubst(pattern, &solution, 0) != Some(output) {
+            return None;
+        }
+        solution[component as usize]
+    }
+
     /// `normalize` of Normalize.lean: the impls of tr (or of any program trait that defines `name`) whose head
     /// matches t exactly and whose where clauses hold (a strict `Yes`), and their definition of `name` under what
     /// matching found. One answer or none: two impls that give two (an incoherent program) or one zustc cannot decide
     /// leave it unknown
     fn normalize(&self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
-        if self.norm_depth > 8 || !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&arg| !ground(self.p, arg, 0))) {
+        if let Some(layout) = self.search.future_layout {
+            if self.norm_depth > FUTURE_LAYOUT_DEPTH {
+                return None;
+            }
+            let output = name == "Output" && tr == Some("Future") && args.is_none_or(<[Ty]>::is_empty);
+            // Every lookup in this layout proof uses the same closed environment.
+            // Reuse a proven output when a bound and a projection ask for it again.
+            if output && let Some(&value) = layout.outputs.borrow().get(&t) {
+                return Some(value);
+            }
+            if self.norm_depth > NORMALIZATION_DEPTH {
+                layout.fuel.set(layout.fuel.get().checked_sub(1)?);
+            }
+            let value = self.normalize_at_depth(t, name, tr, args)?;
+            if output {
+                layout.outputs.borrow_mut().insert(t, value);
+            }
+            return Some(value);
+        }
+        self.normalize_at_depth(t, name, tr, args)
+    }
+
+    fn normalize_at_depth(&self, t: Ty, name: &str, tr: Option<&str>, args: Option<&[Ty]>) -> Option<Ty> {
+        let leaf_only = self.norm_depth > NORMALIZATION_DEPTH && self.search.future_layout.is_none();
+        if leaf_only && (!self.search.region_free || self.norm_depth > NORMALIZATION_DEPTH + 1)
+            || !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&arg| !ground(self.p, arg, 0)))
+        {
             return None;
+        }
+        if leaf_only {
+            // A qualified concrete binding can finish a layout proof without expanding another obligation.
+            let tr = tr?;
+            return self.normalize_candidates(t, name, Some(tr), Some(args?), self.db.clauses.get(tr)?.iter());
+        }
+        if tr == Some("Deref") && name == "Target" && args.is_none_or(<[Ty]>::is_empty)
+            && !self.db.user.contains("Deref")
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
+        {
+            return Some(*target);
+        }
+        if tr == Some("Future") && name == "Output" && args.is_none_or(<[Ty]>::is_empty) && !self.db.user.contains("Future") {
+            if let Some(ty) = self.p.builtin_future_output(t) {
+                return Some(ty);
+            }
+            if let Ty::Struct(id) = t {
+                if self.p.is_std_ready(id) {
+                    return self.p.structs[id as usize].args.first().copied();
+                }
+                if let Some(clauses) = self.db.future_output_clauses.get(&self.p.base_of(id)) {
+                    return self.normalize_candidates(t, name, tr, args, clauses.iter());
+                }
+            }
+        }
+        if self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
+            && let Some(tr) = tr.filter(|&tr| tr != "Future")
+            && let Some(value) = self.future_projection_value(t, tr, name)
+        {
+            return Some(value);
         }
         if tr.is_none() && self.db.other_assoc.contains(name) {
             return None;
@@ -4469,20 +4908,45 @@ impl Cx<'_> {
             if !c.exact || !c.where_ok {
                 return None;
             }
+            if tr == Some("Future") && let Some(parameters) = self.db.future_static_parameters.get(&c.item)
+                && (!self.search.region_free || !parameters.iter().all(|&index| {
+                    sol.get(index).copied().flatten().is_some_and(|ty| self.p.types_without_lifetimes(ty, 0))
+                }))
+            {
+                return None;
+            }
+            if self.norm_depth > NORMALIZATION_DEPTH && self.search.future_layout.is_none()
+                && (c.n != 0 || !c.body.is_empty() || self.p.has_param(v) || self.p.mentions_assoc(v))
+            {
+                return None;
+            }
             let rigid_parameters = self.search.rigid_parameters;
-            let search = Search { rigid_parameters, expand_trait_defaults: self.search.expand_trait_defaults, region_free: self.search.region_free, ..Search::default() };
+            let search = Search { rigid_parameters, expand_trait_defaults: self.search.expand_trait_defaults,
+                region_free: self.search.region_free, future_layout: self.search.future_layout, ..Search::default() };
             let mut sub = Cx { db: self.db, p: self.p, search, steps: 0, strict: true, rigid_env: rigid_parameters.is_some(), norm_depth: self.norm_depth + 1 };
+            if tr == Some("Future") && !self.db.user.contains("Future") && has_assoc(self.p, st, 0) {
+                // Matching binds the plain parameters first. The projected arguments must
+                // then match the actual self type, including their associated type values.
+                if !self.search.region_free {
+                    return None;
+                }
+                if sub.isubst(st, &sol, 0)? != t {
+                    continue;
+                }
+            }
             if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
                 return None;
             }
             let mut proven = Vec::new();
-            if sol.contains(&None)
-                && let Some(tr) = tr
-                && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item))
+            let incomplete = sol.contains(&None);
+            if let Some(tr) = tr
+                && (incomplete && self.db.callable_signatures.contains_key(&c.item)
+                    || (incomplete || self.search.region_free && tr == "Future")
+                        && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item)))
             {
                 let mut impossible = false;
                 for (index, pred) in c.body.iter().enumerate() {
-                    if !matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                    if pred.tr != "FnOnce" && !(incomplete && matches!(pred.tr.as_str(), "Fn" | "FnMut")) {
                         continue;
                     }
                     let Some(subject) = sub.isubst(pred.ty, &sol, 0) else { continue };
@@ -4531,9 +4995,7 @@ impl Cx<'_> {
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'')
-                    || self.search.rigid_parameters.is_none() && !self.search.region_free && self.db.lt_traits.contains(&pred.tr)
-                {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'') {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
@@ -4544,7 +5006,14 @@ impl Cx<'_> {
                     if !self.p.has_param(*formal) || self.p.mentions_assoc(*formal) || self.isubst(*formal, sol, 0).is_some() {
                         continue;
                     }
-                    if let Some((actual, _)) = self.normalize_binding(subject, name, &pred.tr, Some(&args)) {
+                    let projection = if self.search.rigid_parameters.is_none() && !self.search.region_free
+                        && self.db.lt_traits.contains(&pred.tr)
+                    {
+                        self.closed_fn_binding(subject, name, &pred.tr, &args)
+                    } else {
+                        self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
+                    };
+                    if let Some(actual) = projection {
                         let mut inferred = sol.to_vec();
                         if mtch(self.p, *formal, actual, &mut inferred, false, 0)
                             && self.isubst(*formal, &inferred, 0) == Some(actual)
@@ -4560,6 +5029,29 @@ impl Cx<'_> {
             }
             open = remaining;
         }
+    }
+
+    // Generic fn pointer heads are tracked for region checking even when the
+    // actual signature has no regions. A region-independent binding can still
+    // guide the type of an argument in this case.
+    fn closed_fn_binding(&self, subject: Ty, member: &str, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let Ty::Fn(sig) = subject else { return None };
+        if !args.is_empty() || !self.p.types_without_lifetimes(sig.ret, 0)
+            || !sig.params.iter().all(|&ty| self.p.types_without_lifetimes(ty, 0))
+        {
+            return None;
+        }
+        let (owner, owner_args) = self.binding_trait(subject, member, tr, args)?;
+        if !owner_args.is_empty() || !self.db.clauses.get(owner)?.iter().all(|clause| {
+            clause.head.as_deref().is_none_or(|head| {
+                head.self_slots == [crate::types::R_FN] && head.lts.is_empty() && head.trait_lts.is_empty()
+                    && head.trait_args.is_empty() && head.outlives.is_empty() && head.ty_outlives.is_empty()
+            }) && clause.body.iter().all(|pred| pred.hr.is_none() && !pred.raw.contains('\''))
+        }) {
+            return None;
+        }
+        self.normalize(subject, member, Some(owner), Some(&[]))
+            .filter(|&ty| self.p.types_without_lifetimes(ty, 0))
     }
 
     /// t under the impl's parameters' solution, its associated types normalized by the solver (not by
@@ -4682,6 +5174,17 @@ impl Cx<'_> {
             || matches!(b, "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" | "?Sized"))
     }
 
+    /// A closure trait's bound (`Fn ()`, `FnMut (u8) -> u32`), for a goal of one of the program's traits: its
+    /// supertraits are std's closure traits, so only the goal trait's impls can give the goal
+    /// (suggestions/impl-trait-with-missing-trait-bounds-in-arg.rs, `f.method()` of `f: impl Fn()` with `impl Trait
+    /// for fn()`)
+    fn closure_bound_for_user_trait(&self, b: &str, tr: &str) -> bool {
+        let b = b.trim();
+        self.db.user.contains(tr)
+            && !["Fn", "FnMut", "FnOnce"].iter().any(|n| self.db.user.contains(*n))
+            && b.find('(').is_some_and(|k| matches!(b[..k].trim_end(), "Fn" | "FnMut" | "FnOnce"))
+    }
+
     fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
         if !bound.contains('=') {
             return false;
@@ -4702,13 +5205,27 @@ impl Cx<'_> {
     /// bounds; what the rules here do not cover is `Overflow`
     fn auto_goal(&self, t: Ty, tr: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let mut stack = vec![];
-        self.auto_rec(t, tr == "Sync", predicates, &mut stack, 0)
+        let sync = tr == "Sync";
+        let answer = self.auto_rec(t, sync, predicates, &mut stack, 0);
+        // A complete proof closes any coinductive cycles it uses. An individual
+        // field checked under that proof's active assumptions cannot be cached.
+        if answer == Ans::Yes && predicates.is_empty() && let Some(layout) = self.search.future_layout {
+            layout.auto_proofs.borrow_mut().insert((t, sync));
+        }
+        answer
     }
 
     fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
         let tr = if sync { "Sync" } else { "Send" };
-        if depth > 24 {
-            return Ans::Overflow;
+        let layout = self.search.future_layout.filter(|_| predicates.is_empty());
+        if let Some(layout) = layout && layout.auto_proofs.borrow().contains(&(t, sync)) {
+            return Ans::Yes;
+        }
+        if depth > AUTO_TRAIT_DEPTH {
+            let Some(layout) = layout.filter(|layout| depth <= FUTURE_LAYOUT_AUTO_DEPTH && layout.auto_fuel.get() > 0) else {
+                return Ans::Overflow;
+            };
+            layout.auto_fuel.set(layout.auto_fuel.get() - 1);
         }
         if predicates.iter().any(|(ty, bounds)| *ty == t && bounds.iter().any(|bound| self.db.gives_auto(self.p, bound, tr) == Some(true))) {
             return Ans::Yes;
@@ -4832,6 +5349,14 @@ impl Cx<'_> {
             })
     }
 
+    /// A boxed standard error with the default object bound has a known layout.
+    /// Region checking still decides whether a value may enter that object.
+    fn layout_boxed_error(&self, ty: Ty) -> bool {
+        self.search.region_free && self.norm_depth > 0 && !self.db.user.contains("Error")
+            && matches!(ty, Ty::Box(Ty::Dyn(object)) if matches!(crate::types::dyn_autos(object).0,
+                "Error" | "std::error::Error" | "core::error::Error"))
+    }
+
     /// Standard `Into` reverses the same `From` obligation. Use only conversions
     /// we can prove from resolved types, since this can select a blanket impl.
     #[cold]
@@ -4842,7 +5367,7 @@ impl Cx<'_> {
         if source == target {
             // Equal erased references need not be the same Rust type. A rigid
             // parameter, in contrast, denotes the same type at both positions.
-            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0);
+            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0) || self.layout_boxed_error(source);
         }
         let Ty::Box(Ty::Dyn(object)) = target else { return false };
         let (error, send, sync) = crate::types::dyn_autos(object);
@@ -4906,7 +5431,18 @@ impl Cx<'_> {
         // (`()`, a scalar, `str`, or a reference to one: never a future (std's impls of Future are for its own futures,
         // `&mut F`, `Pin<P>` and `Box<F>`), nor IntoFuture (which only a future is of these): `-> impl Future {}`
         // (E0277, "`()` is not a future", impl-trait/auto-trait-leakage/auto-trait-contains-err.rs)
-        if matches!(tr, "Future" | "IntoFuture") && raw.trim() == tr && !self.db.user.contains(tr) {
+        if matches!(tr, "Future" | "IntoFuture") && raw.path_tail().is_some_and(|tail| tail.trim() == tr)
+            && !self.db.user.contains(tr)
+        {
+            if self.p.builtin_future_output(t).is_some() || matches!(t, Ty::Struct(id) if self.p.is_std_ready(id)) {
+                return Ans::Yes;
+            }
+            if tr == "Future" && self.norm_depth > 0 && self.search.region_free
+                && self.db.has_future_output_binding(self.p, t)
+                && self.normalize(t, "Output", Some("Future"), Some(&[])).is_some()
+            {
+                return Ans::Yes;
+            }
             let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
             if plain(t) || matches!(t, Ty::Ref(_, i) if plain(*i)) {
                 return Ans::No;
@@ -4932,6 +5468,46 @@ impl Cx<'_> {
             Ans::No
         } else {
             Ans::Overflow
+        }
+    }
+
+    /// Prove either an explicit implementation or the structural auto implementation.
+    fn proves_layout_unpin(&mut self, fuel: u32, t: Ty) -> bool {
+        let Some(fuel) = fuel.checked_sub(1) else {
+            return false;
+        };
+        let program = self.p;
+        match t {
+            Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Unit | Ty::Bool | Ty::Char | Ty::Never => true,
+            Ty::Array(ty, _) | Ty::Slice(ty) => self.proves_layout_unpin(fuel, *ty),
+            Ty::Dyn(bounds) => bounds.split('+').any(|bound| self.db.gives_auto(program, bound, "Unpin") == Some(true)),
+            Ty::Struct(id) => {
+                let base = program.base_of(id);
+                let instance = &program.structs[id as usize];
+                if instance.placeholder.is_some() || instance.symbolic || program.is_async_fut(id) || program.is_closure(base) {
+                    return false;
+                }
+                if program.is_prelude_pin(id) {
+                    return instance.args.iter().all(|&ty| self.proves_layout_unpin(fuel, ty));
+                }
+                match prelude_struct_name(program, base) {
+                    "Rc" | "Arc" | "AtomicPtr" | "AtomicBool" | "AtomicUsize" => return true,
+                    "Option" | "Result" | "PhantomData" => {
+                        return instance.args.iter().all(|&ty| self.proves_layout_unpin(fuel, ty));
+                    }
+                    _ => {}
+                }
+                if program.impls.contains(&(base, "Unpin".into())) {
+                    return self.db.clauses.get("Unpin").into_iter().flatten().any(|clause| {
+                        self.candidate(fuel, clause, t, "Unpin", Some(&[])) == Ans::Yes
+                    });
+                }
+                let declared = program.struct_item.get(base as usize).is_some_and(|&item| item < program.prelude_from);
+                (declared || program.is_tuple(base))
+                    && instance.fields.iter().chain(instance.variants.iter().flat_map(|variant| &variant.fields))
+                        .all(|field| self.proves_layout_unpin(fuel, field.1))
+            }
+            _ => t.is_int() || t.is_float(),
         }
     }
 }
@@ -4984,6 +5560,26 @@ pub fn standard_borrows(p: &Program, key: Ty, query: Ty) -> bool {
         (Some(StandardBorrowView::CStr), Ty::Struct(id)) => prelude_struct_name(p, id) == "CStr",
         _ => false,
     }
+}
+
+fn borrow_mut_view(p: &Program, receiver: Ty) -> Option<StandardBorrowView> {
+    match receiver {
+        Ty::Ref(true, _) | Ty::Box(_) | Ty::Array(..) => borrow_view(p, receiver),
+        Ty::Struct(id) if matches!(prelude_struct_name(p, id), "String" | "Vec") => borrow_view(p, receiver),
+        _ => None,
+    }
+}
+
+pub fn standard_borrows_mutably(p: &Program, receiver: Ty, target: Ty) -> bool {
+    match (borrow_mut_view(p, receiver), target) {
+        (Some(StandardBorrowView::Exact(found)), target) => found == target,
+        (Some(StandardBorrowView::SliceOf(found)), Ty::Slice(element)) => found == *element,
+        _ => false,
+    }
+}
+
+pub fn has_standard_borrow_mut_view(p: &Program, receiver: Ty) -> bool {
+    borrow_mut_view(p, receiver).is_some()
 }
 
 /// An open Borrow goal is solved by the reflexive impl when no other impl can match.
@@ -5128,6 +5724,14 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                 _ => false,
             }
         }
+        (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
+            let mut inferred = sol.to_vec();
+            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+                return false;
+            }
+            sol.copy_from_slice(&inferred);
+            true
+        }
         // (a goal's i32 / f64 may be an integer / float literal zustc defaulted before an impl could choose its type
         // (`f(0, 2)` with `impl A<isize> for isize`): it matches any integer / float, the goal weakened)
         (_, Ty::I32) if lenient && pt.is_int() => true,
@@ -5152,6 +5756,14 @@ mod tests {
             summaries.push(crate::ast_summary::parse_and_summarize(source, item, owner.as_ref()).unwrap());
         }
         Program::build_with(&items, &mut summaries, false, user_items.min(items.len())).unwrap()
+    }
+
+    #[test]
+    fn trait_predicates_read_qualified_paths_from_macro_tokens() {
+        let p = program("");
+        let predicate = pred_of(&p, Ty::U8, "core :: future :: Future", &[]).unwrap();
+        assert_eq!(predicate.tr, "Future");
+        assert_eq!(predicate.args.as_deref(), Some(&[][..]));
     }
 
     #[test]

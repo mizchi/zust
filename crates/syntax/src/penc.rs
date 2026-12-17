@@ -254,6 +254,18 @@ impl<T: PEnc> PEnc for std::sync::Arc<T> {
     }
 }
 
+impl<T: PEnc> PEnc for std::ops::Range<T> {
+    fn penc(&self, w: &mut Vec<u8>) {
+        self.start.penc(w);
+        self.end.penc(w);
+    }
+    fn pdec(r: &mut PRd) -> Option<Self> {
+        let start = T::pdec(r)?;
+        let end = T::pdec(r)?;
+        Some(start..end)
+    }
+}
+
 impl<T: PEnc> PEnc for std::sync::Mutex<T> {
     fn penc(&self, w: &mut Vec<u8>) {
         self.lock().unwrap().penc(w)

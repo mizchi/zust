@@ -2,6 +2,42 @@
 //! acg (type checking and code generation) only records instructions into a Recorder; turning them into machine code is done by the backend (minclif / Cranelift),
 //! which replays the record. check (LSP) discards the record without a backend. Depends on no external crates (zustc itself can compile it)
 
+/// The relocation symbol for a Wasm function imported from a named module.
+pub fn wasm_import_symbol(module: &str, name: &str) -> String {
+    format!("\0{}:{module}{name}", module.len())
+}
+
+/// Decode a module-qualified relocation symbol, or import an ordinary symbol from env.
+pub fn wasm_import_name(symbol: &str) -> (&str, &str) {
+    let qualified = symbol.strip_prefix('\0').and_then(|encoded| {
+        let (length, name) = encoded.split_once(':')?;
+        name.split_at_checked(length.parse().ok()?)
+    });
+    qualified.unwrap_or(("env", symbol))
+}
+
+const WASM_EXPORT_PREFIX: &str = "\0export:";
+
+/// The private linker symbol of an export wrapper. In-module calls keep using the original symbol.
+pub fn wasm_export_symbol(name: &str) -> String {
+    format!("{WASM_EXPORT_PREFIX}{name}")
+}
+
+pub fn wasm_export_name(symbol: &str) -> Option<&str> {
+    symbol.strip_prefix(WASM_EXPORT_PREFIX)
+}
+
+pub const WASM_STD_WRITE: &str = "\0runtime:write";
+pub const WASM_STD_PUTCHAR: &str = "\0runtime:putchar";
+pub const WASM_STD_FLUSH: &str = "\0runtime:fflush";
+pub const WASM_STD_EXIT: &str = "\0runtime:exit";
+pub const WASM_STD_ABORT: &str = "\0runtime:abort";
+
+/// The conventional host symbol for a call from the compiler's standard library.
+pub fn wasm_runtime_host_name(symbol: &str) -> Option<&str> {
+    symbol.strip_prefix("\0runtime:")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Type {
     I8,

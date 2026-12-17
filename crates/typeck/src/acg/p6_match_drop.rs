@@ -648,7 +648,12 @@ impl Cx<'_> {
                     // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
                     // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
                     let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
-                    let (c, ct) = self.expr(c, Some(Ty::Bool))?;
+                    // A guard's condition borrows while it runs. The match result
+                    // can borrow only from the arm that produces it.
+                    self.bk_frame();
+                    let condition = self.expr(c, Some(Ty::Bool));
+                    self.bk_frame_end_quiet();
+                    let (c, ct) = condition?;
                     self.same(SP, ct, Ty::Bool)?;
                     if c.is_some() {
                         self.drop_temps(t0);
@@ -949,6 +954,7 @@ impl Cx<'_> {
             is_block: false,
             depth: self.scopes.len() - 1,
             temps: t0,
+            borrow_temps: bk_t0,
             no_value: Some(kind),
         });
         let (_, bt) = self.block(body, Some(Ty::Unit))?;
@@ -1082,7 +1088,7 @@ impl Cx<'_> {
                 Place::Var(v, Ty::Ref(m, i)) if i.is_dst_struct() => (self.b.use_var(v), m, *i),
                 Place::Mem(a, o, Ty::Ref(m, i)) if i.is_dst_struct() => (self.addr_plus(a, o), m, *i),
                 Place::Var(v, Ty::Ref(m, i)) => (self.b.use_var(v), m, *i),
-                Place::Mem(a, o, Ty::Ref(m, i)) => (self.b.ins().load(PTR, mf(), a, o), m, *i),
+                Place::Mem(a, o, Ty::Ref(m, i)) => (self.load_pointer_word(a, o), m, *i),
                 _ => return (p, mode),
             };
             mode = match mode {
@@ -1097,11 +1103,11 @@ impl Cx<'_> {
     /// field is at the data address + off; the tail is a pair of its own (its address, the same length or vtable).
     /// A tail that is (or ends in) `dyn Tr` is placed by the concrete type's alignment, which the vtable holds
     pub(crate) fn dst_field(&mut self, a: Value, o: i32, sid: u32, fty: Ty, off: u32) -> Place {
-        let data = self.b.ins().load(PTR, mf(), a, o);
+        let data = self.load_pointer_word(a, o);
         if !fty.is_unsized() {
             return Place::Mem(data, off as i32, fty);
         }
-        let meta = self.b.ins().load(types::I64, mf(), a, o + 8);
+        let meta = self.load_fat_metadata(a, o);
         let p = self.dst_tail_addr(data, meta, sid, fty, off);
         Place::Mem(self.make_fat_v(p, meta), 0, fty)
     }
@@ -2022,7 +2028,7 @@ impl Cx<'_> {
                     }
                     Pat::Struct(..) => {
                         let fields = self.struct_pat_fields(pat, p, Some(fail))?;
-                        for (sub, fp) in fields {
+                        for (_, sub, fp) in fields {
                             self.pat_test(sub, fp, fail)?;
                         }
                         Ok(())
@@ -2099,14 +2105,13 @@ impl Cx<'_> {
             // (a `&[T]` / `&str` / `&Foo<[T]>` in memory is the (pointer, length) pair itself: the place of the
             // unsized value is that pair)
             Place::Mem(a, o, Ty::Ref(m, i)) if i.is_unsized() => (Place::Mem(a, o, *i), m),
-            Place::Mem(a, o, Ty::Ref(m, i)) => (Place::Mem(self.b.ins().load(PTR, mf(), a, o), 0, *i), m),
+            Place::Mem(a, o, Ty::Ref(m, i)) => (Place::Mem(self.load_pointer_word(a, o), 0, *i), m),
             p => (p, false),
         }
     }
 
-    /// `S { a, b: p, .. }` / `E::V { a, .. }` の各フィールドの (サブパターン, place)。
-    /// fail があればバリアントの判定もする
-    pub(crate) fn struct_pat_fields<'e>(&mut self, ps: &'e Pat, p: Place, fail: Option<Block>) -> R<Vec<(&'e Pat, Place)>> {
+    /// Field indices, subpatterns, and places for `S { a, b: p, .. }` or `E::V { a, .. }`.
+    fn struct_pat_fields<'e>(&mut self, ps: &'e Pat, p: Place, fail: Option<Block>) -> R<Vec<(usize, &'e Pat, Place)>> {
         let Pat::Struct(path, pfields, has_rest) = ps else {
             return err(SP, "internal: struct_pat_fields on a non-struct pattern");
         };
@@ -2127,7 +2132,7 @@ impl Cx<'_> {
         };
         let mut out = vec![];
         for (index, (fid, fpat)) in pfields.iter().enumerate() {
-            let Some(&(_, fty, off)) = fields.iter().find(|f| f.0 == *fid) else {
+            let Some((field, &(_, fty, off))) = fields.iter().enumerate().find(|(_, f)| f.0 == *fid) else {
                 // (E0026 at the field: its subpattern's line where it has one (`state: 0`), else the path's)
                 let at = match fpat {
                     Pat::Lit(e) | Pat::Range(Some(e), ..) | Pat::Range(None, Some(e), _) => crate::parse::expr_pos(e),
@@ -2143,7 +2148,7 @@ impl Cx<'_> {
             {
                 return Err(self.at(path.pos, format!("field `{fid}` bound multiple times in the pattern (E0025)")));
             }
-            out.push((fpat, self.field_place(p, fty, off)?));
+            out.push((field, fpat, self.field_place(p, fty, off)?));
         }
         // (a union's pattern names exactly one field, without `..`; matching the field reads it, which needs `unsafe`
         // (E0133), unless its pattern is `_` (or `_ | _`). The pattern's shape is the type check's, before E0133)
@@ -2162,7 +2167,7 @@ impl Cx<'_> {
                     _ => false,
                 }
             }
-            if self.unsafe_ok == 0 && self.user_code && !wild(out[0].0) {
+            if self.unsafe_ok == 0 && self.user_code && !wild(out[0].1) {
                 return Err(self.at(path.pos, "access to union field is unsafe and requires unsafe function or block (E0133)".into()));
             }
             return Ok(out);
@@ -2809,8 +2814,6 @@ impl Cx<'_> {
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
                 self.rg_pat_lifetimes(spath);
-                // (the borrow check follows the parts by their names, as for a tuple struct's (`S { x: ax, .. } = a`
-                // moves a.x); the region check does not)
                 let var = self.variant_on_record(spath, p.ty());
                 if let (Some((sid, vi)), Place::Mem(a, o, _)) = (var, p) {
                     self.pat_vars.push((Some(a), o, sid, vi));
@@ -2820,19 +2823,27 @@ impl Cx<'_> {
                 // (a union's field is marked, as an expression's is (borrowck::UNION_FIELD): a loan of `u.a` by
                 // `U { a: ref x }` overlaps a write to `u.a` or `u.b`)
                 let union = matches!(p.ty(), Ty::Struct(sid) if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name));
-                let rs = self.rg.pat.take();
+                let track_fields = self.rg.pat.is_some() && !union && matches!(p.ty(), Ty::Struct(_));
+                let saved_regions = if track_fields { None } else { self.rg.pat.take() };
                 let r = (|| {
                     let parts = self.struct_pat_fields(pat, p, None)?;
-                    for ((fname, _), (sub, fp)) in fps.iter().zip(parts) {
+                    for ((fname, _), (field, sub, fp)) in fps.iter().zip(parts) {
                         let uname = format!("{}{fname}", borrowck::UNION_FIELD);
                         let saved = self.bk_pat_field(deref, vname.as_deref(), if union { &uname } else { fname });
+                        let regions = track_fields.then(|| self.rg_pat_field(p.ty(), var.map(|(_, vi)| vi), field));
                         let r = self.pat_bind(sub, fp, mode);
+                        if let Some((tree, referent)) = regions {
+                            self.rg.pat = tree;
+                            self.rg.pat_ref = referent;
+                        }
                         self.bk.pat_path = saved;
                         r?;
                     }
                     Ok(())
                 })();
-                self.rg.pat = rs;
+                if !track_fields {
+                    self.rg.pat = saved_regions;
+                }
                 r
             }
             _ => err(SP, "unsupported pattern"),
@@ -3026,8 +3037,8 @@ impl Cx<'_> {
     /// `&Vec<T>` (アドレス a) → `&[T]`、`&String` → `&str` の fat pointer
     pub(crate) fn deref_to_slice(&mut self, a: Value, sid: u32, m: bool) -> Option<(Value, Ty)> {
         if let Some((po, lo, e)) = self.vec_fields(sid) {
-            let p = self.b.ins().load(PTR, mf(), a, po as i32);
-            let n = self.b.ins().load(types::I64, mf(), a, lo as i32);
+            let p = self.load_pointer_word(a, po as i32);
+            let n = self.load_pointer_word(a, lo as i32);
             return Some((self.make_fat_v(p, n), Ty::Ref(m, intern(Ty::Slice(intern(e))))));
         }
         let sd = &self.prog.structs[sid as usize];
@@ -4610,12 +4621,12 @@ impl Cx<'_> {
         match t {
             Ty::Box(Ty::Dyn(tr)) => {
                 // 中身の型は vtable の drop 欄が知っている。data が 0 ならムーブ済み
-                let data = self.b.ins().load(PTR, mf(), p, 0);
+                let data = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(data, live, &[], out, &[]);
                 self.b.switch_to_block(live);
-                let vt = self.b.ins().load(PTR, mf(), p, 8);
+                let vt = self.load_fat_metadata(p, 0);
                 let idx = self.vtable_drop_index(tr);
                 let dfn = self.b.ins().load(PTR, mf(), vt, 8 * idx as i32);
                 let call = self.b.create_block();
@@ -4634,13 +4645,13 @@ impl Cx<'_> {
             }
             Ty::Box(Ty::Slice(e)) => {
                 // (pointer, length): each element, then the allocation. A null pointer is moved out
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 if self.needs_drop(**e) {
-                    let n = self.b.ins().load(types::I64, mf(), p, 8);
+                    let n = self.load_fat_metadata(p, 0);
                     let (size, _) = self.prog.size_align(**e);
                     let i = self.b.declare_var(types::I64);
                     let z = self.b.ins().iconst(types::I64, 0);
@@ -4668,19 +4679,19 @@ impl Cx<'_> {
             }
             // (a box of a struct with an unsized tail: (pointer, length or vtable), as `Box<[T]>` / `Box<dyn Tr>`)
             Ty::Box(inner) if inner.is_dst_struct() => {
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
-                let meta = self.b.ins().load(types::I64, mf(), p, 8);
+                let meta = self.load_fat_metadata(p, 0);
                 self.drop_dst_struct(ptr, meta, *inner)?;
                 self.free(ptr);
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }
             Ty::Box(inner) => {
-                let ptr = self.b.ins().load(PTR, mf(), p, 0);
+                let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
                 self.b.ins().brif(ptr, live, &[], out, &[]);
@@ -4716,19 +4727,19 @@ impl Cx<'_> {
             // (`drop_in_place::<dyn Tr>(p)` / `::<[T]>(p)`, an Rc's or Arc's value: p is the address of the (data,
             // metadata) pair; the value is dropped where it is, its memory is not freed)
             Ty::Dyn(tr) => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let vt = self.b.ins().load(PTR, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let vt = self.load_fat_metadata(p, 0);
                 self.vtable_drop_call(vt, tr.as_str(), data);
             }
             Ty::Slice(e) => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let n = self.b.ins().load(types::I64, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let n = self.load_fat_metadata(p, 0);
                 self.drop_elems(data, n, *e);
             }
             // (`drop_in_place::<Wrap<[T]>>(p)`: p is the address of the (data, metadata) pair)
             Ty::Struct(_) if t.is_dst_struct() => {
-                let data = self.b.ins().load(PTR, mf(), p, 0);
-                let meta = self.b.ins().load(types::I64, mf(), p, 8);
+                let data = self.load_pointer_word(p, 0);
+                let meta = self.load_fat_metadata(p, 0);
                 self.drop_dst_struct(data, meta, t)?;
             }
             Ty::Struct(sid) => {

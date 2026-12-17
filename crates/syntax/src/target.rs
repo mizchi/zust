@@ -10,8 +10,7 @@ pub enum Target {
     X86_64Linux,
     /// aarch64-unknown-linux-gnu: the Cranelift backend only (minclif writes x86-64)
     Aarch64Linux,
-    /// wasm32-unknown-unknown. `target_pointer_width` stays "64": zustc's wasm32 output keeps 64-bit pointers and
-    /// usize
+    /// wasm32-unknown-unknown, with 32-bit values stored in linear memory.
     Wasm32,
 }
 
@@ -46,6 +45,10 @@ impl Target {
         self == Target::Wasm32
     }
 
+    pub fn pointer_size(self) -> u32 {
+        if self.is_wasm() { 4 } else { 8 }
+    }
+
     /// An AArch64 target: Cranelift's AArch64 backend and AArch64 relocations
     pub fn is_aarch64(self) -> bool {
         self == Target::Aarch64Linux
@@ -76,7 +79,7 @@ impl Target {
             "target_arch" => val == self.arch(),
             "target_env" => val == self.env(),
             "target_vendor" => val == "unknown",
-            "target_pointer_width" => val == "64",
+            "target_pointer_width" => val == if self.is_wasm() { "32" } else { "64" },
             "target_endian" => val == "little",
             "panic" => val == self.panic(),
             "target_has_atomic" => matches!(val, "8" | "16" | "32" | "64" | "ptr"),

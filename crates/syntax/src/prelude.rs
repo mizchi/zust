@@ -100,6 +100,11 @@ fn iter_chain(src: &str) -> bool {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
+            // (a block's value, `-> impl DoubleEndedIterator<Item = T> { v.into_iter() }`: the iterator is what the fn
+            // returns, and its type is only the library's)
+            if j < b.len() && b[j] == b'}' {
+                return true;
+            }
             if j < b.len() && b[j] == b';' {
                 let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
                 // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
@@ -2307,9 +2312,17 @@ impl ByteIdx {
             .filter(|(_, b)| indexed_byte(**b))
             .min_by_key(|(_, b)| self.start[**b as usize + 1] - self.start[**b as usize])?;
         let ps = &self.pos[self.start[*b as usize] as usize..self.start[*b as usize + 1] as usize];
+        let check_offset = if j == 0 { pat.len() - 1 } else { 0 };
         Some(ps.iter().any(|&p| {
             let p = p as usize;
-            p >= j && src.len() - (p - j) >= pat.len() && &src[p - j..p - j + pat.len()] == pat && accept(p - j)
+            if p < j {
+                return false;
+            }
+            let start = p - j;
+            src.len() - start >= pat.len()
+                && src[start + check_offset] == pat[check_offset]
+                && &src[start..start + pat.len()] == pat
+                && accept(start)
         }))
     }
 }
@@ -3646,7 +3659,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
-    if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
+    let expects_vec = need.contains("Vec") || (need.contains("String") && need.contains("from_utf8"));
+    if need.contains(VEC_FROM) || expects_vec && (need.contains("into") || sc.has("From")) {
         need.extend(["Vec", "with_capacity", "push", "to_vec", "__exr_slice_to_vec", "as_bytes", "into_bytes"]);
     }
     if sc.has("Cow") {
@@ -4363,8 +4377,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["as_str", "as_mut_str"]);
     }
     // (a str trait's method called on a String, `s.custom_len()` with `impl Ext for str`, or an OsString's
-    // to_string_lossy: acg calls it on `s.as_str()` (#256))
-    if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str")) {
+    // to_string_lossy: acg calls it on `s.as_str()` (#256). And an impl for a reference to str, `impl Foo for &str`
+    // under a blanket `impl<T: Foo> Bar for T`: `s.bar()` is `(&*s).bar()`)
+    if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str") || sc.has(" str {")) {
         need.insert("as_str");
     }
     // A collect into String uses push_str when the elements are &str / String
@@ -5232,10 +5247,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if str_methods && need.contains("String") {
             changed |= need.insert("as_str");
         }
+        // (`s.as_ref()` of a String, as `&str`: acg rewrites it to `s.as_str()` (as_ref_rewrite))
+        if need.contains("String") && need.contains("as_ref") {
+            changed |= need.insert("as_str");
+        }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
-        if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase") || need.contains("__exr_slice_bound_pair")) {
+        if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")
+            || need.contains("__exr_slice_bound_pair") || need.contains("borrow_mut"))
+        {
             changed |= need.insert("as_mut_str");
+        }
+        if need.contains("Vec") && need.contains("borrow_mut") {
+            changed |= need.insert("as_mut_slice");
         }
         if !as_mut_gate && need.contains("String") && need.contains("as_mut") {
             as_mut_gate = true;

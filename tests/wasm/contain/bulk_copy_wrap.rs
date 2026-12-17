@@ -2,7 +2,7 @@
 //! does, and traps.
 fn main() {
     let src = [7u8; 16];
-    let dst = std::hint::black_box((1usize << 32) + 4096 + 64) as *mut u8;
+    let dst = std::hint::black_box((1u64 << 32) + 4096 + 64) as *mut u8;
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, 16) };
     println!("after");
 }

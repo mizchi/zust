@@ -58,12 +58,30 @@ DOC = os.path.join(ROOT, "CRATES_SUPPORT.md")
 TODO = os.path.join(ROOT, "TODO.md")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
 TARGET = "x86_64-unknown-linux-gnu"
+WASM_TARGET = "wasm32-unknown-unknown"
+WASM_CONSUMERS = ("js-sys", "wasm-bindgen", "wit-bindgen")
+LINUX_CONSUMERS = {
+    "r-efi": 'pub fn guid_tail() -> u8 {\n'
+             '    let guid = r_efi::base::Guid::from_fields(0, 0, 0, 0, 0, &[10, 11, 12, 13, 14, 15]);\n'
+             '    guid.as_fields().5[5]\n}\n',
+    "wasm-bindgen-shared": 'pub fn export_name() -> String {\n'
+                           '    wasm_bindgen_shared::struct_function_export_name("Widget", "open")\n}\n',
+    "windows-link": 'windows_link::link!("c" "C" fn abs(value: i32) -> i32);\n'
+                    'pub fn absolute(value: i16) -> i32 {\n'
+                    '    let function: abs = abs;\n'
+                    '    unsafe { function(i32::from(value)) }\n}\n',
+    "windows-result": 'pub fn succeeded(code: i32) -> bool {\n'
+                      '    windows_result::HRESULT(code).is_ok()\n}\n',
+    "windows-strings": 'pub fn round_trip(input: &str) -> String {\n'
+                       '    let wide = windows_strings::HSTRING::from(input);\n'
+                       '    format!("{}", wide.display())\n}\n',
+}
 TIMEOUT = 900
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
-# (crates for another platform: built on Linux they are empty or fail as rustc's build would; listed, not probed)
+# Platform-specific crates are skipped unless the survey has a probe for their target.
 OTHER_PLATFORM = re.compile(r"^(windows|winapi|core-foundation|security-framework|r-efi|wasi|wasip|redox_|wasm-bindgen|js-sys|"
                             r"web-sys|wit-bindgen|objc|android|ndk|hermit-abi|libredox|cocoa|io-kit)")
-STATUSES = ["builds", "build-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
+STATUSES = ["builds", "build-fail", "runtime-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
 
 
 def panic_of(code, err):
@@ -208,7 +226,7 @@ def cmd_list(a):
     for c in top:
         name = c["name"]
         cat = known.get(name) or category_of(name, api(f"crates/{name}")["crate"].get("categories") or [])
-        kind = "other-platform" if OTHER_PLATFORM.match(name) else "lib"
+        kind = "other-platform" if name not in LINUX_CONSUMERS and OTHER_PLATFORM.match(name) else "lib"
         rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
                      kind, cat, ""])
     top_rows = {row[1]: row for row in rows}
@@ -240,22 +258,32 @@ def dir_of(r):
     return re.sub(r"[^A-Za-z0-9_-]+", "-", r["id"]).strip("-")
 
 
-def probe_manifest(r, member=False):
+def wasm_profile(row):
+    return row["name"] in WASM_CONSUMERS and not row["features"]
+
+
+def probe_dependency(r):
     fs = [f for f in r["features"].split(",") if f]
     dep = f'"={r["version"]}"'
     if fs:
         on = [f for f in fs if f != "-default"]
         dep = (f'{{ version = "={r["version"]}"' + (", default-features = false" if "-default" in fs else "") +
                (f', features = [{", ".join(chr(34) + f + chr(34) for f in on)}]' if on else "") + " }")
+    return f'{r["name"]} = {dep}\n'
+
+
+def probe_manifest(r, member=False, cdylib=False):
+    crate_type = 'crate-type = ["cdylib"]\n' if cdylib else ""
     return (f'[package]\nname = "probe-{dir_of(r)}"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
-            f'[lib]\npath = "lib.rs"\n\n[dependencies]\n{r["name"]} = {dep}\n' + ("" if member else "\n[workspace]\n"))
+            f'[lib]\npath = "lib.rs"\n{crate_type}\n[dependencies]\n{probe_dependency(r)}' + ("" if member else "\n[workspace]\n"))
 
 
 def cmd_lock(a):
     work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
     ws = os.path.join(work, "lock")
     shutil.rmtree(ws, ignore_errors=True)
-    rows = [r for r in read_list() if r["kind"] != "other-platform"]
+    rows = [r for r in read_list() if r["kind"] != "other-platform"
+            or wasm_profile(r)]
     members = []
     for r in rows:
         d = os.path.join(ws, dir_of(r))
@@ -399,27 +427,46 @@ def run_tests(r, src_dir, work, jobs):
 
 def probe(r, work, jobs, tests):
     t0 = time.time()
-    d = os.path.join(work, "probes", dir_of(r))
+    wasm = wasm_profile(r)
+    name = r["name"]
+    d = Path(work) / "probes" / (f"wasm32-{name}" if wasm else dir_of(r))
     shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    open(os.path.join(d, "Cargo.toml"), "w").write(probe_manifest(r))
-    open(os.path.join(d, "lib.rs"), "w").write("")
-    shutil.copy(LOCK, os.path.join(d, "Cargo.lock"))
+    d.mkdir(parents=True)
+    (d / "Cargo.toml").write_text(probe_manifest(r, cdylib=wasm and name != "js-sys"))
+    source = d / "lib.rs"
+    if wasm and name == "wit-bindgen":
+        shutil.copy(Path(HERE) / "wit_bindgen_guest.rs", source)
+    elif wasm and name == "wasm-bindgen":
+        source.write_text('use wasm_bindgen::prelude::*;\n#[wasm_bindgen]\n'
+                          'pub fn increment(value: u32) -> u32 { value + 1 }\n')
+    elif wasm:
+        source.write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
+    else:
+        source.write_text(LINUX_CONSUMERS.get(name, ""))
+    shutil.copy(LOCK, d / "Cargo.lock")
     out = base(r, status=None, graph=0, lines=0, seconds=0)
     packages = {}
     try:
-        probe_in(r, d, work, jobs, tests, out, packages)
+        probe_in(r, d, work, min(2, jobs) if wasm else jobs, tests and not wasm, out, packages)
+        if wasm and name == "wit-bindgen" and out["status"] == "builds":
+            module = d / "target" / "zust" / WASM_TARGET / "debug" / "probe_wit_bindgen.wasm"
+            code, _, err, _ = sh(["node", str(Path(HERE) / "wit_bindgen_guest.mjs"), str(module)], cwd=d)
+            (d / "run.log").write_text(err)
+            if code != 0:
+                first = next((line for line in err.splitlines() if "Error" in line), err.strip())
+                out.update(status="timeout" if code is None else "runtime-fail",
+                           first_error=first[:300])
     finally:
         # (what zago compiled is not kept; the logs are)
-        shutil.rmtree(os.path.join(d, "target"), ignore_errors=True)
+        shutil.rmtree(d / "target", ignore_errors=True)
         out["seconds"] = round(time.time() - t0, 1)
     return out, packages
-
 
 def probe_in(r, d, work, jobs, tests, out, packages):
     name = r["name"]
     # (cargo drops what this probe does not use from the shared lock, and keeps the versions)
-    code, meta, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=d)
+    target = out.get("target", TARGET)
+    code, meta, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", target], cwd=d)
     if code != 0:
         out.update(status="fetch-fail", first_error=(err.strip().splitlines() or [""])[-1][:300])
         return
@@ -440,7 +487,10 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         packages[key(p)] = dict(name=p["name"], version=p["version"], errors=None, unchecked=None,
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
-    code, _, err, _ = sh([ZAGO, "check", "-j", str(jobs)], cwd=d, env=env)
+    flags = ["-j", str(jobs)]
+    if target == WASM_TARGET:
+        flags += ["--offline", "--locked", "--target", target, "--proc-macro-compiler", "rustc"]
+    code, _, err, _ = sh([ZAGO, "check", *flags], cwd=d, env=env)
     (Path(d) / "check.log").write_text(err)
     if code is None:
         out.update(status="timeout", first_error="zago check: " + err)
@@ -477,7 +527,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
             first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
         out.update(status="graph-fail", first_error=first[:300])
     else:
-        code, _, err, _ = sh([ZAGO, "build", "-j", str(jobs)], cwd=d, env=env)
+        code, _, err, _ = sh([ZAGO, "build", *flags], cwd=d, env=env)
         (Path(d) / "build.log").write_text(err)
         if code == 0:
             out["status"] = "builds"
@@ -518,17 +568,24 @@ def merge_package(packages, k, v):
 
 def base(r, **kw):
     """a crate's row of results.json, before or without its probe"""
-    return dict(id=r["id"], name=r["name"], version=r["version"], rank=r["rank"], downloads=r["downloads"], kind=r["kind"],
-                category=r["category"], features=r["features"], status="skipped", errors=0, first_error="",
-                blocked_by=[]) | kw
+    out = dict(id=r["id"], name=r["name"], version=r["version"], rank=r["rank"], downloads=r["downloads"], kind=r["kind"],
+               category=r["category"], features=r["features"], status="skipped", errors=0, first_error="",
+               blocked_by=[])
+    if wasm_profile(r):
+        out.update(kind="lib", target=WASM_TARGET)
+    elif r["name"] in LINUX_CONSUMERS:
+        out["target"] = TARGET
+    return out | kw
 
 
 def run_probes(rows, work, parallel, tests):
     crates, packages = {}, {}
-    todo = [r for r in rows if r["kind"] != "other-platform"]
+    todo = []
     for r in rows:
-        if r["kind"] == "other-platform":
+        if r["kind"] == "other-platform" and not wasm_profile(r):
             crates[r["id"]] = base(r)
+        else:
+            todo.append(r)
     jobs = max(1, (os.cpu_count() or 2) // parallel)
     t0 = time.time()
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
@@ -559,6 +616,45 @@ def survey_work(path):
     return work
 
 
+def verify_proc_macro_consumers(rows, work):
+    """Exercise the remaining catalog proc macros and representative uses of Syn and Quote."""
+    features = {"async-trait": "", "quote": "", "strum": "derive", "strum_macros": "", "syn": "full",
+                "time": "macros", "time-macros": ""}
+    defaults = {r["name"]: r for r in rows if not r["features"]}
+    missing = features.keys() - defaults.keys()
+    if missing:
+        sys.exit("Proc macro consumer dependencies missing from crates.tsv: " + ", ".join(sorted(missing)))
+    dependencies = "".join(probe_dependency(defaults[name] | {"features": selected}) for name, selected in features.items())
+
+    with tempfile.TemporaryDirectory(prefix="proc-macro-consumers-", dir=work) as scratch:
+        package = Path(scratch)
+        (package / "src").mkdir()
+        shutil.copy(Path(HERE) / "proc_macro_consumers.rs", package / "src/main.rs")
+        shutil.copy(LOCK, package / "Cargo.lock")
+        (package / "Cargo.toml").write_text(
+            '[package]\nname = "survey-proc-macro-consumers"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
+            f'[dependencies]\n{dependencies}\n[workspace]\n')
+        code, _, err, _ = sh(["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET], cwd=package)
+        if code != 0:
+            sys.exit(f"Proc macro consumer dependency resolution failed:\n{err}")
+        code, out, err, _ = sh([ZAGO, "run", "--locked", "--proc-macro-compiler", "zustc"],
+                               cwd=package, env={"CARGO_TARGET_DIR": str(package / "target")})
+        if code != 0:
+            sys.exit(f"Proc macro consumers failed (exit {code}):\n{out}{err}")
+    print("Macro consumers: async-trait, quote, strum_macros, syn, time-macros passed.")
+
+
+def verify_wasm_consumer(rows, work, name):
+    """Require the default Wasm profile until the survey adds it to the baseline."""
+    row = next((row for row in rows if row["name"] == name and wasm_profile(row)), None)
+    if row is None:
+        sys.exit(f"Protected {WASM_TARGET} {name} profile missing from crates.tsv")
+    result, _ = probe(row, work, 2, False)
+    if result["status"] != "builds":
+        sys.exit(f"Wasm {name} {result['status']}: {result['first_error']}")
+    print(f"Wasm consumer: {name} {row['version']} builds for {WASM_TARGET}.")
+
+
 def cmd_verify(a):
     required = ratchet.read(PASSING)
     if a.base is not None:
@@ -567,7 +663,8 @@ def cmd_verify(a):
             sys.exit("Previously protected profiles removed from passing.txt: " + ", ".join(sorted(dropped)))
     if not required:
         sys.exit("No crate profiles are protected by passing.txt")
-    rows = [r for r in read_list() if ratchet.profile(r) in required]
+    catalog = read_list()
+    rows = [r for r in catalog if ratchet.profile(r) in required]
     missing = required - {ratchet.profile(r) for r in rows}
     if missing:
         sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
@@ -575,9 +672,14 @@ def cmd_verify(a):
         duplicates = sorted(value for value, count in collections.Counter(map(key, rows)).items() if count > 1)
         if duplicates:
             sys.exit(f"Duplicate protected {label} in crates.tsv: " + ", ".join(duplicates))
-    crates, _, _ = run_probes(rows, survey_work(a.work), a.parallel, False)
+    work = survey_work(a.work)
+    crates, _, _ = run_probes(rows, work, a.parallel, False)
     if not ratchet.report(required, crates):
         raise SystemExit(1)
+    verify_proc_macro_consumers(catalog, work)
+    for name in WASM_CONSUMERS:
+        if name not in required:
+            verify_wasm_consumer(catalog, work, name)
 
 
 def cmd_run(a):
@@ -851,13 +953,14 @@ def write_report(res, history):
          f"downloads and {len(allc) - res.get('top', len(allc))} more ([crates.tsv](cratebench/survey/crates.tsv), "
          f"[extra.tsv](cratebench/survey/extra.tsv): tokio with all its features, embassy, embedded crates), each one "
          f"as the only dependency of a probe library with its default features (or the ones named), built by zago for "
-         f"x86_64 Linux. Measured {res['date']} on `{res['commit']}` "
+         f"x86_64 Linux or the Wasm target shown in the table. Measured {res['date']} on `{res['commit']}` "
          f"in {res['seconds'] // 60} min. The same data, with its history: the "
          f"[dashboard](https://mizchi.github.io/zust/crates/). How it is made: [cratebench/survey/](cratebench/survey/README.md).", "",
          "## Summary", "",
          "| status | crates | share of their downloads | meaning |", "|---|---:|---:|---|"]
     meaning = {"builds": "zago builds it and every dependency",
                "build-fail": "the check finds nothing, the build fails (code generation, linking)",
+               "runtime-fail": "the Wasm consumer builds but fails its execution check",
                "blocked": "its own code checks (or is not read), a dependency's does not",
                "errors": "zustc reports errors in its own code",
                "panic": "zago or zustc panicked (exit 101) with no error reported: a compiler bug, its message is the error",
@@ -959,6 +1062,8 @@ def write_report(res, history):
         o += ["", f"### {label}", "", "| # | crate | status | own errors | blocked by | first error |", "|---:|---|---|---:|---|---|"]
         for c in cs:
             st = c["status"]
+            if c.get("target"):
+                st += f" ({c['target']})"
             if c.get("tests"):
                 st += f" (tests: {c['tests']})"
             bb = ", ".join(c.get("blocked_by", [])[:3]) + (" …" if len(c.get("blocked_by", [])) > 3 else "")

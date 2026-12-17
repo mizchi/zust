@@ -964,6 +964,12 @@ impl<T, E> Result<T, E> {
             Err(e) => Err(f(e)),
         }
     }
+    pub fn map_or_else<U, D: FnOnce(E) -> U, F: FnOnce(T) -> U>(self, default: D, map: F) -> U {
+        match self {
+            Ok(value) => map(value),
+            Err(error) => default(error),
+        }
+    }
     pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
         match self {
             Ok(v) => f(v),
@@ -14402,7 +14408,7 @@ struct __RcHead {
 
 // (the value's offset in its box: past the two counts, at its alignment)
 fn __rc_off(align: usize) -> usize {
-    (16 + align - 1) / align * align
+    (core::mem::size_of::<__RcHead>() + align - 1) / align * align
 }
 
 // 参照カウント (単一スレッド)。弱参照は __RcWeak (std::rc::Weak)
@@ -14459,7 +14465,7 @@ impl<T: ?Sized> Rc<T> {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
         let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn clone(&self) -> Rc<T> {
         unsafe {
@@ -14496,6 +14502,15 @@ impl<T: ?Sized> Rc<T> {
     }
     pub fn as_ptr(this: &Rc<T>) -> *const T {
         this.p as *const T
+    }
+    pub fn into_raw(this: Rc<T>) -> *const T {
+        let ptr = this.p as *const T;
+        __core_forget(this);
+        ptr
+    }
+    // The pointer must own a strong reference previously transferred by Rc::into_raw.
+    pub unsafe fn from_raw(ptr: *const T) -> Rc<T> {
+        Rc { p: ptr as *mut T }
     }
 }
 
@@ -14736,7 +14751,7 @@ impl<T: ?Sized> Arc<T> {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
         let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     fn __strong(&self) -> *mut usize {
         unsafe { &mut (*self.__bx()).strong as *mut usize }
@@ -14828,7 +14843,7 @@ impl<T: ?Sized> __RcWeak<T> {
         // (the box's start by the value's alignment, a trait object's from its vtable: read of the pointer, not of
         // the value, which may be gone)
         let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn upgrade(&self) -> Option<Rc<T>> {
         if self.__none() {
@@ -14928,7 +14943,7 @@ impl<T: ?Sized> __ArcWeak<T> {
     }
     fn __bx(&self) -> *mut __RcHead {
         let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((16 + a - 1) / a * a) as *mut __RcHead }
+        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     // (one more strong count unless it is 0: never from 0, where the value is being or has been dropped)
     pub fn upgrade(&self) -> Option<Arc<T>> {
@@ -16837,6 +16852,23 @@ pub fn __core_yield_now() {
 }
 // (`thread::panicking()`: a panic does not unwind, so no drop ever runs while panicking)
 pub fn __core_panicking() -> bool { false }
+
+/// `std::panic::panic_any(payload)` reports string payloads through the ordinary panic formatter.
+#[track_caller]
+pub fn __core_panic_any<P: Any + Send>(payload: P) -> ! {
+    let payload: &dyn Any = &payload;
+    let message = if let Some(text) = payload.downcast_ref::<&'static str>() {
+        *text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.as_str()
+    } else {
+        "Box<dyn Any>"
+    };
+    __exr_panic_head::<()>(0, 0);
+    __exr_err_str::<()>(message);
+    __exr_panic_tail::<()>();
+    loop {}
+}
 
 /// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
 /// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
@@ -18869,6 +18901,12 @@ impl<'a, T: ?Sized> Pin<&'a T> {
 impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
     fn from(pointer: Box<T>) -> Self {
         Pin { pointer }
+    }
+}
+
+impl<T> Pin<Box<T>> {
+    pub fn set(&mut self, value: T) {
+        self.as_mut().set(value);
     }
 }
 
@@ -28281,7 +28319,7 @@ fn __exr_resolve_str<G>(s: &str) -> Result<Vec<SocketAddr>, IoError> {
 
 pub trait ToSocketAddrs {
     type Iter: Iterator<Item = SocketAddr>;
-    fn to_socket_addrs(&self) -> Result<Self::Iter, IoError>;
+    fn to_socket_addrs(&self) -> Result<<Self as ToSocketAddrs>::Iter, IoError>;
 }
 impl ToSocketAddrs for SocketAddr {
     type Iter = IntoIter<SocketAddr>;
@@ -28350,9 +28388,9 @@ impl ToSocketAddrs for &[SocketAddr] {
     }
 }
 impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
-    type Iter = T::Iter;
-    fn to_socket_addrs(&self) -> Result<T::Iter, IoError> {
-        (**self).to_socket_addrs()
+    type Iter = <T as ToSocketAddrs>::Iter;
+    fn to_socket_addrs(&self) -> Result<<T as ToSocketAddrs>::Iter, IoError> {
+        <T as ToSocketAddrs>::to_socket_addrs(*self)
     }
 }
 
@@ -28371,7 +28409,7 @@ impl TcpStream {
     // (each of the addresses in turn: the first that connects, else the last error)
     pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<TcpStream, IoError> {
         let mut last = IoError { code: -11, os: false, cx: 0 };
-        for a in addr.to_socket_addrs()? {
+        for a in <A as ToSocketAddrs>::to_socket_addrs(&addr)? {
             match __exr_tcp_connect::<()>(&a) {
                 Ok(fd) => return Ok(TcpStream { __ts_fd: fd }),
                 Err(e) => last = e,
@@ -28534,7 +28572,7 @@ fn __exr_tcp_listen<G>(a: &SocketAddr) -> Result<i32, IoError> {
 impl TcpListener {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<TcpListener, IoError> {
         let mut last = IoError { code: -11, os: false, cx: 0 };
-        for a in addr.to_socket_addrs()? {
+        for a in <A as ToSocketAddrs>::to_socket_addrs(&addr)? {
             match __exr_tcp_listen::<()>(&a) {
                 Ok(fd) => return Ok(TcpListener { __tl_fd: fd }),
                 Err(e) => last = e,
@@ -28665,7 +28703,7 @@ fn __exr_udp_bind<G>(a: &SocketAddr) -> Result<i32, IoError> {
 impl UdpSocket {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<UdpSocket, IoError> {
         let mut last = IoError { code: -11, os: false, cx: 0 };
-        for a in addr.to_socket_addrs()? {
+        for a in <A as ToSocketAddrs>::to_socket_addrs(&addr)? {
             match __exr_udp_bind::<()>(&a) {
                 Ok(fd) => return Ok(UdpSocket { __us_fd: fd }),
                 Err(e) => last = e,
@@ -28680,7 +28718,7 @@ impl UdpSocket {
         __exr_sock_recv_from::<()>(self.__us_fd, buf, 2)
     }
     pub fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> Result<usize, IoError> {
-        match addr.to_socket_addrs()?.next() {
+        match <A as ToSocketAddrs>::to_socket_addrs(&addr)?.next() {
             Some(a) => __exr_sock_send_to::<()>(self.__us_fd, buf, &a),
             None => Err(IoError { code: -15, os: false, cx: 0 }),
         }
@@ -28755,7 +28793,7 @@ impl UdpSocket {
     }
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> Result<(), IoError> {
         let mut last = IoError { code: -11, os: false, cx: 0 };
-        for a in addr.to_socket_addrs()? {
+        for a in <A as ToSocketAddrs>::to_socket_addrs(&addr)? {
             match __exr_sock_connect::<()>(self.__us_fd, &a) {
                 Ok(()) => return Ok(()),
                 Err(e) => last = e,

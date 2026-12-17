@@ -26,6 +26,13 @@
 //!   (tests/wasm/run.mjs gives `write` to fd 1 and 2, `exit`, the program's arguments and `Math`).
 
 use minclif::{FloatCC, FunctionBuilder, IntCC, Lane, Op, Reloc, Shape, StackSlot, Type, VBits, VOp, Value};
+use minclif::{WASM_STD_ABORT, WASM_STD_EXIT, WASM_STD_FLUSH, WASM_STD_PUTCHAR, WASM_STD_WRITE};
+use std::collections::{HashMap, HashSet};
+
+#[cfg(feature = "static-archives")]
+mod archive;
+#[cfg(feature = "static-archives")]
+pub use archive::link_archives;
 
 /// Relocation kinds in a body (the ELF numbers the Blob keeps: 4 = PLT32, 1 = 64, 2 = PC32)
 /// `call` of a function: a 5-byte padded LEB function index; the addend is the callee's signature ([`sig_enc`])
@@ -1569,23 +1576,24 @@ pub fn compile(fb: &FunctionBuilder, zero: &[StackSlot], _opt: bool) -> Result<(
     b.frame = frame as u32;
     b.l_label = b.new_local(T_I32);
     b.l_fp = b.new_local(T_I64);
-    b.l_saved_sp = b.new_local(T_I64);
-    // prologue: the frame below the stack pointer (a stack overflow takes it into the null page: a trap)
+    b.l_saved_sp = b.new_local(T_I32);
+    // Check the frame in wide arithmetic before committing the memory32 stack pointer.
     if b.frame > 0 {
         b.gget(G_SP);
-        b.lset(b.l_saved_sp);
-        b.gget(G_SP);
+        b.ltee(b.l_saved_sp);
+        b.op(0xAD); // i64.extend_i32_u
         b.i64c(b.frame as i64);
         b.op(0x7D);
         // (the base aligned down to the strictest slot's alignment: offsets are aligned from it)
         b.i64c(-(max_align as i64));
         b.op(0x83);
         b.ltee(b.l_fp);
-        b.gset(G_SP);
-        b.lget(b.l_fp);
         b.i64c(NULL_PAGE as i64);
         b.op(0x53);
         b.ops(&[0x04, 0x40, 0x00, 0x0B]);
+        b.lget(b.l_fp);
+        b.op(0xA7); // i32.wrap_i64
+        b.gset(G_SP);
         // (slots that must start as 0: drop flags)
         for z in zero {
             let (off, size) = (b.slot.get(z.0 as usize).copied().unwrap_or(0), b.slot_size.get(z.0 as usize).copied().unwrap_or(0));
@@ -2346,7 +2354,14 @@ pub type DataDef = (String, Vec<u8>, Vec<(u32, String, i64)>, bool);
 /// The functions the module provides itself when the program calls them (instead of importing them)
 // (and what the prelude's threads call, for nothing on one thread: a futex (syscall), a yield, the thread-local key)
 const BUILTINS: &[&str] = &[
+    "__wasm_call_ctors",
+    WASM_STD_WRITE,
+    WASM_STD_PUTCHAR,
+    WASM_STD_FLUSH,
+    WASM_STD_EXIT,
+    WASM_STD_ABORT,
     "malloc",
+    "aligned_alloc",
     "free",
     "realloc",
     "calloc",
@@ -2379,6 +2394,7 @@ struct Layout {
 
 /// strerror's one text (the host gives no error numbers)
 const ERR_TEXT: &[u8] = b"operation not permitted in the wasm sandbox\0";
+const ALIGNED_BLOCK: i64 = -1;
 
 fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.push(id);
@@ -2438,6 +2454,16 @@ impl Asm {
     fn wrap(&mut self) -> &mut Self {
         self.o(&[0xA7])
     }
+
+    /// The heap block and its size class, found through an extra header for an over-aligned pointer.
+    fn block_header(&mut self, ptr: u32, block: u32, class: u32) -> &mut Self {
+        self.get(ptr).k(16).o(&[0x7D]).set(block);
+        self.get(block).k(8).o(&[0x7C]).wrap().load().set(class);
+        self.get(class).k(ALIGNED_BLOCK).o(&[0x51, 0x04, 0x40]);
+        self.get(block).wrap().load().set(block);
+        self.get(block).k(8).o(&[0x7C]).wrap().load().set(class);
+        self.o(&[0x0B])
+    }
 }
 
 /// The address checks of Body::addr for a built-in's pointer parameters: each must be past the null page and fit in
@@ -2457,12 +2483,41 @@ fn check_bulk(a: &mut Asm, ptrs: &[u32], count: Option<u32>) {
 
 /// The bodies of the built-in allocator (a power-of-two size-class free list over a bump heap).
 /// Blocks: 16 bytes of header ([0] the next free block while free, [8] the class), then the user's bytes.
+/// Over-aligned pointers have an extra header containing the backing block and a reserved class.
 /// `free_base` is the address of the free-list heads (64 classes of 8 bytes). idx: the functions' indices
 fn builtin_body(name: &str, lay: &Layout, idx: &dyn Fn(&str) -> u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let free_base = lay.free_base;
     let mut a = Asm { c: vec![] };
     // (params, results, locals)
     let (params, rets, locals) = match name {
+        // Like Rust's unsupported stdio backend: stdout and stderr consume bytes without a host stream.
+        // Other descriptors are invalid. Store EBADF so std::io::Error can report the error to the caller.
+        WASM_STD_WRITE => {
+            a.get(0).o(&[0x41, 1, 0x46]).get(0).o(&[0x41, 2, 0x46, 0x72, 0x04, 0x40]);
+            a.get(2).o(&[0x0F, 0x0B]);
+            a.k(lay.errno).wrap().o(&[0x41, 9, 0x36, 0, 0]).k(-1);
+            (vec![T_I32, T_I64, T_I64], vec![T_I64], vec![])
+        }
+        WASM_STD_PUTCHAR => {
+            a.get(0).o(&[0x41]);
+            sleb(&mut a.c, 255);
+            a.o(&[0x71]);
+            (vec![T_I32], vec![T_I32], vec![])
+        }
+        WASM_STD_FLUSH => {
+            a.o(&[0x41, 0]);
+            (vec![T_I64], vec![T_I32], vec![])
+        }
+        WASM_STD_EXIT => {
+            a.o(&[0x00]);
+            (vec![T_I32], vec![], vec![])
+        }
+        WASM_STD_ABORT => {
+            a.o(&[0x00]);
+            (vec![], vec![], vec![])
+        }
+        // The linker emits initialized statics as active data segments and has no constructor entries.
+        "__wasm_call_ctors" => (vec![], vec![], vec![]),
         // malloc(n) -> p. locals: 0 n, 1 k, 2 p, 3 head, 4 top
         "malloc" => {
             a.get(0).o(&[0x50, 0x04, 0x40]).k(1).set(0).o(&[0x0B]);
@@ -2495,26 +2550,43 @@ fn builtin_body(name: &str, lay: &Layout, idx: &dyn Fn(&str) -> u32) -> (Vec<u8>
             a.get(2).k(16).o(&[0x7C]);
             (vec![T_I64], vec![T_I64], vec![T_I64; 4])
         }
-        // free(p). locals: 0 p, 1 b, 2 head
+        // aligned_alloc(align, n) -> p. locals: 0 align, 1 n, 2 mask, 3 raw, 4 p
+        "aligned_alloc" => {
+            a.get(0).k(1).o(&[0x7D]).set(2);
+            // Nonzero power-of-two alignment; n is a multiple of align. Bound the sum below.
+            a.get(0).o(&[0x50]).get(0).get(2).o(&[0x83, 0x50, 0x45, 0x72]);
+            a.get(0).k(MAX_ALLOC).o(&[0x56, 0x72]).get(1).k(MAX_ALLOC).o(&[0x56, 0x72]);
+            a.get(1).get(2).o(&[0x83, 0x50, 0x45, 0x72, 0x04, 0x40]).k(0).o(&[0x0F, 0x0B]);
+            a.get(0).k(16).o(&[0x58, 0x04, 0x40]).get(1).call(idx("malloc")).o(&[0x0F, 0x0B]);
+            // Leave room for the extra header, then round the returned address up.
+            a.get(1).k(16).o(&[0x7C]).get(2).o(&[0x7C]).call(idx("malloc")).set(3);
+            a.get(3).o(&[0x50, 0x04, 0x40]).k(0).o(&[0x0F, 0x0B]);
+            a.get(3).k(16).o(&[0x7C]).get(2).o(&[0x7C]).k(0).get(0).o(&[0x7D, 0x83]).set(4);
+            a.get(4).k(16).o(&[0x7D]).wrap().get(3).k(16).o(&[0x7D, 0x37, 0, 0]);
+            a.get(4).k(8).o(&[0x7D]).wrap().k(ALIGNED_BLOCK).o(&[0x37, 0, 0]).get(4);
+            (vec![T_I64, T_I64], vec![T_I64], vec![T_I64; 3])
+        }
+        // free(p). locals: 0 p, 1 block, 2 class, 3 head
         "free" => {
             a.get(0).o(&[0x50, 0x04, 0x40, 0x0F, 0x0B]);
-            a.get(0).k(16).o(&[0x7D]).set(1);
-            a.k(free_base).get(1).k(8).o(&[0x7C]).wrap().load().k(3).o(&[0x86, 0x7C]).set(2);
-            a.get(1).wrap().get(2).wrap().load().o(&[0x37, 0, 0]);
-            a.get(2).wrap().get(1).o(&[0x37, 0, 0]);
-            (vec![T_I64], vec![], vec![T_I64; 2])
+            a.block_header(0, 1, 2);
+            a.k(free_base).get(2).k(3).o(&[0x86, 0x7C]).set(3);
+            a.get(1).wrap().get(3).wrap().load().o(&[0x37, 0, 0]);
+            a.get(3).wrap().get(1).o(&[0x37, 0, 0]);
+            (vec![T_I64], vec![], vec![T_I64; 3])
         }
-        // realloc(p, n) -> q. locals: 0 p, 1 n, 2 cap, 3 q
+        // realloc(p, n) -> q. locals: 0 p, 1 n, 2 cap, 3 q, 4 block, 5 class
         "realloc" => {
             a.get(0).o(&[0x50, 0x04, 0x40]).get(1).call(idx("malloc")).o(&[0x0F, 0x0B]);
-            a.k(1).get(0).k(8).o(&[0x7D]).wrap().load().o(&[0x86]).k(16).o(&[0x7D]).set(2);
+            a.block_header(0, 4, 5);
+            a.k(1).get(5).o(&[0x86]).get(0).get(4).o(&[0x7D, 0x7D]).set(2);
             a.get(1).get(2).o(&[0x58, 0x04, 0x40]).get(0).o(&[0x0F, 0x0B]);
             a.get(1).call(idx("malloc")).set(3);
             a.get(3).o(&[0x50, 0x04, 0x40]).k(0).o(&[0x0F, 0x0B]);
             a.get(3).wrap().get(0).wrap().get(2).wrap().o(&[0xFC, 10, 0, 0]);
             a.get(0).call(idx("free"));
             a.get(3);
-            (vec![T_I64, T_I64], vec![T_I64], vec![T_I64; 2])
+            (vec![T_I64, T_I64], vec![T_I64], vec![T_I64; 4])
         }
         // memcpy / memmove (d, s, n) -> d: memory.copy handles overlap
         "memcpy" | "memmove" => {
@@ -2613,10 +2685,26 @@ fn builtin_body(name: &str, lay: &Layout, idx: &dyn Fn(&str) -> u32) -> (Vec<u8>
 /// functions whose address is taken (index 0 is null), the memory (stack first, then data, then heap), the stack
 /// pointer and heap top globals, and exports (`memory`, `main` and the exported functions)
 pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, String> {
-    use std::collections::HashMap;
+    write_module_with_runtime(funcs, datas, false)
+}
+
+/// The freestanding standard library for components and JS bindings. Explicit imports use the
+/// interfaces declared by the guest, and user-provided definitions may satisfy the standard library's calls.
+pub fn write_component_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, String> {
+    write_module_with_runtime(funcs, datas, true)
+}
+
+fn runtime_link_name<'a>(name: &'a str, defined: &HashSet<&str>, freestanding: bool) -> &'a str {
+    match minclif::wasm_runtime_host_name(name) {
+        Some(host) if !freestanding || defined.contains(host) => host,
+        _ => name,
+    }
+}
+
+fn write_module_with_runtime(funcs: &[FuncDef], datas: &[DataDef], freestanding: bool) -> Result<Vec<u8>, String> {
     let mut fidx: HashMap<String, u32> = HashMap::new();
     let mut data_addr: HashMap<String, u64> = HashMap::new();
-    let defined: std::collections::HashSet<&str> = funcs.iter().map(|f| f.0.as_str()).collect();
+    let defined: HashSet<&str> = funcs.iter().map(|f| f.0.as_str()).collect();
     // data layout: after the null page and the stack
     let mut addr = NULL_PAGE + STACK_SIZE;
     for d in datas {
@@ -2645,12 +2733,14 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
             if !builtins.contains(b) {
                 builtins.push(*b);
             }
-            // (realloc and calloc call malloc and free)
-            if matches!(n, "realloc" | "calloc") {
-                for d in ["malloc", "free"] {
-                    if !builtins.contains(&d) {
-                        builtins.push(d);
-                    }
+            let deps: &[&str] = match n {
+                "realloc" | "calloc" => &["malloc", "free"],
+                "aligned_alloc" => &["malloc"],
+                _ => &[],
+            };
+            for &d in deps {
+                if !builtins.contains(&d) {
+                    builtins.push(d);
                 }
             }
             true
@@ -2660,24 +2750,26 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     };
     for f in funcs {
         for r in &f.2 {
-            if r.kind == R_CALL && !defined.contains(r.name.as_str()) && !need_builtin(&r.name, &mut builtins) {
-                match imports.iter().find(|i| i.0 == r.name) {
+            let name = runtime_link_name(&r.name, &defined, freestanding);
+            if r.kind == R_CALL && !defined.contains(name) && !need_builtin(name, &mut builtins) {
+                match imports.iter().find(|i| i.0 == name) {
                     Some(i) if i.1 != r.addend => {
                         let (a, b) = (sig_dec(i.1), sig_dec(r.addend));
-                        return Err(format!("wasm32: `{}` is called with two signatures ({a:?} and {b:?})", r.name));
+                        return Err(format!("wasm32: `{name}` is called with two signatures ({a:?} and {b:?})"));
                     }
                     Some(_) => {}
-                    None => imports.push((r.name.clone(), r.addend)),
+                    None => imports.push((name.to_owned(), r.addend)),
                 }
             }
         }
     }
     // (addresses of functions that are only imported or built in)
-    for f in funcs {
-        for r in &f.2 {
-            if r.kind == R_ADDR && !defined.contains(r.name.as_str()) && !data_addr.contains_key(&r.name) && !imports.iter().any(|i| i.0 == r.name) {
-                need_builtin(&r.name, &mut builtins);
-            }
+    let addresses = funcs.iter().flat_map(|f| &f.2).filter(|r| r.kind == R_ADDR).map(|r| &r.name)
+        .chain(datas.iter().flat_map(|d| &d.2).map(|(_, name, _)| name));
+    for name in addresses {
+        let name = runtime_link_name(name, &defined, freestanding);
+        if !defined.contains(name) && !data_addr.contains_key(name) && !imports.iter().any(|i| i.0 == name) {
+            need_builtin(name, &mut builtins);
         }
     }
     let ni = imports.len() as u32;
@@ -2730,9 +2822,10 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
         let mut body = code[8..].to_vec();
         for r in &f.2 {
             let at = r.offset as usize - 8;
+            let name = runtime_link_name(&r.name, &defined, freestanding);
             match r.kind {
                 R_CALL => {
-                    let i = *fidx.get(&r.name).ok_or_else(|| format!("wasm32: undefined function `{}`", r.name))?;
+                    let i = *fidx.get(name).ok_or_else(|| format!("wasm32: undefined function `{name}`"))?;
                     uleb5_at(&mut body[at..at + 5], i);
                 }
                 R_TYPE => {
@@ -2740,9 +2833,9 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
                     uleb5_at(&mut body[at..at + 5], t);
                 }
                 R_ADDR => {
-                    let v = match data_addr.get(&r.name) {
+                    let v = match data_addr.get(name) {
                         Some(&a) => a as i64 + r.addend,
-                        None => elem(&r.name, &mut table, &mut table_idx)?,
+                        None => elem(name, &mut table, &mut table_idx)?,
                     };
                     sleb10_at(&mut body[at..at + 10], v);
                 }
@@ -2756,25 +2849,29 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
         let sig = sig_enc(&p, &r)?;
         // (a call with another signature would not validate: say which)
         for f in funcs {
-            if let Some(r) = f.2.iter().find(|r| r.kind == R_CALL && r.name == *b && r.addend != sig) {
+            if let Some(r) = f.2.iter().find(|r| r.kind == R_CALL && r.addend != sig
+                && runtime_link_name(&r.name, &defined, freestanding) == *b)
+            {
                 return Err(format!("wasm32: `{b}` is called as {:?}, but the built-in one is {:?}", sig_dec(r.addend), sig_dec(sig)));
             }
         }
         func_types.push(type_of(sig, &mut types));
         bodies.push(body);
     }
-    // data bytes with their relocations (8-byte addresses / table indices)
+    // Linear memory holds memory32 addresses and table indices.
     let mut segs: Vec<(u64, Vec<u8>)> = vec![];
     for d in datas {
         let mut bytes = d.1.clone();
         for (off, n, add) in &d.2 {
+            let n = runtime_link_name(n, &defined, freestanding);
             let v = match data_addr.get(n) {
                 Some(&a) => a as i64 + add,
                 None => elem(n, &mut table, &mut table_idx)?,
             };
             let o = *off as usize;
-            if o + 8 <= bytes.len() {
-                bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            if o + 4 <= bytes.len() {
+                let word = u32::try_from(v).map_err(|_| format!("wasm32: data relocation for `{n}` exceeds memory32"))?;
+                bytes[o..o + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
         if !bytes.iter().all(|&x| x == 0) {
@@ -2800,8 +2897,9 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     let mut s = vec![];
     uleb(&mut s, imports.len() as u64);
     for (im, &t) in imports.iter().zip(&import_types) {
-        name_bytes(&mut s, "env");
-        name_bytes(&mut s, &im.0);
+        let (module, name) = minclif::wasm_import_name(&im.0);
+        name_bytes(&mut s, module);
+        name_bytes(&mut s, name);
         s.push(0x00);
         uleb(&mut s, t as u64);
     }
@@ -2828,22 +2926,23 @@ pub fn write_module(funcs: &[FuncDef], datas: &[DataDef]) -> Result<Vec<u8>, Str
     uleb(&mut s, pages);
     uleb(&mut s, MAX_PAGES);
     section(&mut m, 5, &s);
-    // globals: stack pointer, heap top (mutable i64)
+    // The wasm32 stack pointer is i32. The internal heap top uses i64.
     let mut s = vec![];
     uleb(&mut s, 2);
-    for v in [(NULL_PAGE + STACK_SIZE) as i64, heap_base as i64] {
-        s.push(T_I64);
-        s.push(0x01);
-        s.push(0x42);
-        sleb(&mut s, v);
+    for (ty, init, value) in [(T_I32, 0x41, NULL_PAGE + STACK_SIZE), (T_I64, 0x42, heap_base)] {
+        s.extend_from_slice(&[ty, 0x01, init]);
+        sleb(&mut s, value as i64);
         s.push(0x0B);
     }
     section(&mut m, 6, &s);
     // exports
-    let mut ex: Vec<(String, u8, u32)> = vec![("memory".into(), 0x02, 0)];
+    let mut ex: Vec<(&str, u8, u32)> = vec![("memory", 0x02, 0)];
+    let wrapped: std::collections::HashSet<_> = funcs.iter().filter(|f| f.3)
+        .filter_map(|f| minclif::wasm_export_name(&f.0)).collect();
     for f in funcs {
-        if f.3 {
-            ex.push((f.0.clone(), 0x00, fidx[&f.0]));
+        if f.3 && !wrapped.contains(f.0.as_str()) {
+            let name = minclif::wasm_export_name(&f.0).unwrap_or(&f.0);
+            ex.push((name, 0x00, fidx[&f.0]));
         }
     }
     let mut s = vec![];

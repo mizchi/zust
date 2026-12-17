@@ -101,7 +101,8 @@ table index or signature mismatch) and for `abort`; 126 for a module that needs 
 
 ## Differences from rustc's wasm32 output, and what is left (also in [TODO.md](../../TODO.md))
 
-- `usize` and pointers are 8 bytes (the layouts are those of x86-64), so `cfg(target_pointer_width = "64")` is true.
+- `usize` and pointers occupy 4 bytes in linear memory, and `cfg(target_pointer_width = "32")` is true.
+  Address calculations retain their high bits until the backend checks the address before access.
   Exported functions take and return i64 for them.
 - Traps carry no panic message (the native build prints the location from its trap table).
 - Not supported yet: i128 division and float conversions, threads (`spawn` needs pthreads), processes,

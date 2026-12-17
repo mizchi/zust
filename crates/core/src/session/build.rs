@@ -176,6 +176,7 @@ impl Session {
             let s = &a.prog.sigs[id as usize];
             s.is_main || s.export || a.archive_fn(id as usize)
         }).collect();
+        let used_statics = wasm_used_statics(a);
         let mut static_roots = if a.archive {
             a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
                 (c.stat.is_some() && a.archive_export(c.item)).then_some(id as u32)
@@ -187,7 +188,7 @@ impl Session {
                 (c.stat.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]).then_some(id as u32)
             }).collect()
         } else {
-            Vec::new()
+            used_statics.clone()
         };
         if self.ctx.lib.is_some() {
             graph.unnamed_roots = static_roots.iter().copied().collect();
@@ -373,7 +374,7 @@ impl Session {
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
-        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, self.opts.module_writer)
+        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))
     }
 
     fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
@@ -826,7 +827,7 @@ impl ObjectGraph {
     }
 }
 
-fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, mut graph: ObjectGraph, writer: Option<ModuleWriter>) -> R<Vec<u8>> {
+fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, mut graph: ObjectGraph, (writer, used_statics): (Option<ModuleWriter>, &[u32])) -> R<Vec<u8>> {
     let prog = &a.prog;
     let sym_of = |id: u32| -> &str {
         match insts.get(id) {
@@ -853,7 +854,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let mut key = Vec::with_capacity(b.code.len() + 64);
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            sig_key(&acg::clif_sig(sig), &mut key);
+            sig_key(&acg::clif_sig(prog, sig), &mut key);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);
@@ -918,9 +919,24 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         f
     };
     placed.extend(order.iter().copied());
+    let mut import_names = FxMap::default();
+    let mut import_wrappers = vec![];
+    if a.target.is_wasm() && let Some(backend) = a.cl {
+        let mut imports: Vec<_> = reach.iter().filter_map(|&id| {
+            let sig = prog.sigs.get(id as usize)?;
+            (sig.is_extern && crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol).then_some((id, sig))
+        }).collect();
+        imports.sort_unstable_by_key(|(id, _)| *id);
+        for (id, sig) in imports {
+            if let Some(wrapper) = wasm_c_wrapper(prog, sig, backend, prog.opt, WasmCBoundary::Import(id))? {
+                import_names.insert(id, wrapper.0.clone());
+                import_wrappers.push(wrapper);
+            }
+        }
+    }
     let fname = |f: u32| -> String {
         let f = resolve(f);
-        sym_of(f).to_string()
+        import_names.get(&f).cloned().unwrap_or_else(|| sym_of(f).to_string())
     };
     // statics: those referenced from code (and those referenced from their initial values)
     let mut datas: Vec<DataDef> = vec![];
@@ -985,6 +1001,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     if a.archive || ctx.lib.is_some() {
         todo.extend(graph.statics.keys().copied());
     }
+    todo.extend_from_slice(used_statics);
     todo.sort_unstable();
     todo.dedup();
     let mut done_static: FxSet<u32> = FxSet::default();
@@ -1071,7 +1088,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     // Fns and their relocations
-    let mut funcs: Vec<(String, Vec<u8>, Vec<Reloc>, bool)> = vec![];
+    let mut funcs: Vec<WasmFn> = vec![];
+    let mut wasm_exports = vec![];
     let mut fn_off: Vec<(u32, u64)> = vec![];
     let mut text_end = 0u64;
     let split_library = ctx.lib.is_some() && writer.is_none();
@@ -1146,8 +1164,21 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         if split_library {
             trap_functions.push(has_traps);
         }
+        if a.target.is_wasm() && (a.wasm_exports.contains(&uid) || ctx.lib.is_none() && global) {
+            let export = match (s, a.cl) {
+                (Some(sig), Some(backend)) => wasm_c_wrapper(prog, sig, backend, prog.opt, WasmCBoundary::Export)?,
+                _ => None,
+            };
+            if let Some(wrapper) = export {
+                wasm_exports.push(wrapper.0.clone());
+                funcs.push(wrapper);
+            } else {
+                wasm_exports.push(sym_of(uid).to_owned());
+            }
+        }
         funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
     }
+    funcs.extend(import_wrappers);
     // The panic trap table (same format as driver.rs)
     // (an executable with dependency crates emits the table even if it does not use it: the dependency crates' .o refer to `_xT__exe`)
     if trap_table.is_some() || ctx.lib.is_some() || !ctx.deps.is_empty() {
@@ -1236,7 +1267,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         uv(&mut bytes, nf);
         bytes.extend_from_slice(&fbytes);
-        let first_function = if split_library {
+        // Wasm traps do not report a machine instruction address. A table index cannot anchor this table.
+        let first_function = if a.target.is_wasm() {
+            None
+        } else if split_library {
             trap_functions.iter().position(|trap| *trap).and_then(|index| funcs.get(index))
         } else {
             funcs.first()
@@ -1313,7 +1347,19 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     match writer {
-        Some(w) => w(&funcs, &datas),
+        Some(w) => {
+            let mut output = w(&funcs, &datas)?;
+            if a.target.is_wasm() {
+                let sections = wasm_static_sections(a)?;
+                if output.starts_with(PARTS_MAGIC) {
+                    let used: Vec<_> = used_statics.iter().copied().map(static_name).collect();
+                    write_part_metadata(&mut output, &sections, &wasm_exports, &used);
+                } else {
+                    append_wasm_sections(&mut output, sections);
+                }
+            }
+            Ok(output)
+        }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
             let object = if split_library {
@@ -1504,24 +1550,284 @@ mod data_key_tests {
     }
 }
 
+type WasmSection = (String, Vec<u8>);
+
+fn wasm_used_statics(a: &Analysis) -> Vec<u32> {
+    if !a.target.is_wasm() || !a.src.contains("used") {
+        return vec![];
+    }
+    a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
+        if c.stat.is_none() || c.item >= a.prog.prelude_from || a.is_ext_static(id as u32) {
+            return None;
+        }
+        let item = &a.items[c.item as usize];
+        let attrs = leading_attrs(&a.src[item.start..item.end]);
+        let mut cursor = 0;
+        while let Some((open, false)) = attribute_open(attrs.as_bytes(), cursor) {
+            let close = attr_close(attrs.as_bytes(), open)?;
+            if crate::cfg::attr_entries(&attrs[open + 1..close]).iter().any(|entry| docattrs::name_and_input(entry).0 == "used") {
+                return Some(id as u32);
+            }
+            cursor = skip_space(attrs.as_bytes(), close + 1);
+        }
+        None
+    }).collect()
+}
+
+/// The C ABI exposes pointers and pointer-sized integers as i32 on memory32. The Wasm backend still uses
+/// i64 internally so it can check pointer arithmetic before narrowing an address for linear memory.
+enum WasmCBoundary {
+    Import(u32),
+    Export,
+}
+
+#[derive(Clone, Copy)]
+enum WasmCValue {
+    Omitted,
+    Scalar(Ty),
+    Indirect,
+}
+
+impl WasmCValue {
+    fn of(prog: &Program, ty: Ty) -> Self {
+        if !ty.is_agg() {
+            if acg::clif_ty(ty).is_some() { Self::Scalar(ty) } else { Self::Omitted }
+        } else if prog.size_align(ty).0 == 0 {
+            Self::Omitted
+        } else if let Some(leaf) = acg::wasm_c_scalar(prog, ty, 24) {
+            Self::Scalar(leaf)
+        } else {
+            Self::Indirect
+        }
+    }
+
+    fn wire(self) -> Option<crate::ir::Type> {
+        use crate::ir::Type;
+        match self {
+            Self::Omitted => None,
+            Self::Scalar(ty) if !ty.is_pointer_sized() => acg::clif_ty(ty),
+            Self::Scalar(_) | Self::Indirect => Some(Type::I32),
+        }
+    }
+}
+
+fn wasm_c_addr_to_wire(builder: &mut crate::ir::Recorder, value: crate::ir::Value) -> crate::ir::Value {
+    use crate::ir::{IntCC, Type};
+    let outside_memory32 = builder.icmp_imm(IntCC::UnsignedGreaterThan, value, u32::MAX as i64);
+    builder.trapnz(outside_memory32);
+    builder.ireduce(Type::I32, value)
+}
+
+fn wasm_c_slot(prog: &Program, builder: &mut crate::ir::Recorder, ty: Ty) -> crate::ir::Value {
+    let (size, align) = prog.size_align(ty);
+    let slot = builder.create_stack_slot(size.max(1), align);
+    builder.stack_addr(slot, 0)
+}
+
+fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
+    use crate::ir::{Recorder, Type};
+
+    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
+        return Ok(None);
+    }
+    if !std::iter::once(&sig.ret).chain(&sig.params).any(|ty| ty.is_agg() || ty.is_pointer_sized()) {
+        return Ok(None);
+    }
+    let result = WasmCValue::of(prog, sig.ret);
+    let params: Vec<_> = sig.params.iter().map(|&ty| (ty, WasmCValue::of(prog, ty))).collect();
+    let wire_sret = matches!(result, WasmCValue::Indirect);
+    let wire_params: Vec<_> = wire_sret.then_some(Type::I32).into_iter()
+        .chain(params.iter().filter_map(|&(_, value)| value.wire())).collect();
+    let wire_rets: Vec<_> = if wire_sret { vec![] } else { result.wire().into_iter().collect() };
+    let signature = acg::clif_sig(prog, sig);
+    let inner_params: Vec<_> = signature.params.iter().map(|param| param.value_type).collect();
+    let inner_rets: Vec<_> = signature.returns.iter().map(|param| param.value_type).collect();
+    if wire_params == inner_params && wire_rets == inner_rets
+        && !params.iter().any(|(ty, value)| ty.is_agg() && matches!(value, WasmCValue::Scalar(_)))
+    {
+        return Ok(None);
+    }
+
+    let import = matches!(boundary, WasmCBoundary::Import(_));
+    let inner_sret = sig.ret.is_agg() && inner_rets.is_empty();
+    let (mut builder, call_rets) = if import {
+        (Recorder::new(inner_params, inner_rets), wire_rets)
+    } else {
+        (Recorder::new(wire_params, wire_rets), inner_rets)
+    };
+    let block = builder.create_block();
+    builder.switch_to_block(block);
+    let callee = builder.import_function(&sig.symbol);
+    let mut values = builder.func_params().into_iter();
+    let mut args = Vec::with_capacity(params.len() + 1);
+    let mut result_place = None;
+
+    if import {
+        if inner_sret {
+            result_place = values.next();
+        }
+        if wire_sret {
+            args.push(wasm_c_addr_to_wire(&mut builder, result_place.unwrap()));
+        }
+    } else if inner_sret {
+        let place = if wire_sret {
+            builder.uextend(Type::I64, values.next().unwrap())
+        } else {
+            wasm_c_slot(prog, &mut builder, sig.ret)
+        };
+        args.push(place);
+        result_place = Some(place);
+    }
+
+    for (ty, value) in params {
+        let arg = match value {
+            WasmCValue::Omitted if !ty.is_agg() => continue,
+            WasmCValue::Omitted if import => {
+                values.next();
+                continue;
+            }
+            WasmCValue::Omitted => wasm_c_slot(prog, &mut builder, ty),
+            WasmCValue::Indirect if import => wasm_c_addr_to_wire(&mut builder, values.next().unwrap()),
+            WasmCValue::Indirect => builder.uextend(Type::I64, values.next().unwrap()),
+            WasmCValue::Scalar(_) if ty.is_agg() => {
+                let v = values.next().unwrap();
+                if import {
+                    builder.load(value.wire().unwrap(), v, 0)
+                } else {
+                    let place = wasm_c_slot(prog, &mut builder, ty);
+                    builder.store(v, place, 0);
+                    place
+                }
+            }
+            WasmCValue::Scalar(leaf) => {
+                let v = values.next().unwrap();
+                if !leaf.is_pointer_sized() {
+                    v
+                } else if !import {
+                    if leaf == Ty::Isize { builder.sextend(Type::I64, v) } else { builder.uextend(Type::I64, v) }
+                } else if matches!(leaf, Ty::Usize | Ty::Isize) {
+                    builder.ireduce(Type::I32, v)
+                } else {
+                    wasm_c_addr_to_wire(&mut builder, v)
+                }
+            }
+        };
+        args.push(arg);
+    }
+
+    let mut results = builder.call(callee, &args, &call_rets);
+    if let WasmCValue::Scalar(leaf) = result {
+        if let Some(place) = result_place {
+            if import {
+                builder.store(results.pop().unwrap(), place, 0);
+            } else {
+                results.push(builder.load(result.wire().unwrap(), place, 0));
+            }
+        } else if leaf.is_pointer_sized() {
+            results[0] = if !import {
+                builder.ireduce(Type::I32, results[0])
+            } else if leaf == Ty::Isize {
+                builder.sextend(Type::I64, results[0])
+            } else {
+                builder.uextend(Type::I64, results[0])
+            };
+        }
+    }
+    builder.return_(&results);
+    let (code, relocs, _) = crate::lower::lower(&builder, &[], opt, Some(backend))?;
+    let (symbol, exported) = match boundary {
+        WasmCBoundary::Import(id) => (format!(".Lxwi{id}"), false),
+        WasmCBoundary::Export => (crate::ir::wasm_export_symbol(&sig.symbol), true),
+    };
+    Ok(Some((symbol, code, relocs, exported)))
+}
+
+fn wasm_static_sections(a: &Analysis) -> R<Vec<WasmSection>> {
+    let mut sections = vec![];
+    for (id, c) in a.prog.consts.iter().enumerate() {
+        if c.stat.is_none() || c.item >= a.prog.prelude_from || a.is_ext_static(id as u32) {
+            continue;
+        }
+        let item = &a.items[c.item as usize];
+        let text = &a.src[item.start..item.end];
+        if !text.contains("link_section") {
+            continue;
+        }
+        let attrs = leading_attrs(text).as_bytes();
+        let mut cursor = skip_space(attrs, 0);
+        while let Some((open, _)) = attribute_open(attrs, cursor) {
+            let Some(close) = attr_close(attrs, open) else { break };
+            let contents = &text[open + 1..close];
+            for attr in crate::cfg::attr_entries(contents) {
+                let attr = crate::cfg::blank_comments(attr);
+                let attr = attr.trim();
+                let attr = attr.strip_prefix("unsafe").and_then(|tail| tail.trim_start().strip_prefix('('))
+                    .and_then(|tail| tail.strip_suffix(')')).unwrap_or(attr);
+                let Some((name, section)) = attr.split_once('=') else { continue };
+                if name.trim() != "link_section" {
+                    continue;
+                }
+                let Some(section) = crate::macro_text::literal_string(section) else { continue };
+                let data = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)
+                    .map_err(|error| format!("in static `{}`: {error}", c.name))?;
+                if !data.relocs.is_empty() {
+                    return Err(format!("in static `{}`: statics with a custom link_section on Wasm must contain only bytes", c.name));
+                }
+                sections.push((section, data.bytes));
+            }
+            cursor = skip_space(attrs, close + 1);
+        }
+    }
+    Ok(sections)
+}
+
+fn wasm_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    crate::build_cache::put_uv(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn write_part_metadata(out: &mut Vec<u8>, sections: &[WasmSection], exports: &[String], used: &[String]) {
+    use crate::build_cache::put_uv as uv;
+    uv(out, sections.len() as u64);
+    for (name, data) in sections {
+        wasm_bytes(out, name.as_bytes());
+        wasm_bytes(out, data);
+    }
+    uv(out, exports.len() as u64);
+    for name in exports {
+        wasm_bytes(out, name.as_bytes());
+    }
+    uv(out, used.len() as u64);
+    for name in used {
+        wasm_bytes(out, name.as_bytes());
+    }
+}
+
+fn append_wasm_sections(out: &mut Vec<u8>, sections: Vec<WasmSection>) {
+    let mut by_name = FxMap::<String, usize>::default();
+    let mut combined: Vec<WasmSection> = vec![];
+    for (name, bytes) in sections {
+        if let Some(&index) = by_name.get(&name) {
+            combined[index].1.extend(bytes);
+        } else {
+            by_name.insert(name.clone(), combined.len());
+            combined.push((name, bytes));
+        }
+    }
+    for (name, bytes) in combined {
+        let mut payload = vec![];
+        wasm_bytes(&mut payload, name.as_bytes());
+        payload.extend(bytes);
+        out.push(0);
+        wasm_bytes(out, &payload);
+    }
+}
+
 /// A wasm32 crate's object: the functions and data of the module it is a part of, as `w(&funcs, &datas)` takes them
 /// (the module writer's arguments), for a bin's "link" to write the module whole
 fn write_parts(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef]) -> Result<Vec<u8>, String> {
-    fn uv(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                out.push(b);
-                return;
-            }
-            out.push(b | 0x80);
-        }
-    }
-    fn bytes(out: &mut Vec<u8>, b: &[u8]) {
-        uv(out, b.len() as u64);
-        out.extend_from_slice(b);
-    }
+    use self::wasm_bytes as bytes;
+    use crate::build_cache::put_uv as uv;
     let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
     let mut out = PARTS_MAGIC.to_vec();
     uv(&mut out, funcs.len() as u64);
@@ -1554,7 +1860,15 @@ fn write_parts(funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef])
 
 const PARTS_MAGIC: &[u8] = b"zust-wasm-parts 1\n";
 
-type Parts = (Vec<(String, Vec<u8>, Vec<Reloc>, bool)>, Vec<DataDef>);
+type WasmFn = (String, Vec<u8>, Vec<Reloc>, bool);
+
+struct Parts {
+    funcs: Vec<WasmFn>,
+    datas: Vec<DataDef>,
+    sections: Vec<WasmSection>,
+    exports: Option<FxSet<String>>,
+    used: Vec<String>,
+}
 
 fn read_parts(d: &[u8]) -> Option<Parts> {
     let d = d.strip_prefix(PARTS_MAGIC)?;
@@ -1592,7 +1906,30 @@ fn read_parts(d: &[u8]) -> Option<Parts> {
         }
         datas.push((n, bytes, rs, r.u8()? != 0));
     }
-    Some((funcs, datas))
+    let mut sections = vec![];
+    if r.pos != d.len() {
+        for _ in 0..r.uv()? {
+            let name = s(&mut r)?;
+            let len = r.uv()? as usize;
+            sections.push((name, r.take(len)?.to_vec()));
+        }
+    }
+    let exports = if r.pos == d.len() {
+        None
+    } else {
+        let mut exports = FxSet::default();
+        for _ in 0..r.uv()? {
+            exports.insert(s(&mut r)?);
+        }
+        Some(exports)
+    };
+    let mut used = vec![];
+    if r.pos != d.len() {
+        for _ in 0..r.uv()? {
+            used.push(s(&mut r)?);
+        }
+    }
+    (r.pos == d.len()).then_some(Parts { funcs, datas, sections, exports, used })
 }
 
 /// One module's functions and data from its crates' parts. A name a crate keeps to itself (a generic instance, a
@@ -1602,8 +1939,10 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     // (the global names, and which part defines each: two parts may not both define one, and a local name of the bin's
     //  part (the first) that a dependency defines globally is renamed too, so one name never has two bodies)
     let mut global_of: FxMap<String, usize> = FxMap::default();
-    for (ci, (fs, ds)) in parts.iter().enumerate() {
-        for n in fs.iter().filter(|f| f.3).map(|f| &f.0).chain(ds.iter().filter(|d| d.3).map(|d| &d.0)) {
+    for (ci, part) in parts.iter().enumerate() {
+        for n in part.funcs.iter().filter(|f| f.3).map(|f| &f.0)
+            .chain(part.datas.iter().filter(|d| d.3).map(|d| &d.0))
+        {
             if let Some(&cj) = global_of.get(n) {
                 if cj != ci {
                     return Err(format!("wasm32: the symbol `{n}` is defined by two crates of the build"));
@@ -1614,19 +1953,68 @@ fn merge_parts(parts: Vec<Parts>) -> R<Parts> {
     }
     let mut funcs = vec![];
     let mut datas = vec![];
-    for (ci, (fs, ds)) in parts.into_iter().enumerate() {
-        let local: FxSet<String> = fs.iter().filter(|f| !f.3).map(|f| f.0.clone()).chain(ds.iter().filter(|d| !d.3).map(|d| d.0.clone())).collect();
+    let mut sections = vec![];
+    let mut used = vec![];
+    for (ci, part) in parts.into_iter().enumerate() {
+        let local: FxSet<String> = part.funcs.iter().filter(|f| !f.3).map(|f| f.0.clone())
+            .chain(part.datas.iter().filter(|d| !d.3).map(|d| d.0.clone())).collect();
         let rn = |n: String| if local.contains(&n) && (ci > 0 || global_of.contains_key(&n)) { format!("{n}@{ci}") } else { n };
-        for (n, code, rs, g) in fs {
+        for (n, code, rs, g) in part.funcs {
             let rs = rs.into_iter().map(|r| Reloc { name: rn(r.name), ..r }).collect();
-            funcs.push((rn(n), code, rs, g));
+            let exported = part.exports.as_ref().map_or(g, |exports| exports.contains(&n));
+            funcs.push((rn(n), code, rs, exported));
         }
-        for (n, d, rs, g) in ds {
+        for (n, d, rs, g) in part.datas {
             let rs = rs.into_iter().map(|(o, x, a)| (o, rn(x), a)).collect();
             datas.push((rn(n), d, rs, g));
         }
+        used.extend(part.used.into_iter().map(rn));
+        sections.extend(part.sections);
     }
-    Ok((funcs, datas))
+    Ok(Parts { funcs, datas, sections, exports: None, used })
+}
+
+/// A standalone library has no executable part to provide the runtime's shared panic data.
+fn wasm_library_panic_data(datas: &mut Vec<DataDef>) {
+    for symbol in ["_xS__EXR_CALLER", "_xS__EXR_CALLER_TAB"] {
+        if !datas.iter().any(|data| data.0 == symbol) {
+            datas.push((symbol.into(), vec![0; 8], vec![], true));
+        }
+    }
+    if datas.iter().any(|data| data.0 == "_xT__exe") {
+        return;
+    }
+    let tables: Vec<_> = datas.iter().filter(|data| data.3 && data.0.starts_with("_xT_"))
+        .enumerate().map(|(index, data)| ((8 * (index + 1)) as u32, data.0.clone(), 0)).collect();
+    let mut list = vec![0; 8 * (1 + tables.len())];
+    list[..8].copy_from_slice(&(tables.len() as u64).to_le_bytes());
+    datas.push((".Lxlibext".into(), list, tables, false));
+    // A 16-byte header followed by the four empty lists of an executable's table.
+    datas.push(("_xT__exe".into(), vec![0; 20], vec![(8, ".Lxlibext".into(), 0)], true));
+}
+
+fn retain_wasm_exports(funcs: &mut Vec<WasmFn>, datas: &mut Vec<DataDef>) {
+    let live = {
+        let functions: FxMap<_, _> = funcs.iter().map(|f| (f.0.as_str(), &f.2)).collect();
+        let data: FxMap<_, _> = datas.iter().map(|d| (d.0.as_str(), &d.2)).collect();
+        let mut pending: Vec<_> = funcs.iter().filter(|f| f.3).map(|f| f.0.as_str()).collect();
+        let mut live = FxSet::default();
+        while let Some(symbol) = pending.pop() {
+            let symbol = crate::ir::wasm_runtime_host_name(symbol).unwrap_or(symbol);
+            if !live.insert(symbol) {
+                continue;
+            }
+            if let Some(relocs) = functions.get(symbol) {
+                pending.extend(relocs.iter().map(|r| r.name.as_str()));
+            }
+            if let Some(relocs) = data.get(symbol) {
+                pending.extend(relocs.iter().map(|(_, name, _)| name.as_str()));
+            }
+        }
+        live.into_iter().map(str::to_owned).collect::<FxSet<_>>()
+    };
+    funcs.retain(|f| live.contains(&f.0));
+    datas.retain(|d| live.contains(&d.0));
 }
 
 fn trap_table_ci(prog: &Program) -> u32 {
@@ -1663,8 +2051,7 @@ pub struct CrateSpec {
     pub aliases: Vec<(String, String)>,
     /// The enabled features (`features=a,b`)
     pub features: Vec<String>,
-    /// (a bin: the name of the executable, when it is not `name`. A Cargo package's lib and bin share the package's
-    /// name, so zago gives the bin another crate name and keeps the executable's here)
+    /// The linked output's name. On Wasm, a library with this set also emits a final module.
     pub exe: Option<String>,
     /// more cfgs (a build script's `rustc-cfg`): `name`, or `name = "value"` (`cfg=name`, `cfg=name=value`)
     pub cfgs: Vec<(String, Option<String>)>,
@@ -1684,6 +2071,12 @@ pub struct CrateSpec {
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
     /// (crate::test_harness). The crate's cfgs then include `test`
     pub test: bool,
+}
+
+impl CrateSpec {
+    fn produces_linked_output(&self, wasm: bool) -> bool {
+        !self.lib || wasm && self.exe.is_some()
+    }
 }
 
 /// A value for the workspace file: `%`, `#`, whitespace and other control characters as `%XX`
@@ -3179,6 +3572,10 @@ impl Session {
         h.add(&(self.opts.opt as u8));
         h.add(&self.opts.backend_id());
         h.add(&(wasm as u8));
+        if wasm {
+            h.add(&self.opts.module_archive_linker.is_some());
+            h.add(&self.opts.component_module_writer.is_some());
+        }
         for &i in order {
             let c = &crates[i];
             h.add(&format!("{c:?}"));
@@ -3186,7 +3583,7 @@ impl Session {
             add_crate_cfg(&mut h, c, &self.opts, true);
             h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
             h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
-            if !c.lib {
+            if c.produces_linked_output(wasm) {
                 let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
                 let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
                 h.add(&file_stat(exe.as_path())?);
@@ -3271,9 +3668,7 @@ impl Session {
         for (_, m) in maps.iter().flatten() {
             inputs.add_source_map(m);
         }
-        if !wasm {
-            inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).filter(|path| path.is_absolute()).cloned());
-        }
+        inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).filter(|path| path.is_absolute()).cloned());
         if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
             return;
         }
@@ -5399,15 +5794,13 @@ impl Session {
         }
         for &i in &order {
             let c = &crates[i];
-            if c.lib {
+            if !c.produces_linked_output(wasm) {
                 continue;
             }
             let deps = all_deps(i);
             // A native archive that uses another crate's archive must precede it.
-            let archives: Vec<_> = if module_writer.is_some() { vec![] } else {
-                std::iter::once(i).chain(deps.iter().rev().copied())
-                    .flat_map(|j| crates[j].native_archives.iter()).collect()
-            };
+            let archives: Vec<_> = std::iter::once(i).chain(deps.iter().rev().copied())
+                .flat_map(|j| crates[j].native_archives.iter().map(|p| p.as_path())).collect();
             let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
             let exe = match module_writer {
                 Some(_) => out_dir.join(format!("{exe_name}.wasm").as_str()),
@@ -5419,6 +5812,10 @@ impl Session {
             //  stopped before its links). Not the crates' fingerprints: an edit whose object came out the same, a doc
             //  comment or a derive's expansion of it, links the same executable again)
             let mut stamp = format!("linker {:?} {:?}\n", self.opts.linker, self.opts.target);
+            if wasm {
+                use std::fmt::Write;
+                let _ = writeln!(stamp, "wasm {} {}", self.opts.module_archive_linker.is_some(), self.opts.component_module_writer.is_some());
+            }
             for j in std::iter::once(i).chain(deps.iter().copied()) {
                 stamp.push_str(&crates[j].name);
                 if let Ok(m) = std::fs::metadata(out_dir.join(format!("{}.o", crates[j].name).as_str())) {
@@ -5429,7 +5826,7 @@ impl Session {
             }
             for archive in &archives {
                 use std::fmt::Write;
-                let _ = writeln!(stamp, "native {:?} {:?}", archive, file_stat(archive.as_path()));
+                let _ = writeln!(stamp, "native {:?} {:?}", archive, file_stat(archive));
             }
             let stamp_path = out_dir.join(format!("{exe_name}.linked").as_str());
             // (and the executable's size and time after the link: one replaced since is linked again)
@@ -5450,12 +5847,24 @@ impl Session {
                         let d = std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?;
                         parts.push(read_parts(&d).ok_or_else(|| format!("{}: not the parts of a wasm32 module (built for another target?)", o.display()))?);
                     }
-                    let (funcs, datas) = merge_parts(parts)?;
-                    let m = w(&funcs, &datas)?;
+                    let mut parts = merge_parts(parts)?;
+                    if c.lib {
+                        wasm_library_panic_data(&mut parts.datas);
+                    }
+                    if !archives.is_empty() {
+                        let link = self.opts.module_archive_linker.ok_or("wasm32: this backend cannot link static archives")?;
+                        link(&mut parts.funcs, &parts.datas, &parts.used, &archives)?;
+                    }
+                    retain_wasm_exports(&mut parts.funcs, &mut parts.datas);
+                    let w = self.opts.component_module_writer.filter(|_| parts.sections.iter().any(|(name, _)| {
+                        name == "component-type" || name.starts_with("component-type:") || name == "__wasm_bindgen_unstable"
+                    })).unwrap_or(w);
+                    let mut m = w(&parts.funcs, &parts.datas)?;
+                    append_wasm_sections(&mut m, parts.sections);
                     crate::fsw::write(exe.as_path(), m).map_err(|e| format!("{}: {e}", exe.display()))?;
                 }
                 None => {
-                    let refs: Vec<_> = objs.iter().chain(archives).map(|p| p.as_path()).collect();
+                    let refs: Vec<_> = objs.iter().map(|p| p.as_path()).chain(archives).collect();
                     self.opts.link(&refs, exe.as_path())?;
                 }
             }

@@ -42,6 +42,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: Swatinem/rust-cache@v2
       - name: Build zustc and zago
         run: cargo build --release --locked -p zustc -p zago

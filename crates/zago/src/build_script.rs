@@ -177,7 +177,9 @@ impl<'a> Runner<'a> {
         env.push(("OPT_LEVEL".into(), if self.release { "3" } else { "0" }.into()));
         env.push(("DEBUG".into(), (!self.release).to_string()));
         env.push(("PROFILE".into(), if self.release { "release" } else { "debug" }.into()));
-        env.push(("RUSTC".into(), rustc()));
+        // (RUSTC: what selects the compiler in the run's stamp, the toolchain's own rustc (rustc()) only when the script
+        //  runs: rustup's proxy takes tens of ms to name the sysroot, and a run whose stamp is fresh needs no compiler)
+        env.push(("RUSTC".into(), rustc_selected()));
         env.push(("RUSTDOC".into(), std::env::var("RUSTDOC").unwrap_or_else(|_| "rustdoc".into())));
         env.push(("CARGO".into(), std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())));
         env.push(("CARGO_ENCODED_RUSTFLAGS".into(), String::new()));
@@ -203,6 +205,9 @@ impl<'a> Runner<'a> {
             eprintln!("     Running build script of `{} v{}`", pk.name, pk.version);
         }
         let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "RUSTC") {
+            *v = rustc();
+        }
         let res = Command::new(&exe).current_dir(&pk.dir).envs(env.iter().map(|(k, v)| (k, v))).output().map_err(|e| format!("{}: {e}", exe.display()))?;
         let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
         let _ = std::fs::write(dir.join("stderr"), &res.stderr);
@@ -1188,8 +1193,29 @@ fn rustc_command(member: bool) -> Command {
     c
 }
 
-fn rustc() -> String {
+/// What selects the rustc a build script is given (rustc()): `RUSTC`, or rustup's `rustc`
+fn rustc_selected() -> String {
     std::env::var("RUSTC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "rustc".into())
+}
+
+/// `RUSTC`, or the toolchain's own rustc as the directory zago runs in selects it. rustup's `rustc` is a proxy that
+/// picks the toolchain from the directory it runs in, and zago runs rustc in each package's directory: a registry
+/// package with a `rust-toolchain.toml` of its own (convert_case 0.10 pins 1.83.0) would get that toolchain, which
+/// cannot read the rlibs the others wrote. Under cargo the rustup proxy puts the toolchain's `bin` first on the PATH,
+/// so every rustc cargo starts is that one; the path in the sysroot does the same here
+fn rustc() -> String {
+    static RUSTC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUSTC
+        .get_or_init(|| {
+            if let Some(r) = std::env::var("RUSTC").ok().filter(|s| !s.is_empty()) {
+                return r;
+            }
+            let out = Command::new("rustc").args(["--print", "sysroot"]).stderr(std::process::Stdio::null()).output();
+            let root = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let exe = root.map(|r| Path::new(&r).join("bin").join("rustc")).filter(|p| p.is_file());
+            exe.map(|p| p.display().to_string()).unwrap_or_else(|| "rustc".into())
+        })
+        .clone()
 }
 
 /// Which rustc builds the host libraries and scripts (`rustc -vV`, hashed): a part of their cache keys, so a new

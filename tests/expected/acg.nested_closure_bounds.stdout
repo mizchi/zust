@@ -1,0 +1,9 @@
+Ok(true) 2
+Ok(10) Err(()) 5
+Some(12)
+Some(false)
+6
+3
+abc
+(7, true)
+21

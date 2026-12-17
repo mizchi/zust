@@ -756,7 +756,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             deps,
             aliases,
             features: r.nodes[&n].features.iter().cloned().collect(),
-            exe: None,
+            exe: (target.triple == "wasm32-unknown-unknown" && o.bins.is_empty()
+                && selected.contains(&n.0) && lib.crate_types.iter().any(|kind| kind == "cdylib"))
+                .then(|| lib.name.clone()),
             cfgs,
             env,
             native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
@@ -1156,6 +1158,8 @@ fn session_opts(o: &BuildOpts) -> R<Options> {
         Some("wasm32-unknown-unknown") => {
             opts.backend = Some(zustc::wasm_backend::compile);
             opts.module_writer = Some(zustc::wasm_backend::write_module);
+            opts.module_archive_linker = Some(zust_wasm::link_archives);
+            opts.component_module_writer = Some(zust_wasm::write_component_module);
             opts.target = zustc::target::Target::Wasm32;
         }
         #[cfg(not(feature = "backends"))]

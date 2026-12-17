@@ -2475,6 +2475,49 @@ fn main() {
 }
 
 #[test]
+fn workspace_blanket_overloads_keep_the_imported_trait() {
+    let (got, want) = zustc_and_rustc(
+        "blanket_lexical_dispatch",
+        &[
+            ("extensions.rs", r#"pub trait Marker {}
+pub struct Value;
+impl Marker for Value {}
+
+pub trait First { fn select(self) -> u16; }
+impl<T: Marker> First for T {
+    fn select(self) -> u16 { 11 }
+}
+
+pub trait Second { fn select(self) -> u16; }
+impl<T: Marker> Second for T {
+    fn select(self) -> u16 { 22 }
+}
+"#),
+            ("worker.rs", r#"pub trait OtherBound {}
+pub trait Own { fn select(self) -> u16; }
+impl<T: OtherBound> Own for T {
+    fn select(self) -> u16 { 33 }
+}
+
+mod first {
+    use extensions::{First, Value};
+    pub fn run() -> u16 { Value.select() }
+}
+mod second {
+    use extensions::{Second, Value};
+    pub fn run() -> u16 { Value.select() }
+}
+pub fn run() -> (u16, u16) { (first::run(), second::run()) }
+"#),
+            ("app.rs", r#"fn main() { println!("{:?}", worker::run()); }"#),
+            ("ws.txt", "lib extensions extensions.rs edition=2021\nlib worker worker.rs extensions edition=2021\nbin app app.rs worker edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "(11, 22)\n");
+    assert_eq!(got, want);
+}
+
+#[test]
 fn inaccessible_tuple_field_is_skipped_across_crates() {
     let (got, want) = zustc_and_rustc(
         "private_tuple_field",

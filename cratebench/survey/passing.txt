@@ -1,4 +1,4 @@
-# Crate profiles that have built on x86_64 Linux. Maintained by the crate survey.
+# Crate profiles that have built on their surveyed targets. Maintained by the crate survey.
 adler2
 ahash
 aho-corasick
@@ -118,6 +118,7 @@ is_terminal_polyfill
 itertools
 itoa
 jobserver
+js-sys
 lazy_static
 libc
 libloading
@@ -170,6 +171,7 @@ quinn
 quinn-proto
 quinn-udp
 quote
+r-efi
 rand
 rand_chacha
 rand_core
@@ -179,6 +181,7 @@ ref-cast
 regex
 regex-automata
 regex-syntax
+reqwest
 ring
 rustc-hash
 rustc_version
@@ -260,8 +263,14 @@ vcpkg
 version_check
 walkdir
 want
+wasm-bindgen
+wasm-bindgen-shared
 webpki-roots
+windows-link
+windows-result
+windows-strings
 winnow
+wit-bindgen
 writeable
 yoke
 zerocopy

@@ -566,19 +566,29 @@ pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnM
             }
             // (in an expression, not as statements or items: after an operator, `=`, `(`, `,`, `=>`, `return` ..)
             let in_expr = st > 0 && !matches!(t(st - 1), b"{" | b"}" | b";" | b"]");
-            // the arms: `pred => { .. }` / `_ => { .. }`, an optional `,` after each
+            // the arms: `pred => { .. }` / `_ => { .. }`, an optional `,` after each; or `pred => expr,`, an
+            // expression up to the next `,` (gpui_platform's `target_os = "macos" => Rc::new(..),`)
             let mut k = i + 3;
-            let mut chosen: Option<(usize, usize)> = None;
+            let mut chosen: Option<(usize, usize, bool)> = None;
             let mut ok = true;
             while k < close {
                 let (v, j) = if t(k) == b"_" { (true, k + 1) } else { eval(&s, &toks, k, c) };
-                if !(t(j) == b"=" && t(j + 1) == b">" && is_open(t(j + 2))) {
+                if !(t(j) == b"=" && t(j + 1) == b">" && j + 2 < close) {
                     ok = false;
                     break;
                 }
-                let bc = matching(&s, &toks, j + 2);
+                let mut bc = matching(&s, &toks, j + 2);
+                // (a group followed by more of an expression, `{ .. }.len()` / `(a, b).0`, is an expression arm too)
+                let braced = is_open(t(j + 2)) && (bc + 1 >= close || t(bc + 1) == b"," || t(bc + 1) == b"_" || toks[bc + 1].0 != 1);
+                if !braced {
+                    let mut e = j + 2;
+                    while e < close && t(e) != b"," {
+                        e = if is_open(t(e)) { matching(&s, &toks, e) + 1 } else { e + 1 };
+                    }
+                    bc = e - 1;
+                }
                 if v && chosen.is_none() {
-                    chosen = Some((j + 2, bc));
+                    chosen = Some((j + 2, bc, braced));
                 }
                 k = bc + 1;
                 if t(k) == b"," {
@@ -593,11 +603,19 @@ pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnM
                 // (a `{ .. }` arm gives its contents as statements or items; a `( .. )` / `[ .. ]` one, and a `{ .. }`
                 // one of more than one token in an expression, keeps its delimiters: `2 * cfg_select! { _ => { 1 + 2 } }`
                 // is 6, a block. One token, `println!(cfg_select! { _ => { "x" } })`, is itself)
-                Some((bo, bc)) if t(bo) == b"{" && (!in_expr || bc == bo + 2) => {
+                Some((bo, bc, true)) if t(bo) == b"{" && (!in_expr || bc == bo + 2) => {
                     blank(&mut out, toks[st].1, toks[bo].2);
                     blank(&mut out, toks[bc].1, toks[close].2);
                 }
-                Some((bo, bc)) => {
+                // (an expression arm of more than one token is one expression, in a block where the call's own
+                // delimiters were: `2 * cfg_select! { _ => 1 + 2 }` is 6; it is also a function's tail)
+                Some((bo, bc, false)) if bc > bo => {
+                    blank(&mut out, toks[st].1, toks[bo].1);
+                    blank(&mut out, toks[bc].2, toks[close].2);
+                    out[toks[i + 2].1] = b'{';
+                    out[toks[close].1] = b'}';
+                }
+                Some((bo, bc, _)) => {
                     blank(&mut out, toks[st].1, toks[bo].1);
                     blank(&mut out, toks[bc].2, toks[close].2);
                 }
@@ -953,10 +971,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         {
             externs.push((toks[i].1, toks[e].2));
             blank(&mut out, toks[i].1, toks[e].2);
-            // (its visibility too: `pub extern crate alloc;`, `pub(crate) extern crate core;`. A path through it
-            // (`rt::alloc::vec::Vec`) is the crate's path. `pub(in path)` stays: its path is checked)
-            let renamed = alias.is_some_and(|alias| t(alias) != b"_") && !matches!(t(name), b"std" | b"core" | b"alloc");
-            if !renamed && i >= 1 {
+            // A public standard crate remains available through its exporting module.
+            // Imports used only within the crate can use the prelude path.
+            let standard = matches!(t(name), b"std" | b"core" | b"alloc");
+            let renamed = alias.is_some_and(|alias| t(alias) != b"_") && !standard;
+            let standard_export = standard && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
+            if !renamed && !standard_export && i >= 1 {
                 let vs = if t(i - 1) == b"pub" {
                     Some(i - 1)
                 } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
@@ -970,9 +990,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
             // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
             // was, and `util as u;` where it was, so a line break in the item stays where it is)
-            if renamed {
-                out[toks[i].1..toks[i].1 + 3].copy_from_slice(b"use");
-                let (a, b) = (toks[i + 2].1, toks[e].2);
+            if renamed || standard_export {
+                let keyword: &[u8] = if standard_export { b"use ::" } else { b"use" };
+                out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
+                let (a, b) = (toks[name].1, toks[e].2);
                 out[a..b].copy_from_slice(&s[a..b]);
             }
             changed = true;
@@ -1060,17 +1081,18 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             let pclose = matching(s, &toks, lb + 2);
             let (mut v, after) = eval(s, &toks, lb + 3, c);
             changed = true;
+            let attrs_end = if pclose > after && t(pclose - 1) == b"," { pclose - 1 } else { pclose };
             // (`#[cfg_attr(p, cfg(q))]` with p true is `#[cfg(q)]`)
             let mut name = name;
-            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == pclose {
+            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == attrs_end {
                 v = eval(s, &toks, after + 3, c).0;
                 name = b"cfg";
             }
             if name == b"cfg_attr" {
-                if v && t(after) == b"," {
-                    // `#[cfg_attr(p, a, b)]` → `#[         a, b ]`
+                if v && t(after) == b"," && after + 1 < attrs_end {
+                    // Keep the configured attributes and remove the optional trailing comma.
                     blank(&mut out, toks[lb + 1].1, toks[after].2);
-                    blank(&mut out, toks[pclose].1, toks[pclose].2);
+                    blank(&mut out, toks[attrs_end].1, toks[pclose].2);
                     i = after + 1;
                     continue;
                 }
@@ -1413,6 +1435,9 @@ mod tests {
         assert_eq!(run("struct S { #[serde(x)] #[cfg(test)] a: u8, b: u8 }", &[]), "struct S { b: u8 }");
         assert_eq!(run("#[derive(Debug)] #[cfg_attr(test, inline)] #[cfg(test)] struct A;", &[]), "");
         assert_eq!(run("#[cfg_attr(feature = \"std\", derive(Debug))] struct S;", &["std"]), "#[ derive(Debug) ] struct S;");
+        assert_eq!(run("#[cfg_attr(all(), export_name = \"f\",)] fn g() {}", &[]), "#[ export_name = \"f\" ] fn g() {}");
+        assert_eq!(run("#[cfg_attr(all(), cfg(any()),)] fn g() {} fn f() {}", &[]), "fn f() {}");
+        assert_eq!(run("#[cfg_attr(all(),)] fn f() {}", &[]), "fn f() {}");
         assert_eq!(run("#![cfg_attr(not(feature = \"std\"), no_std)] fn f() {}", &["std"]), "fn f() {}");
         assert_eq!(run("let a = cfg!(all(unix, target_pointer_width = \"64\"));", &[]), "let a = true ;");
         // (in the arguments of std's format macros too; a user macro's are left for after its expansion)
@@ -1427,7 +1452,7 @@ mod tests {
         assert_eq!(run("#[cfg(feature = \"alloc\")] extern crate alloc; extern crate std as s; fn f() {}", &["alloc"]), "fn f() {}");
         assert_eq!(run("extern /* dependency */ crate util as alias; fn f() {}", &[]), "use util as alias; fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
-        assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use util as u; fn f() {}");
+        assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use :: alloc; pub use util as u; fn f() {}");
         // (a line break in the item stays on its line)
         let o = strip("extern\ncrate util as u;\n#[cfg(any())] fn f() {}", &CfgSet::default()).unwrap();
         assert_eq!(o.lines().map(str::trim).take(2).collect::<Vec<_>>(), ["use", "util as u;"]);
@@ -1715,8 +1740,9 @@ pub fn fn_qualifier_order(src: &str) -> Option<String> {
         if a < b.len() && ident(b[a]) { word(a) } else { &b""[..] }
     };
     // (`const` is left out: only another `const` may not follow it, and `const const fn` is read as no item first)
+    // (found with memmem, which reads the text many bytes at a time: this pass reads every file)
     let suspect = ["async", "unsafe", "extern"].iter().any(|q| {
-        src.match_indices(q).any(|(m, _)| {
+        memchr::memmem::find_iter(b, q.as_bytes()).any(|m| {
             let e = m + q.len();
             if m > 0 && ident(b[m - 1]) || b.get(e).is_some_and(|&c| ident(c)) {
                 return false;

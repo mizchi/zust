@@ -322,6 +322,38 @@ impl Cx<'_> {
         }
     }
 
+    /// The type parameter's placeholder in t that surely lacks the trait `{}` / `{:?}` needs, by its bounds alone
+    /// (TraitDb::placeholder_lacks, in a fn whose type parameters' bounds are their whole environment, env_rigid): t
+    /// itself, behind references and boxes, and for `{:?}` an array's or slice's elements and a tuple's fields. That
+    /// holds of every instance, so the placeholder instance reports it, as rustc does at the generic body
+    /// (`println!("{:?}", t)` of `t: T`, E0277)
+    pub(crate) fn fmt_placeholder_lacking(&self, t: Ty, debug: bool, depth: u32) -> Option<Ty> {
+        if depth > 8 || !self.env_rigid || !self.user_code {
+            return None;
+        }
+        match t {
+            Ty::Ref(_, i) | Ty::Box(i) => self.fmt_placeholder_lacking(*i, debug, depth + 1),
+            Ty::Array(e, _) | Ty::Slice(e) if debug => self.fmt_placeholder_lacking(*e, true, depth + 1),
+            Ty::Struct(sid) if self.prog.is_placeholder(sid) => {
+                (!self.prog.tdb.user_assoc_placeholder(self.prog, t)
+                    && self.prog.tdb.placeholder_lacks(self.prog, t, if debug { "Debug" } else { "Display" })).then_some(t)
+            }
+            Ty::Struct(sid) if debug && self.prog.is_tuple(sid) => {
+                self.prog.structs[sid as usize].args.iter().find_map(|&a| self.fmt_placeholder_lacking(a, true, depth + 1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The error of x lacking Debug (debug_lacking's): of a type parameter's placeholder, kept by the placeholder
+    /// instance's check (RIGID_FMT_BOUND)
+    pub(crate) fn debug_lacking_error(&self, x: Ty) -> String {
+        if self.prog.is_placeholder_ty(x) {
+            return format!("`{}` doesn't implement `Debug` {}", crate::traits::display_ty(self.prog, x), super::RIGID_FMT_BOUND);
+        }
+        format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(x))
+    }
+
     /// A bound of a trait of the program's on a parameter of the program's Debug impl for t's type (through
     /// references) that t's argument surely lacks, by the trait solver, with the bound: `&Chars: Trait` of
     /// `FlatMap(&Chars)` with `impl<T: Trait> Debug for FlatMap<T>` and only `impl Trait for Chars`
@@ -390,24 +422,32 @@ impl Cx<'_> {
             Ty::Struct(sid) => {
                 let p = self.prog;
                 let sd = &p.structs[sid as usize];
+                // (a type parameter's, inside a tuple or an `Option<T>`: by its bounds alone, fmt_placeholder_lacking)
                 if sd.placeholder.is_some() {
-                    return None;
+                    return self.fmt_placeholder_lacking(t, true, depth).is_some().then_some(t);
                 }
                 let b = p.base_of(sid);
                 let user = p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from);
                 if sd.args.is_empty() {
                     return (!outer && user && !p.is_tuple(b) && !p.impls.contains(&(b, "Debug".to_string()))).then_some(t);
                 }
-                let follows = p.is_tuple(b)
-                    || if user {
-                        p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Debug"))
-                    } else {
-                        matches!(crate::prelude::unrenamed(&p.structs[b as usize].name), "Option" | "Vec" | "Result")
-                    };
-                if !follows {
-                    return None;
-                }
-                sd.args.iter().find_map(|&a| self.debug_lacking(a, false, depth + 1))
+                // (the arguments whose Debug its Debug needs: a tuple's and a derived one's all; std's containers' their
+                // elements' (`impl<T: Debug> Debug for Rc<T>`), a map's keys' and values' and a set's elements', not its
+                // hasher's)
+                let follows = if p.is_tuple(b) || user && p.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Debug")) {
+                    sd.args.len()
+                } else if user {
+                    0
+                } else {
+                    match crate::prelude::unrenamed(&p.structs[b as usize].name) {
+                        "Option" | "Vec" | "Result" | "Rc" | "Arc" | "RefCell" | "Mutex" | "Reverse" | "Wrapping" | "VecDeque" | "LinkedList"
+                        | "BinaryHeap" | "BTreeMap" | "BTreeSet" => sd.args.len(),
+                        "HashMap" => 2,
+                        "HashSet" => 1,
+                        _ => 0,
+                    }
+                };
+                sd.args.iter().take(follows).find_map(|&a| self.debug_lacking(a, false, depth + 1))
             }
             _ => None,
         }
@@ -614,7 +654,7 @@ impl Cx<'_> {
                         t = *i;
                         break;
                     }
-                    v = self.b.ins().load(PTR, mf(), v, 0);
+                    v = self.load_pointer_word(v, 0);
                     t = *i;
                 }
                 if t == fty {
@@ -709,7 +749,7 @@ impl Cx<'_> {
                         Some(it) if (1..=6).contains(&spec.radix) => {
                             let (mut pv, mut rt) = (v, t);
                             while let Ty::Ref(_, i) = rt {
-                                pv = self.b.ins().load(PTR, mf(), pv, 0);
+                                pv = self.load_pointer_word(pv, 0);
                                 rt = *i;
                             }
                             (pv, it, it)
@@ -744,6 +784,12 @@ impl Cx<'_> {
                         let tn = if self.prog.traits.contains_key(&shadowed) { shadowed } else { tr.to_string() };
                         let h = format!("__exr_fmt_{}", tr.to_ascii_lowercase());
                         if !self.prog.index.contains_key(&h) || !self.prog.implements(pt, &tn) {
+                            // (a type parameter's that surely lacks it, by its bounds alone: whatever the parameter is)
+                            if self.env_rigid && self.user_code && self.prog.is_placeholder_ty(pt) && !self.prog.tdb.user_assoc_placeholder(self.prog, pt)
+                                && self.prog.tdb.placeholder_lacks_fmt(self.prog, pt, tr)
+                            {
+                                return err(asp, format!("the trait bound `{}: {tr}` is not satisfied {}", crate::traits::display_ty(self.prog, pt), super::RIGID_FMT_BOUND));
+                            }
                             return err(asp, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(pt)));
                         }
                         Some(h)
@@ -751,21 +797,19 @@ impl Cx<'_> {
                         None
                     };
                     if radix_tr.is_none() && !ptr_debug && !ptr_fmt && !self.fmt_ok(t, *debug) {
-                        return err(
-                            asp,
-                            format!(
-                                "`{}` doesn't implement `{}`",
-                                self.prog.tn(t),
-                                if *debug { "Debug" } else { "Display" }
-                            ),
-                        );
+                        let tr = if *debug { "Debug" } else { "Display" };
+                        // (a type parameter's that surely lacks it: whatever the parameter is)
+                        if let Some(x) = self.fmt_placeholder_lacking(t, *debug, 0) {
+                            return err(asp, format!("`{}` doesn't implement `{tr}` {}", crate::traits::display_ty(self.prog, x), super::RIGID_FMT_BOUND));
+                        }
+                        return err(asp, format!("`{}` doesn't implement `{tr}`", self.prog.tn(t)));
                     }
                     if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some((a, b)) = self.debug_impl_unmet(t) {
                         return Err(self.at(asp, format!("the trait bound `{}: {b}` is not satisfied (E0277)", self.prog.tn(a))));
                     }
                     // (`{:?}` of `S(X)` with `#[derive(Debug)] struct S<T>`: the derive's `T: Debug`, which X has not)
                     if *debug && radix_tr.is_none() && !ptr_debug && !ptr_fmt && let Some(x) = self.debug_lacking(t, true, 0) {
-                        return err(asp, format!("`{}` doesn't implement `Debug` (E0277)", self.prog.tn(x)));
+                        return err(asp, self.debug_lacking_error(x));
                     }
                     if *spec != cur || spec.width_arg.is_some() || spec.prec_arg.is_some() {
                         let c = |this: &mut Self, ty: Type, x: i64| this.b.ins().iconst(ty, x);
@@ -812,12 +856,12 @@ impl Cx<'_> {
                         cur = spec.clone();
                     }
                     if ptr_fmt {
-                        let a = self.b.ins().load(PTR, mf(), v, 0);
+                        let a = self.load_pointer_word(v, 0);
                         if dyn_ptr {
-                            let vt = self.b.ins().load(PTR, mf(), v, 8);
+                            let vt = self.load_fat_metadata(v, 0);
                             self.call_named("__exr_fmt_dyn_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize), (vt, Ty::Usize)], span)?;
                         } else if t.is_fat() {
-                            let n = self.b.ins().load(types::I64, mf(), v, 8);
+                            let n = self.load_fat_metadata(v, 0);
                             self.call_named("__exr_fmt_fat_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize), (n, Ty::Usize)], span)?;
                         } else {
                             self.call_named("__exr_fmt_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize)], span)?;
@@ -827,10 +871,10 @@ impl Cx<'_> {
                     if ptr_debug {
                         let (mut pv, mut rt) = (v, t);
                         while let Ty::Ref(_, i) = rt {
-                            pv = self.b.ins().load(PTR, mf(), pv, 0);
+                            pv = self.load_pointer_word(pv, 0);
                             rt = *i;
                         }
-                        let a = self.b.ins().load(PTR, mf(), pv, 0);
+                        let a = self.load_pointer_word(pv, 0);
                         self.call_named("__exr_fmt_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize)], span)?;
                         continue;
                     }
@@ -847,7 +891,7 @@ impl Cx<'_> {
                         };
                         let (mut pv, mut rt) = (v, t);
                         while let Ty::Ref(_, i) = rt {
-                            pv = self.b.ins().load(PTR, mf(), pv, 0);
+                            pv = self.load_pointer_word(pv, 0);
                             rt = *i;
                         }
                         let g = if *debug { "__exr_debug" } else { "__exr_display" };
@@ -857,7 +901,7 @@ impl Cx<'_> {
                     if let Some(h) = &radix_tr {
                         let (mut pv, mut rt) = (v, t);
                         while let Ty::Ref(_, i) = rt {
-                            pv = self.b.ins().load(PTR, mf(), pv, 0);
+                            pv = self.load_pointer_word(pv, 0);
                             rt = *i;
                         }
                         self.call_named(h, vec![rt], &[(pv, Ty::Ref(false, intern(rt))), (f, fref)], span)?;
@@ -866,7 +910,7 @@ impl Cx<'_> {
                     // `{:e}` / `{:E}`: a number in exponent notation (the prelude's __exr_fmt_exp)
                     if spec.radix >= 5 && (t.is_int() || t.is_float()) {
                         let ct = clif_ty(t).unwrap();
-                        let x = self.b.ins().load(ct, mf(), v, 0);
+                        let x = self.load_scalar(t, ct, v, 0);
                         let up = self.b.ins().iconst(types::I8, (spec.radix == 6) as i64);
                         if t.is_float() {
                             let x = if t == Ty::F32 { self.b.ins().fpromote(types::F64, x) } else { x };
@@ -894,7 +938,7 @@ impl Cx<'_> {
                     // (dv is the address of a value of type dt; a fat pointer's value is its (data, vtable) pair's
                     // address, so `&Box<dyn ..>` is loaded once to reach the pair)
                     while let Ty::Ref(_, i @ (Ty::Ref(..) | Ty::Box(_))) = dt {
-                        dv = self.b.ins().load(PTR, mf(), dv, 0);
+                        dv = self.load_pointer_word(dv, 0);
                         dt = *i;
                     }
                     if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt {
@@ -1280,7 +1324,7 @@ impl Cx<'_> {
             }
             t if t.is_int() => {
                 let ct = clif_ty(t).unwrap();
-                let v = self.b.ins().load(ct, mf(), x, 0);
+                let v = self.load_scalar(t, ct, x, 0);
                 let v64 = if ct == types::I64 {
                     v
                 } else if t.signed() {
@@ -1329,7 +1373,7 @@ impl Cx<'_> {
                 self.call_named(h, vec![Ty::Unit], &[(f, fref), (x, str_ref)], span)?;
             }
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
-                let p = self.b.ins().load(PTR, mf(), x, 0);
+                let p = self.load_pointer_word(x, 0);
                 self.call_named(me, vec![*i], &[(p, Ty::Ref(false, intern(*i))), (f, fref)], span)?;
             }
             // (a `dyn Any` inside a value: `Err(Box<dyn Any + Send>)`, std's `Any { .. }`)
@@ -1340,8 +1384,8 @@ impl Cx<'_> {
             // &[T] / &mut [T]: the sequence of elements (x: `&[T]` itself, as for `str`, when the glue is
             // `__exr_debug::<[T]>` (`Rc<[T]>`'s Debug))
             Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => {
-                let p = self.b.ins().load(PTR, mf(), x, 0);
-                let n = self.b.ins().load(types::I64, mf(), x, 8);
+                let p = self.load_pointer_word(x, 0);
+                let n = self.load_fat_metadata(x, 0);
                 self.fmt_list(f, p, n, **e, me)?;
             }
             // (x: `&dyn Tr` itself, the glue's `__exr_debug::<dyn Tr>` (`Rc<dyn Debug>`'s Debug): the trait object's own
@@ -1368,17 +1412,17 @@ impl Cx<'_> {
                 r?;
             }
             Ty::Slice(e) if debug => {
-                let p = self.b.ins().load(PTR, mf(), x, 0);
-                let n = self.b.ins().load(types::I64, mf(), x, 8);
+                let p = self.load_pointer_word(x, 0);
+                let n = self.load_fat_metadata(x, 0);
                 self.fmt_list(f, p, n, *e, me)?;
             }
             // (a raw pointer that is a field or an element: what `{:?}` of the pointer itself writes)
             Ty::Ptr(_, i) if debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some() => {
                 let h = self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).unwrap();
-                let a = self.b.ins().load(PTR, mf(), x, 0);
+                let a = self.load_pointer_word(x, 0);
                 let mut args = vec![(f, fref), (a, Ty::Usize)];
                 if i.is_fat() {
-                    args.push((self.b.ins().load(types::I64, mf(), x, 8), Ty::Usize));
+                    args.push((self.load_fat_metadata(x, 0), Ty::Usize));
                 }
                 self.call_named(h, vec![Ty::Unit], &args, span)?;
             }
@@ -1617,7 +1661,7 @@ impl Cx<'_> {
             Ty::Unit => self.b.ins().iconst(types::I64, 0),
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
                 let ct = clif_ty(t).unwrap();
-                let v = self.b.ins().load(ct, mf(), x, 0);
+                let v = self.load_scalar(t, ct, x, 0);
                 let z = self.b.ins().iconst(types::I64, 0);
                 if ct == types::I128 {
                     let (lo, hi) = self.b.ins().isplit(v);
@@ -1633,13 +1677,13 @@ impl Cx<'_> {
             }
             Ty::Ref(_, i) | Ty::Box(i) if i.is_dst_struct() => self.hash_at(x, *i)?,
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
-                let p = self.b.ins().load(PTR, mf(), x, 0);
+                let p = self.load_pointer_word(x, 0);
                 self.hash_call(p, *i)?
             }
             // (`&[T]` / `Box<[T]>`: by its length and elements, as a Vec's)
             Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => {
-                let p = self.b.ins().load(PTR, mf(), x, 0);
-                let n = self.b.ins().load(types::I64, mf(), x, 8);
+                let p = self.load_pointer_word(x, 0);
+                let n = self.load_fat_metadata(x, 0);
                 self.hash_seq(p, n, **e)?
             }
             // (the prelude's Rc / Arc by their values, as std's: the pointer field is laid out as a `&T`)
@@ -1685,8 +1729,8 @@ impl Cx<'_> {
                 }
                 // A Vec by its length and elements (not by the buffer's address)
                 if let Some((po, lo, et)) = self.vec_fields(sid) {
-                    let p = self.b.ins().load(PTR, mf(), x, po as i32);
-                    let n = self.b.ins().load(types::I64, mf(), x, lo as i32);
+                    let p = self.load_pointer_word(x, po as i32);
+                    let n = self.load_pointer_word(x, lo as i32);
                     return self.hash_seq(p, n, et);
                 }
                 let is_enum = sd.is_enum;
@@ -1735,7 +1779,7 @@ impl Cx<'_> {
             }
             // Raw pointers by address (same as std)
             Ty::Ptr(..) => {
-                let v = self.b.ins().load(PTR, mf(), x, 0);
+                let v = self.load_pointer_word(x, 0);
                 let z = self.b.ins().iconst(types::I64, 0);
                 self.mix(z, v)
             }
@@ -1755,7 +1799,7 @@ impl Cx<'_> {
             match t {
                 Ty::Ref(_, i) if !t.is_fat() => {
                     if matches!(i, Ty::Ref(..)) && !i.is_fat() {
-                        v = self.b.ins().load(PTR, mf(), v, 0);
+                        v = self.load_pointer_word(v, 0);
                         t = *i;
                         continue;
                     }
@@ -1883,8 +1927,8 @@ impl Cx<'_> {
             Ty::Unit => self.b.ins().iconst(types::I32, 0),
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..)) => {
                 let ct = clif_ty(t).unwrap();
-                let x = self.b.ins().load(ct, mf(), a, 0);
-                let y = self.b.ins().load(ct, mf(), b, 0);
+                let x = self.load_scalar(t, ct, a, 0);
+                let y = self.load_scalar(t, ct, b, 0);
                 self.cmp_scalar(x, y, t.signed())
             }
             // (NaN: 2, partial_cmp's None; `<` / `>=` and the others are all false for it)
@@ -1906,16 +1950,16 @@ impl Cx<'_> {
                     Ty::Ref(_, Ty::Slice(e)) | Ty::Box(Ty::Slice(e)) => **e,
                     _ => Ty::U8,
                 };
-                let pa = self.b.ins().load(PTR, mf(), a, 0);
-                let la = self.b.ins().load(types::I64, mf(), a, 8);
-                let pb = self.b.ins().load(PTR, mf(), b, 0);
-                let lb = self.b.ins().load(types::I64, mf(), b, 8);
+                let pa = self.load_pointer_word(a, 0);
+                let la = self.load_fat_metadata(a, 0);
+                let pb = self.load_pointer_word(b, 0);
+                let lb = self.load_fat_metadata(b, 0);
                 self.cmp_seq(pa, la, pb, lb, e)?
             }
             Ty::Ref(_, i) | Ty::Box(i) if i.is_dst_struct() => self.cmp_at(a, b, *i)?,
             Ty::Ref(_, i) | Ty::Box(i) if !t.is_fat() => {
-                let pa = self.b.ins().load(PTR, mf(), a, 0);
-                let pb = self.b.ins().load(PTR, mf(), b, 0);
+                let pa = self.load_pointer_word(a, 0);
+                let pb = self.load_pointer_word(b, 0);
                 self.cmp_call(pa, pb, *i)?
             }
             Ty::Array(e, n) => {

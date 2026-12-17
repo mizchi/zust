@@ -179,12 +179,6 @@ impl Cx<'_> {
                 // (not `-2f32`: digits with a float's suffix are a float, negated below)
                 if let Some(Lit::Int(i)) = lit::lit(t).filter(|l| !matches!(l, Lit::Int(i) if matches!(i.suffix(), "f32" | "f64"))) {
                     let lit_e: &Expr = strip_paren(x);
-                    // (`-129i8` / `let x: i8 = -129;`: past the type, overflowing_literals; `-128i8` is not)
-                    if let (Some(t), true) = (Ty::from_suffix(i.suffix()).or(expected.filter(|t| t.is_int())), self.user_code && !self.prog.allow_overflowing_literals) {
-                        if t.signed() && !super::p2_call::lit_fits(t, i.base10_digits(), true) {
-                            return err(SP, format!("literal out of range for `{}`", self.prog.tn(t)));
-                        }
-                    }
                     let ty = Ty::from_suffix(i.suffix())
                         .or(expected.filter(|t| t.is_int()))
                         .or_else(|| self.lets.get(&(lit_e as *const Expr as usize)).copied().filter(|t| t.is_int()))
@@ -195,8 +189,12 @@ impl Cx<'_> {
                         .or_else(|| (!self.texts.types.is_empty()).then(|| self.peek(e)).flatten().filter(|t| t.is_int()))
                         .unwrap_or(Ty::I32);
                     if ty.signed() {
+                        if self.user_code && !self.prog.allow_overflowing_literals && !self.lit_fits(ty, i.base10_digits(), true) {
+                            return err(SP, format!("literal out of range for `{}`", self.prog.tn(ty)));
+                        }
                         if let Ok(n) = i.base10_digits().parse::<u128>() {
-                            let v = self.int_const(ty, (n as i128).wrapping_neg());
+                            let value = self.target_integer_literal(ty, (n as i128).wrapping_neg());
+                            let v = self.int_const(ty, value);
                             return Ok((Some(v), ty));
                         }
                     }
@@ -366,10 +364,10 @@ impl Cx<'_> {
         if !ty.is_fat() {
             return self.b.ins().icmp(order, left, right);
         }
-        let left_addr = self.b.ins().load(PTR, mf(), left, 0);
-        let right_addr = self.b.ins().load(PTR, mf(), right, 0);
-        let left_metadata = self.b.ins().load(PTR, mf(), left, 8);
-        let right_metadata = self.b.ins().load(PTR, mf(), right, 8);
+        let left_addr = self.load_pointer_word(left, 0);
+        let right_addr = self.load_pointer_word(right, 0);
+        let left_metadata = self.load_fat_metadata(left, 0);
+        let right_metadata = self.load_fat_metadata(right, 0);
         let address_less = self.b.ins().icmp(IntCC::UnsignedLessThan, left_addr, right_addr);
         let address_equal = self.b.ins().icmp(IntCC::Equal, left_addr, right_addr);
         let metadata_order = self.b.ins().icmp(order, left_metadata, right_metadata);
@@ -950,6 +948,23 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
 
+        // An unsized place has the representation of its address, but its trait
+        // impl is selected for the place's type. In particular, a forwarding
+        // PartialEq<&str> impl can compare against *other to call PartialEq<str>.
+        if matches!(op, "==" | "!=") {
+            let operand_ty = |expr: &Expr, lowered: Ty| match lowered {
+                Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if self.peek(strip_paren(expr)) == Some(*inner) => *inner,
+                _ => lowered,
+            };
+            let (left_ty, right_ty) = (operand_ty(left, lt), operand_ty(right, rt));
+            if (left_ty != lt || right_ty != rt) && left_ty != right_ty
+                && let Some(equal) = self.trait_eq(l, left_ty, r, right_ty, SP)?
+            {
+                let value = if op == "!=" { self.b.ins().bxor_imm_u(equal, 1) } else { equal };
+                return Ok((Some(value), Ty::Bool));
+            }
+        }
+
         // `String == &str` / `&str == String`: compares with the String as a &str
         let (mut l, mut lt, mut r, mut rt) = (l, lt, r, rt);
         // (an unsized struct behind a reference's deref beside one a `Deref` impl gave, `*s.name() == *owned` with
@@ -966,8 +981,8 @@ impl Cx<'_> {
         if let (Ty::Ref(_, a), Ty::Ref(_, c)) = (lt, rt) {
             if a == c && (a.is_int() || a.is_float() || matches!(a, Ty::Char | Ty::Bool)) && !is_shift {
                 let ct = clif_ty(*a).unwrap();
-                l = self.b.ins().load(ct, mf(), l, 0);
-                r = self.b.ins().load(ct, mf(), r, 0);
+                l = self.load_scalar(*a, ct, l, 0);
+                r = self.load_scalar(*a, ct, r, 0);
                 lt = *a;
                 rt = *a;
             }
@@ -1019,7 +1034,7 @@ impl Cx<'_> {
                 if let Ty::Ref(_, i) = lt {
                     // (a `&String` value is the String's place itself. `&&T` reads one level. `&&str` is represented as `&str`)
                     if matches!(i, Ty::Ref(..)) && !i.is_fat() {
-                        l = self.b.ins().load(PTR, mf(), l, 0);
+                        l = self.load_pointer_word(l, 0);
                     }
                     lt = *i;
                 }
@@ -1027,7 +1042,7 @@ impl Cx<'_> {
                 if let Ty::Ref(_, i) = rt {
                     // (a `&String` value is the String's place itself. `&&T` reads one level. `&&str` is represented as `&str`)
                     if matches!(i, Ty::Ref(..)) && !i.is_fat() {
-                        r = self.b.ins().load(PTR, mf(), r, 0);
+                        r = self.load_pointer_word(r, 0);
                     }
                     rt = *i;
                 }
@@ -1071,8 +1086,8 @@ impl Cx<'_> {
             }
             let v = match op {
                 "==" | "!=" => {
-                    let (pa, pb) = (self.b.ins().load(PTR, mf(), l, 0), self.b.ins().load(PTR, mf(), r, 0));
-                    let (ma, mb) = (self.b.ins().load(PTR, mf(), l, 8), self.b.ins().load(PTR, mf(), r, 8));
+                    let (pa, pb) = (self.load_pointer_word(l, 0), self.load_pointer_word(r, 0));
+                    let (ma, mb) = (self.load_fat_metadata(l, 0), self.load_fat_metadata(r, 0));
                     let cc = if op == "==" { IntCC::Equal } else { IntCC::NotEqual };
                     let d = self.b.ins().icmp(cc, pa, pb);
                     let m = self.b.ins().icmp(cc, ma, mb);
@@ -1218,8 +1233,8 @@ impl Cx<'_> {
                     break;
                 }
                 if !i.is_agg() {
-                    l = self.b.ins().load(PTR, mf(), l, 0);
-                    r = self.b.ins().load(PTR, mf(), r, 0);
+                    l = self.load_pointer_word(l, 0);
+                    r = self.load_pointer_word(r, 0);
                 }
                 t = *i;
             }
@@ -1239,8 +1254,8 @@ impl Cx<'_> {
             if base != lt && !base.is_agg() && !base.is_fat() && (base.is_int() || base.is_float() || matches!(base, Ty::Bool | Ty::Char | Ty::Fn(_) | Ty::Ptr(..))) {
                 while let Ty::Ref(_, i) = lt {
                     let ct = if matches!(i, Ty::Ref(..)) { PTR } else { clif_ty(*i).unwrap() };
-                    l = self.b.ins().load(ct, mf(), l, 0);
-                    r = self.b.ins().load(ct, mf(), r, 0);
+                    l = self.load_scalar(*i, ct, l, 0);
+                    r = self.load_scalar(*i, ct, r, 0);
                     lt = *i;
                 }
                 rt = lt;
@@ -1414,6 +1429,7 @@ impl Cx<'_> {
         let views = |t: Ty| -> Vec<(Ty, bool)> {
             match t {
                 Ty::Ref(_, i) => vec![(t, true), (*i, false)],
+                Ty::Str | Ty::Slice(_) => vec![(t, false)],
                 t => vec![(t, true)],
             }
         };
@@ -1636,8 +1652,8 @@ impl Cx<'_> {
             Ty::Unit => Ok(one(self)),
             // (a fat raw pointer: its data word and its metadata word)
             t if t.is_fat() && matches!(t, Ty::Ptr(..)) => {
-                let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
-                let (ma, mb) = (self.b.ins().load(PTR, mf(), a, 8), self.b.ins().load(PTR, mf(), b, 8));
+                let (pa, pb) = (self.load_pointer_word(a, 0), self.load_pointer_word(b, 0));
+                let (ma, mb) = (self.load_fat_metadata(a, 0), self.load_fat_metadata(b, 0));
                 let d = self.b.ins().icmp(IntCC::Equal, pa, pb);
                 let m = self.b.ins().icmp(IntCC::Equal, ma, mb);
                 Ok(self.b.ins().band(d, m))
@@ -1653,10 +1669,10 @@ impl Cx<'_> {
                     _ => Ty::U8,
                 };
                 let (es, _) = self.prog.size_align(e);
-                let pa = self.b.ins().load(PTR, mf(), a, 0);
-                let la = self.b.ins().load(types::I64, mf(), a, 8);
-                let pb = self.b.ins().load(PTR, mf(), b, 0);
-                let lb = self.b.ins().load(types::I64, mf(), b, 8);
+                let pa = self.load_pointer_word(a, 0);
+                let la = self.load_fat_metadata(a, 0);
+                let pb = self.load_pointer_word(b, 0);
+                let lb = self.load_fat_metadata(b, 0);
                 let done = self.b.create_block();
                 let res = self.b.append_block_param(done, types::I8);
                 let head = self.b.create_block();
@@ -1677,7 +1693,7 @@ impl Cx<'_> {
                 let xa = self.b.ins().iadd(pa, off);
                 let xb = self.b.ins().iadd(pb, off);
                 let (x, y) = match clif_ty(e) {
-                    Some(ct) if !e.is_agg() => (self.b.ins().load(ct, mf(), xa, 0), self.b.ins().load(ct, mf(), xb, 0)),
+                    Some(ct) if !e.is_agg() => (self.load_scalar(e, ct, xa, 0), self.load_scalar(e, ct, xb, 0)),
                     _ => (xa, xb),
                 };
                 let eq = self.agg_or_scalar_eq(x, y, e, span)?;
@@ -1697,7 +1713,7 @@ impl Cx<'_> {
             // References and Boxes compare by the pointee's value
             Ty::Ref(_, inner) | Ty::Box(inner) if !t.is_fat() => {
                 let (x, y) = match clif_ty(*inner) {
-                    Some(ct) if !inner.is_agg() => (self.b.ins().load(ct, mf(), a, 0), self.b.ins().load(ct, mf(), b, 0)),
+                    Some(ct) if !inner.is_agg() => (self.load_scalar(*inner, ct, a, 0), self.load_scalar(*inner, ct, b, 0)),
                     _ => (a, b),
                 };
                 self.agg_or_scalar_eq(x, y, *inner, span)
@@ -1720,7 +1736,7 @@ impl Cx<'_> {
                 if r.is_fat() {
                     self.eq_at(a, b, r, span)
                 } else {
-                    let (pa, pb) = (self.b.ins().load(PTR, mf(), a, 0), self.b.ins().load(PTR, mf(), b, 0));
+                    let (pa, pb) = (self.load_pointer_word(a, 0), self.load_pointer_word(b, 0));
                     self.eq_at(pa, pb, r, span)
                 }
             }
@@ -1837,7 +1853,7 @@ impl Cx<'_> {
     /// The values of type t at a + off / b + off (addresses for an aggregate)
     pub(crate) fn load_field(&mut self, a: Value, b: Value, t: Ty, off: u32) -> (Value, Value) {
         match clif_ty(t) {
-            Some(ct) if !t.is_agg() => (self.b.ins().load(ct, mf(), a, off as i32), self.b.ins().load(ct, mf(), b, off as i32)),
+            Some(ct) if !t.is_agg() => (self.load_scalar(t, ct, a, off as i32), self.load_scalar(t, ct, b, off as i32)),
             _ => (self.addr_plus(a, off as i32), self.addr_plus(b, off as i32)),
         }
     }
@@ -1848,17 +1864,35 @@ impl Cx<'_> {
             if !lt.is_int() || !rt.is_int() {
                 return err(SP, "shift of non-integer");
             }
-            if self.overflow_checks && !self.iconst_of(r).is_some_and(|k| (0..lt.bits() as i64).contains(&k)) {
+            let target_type = self.prog.target_integer_type(lt);
+            let width = i64::from(target_type.bits());
+            let amount = self.iconst_of(r);
+            let valid = amount.is_some_and(|k| (0..width).contains(&k));
+            if target_type != lt && self.user_code && !self.prog.allow_arithmetic_overflow
+                && let Some(k) = amount && !valid
+            {
+                let direction = if op == "<<" { "left" } else { "right" };
+                return err(SP, format!("attempt to shift {direction} by `{k}`, which would overflow"));
+            }
+            if self.overflow_checks && !valid {
                 // A shift by the type's width or more (a negative amount is large as unsigned too)
-                let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, r, lt.bits() as i64);
+                let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, r, width);
                 self.ovf_panic(bad, if op == "<<" { 7 } else { 8 }, expr_start(b_expr));
             }
+            let r = if target_type != lt && !valid { self.b.ins().band_imm_u(r, width - 1) } else { r };
             let ins = self.b.ins();
-            return Ok(match op {
+            let result = match op {
                 "<<" => ins.ishl(l, r),
                 _ if lt.signed() => ins.sshr(l, r),
                 _ => ins.ushr(l, r),
-            });
+            };
+            if target_type != lt && op == "<<" {
+                let operand = self.normalize_target_integer(lt, l);
+                let normal = self.b.ins().icmp(IntCC::Equal, l, operand);
+                let narrowed = self.normalize_target_integer(lt, result);
+                return Ok(self.b.ins().select(normal, narrowed, result));
+            }
+            return Ok(result);
         }
         // The prelude's char range (`'a'..='e'`) gets the next char with `v + 1`
         if lt == Ty::Char && rt.is_int() && matches!(op, "+" | "-") {
@@ -2277,6 +2311,9 @@ impl Cx<'_> {
             .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP, None, None);
         if let Ok((_, t)) = &r {
+            if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+                self.fn_items_for_adt_bounds(*t, Some(vi), args)?;
+            }
             self.rg_variant(*t, vi, args);
         }
         r
@@ -2442,6 +2479,9 @@ impl Cx<'_> {
             }
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
+        }
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
+            self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
         let inst = match inst.take() {
             Some(i) => i,
@@ -2643,10 +2683,10 @@ impl Cx<'_> {
 
     /// Builds a (pointer, length) pair in a temporary and returns its address
     pub(crate) fn make_fat_v(&mut self, ptr: Value, len: Value) -> Value {
-        let ss = self.b.create_stack_slot(16, 1 << 3);
+        let word_size = self.prog.pointer_size();
+        let ss = self.b.create_stack_slot(word_size * 2, word_size);
         let a = self.b.ins().stack_addr(PTR, ss, 0);
-        self.b.ins().store(mf(), ptr, a, 0);
-        self.b.ins().store(mf(), len, a, 8);
+        self.store_fat_parts(a, ptr, len);
         a
     }
 
@@ -2656,11 +2696,23 @@ impl Cx<'_> {
         self.b.ins().iadd(base, off)
     }
 
+    /// Primitive integer methods observe the target width. General address arithmetic keeps its widened inputs.
+    pub(crate) fn integer_method_overflow(&mut self, kind: u8, signed: bool, l: Value, r: Value, ty: Ty) -> (Value, Value) {
+        if !self.stores_word_narrowly(ty) {
+            return self.arith_ovf(kind, signed, l, r, ty);
+        }
+        let l = self.b.ins().ireduce(types::I32, l);
+        let r = self.b.ins().ireduce(types::I32, r);
+        let narrow_type = if signed { Ty::I32 } else { Ty::U32 };
+        let (value, overflow) = self.arith_ovf(kind, signed, l, r, narrow_type);
+        (self.scalar_from_storage(ty, PTR, types::I32, value), overflow)
+    }
+
     /// (result, overflowed) of add (kind 0) / sub (1) / mul (2). 128 bit is built by hand (no Cranelift *_overflow)
     pub(crate) fn arith_ovf(&mut self, kind: u8, s: bool, l: Value, r: Value, t: Ty) -> (Value, Value) {
         if t.bits() < 128 {
             let ins = self.b.ins();
-            return match (kind, s) {
+            let (value, overflow) = match (kind, s) {
                 (0, true) => ins.sadd_overflow(l, r),
                 (0, false) => ins.uadd_overflow(l, r),
                 (1, true) => ins.ssub_overflow(l, r),
@@ -2668,6 +2720,22 @@ impl Cx<'_> {
                 (_, true) => ins.smul_overflow(l, r),
                 (_, false) => ins.umul_overflow(l, r),
             };
+            if !self.stores_word_narrowly(t) {
+                return (value, overflow);
+            }
+            // Retain high bits of an already widened address so the Wasm memory checks can reject it.
+            // For ordinary pointer-sized integers, also diagnose overflow at their 32-bit width.
+            let (l, r, unsigned_value) = if s {
+                let bias = 1i64 << 31;
+                (self.b.ins().iadd_imm(l, bias), self.b.ins().iadd_imm(r, bias), self.b.ins().iadd_imm(value, bias))
+            } else {
+                (l, r, value)
+            };
+            let operands = self.b.ins().bor(l, r);
+            let normal = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, operands, u32::MAX as i64);
+            let too_wide = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, unsigned_value, u32::MAX as i64);
+            let target_overflow = self.b.ins().band(normal, too_wide);
+            return (value, self.b.ins().bor(overflow, target_overflow));
         }
         if kind < 2 {
             let v = if kind == 0 { self.b.ins().iadd(l, r) } else { self.b.ins().isub(l, r) };
@@ -2989,24 +3057,24 @@ impl Cx<'_> {
                 }
                 // (`&[T]` / `Box<[T]>` in memory, or a slice place: the (pointer, length) pair)
                 Place::Mem(a, o, Ty::Ref(_, Ty::Slice(t)) | Ty::Box(Ty::Slice(t))) => {
-                    let base = self.b.ins().load(PTR, mf(), a, o);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + 8);
+                    let base = self.load_pointer_word(a, o);
+                    let len = self.load_fat_metadata(a, o);
                     return Ok((base, len, **t));
                 }
                 Place::Mem(a, o, Ty::Slice(t)) => {
-                    let base = self.b.ins().load(PTR, mf(), a, o);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + 8);
+                    let base = self.load_pointer_word(a, o);
+                    let len = self.load_fat_metadata(a, o);
                     return Ok((base, len, *t));
                 }
                 // Vec<T>: the (ptr, len) fields
                 Place::Mem(a, o, Ty::Struct(sid)) if self.vec_fields(sid).is_some() => {
                     let (po, lo, t) = self.vec_fields(sid).unwrap();
-                    let base = self.b.ins().load(PTR, mf(), a, o + po as i32);
-                    let len = self.b.ins().load(types::I64, mf(), a, o + lo as i32);
+                    let base = self.load_pointer_word(a, o + po as i32);
+                    let len = self.load_pointer_word(a, o + lo as i32);
                     return Ok((base, len, t));
                 }
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
-                    let ptr = self.b.ins().load(PTR, mf(), a, o);
+                    let ptr = self.load_pointer_word(a, o);
                     Place::Mem(ptr, 0, *i)
                 }
                 Place::Var(v, Ty::Ref(_, i) | Ty::Box(i)) => {
@@ -3101,8 +3169,8 @@ impl Cx<'_> {
             if m && ty != sref {
                 return Err(self.at(expr_start(base), MUT_THROUGH_SHARED.to_string()));
             }
-            let ptr = self.b.ins().load(PTR, mf(), fat, 0);
-            let len = self.b.ins().load(types::I64, mf(), fat, 8);
+            let ptr = self.load_pointer_word(fat, 0);
+            let len = self.load_fat_metadata(fat, 0);
             let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
             let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
             self.panic_unless(c1);
@@ -3330,32 +3398,51 @@ impl Cx<'_> {
                 } else {
                     ident_of(p).unwrap().to_string()
                 };
+                // (an instance of a generic impl's constant the path writes the arguments of, `<Succ<Zero>>::VALUE`
+                // with `impl<N: Nat> Nat for Succ<N> { const VALUE: usize = N::VALUE + 1; }`: the expression, as
+                // the constant's name alone leaves N unbound)
+                let written_args = match e {
+                    Expr::Path(Some(owner), _) => !matches!(&**owner, crate::parse::Ty::Path(None, q) if q.segs.iter().all(|s| s.args.is_empty())),
+                    Expr::Path(None, p) => p.segs[..p.segs.len().saturating_sub(1)].iter().any(|s| !s.args.is_empty()),
+                    _ => false,
+                };
+                // (and one of impls for several instances, `<W<(u8,)> as Len>::V` beside `impl Len for W<u8>`: the
+                // instance's)
+                if written_args && self.const_of(e).is_some_and(|ci| {
+                    self.prog.const_generics.get(&ci).is_some_and(|d| d.init_uses_params) || self.prog.const_group.contains_key(&ci)
+                }) {
+                    return self.array_len_expr(e);
+                }
                 let ts = crate::types::TySyn::Array(Box::new(crate::types::TySyn::Prim(Ty::U8)), crate::types::ArrLen::Const(name));
                 match self.prog.resolve(&ts) {
                     Ok(Ty::Array(_, n)) => Ok(n),
                     Ok(_) => unreachable!(),
-                    Err(er) => err(SP, er),
+                    // (a trait's default that names Self's associated types, `B::VALUE` with `const VALUE: usize =
+                    // Self::MyA::VALUE;`: the expression, of B)
+                    Err(er) => self.array_len_expr(e).or_else(|_| err(SP, er)),
                 }
             }
             e => match crate::ast_summary::const_int(e) {
                 Ok(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
-                Err(_) => {
-                    // (an expression over other consts: Program evaluates its text)
-                    // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
-                    let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
-                        t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
-                        t => crate::types::TySyn::Named(self.prog.tn(t)),
-                    });
-                    let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
-                        .or_else(|er| err(SP, self.item_line_err(er)))?;
-                    match self.resolve_body_ty(&ts) {
-                        Ok(Ty::Array(_, n)) => Ok(n),
-                        Ok(_) => err(SP, "array length must be a literal or a const"),
-                        Err(er) => err(SP, er),
-                    }
-                }
+                Err(_) => self.array_len_expr(e),
                 _ => err(SP, "array length must be a literal or a const"),
             },
+        }
+    }
+
+    /// An array length that is an expression over other consts: Program evaluates its text
+    fn array_len_expr(&self, e: &Expr) -> R<u32> {
+        // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
+        let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
+            t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
+            t => crate::types::TySyn::Named(self.prog.tn(t)),
+        });
+        let ts = crate::ast_types::tysyn(&crate::parse::Ty::Array(Box::new(crate::parse::Ty::Path(None, path_of("u8"))), Box::new(e.clone())), st.as_ref())
+            .or_else(|er| err(SP, self.item_line_err(er)))?;
+        match self.resolve_body_ty(&ts) {
+            Ok(Ty::Array(_, n)) => Ok(n),
+            Ok(_) => err(SP, "array length must be a literal or a const"),
+            Err(er) => err(SP, er),
         }
     }
 

@@ -619,32 +619,32 @@ fn unflat(ft: &J, version: u32) -> Result<String, String> {
     Ok(out.trim_end().to_string())
 }
 
-/// A literal's source text (kind as split_lit gives it). A newline in it is written as `\n` (a raw string with one
-/// becomes a plain string), so the output stays on one line
+/// The source spelling of a literal from the worker, with any multiline value written on one line.
 fn lit_text(out: &mut String, kind: u8, hashes: usize, text: &str, suffix: &str) {
-    let esc = |t: &str| t.replace('\r', "\\r").replace('\n', "\\n");
-    let raw_esc = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "\\r").replace('\n', "\\n");
+    let start = out.len();
     match kind {
-        1 => out.push_str(&format!("b'{}'", esc(text))),
-        2 => out.push_str(&format!("'{}'", esc(text))),
-        3 | 4 => out.push_str(text),
-        5 => out.push_str(&format!("\"{}\"", esc(text))),
-        7 => out.push_str(&format!("b\"{}\"", esc(text))),
-        9 => out.push_str(&format!("c\"{}\"", esc(text))),
+        1 => out.push_str(&format!("b'{text}'")),
+        2 => out.push_str(&format!("'{text}'")),
+        5 => out.push_str(&format!("\"{text}\"")),
+        7 => out.push_str(&format!("b\"{text}\"")),
+        9 => out.push_str(&format!("c\"{text}\"")),
         6 | 8 | 10 => {
-            let p = match kind {
+            let prefix = match kind {
                 6 => "",
                 8 => "b",
                 _ => "c",
             };
-            if text.contains(['\n', '\r']) {
-                out.push_str(&format!("{p}\"{}\"", raw_esc(text)));
-            } else {
-                let h = "#".repeat(hashes);
-                out.push_str(&format!("{p}r{h}\"{text}\"{h}"));
-            }
+            let hashes = "#".repeat(hashes);
+            out.push_str(&format!("{prefix}r{hashes}\"{text}\"{hashes}"));
         }
-        _ => out.push_str(&esc(text)),
+        _ => out.push_str(text),
+    }
+    if text.contains(['\n', '\r']) {
+        let literal = &out[start..];
+        let escaped = crate::lit::single_line_literal(literal)
+            .unwrap_or_else(|| literal.replace('\r', "\\r").replace('\n', "\\n"));
+        out.truncate(start);
+        out.push_str(&escaped);
     }
     out.push_str(suffix);
 }
@@ -1433,6 +1433,20 @@ fn value(b: &[u8], i: &mut usize, d: usize) -> Result<J, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_literals_keep_escaped_line_continuations() {
+        let source = r#"b"\
+            \0asm\
+            \xff""#;
+        let (kind, start, end, _) = split_lit(source);
+        for (kind, text) in [(0, source), (kind as u8, &source[start..end])] {
+            let mut rendered = String::new();
+            lit_text(&mut rendered, kind, 0, text, "");
+            assert!(!rendered.contains('\n'));
+            assert_eq!(crate::lit::str_lit(&rendered), Some((true, b"\0asm\xff".to_vec())));
+        }
+    }
 
     #[test]
     fn literals_split_as_the_server_keeps_them() {

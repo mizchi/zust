@@ -80,13 +80,17 @@ impl PEnc for Pred {
 
 impl PEnc for TraitDb {
     fn penc(&self, w: &mut Vec<u8>) {
-        let TraitDb { assoc_supers, default_assoc_types, nominal_impls, impl_projections, overlap_projections, clauses, callable_signatures, nominal_callable_bounds, hr_where, user, prelude, auto_supers, other_assoc, lt_traits, has_trait_arg_regions, static_traits } = self;
+        let TraitDb { assoc_supers, default_assoc_types, closed_gats, nominal_impls, projected_subject_traits, impl_projections, overlap_projections, clauses, future_output_clauses, future_static_parameters, callable_signatures, nominal_callable_bounds, hr_where, user, prelude, auto_supers, other_assoc, lt_traits, has_trait_arg_regions, static_traits } = self;
         PEnc::penc(assoc_supers, w);
         PEnc::penc(default_assoc_types, w);
+        PEnc::penc(closed_gats, w);
         PEnc::penc(nominal_impls, w);
+        PEnc::penc(projected_subject_traits, w);
         PEnc::penc(impl_projections, w);
         PEnc::penc(overlap_projections, w);
         PEnc::penc(clauses, w);
+        PEnc::penc(future_output_clauses, w);
+        PEnc::penc(future_static_parameters, w);
         PEnc::penc(callable_signatures, w);
         PEnc::penc(nominal_callable_bounds, w);
         PEnc::penc(hr_where, w);
@@ -99,6 +103,6 @@ impl PEnc for TraitDb {
         PEnc::penc(static_traits, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(TraitDb { assoc_supers: PEnc::pdec(r)?, default_assoc_types: PEnc::pdec(r)?, nominal_impls: PEnc::pdec(r)?, impl_projections: PEnc::pdec(r)?, overlap_projections: PEnc::pdec(r)?, clauses: PEnc::pdec(r)?, callable_signatures: PEnc::pdec(r)?, nominal_callable_bounds: PEnc::pdec(r)?, hr_where: PEnc::pdec(r)?, user: PEnc::pdec(r)?, prelude: PEnc::pdec(r)?, auto_supers: PEnc::pdec(r)?, other_assoc: PEnc::pdec(r)?, lt_traits: PEnc::pdec(r)?, has_trait_arg_regions: PEnc::pdec(r)?, static_traits: PEnc::pdec(r)? })
+        Some(TraitDb { assoc_supers: PEnc::pdec(r)?, default_assoc_types: PEnc::pdec(r)?, closed_gats: PEnc::pdec(r)?, nominal_impls: PEnc::pdec(r)?, projected_subject_traits: PEnc::pdec(r)?, impl_projections: PEnc::pdec(r)?, overlap_projections: PEnc::pdec(r)?, clauses: PEnc::pdec(r)?, future_output_clauses: PEnc::pdec(r)?, future_static_parameters: PEnc::pdec(r)?, callable_signatures: PEnc::pdec(r)?, nominal_callable_bounds: PEnc::pdec(r)?, hr_where: PEnc::pdec(r)?, user: PEnc::pdec(r)?, prelude: PEnc::pdec(r)?, auto_supers: PEnc::pdec(r)?, other_assoc: PEnc::pdec(r)?, lt_traits: PEnc::pdec(r)?, has_trait_arg_regions: PEnc::pdec(r)?, static_traits: PEnc::pdec(r)? })
     }
 }

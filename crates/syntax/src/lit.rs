@@ -120,6 +120,17 @@ pub fn lit(t: &str) -> Option<Lit> {
     Some(Lit::Int(LitInt { digits: v.to_string(), suffix: rest.to_string() }))
 }
 
+/// Render a multiline literal on one line without changing its value.
+pub(crate) fn single_line_literal(text: &str) -> Option<String> {
+    let literal = match lit(text)? {
+        Lit::Str(value) => proc_macro2::Literal::string(&value),
+        Lit::ByteStr(value) => proc_macro2::Literal::byte_string(&value),
+        Lit::CStr(value) => proc_macro2::Literal::c_string(&std::ffi::CString::new(value).ok()?),
+        _ => return None,
+    };
+    Some(literal.to_string())
+}
+
 fn crlf_to_lf(body: &str) -> Vec<u8> {
     if !body.as_bytes().contains(&b'\r') {
         return body.as_bytes().to_vec();

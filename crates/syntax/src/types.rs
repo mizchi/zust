@@ -124,6 +124,10 @@ impl Ty {
             _ => false,
         }
     }
+    /// A pointer or pointer-sized integer, including the address word of a wide pointer.
+    pub fn is_pointer_sized(self) -> bool {
+        matches!(self, Ty::Usize | Ty::Isize | Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_))
+    }
     /// A type without a size known statically: `[T]`, `str`, `dyn Tr`, a struct with such a tail (what a pointer to
     /// is a pair)
     #[inline]
@@ -458,8 +462,9 @@ pub struct SigSyn {
     /// The regions of the signature (None: it writes no reference and no lifetime, so every region in it is elided)
     pub regions: Option<Box<RSigSyn>>,
     /// A top-level `impl Trait` result's regions::opaque_static_code (2: written `+ 'static`, 1: its bounds name no
-    /// lifetime, 0: neither or not such a result). Its callers' result regions depend on it (regionck's rg_call), so it
-    /// is in the summary, and so in the fingerprint a caller's check record is kept by
+    /// lifetime, 0: neither or not such a result), or 3 for a `&'a impl Trait` result whose bounds name no lifetime
+    /// (Program::opaque_ref_captures). Its callers' result regions depend on it (regionck's rg_call), so it is in the
+    /// summary, and so in the fingerprint a caller's check record is kept by
     pub opaque_static: u8,
     /// The fn's own where clauses on other than a parameter (`where T::A: Bar`, `where <T as Tr>::A: Bar`, `where
     /// W<T>: Bar`): the type, the trait of a qualified path (`Tr`; empty otherwise), the bounds. The trait solver
@@ -671,6 +676,9 @@ pub struct Summary {
     pub adt_bounds: Vec<(String, Vec<String>)>,
     /// Full parameter bounds for declarations with projections in their field types.
     pub adt_field_bounds: Option<Box<AdtFieldBounds>>,
+    /// Their closure-trait bounds (`struct S<F: Fn() -> u8>`: ("F", "Fn() -> u8")), which adt_bounds leaves out: a fn
+    /// item given a field of the parameter's type is checked against them
+    pub adt_fn_bounds: Vec<(String, String)>,
     /// Those parameters declared `?Sized` (`struct Foo<T: ?Sized>`): only they may be an unsized type, in the last
     /// field
     pub adt_unsized: Vec<String>,

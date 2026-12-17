@@ -385,17 +385,13 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
         Expr::MethodCall(receiver, name, types, args, _) if types.is_empty() && args.is_empty() => {
             let Expr::Path(None, path) = strip_parens(receiver) else { return None };
             let constant = &prog.consts[*prog.const_index.get(ident(path)?)? as usize];
-            let Ty::Struct(sid) = constant.ty else { return None };
-            if constant.stat.is_some() { return None; }
-            let method = prog.method(sid, name)?;
-            let signature = &prog.sigs[method as usize];
-            if !signature.has_self || !matches!(signature.params.as_slice(), [Ty::Ref(false, _)])
-                || !matches!(signature.ret, Ty::Ref(false, Ty::Str))
-            {
+            if constant.stat.is_some() || !matches!(constant.ty, Ty::Struct(_)) {
                 return None;
             }
-            let (parameters, body) = prog.const_fns.get(&prog.names[method as usize])?;
-            let tail = inline_const_fn(prog, parameters, body, std::slice::from_ref(receiver.as_ref())).ok()?;
+            let (tail, result) = expand_const_view(prog, receiver, name, depth + 1)?.ok()?;
+            if !matches!(result, Ty::Ref(false, Ty::Str)) {
+                return None;
+            }
             let (kind, contents) = const_string_bytes(prog, &tail, depth + 1)?;
             (kind == Str).then_some((kind, contents))
         }
@@ -935,6 +931,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         if let Expr::Const(block) = e && let Ok(tail) = inline_const_block(prog, block, Vec::new()) {
             return write(prog, &tail, ty, v, off, depth + 1);
         }
+    }
+    if matches!(ty, Ty::Array(..) | Ty::Struct(_)) {
         if let Expr::Match(scrutinee, arms) = e
             && let Some(result) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1)
         {
@@ -1040,6 +1038,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         {
                             return write(prog, &value, ty, v, off, depth + 1);
                         }
+                        if associated && error.starts_with("unsupported") {
+                            let bindings = instance_const_arguments(prog, name, ty, p.pos);
+                            match run_enum_const_fn(prog, p, ty, &prog.const_fns[name], args, bindings, depth + 1) {
+                                Ok(value) => return write(prog, &value, ty, v, off, depth + 1),
+                                Err(error) if error.starts_with("unsupported") || error.starts_with("cannot find constant") => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
                     }
                     // (an array of tuples of integers a const fn's statements build: num-bigint's radix table)
                     if int_tuple_array(prog, ty).is_some() && args.len() == ps.len() {
@@ -1050,7 +1056,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     if (array || associated && matches!(ty, Ty::Struct(_))) && args.len() == ps.len() {
                         let Expr::Block(None, unsafe_, mut b) = crate::parse::parse_expr(body)? else { return Err(error) };
                         use crate::parse::{Pat, Stmt};
-                        let mut stmts = instance_const_locals(prog, name, ty, p.pos);
+                        let mut stmts: Vec<_> = instance_const_arguments(prog, name, ty, p.pos).into_iter()
+                            .map(|(name, value)| Stmt::Let(Pat::Ident(false, false, name, None), None, Some(value), None, p.pos))
+                            .collect();
                         stmts.extend(ps.iter().zip(args).map(|(name, value)| {
                             Stmt::Let(Pat::Ident(false, false, name.clone(), None), None, Some(value.clone()), None, p.pos)
                         }));
@@ -1076,13 +1084,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         if ty.is_int()
             && let Some(x) = CONST_INSTANCES.with(|c| c.borrow().iter().find(|c| c.0 == e as *const Expr as usize).map(|c| c.1))
         {
-            put_int(v, off, ty.bits() / 8, x);
+            put_int(v, off, prog.size_align(ty).0, x);
             return Ok(());
         }
         if let Some((ci, id)) = const_path(prog, q.as_deref(), p) {
             // (an integer constant takes its declared type: `const M: u8 = !0 >> 4` is 15)
             if ty.is_int() && prog.consts[ci as usize].ty.is_int() {
-                put_int(v, off, ty.bits() / 8, prog.const_int(id, 0)?);
+                put_int(v, off, prog.size_align(ty).0, prog.const_int(id, 0)?);
                 return Ok(());
             }
             let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
@@ -1131,7 +1139,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 prog.eval_const_as(e, t)?
             };
             let x = if t == Ty::Bool { bool_from_bits(x) as i128 } else { x };
-            put_int(v, off, t.bits() / 8, x);
+            put_int(v, off, prog.size_align(t).0, x);
             Ok(())
         }
         Ty::Array(et, n) => {
@@ -1166,7 +1174,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     Ok(())
                 }
                 // (`*b"..."`: a byte string literal as an array value)
-                Expr::Unary(op, x, _) if op == "*" => write(prog, x, ty, v, off, depth + 1),
+                Expr::Unary(op, x, _) if op == "*" => {
+                    let value = match strip_parens(x) {
+                        Expr::Ref(false, value) => value.as_ref(),
+                        _ => x.as_ref(),
+                    };
+                    write(prog, value, ty, v, off, depth + 1)
+                }
                 Expr::Paren(x) => write(prog, x, ty, v, off, depth + 1),
                 // (a block that fills an array by `let`s, loops and assignments, then names it:
                 // miniz_oxide's `static REVERSED_BITS_LOOKUP: [u16; 512] = { let mut table = [0; 512]; .. table }`)
@@ -1198,7 +1212,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             {
                 let (bytes, len) = parts?;
                 v.relocs.push((off, DRef::Anon(DataVal { bytes, align: 1, relocs: vec![] })));
-                put_int(v, off + 8, 8, len as i128);
+                let word = prog.pointer_size();
+                put_int(v, off + word, word, len as i128);
                 return Ok(());
             }
             // A borrow of a named reference can coerce back to that reference.
@@ -1258,13 +1273,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         v.relocs.push((off, data));
                         let function_item = matches!(concrete, Ty::Fn(_)) && matches!(x, Expr::Path(None, p)
                             if !ident(p).is_some_and(|n| prog.const_index.contains_key(n)) && fn_of(prog, x).is_some());
-                        v.relocs.push((off + 8, DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
+                        v.relocs.push((off + prog.pointer_size(), DRef::Vtable(StaticVtable { concrete, object: tr, function_item })));
                         return Ok(());
                     }
                     if let Some((ci, ty, addend)) = named {
                         v.relocs.push((off, DRef::Static(ci, addend)));
                         if let (Ty::Slice(_), Ty::Array(_, n)) = (t, ty) {
-                            put_int(v, off + 8, 8, n as i128);
+                            let word = prog.pointer_size();
+                            put_int(v, off + word, word, n as i128);
                         }
                         return Ok(());
                     }
@@ -1288,7 +1304,8 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             };
             v.relocs.push((off, target));
             if let Some(n) = len {
-                put_int(v, off + 8, 8, n as i128);
+                let word = prog.pointer_size();
+                put_int(v, off + word, word, n as i128);
             }
             Ok(())
         }
@@ -1506,7 +1523,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             Ok(())
         }
         // Raw pointers can name a function (`f as *mut ()`), a static, anonymous data, or null.
-        Ty::Ptr(_, inner) => {
+        Ty::Ptr(mutable, inner) => {
+            if !mutable && *inner == Ty::U8
+                && let Expr::MethodCall(receiver, method, types, args, _) = strip_parens(e)
+                && method == "as_ptr" && types.is_empty() && args.is_empty()
+                && let Some((_, bytes)) = const_string_bytes(prog, receiver, depth + 1)
+            {
+                v.relocs.push((off, DRef::Anon(DataVal { bytes, align: 1, relocs: vec![] })));
+                return Ok(());
+            }
             if !inner.is_fat() && matches!(e, Expr::Cast(..)) {
                 if let Some(f) = fn_of(prog, e) {
                     let mut source = e;
@@ -1612,8 +1637,7 @@ fn static_const_args(prog: &Program, name: &str, args: &[Expr], depth: u32) -> R
 }
 
 /// Bind the const parameters of the implementation that constructs the expected struct instance.
-fn instance_const_locals(prog: &Program, function: &str, result: Ty, at: crate::parse::Pos) -> Vec<crate::parse::Stmt> {
-    use crate::parse::{Pat, Stmt};
+fn instance_const_arguments(prog: &Program, function: &str, result: Ty, at: crate::parse::Pos) -> Vec<(String, Expr)> {
     let Some(&function) = prog.index.get(function) else { return Vec::new() };
     let sig = &prog.sigs[prog.fn_for_self_ty(function, result) as usize];
     let Some(owner) = sig.self_ty.filter(|_| !sig.generics.is_empty()) else { return Vec::new() };
@@ -1624,8 +1648,7 @@ fn instance_const_locals(prog: &Program, function: &str, result: Ty, at: crate::
     sig.generics.iter().zip(arguments).filter_map(|((name, bounds), argument)| {
         if bounds.as_slice() != [crate::types::CONST_GENERIC] { return None; }
         let value = u64::try_from(argument?.const_argument_bits()?).ok()?;
-        Some(Stmt::Let(Pat::Ident(false, false, name.clone(), None), None,
-            Some(Expr::Lit(format!("{value}usize"), at)), None, at))
+        Some((name.clone(), Expr::Lit(format!("{value}usize"), at)))
     }).collect()
 }
 
@@ -1864,12 +1887,70 @@ fn fold_const_fields(prog: &Program, e: &Expr, depth: u32) -> Expr {
     }
 }
 
-/// Select a simple enum arm while evaluating all of the scrutinee's fields.
+/// Select the first matching literal byte-string arm.
 #[cold]
-fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
+fn const_byte_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], depth: u32) -> Option<R<Expr>> {
     use crate::parse::Pat;
+    let (kind, bytes) = const_string_bytes(prog, scrutinee, depth + 1)?;
+    if kind == ConstStringKind::Str {
+        return None;
+    }
+    Some((|| {
+        for arm in arms {
+            let matched = match &arm.pat {
+                Pat::Wild => true,
+                Pat::Lit(pattern) => match const_string_bytes(prog, pattern, depth + 1) {
+                    Some((ConstStringKind::ByteArray, pattern)) => pattern == bytes,
+                    _ => return Err("expected a byte string pattern in a constant match".into()),
+                },
+                _ => return Err("unsupported byte string pattern in a constant match".into()),
+            };
+            if matched && arm.guard.as_ref().map_or(Ok(true), |guard| const_enum_if_condition(prog, guard, depth + 1))? {
+                return Ok(arm.body.clone());
+            }
+        }
+        Err("no matching arm in constant".into())
+    })())
+}
 
-    let ty @ Ty::Struct(sid) = prog.const_ty_of(scrutinee).or_else(|| {
+fn const_byte_first_chunk(prog: &Program, expression: &Expr, depth: u32) -> Option<(Ty, Expr)> {
+    use crate::parse::{GArg, Ty as PTy};
+    use crate::types::intern;
+    let Expr::MethodCall(receiver, method, generics, args, span) = strip_parens(expression) else { return None };
+    if method != "first_chunk" || !args.is_empty() {
+        return None;
+    }
+    let (kind, bytes) = const_string_bytes(prog, receiver, depth + 1)?;
+    if kind == ConstStringKind::Str {
+        return None;
+    }
+    let length = match generics.as_slice() {
+        [GArg::Const(value)] => prog.eval_const(value, depth + 1).ok()?,
+        [GArg::Ty(PTy::Path(None, path))] => prog.eval_const(&Expr::Path(None, path.clone()), depth + 1).ok()?,
+        _ => return None,
+    };
+    let length = u32::try_from(length).ok()?;
+    let &option = prog.struct_index.get("Option")?;
+    let array = Ty::Array(intern(Ty::U8), length);
+    let ty = Ty::Struct(prog.instantiate(option, vec![Ty::Ref(false, intern(array))]).ok()?);
+    let constructor = match bytes.get(..length as usize) {
+        Some(chunk) => {
+            let values = chunk.iter().map(|&byte| crate::program::typed_lit(i128::from(byte), Some(It::U8), span.start)).collect();
+            let some = crate::parse::parse_expr("Some").ok()?;
+            Expr::Call(Box::new(some), vec![Expr::Ref(false, Box::new(Expr::Array(values)))])
+        }
+        None => crate::parse::parse_expr("None").ok()?,
+    };
+    Some((ty, constructor))
+}
+
+/// Select a simple enum arm while evaluating all of the scrutinee's fields.
+fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
+    if let Some(result) = const_byte_match(prog, scrutinee, arms, depth) {
+        return Some(result);
+    }
+    let chunk = const_byte_first_chunk(prog, scrutinee, depth + 1);
+    let ty @ Ty::Struct(sid) = chunk.as_ref().map(|(ty, _)| *ty).or_else(|| prog.const_ty_of(scrutinee)).or_else(|| {
         let path = match scrutinee {
             Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
@@ -1907,54 +1988,13 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
         return None;
     }
     Some((|| {
-        let value = const_enum_value(prog, scrutinee, Some(ty), depth + 1)?;
-        let (path, payload) = match &value {
-            Expr::Call(target, arguments) => {
-                let Expr::Path(None, path) = &**target else { return Err("unsupported constant enum constructor".into()) };
-                (path, arguments.as_slice())
-            }
-            Expr::Path(None, path) => (path, &[][..]),
-            _ => return Err("unsupported constant enum value".into()),
+        let value = match chunk {
+            Some((_, value)) => value,
+            None => const_enum_value(prog, scrutinee, Some(ty), depth + 1)?,
         };
-        let variant = |path: &Path| {
-            let (owner, index) = prog.variant_by_p(&crate::program::PPath::of(path), None)?;
-            (prog.base_of(owner) == prog.base_of(sid)).then_some(index)
-        };
-        let selected = variant(path).ok_or("unsupported constant enum constructor")?;
-        let fields = &prog.structs[sid as usize].variants[selected].fields;
-        if fields.len() != payload.len() {
-            return Err("incorrect constant enum payload arity".into());
-        }
         eval_at(prog, &value, ty, depth + 1)?;
         for arm in arms {
-            let mut bindings = Vec::new();
-            match &arm.pat {
-                Pat::Wild => {}
-                Pat::Path(path) if variant(path).is_some() => {
-                    if variant(path) != Some(selected) { continue; }
-                }
-                Pat::TupleStruct(path, patterns) if variant(path).is_some() => {
-                    if variant(path) != Some(selected) { continue; }
-                    if patterns.len() != payload.len() { return Err("incorrect constant enum pattern arity".into()); }
-                    for ((pattern, value), (_, ty, _)) in patterns.iter().zip(payload).zip(fields) {
-                        match pattern {
-                            Pat::Wild => {}
-                            Pat::Ident(false, _, name, None) => {
-                                let value = if let Some(ty) = It::of_ty(*ty) {
-                                    let (bits, _) = prog.eval_t(value, depth + 1, Some(ty))?;
-                                    crate::program::typed_lit(ty.wrap(bits), Some(ty), crate::parse::expr_pos(value))
-                                } else {
-                                    const_typed_record(prog, value, *ty).unwrap_or_else(|| value.clone())
-                                };
-                                bindings.push((name.clone(), value));
-                            }
-                            Pat::Tuple(items) if items.is_empty() && *ty == Ty::Unit => {}
-                            _ => return Err("unsupported constant enum payload pattern".into()),
-                        }
-                    }
-                }
-                _ => return Err("unsupported constant enum pattern".into()),
-            }
+            let Some(bindings) = const_enum_bindings(prog, &arm.pat, &value, sid, depth + 1)? else { continue };
             if let Some(guard) = &arm.guard {
                 let guard = subst(prog, guard, &bindings)?;
                 let (value, ty) = prog.eval_t(&guard, depth + 1, It::of_ty(Ty::Bool))?;
@@ -1967,6 +2007,60 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
         }
         Err("no matching arm in constant".into())
     })())
+}
+
+fn const_enum_bindings(prog: &Program, pattern: &crate::parse::Pat, value: &Expr, sid: u32, depth: u32) -> R<Option<Vec<(String, Expr)>>> {
+    use crate::parse::Pat;
+    let (path, payload) = match value {
+        Expr::Call(target, arguments) => {
+            let Expr::Path(None, path) = &**target else { return Err("unsupported constant enum constructor".into()) };
+            (path, arguments.as_slice())
+        }
+        Expr::Path(None, path) => (path, &[][..]),
+        _ => return Err("unsupported constant enum value".into()),
+    };
+    let variant = |path: &Path| {
+        let (owner, index) = prog.variant_by_p(&crate::program::PPath::of(path), None)?;
+        (prog.base_of(owner) == prog.base_of(sid)).then_some(index)
+    };
+    let selected = variant(path).ok_or("unsupported constant enum constructor")?;
+    let fields = &prog.structs[sid as usize].variants[selected].fields;
+    if fields.len() != payload.len() {
+        return Err("incorrect constant enum payload arity".into());
+    }
+    let (path, patterns) = match pattern {
+        Pat::Wild => return Ok(Some(Vec::new())),
+        Pat::Ident(false, false, name, None) if let Some(index) = prog.structs[sid as usize].variants.iter()
+            .position(|variant| variant.name == *name && variant.fields.is_empty()) =>
+        {
+            return Ok((index == selected).then(Vec::new));
+        }
+        Pat::Path(path) => (path, &[][..]),
+        Pat::TupleStruct(path, patterns) => (path, patterns.as_slice()),
+        _ => return Err("unsupported constant enum pattern".into()),
+    };
+    if variant(path).ok_or("unsupported constant enum pattern")? != selected {
+        return Ok(None);
+    }
+    if patterns.len() != payload.len() { return Err("incorrect constant enum pattern arity".into()); }
+    let mut bindings = Vec::new();
+    for ((pattern, value), (_, ty, _)) in patterns.iter().zip(payload).zip(fields) {
+        match pattern {
+            Pat::Wild => {}
+            Pat::Ident(false, _, name, None) => {
+                let value = if let Some(ty) = It::of_ty(*ty) {
+                    let (bits, _) = prog.eval_t(value, depth + 1, Some(ty))?;
+                    crate::program::typed_lit(ty.wrap(bits), Some(ty), crate::parse::expr_pos(value))
+                } else {
+                    const_typed_record(prog, value, *ty).unwrap_or_else(|| value.clone())
+                };
+                bindings.push((name.clone(), value));
+            }
+            Pat::Tuple(items) if items.is_empty() && *ty == Ty::Unit => {}
+            _ => return Err("unsupported constant enum payload pattern".into()),
+        }
+    }
+    Ok(Some(bindings))
 }
 
 /// Preserve the instance of an inferred struct constructor when substituting an enum payload.
@@ -2969,6 +3063,7 @@ fn int_tuple_array(prog: &Program, ty: Ty) -> Option<Ty> {
 enum ArrayFlow {
     Next,
     Break,
+    BreakValue(Box<Expr>),
     Continue,
     Return(Box<Expr>),
 }
@@ -3136,19 +3231,16 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     expr
                 }
             }
-            Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty()
+            Expr::MethodCall(x, m, g, args, _) if matches!(m.as_str(), "len" | "is_empty") && g.is_empty() && args.is_empty()
                 && let Expr::Path(None, p) = &**x
                 && let Some(name) = ident(p)
-                && let Some((_, CVal::Arr(items, ..))) = env.iter().rev().find(|(n, _)| n == name) =>
+                && let Some(length) = env.iter().rev().find(|(n, _)| n == name).and_then(|(_, value)| match value {
+                    CVal::Arr(items, ..) => Some(items.len()),
+                    CVal::Bytes(contents) => Some(contents.len()),
+                    _ => None,
+                }) =>
             {
-                lit(items.len() as i128, It::of_ty(Ty::Usize))
-            }
-            Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty()
-                && let Expr::Path(None, p) = &**x
-                && let Some(name) = ident(p)
-                && let Some((_, CVal::Bytes(contents))) = env.iter().rev().find(|(n, _)| n == name) =>
-            {
-                lit(contents.len() as i128, It::of_ty(Ty::Usize))
+                if m == "is_empty" { boolean(i128::from(length == 0)) } else { lit(length as i128, It::of_ty(Ty::Usize)) }
             }
             Expr::MethodCall(x, m, g, args, sp) => Expr::MethodCall(r(x)?, m.clone(), g.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?, *sp),
             Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => put(prog, x, env)?,
@@ -3313,6 +3405,21 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
     // (the locals `let pat = e` binds where its pattern matches an integer `Option`: `Some(b)`'s b, none for `Some(_)`
     // and `None`; None where it does not match)
     fn option_binding(prog: &Program, pat: &Pat, e: &Expr, env: &[(String, CVal)]) -> R<Option<Vec<(String, CVal)>>> {
+        if option_call(prog, e).is_none() && !checked_call(e) {
+            let value = put(prog, e, env)?;
+            let value = strip_parens(&value);
+            let Some(ty @ Ty::Struct(sid)) = prog.const_ty_of(value) else {
+                return Err("unsupported `let` condition in a constant".into());
+            };
+            if !prog.structs[sid as usize].is_enum {
+                return Err("unsupported `let` condition in a constant".into());
+            }
+            let value = const_enum_value(prog, value, Some(ty), 0)?;
+            eval_at(prog, &value, ty, 0)?;
+            return const_enum_bindings(prog, pat, &value, sid, 0).map(|bindings| {
+                bindings.map(|vars| vars.into_iter().map(|(name, value)| (name, CVal::Record(value))).collect())
+            });
+        }
         let (value, ty) = option_int(prog, e, env)?;
         Ok(match (pat, value.map(|value| (value, ty))) {
             (Pat::TupleStruct(path, fields), Some((value, ty))) if variant_named(path, "Some") => match fields.as_slice() {
@@ -3401,6 +3508,38 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         env.truncate(outer_len);
         flow
     }
+    fn condition(prog: &Program, expr: &Expr, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, locals: Option<&crate::ast_infer::LetTypes>) -> R<bool> {
+        match strip_parens(expr) {
+            Expr::Block(None, _, block) => {
+                let Some((Stmt::Expr(value, false), statements)) = block.stmts.split_last() else {
+                    return Err("unsupported block condition in a constant".into());
+                };
+                let outer = env.len();
+                let result = run(prog, statements, env, steps, eit, None, false, locals).and_then(|flow| {
+                    if matches!(flow, ArrayFlow::Next) {
+                        condition(prog, value, env, steps, eit, locals)
+                    } else {
+                        Err("unsupported control flow in a constant block condition".into())
+                    }
+                });
+                env.truncate(outer);
+                result
+            }
+            Expr::Loop(None, body) => loop {
+                step(steps)?;
+                match scoped(prog, body, env, steps, eit, false, locals)? {
+                    ArrayFlow::BreakValue(value) => break const_enum_if_condition(prog, &value, 0),
+                    ArrayFlow::Next | ArrayFlow::Continue => {}
+                    _ => break Err("unsupported control flow in a constant loop condition".into()),
+                }
+            },
+            Expr::Binary(operator, left, right, _) if operator == "&&" || operator == "||" => {
+                let left = condition(prog, left, env, steps, eit, locals)?;
+                if left == (operator == "||") { Ok(left) } else { condition(prog, right, env, steps, eit, locals) }
+            }
+            _ => Ok(bool_from_bits(eval(prog, expr, env, None)?.0)),
+        }
+    }
     fn branch(prog: &Program, mut e: &Expr, env: &mut Vec<(String, CVal)>, steps: &mut u32, eit: Option<It>, implicit_return: bool, locals: Option<&crate::ast_infer::LetTypes>) -> R<ArrayFlow> {
         loop {
             match e {
@@ -3414,7 +3553,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             env.truncate(outer);
                             return flow;
                         }
-                    } else if bool_from_bits(eval(prog, c, env, None)?.0) {
+                    } else if condition(prog, c, env, steps, eit, locals)? {
                         return scoped(prog, body, env, steps, eit, implicit_return, locals);
                     }
                     let Some(els) = els else { return Ok(ArrayFlow::Next) };
@@ -3659,6 +3798,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     env.truncate(outer);
                     match flow? {
                         ArrayFlow::Break => break,
+                        ArrayFlow::BreakValue(_) => return Err("cannot break with a value from a while condition".into()),
                         flow @ ArrayFlow::Return(_) => return Ok(flow),
                         ArrayFlow::Next | ArrayFlow::Continue => {}
                     }
@@ -3678,6 +3818,11 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         }
                         match scoped(prog, body, env, steps, eit, false, locals)? {
                             ArrayFlow::Break => break,
+                            ArrayFlow::BreakValue(value) => {
+                                if condition.is_some() { return Err("cannot break with a value from while".into()); }
+                                if tail_returns && matches!(st, Stmt::Expr(_, false)) { return Ok(ArrayFlow::Return(value)); }
+                                break;
+                            }
                             flow @ ArrayFlow::Return(_) => return Ok(flow),
                             ArrayFlow::Next | ArrayFlow::Continue => {}
                         }
@@ -3691,6 +3836,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 }
                 Stmt::Expr(Expr::Return(Some(value), _), _) => return Ok(ArrayFlow::Return(Box::new(put(prog, value, env)?))),
                 Stmt::Expr(Expr::Break(None, None, _), _) => return Ok(ArrayFlow::Break),
+                Stmt::Expr(Expr::Break(None, Some(value), _), _) => return Ok(ArrayFlow::BreakValue(Box::new(put(prog, value, env)?))),
                 Stmt::Expr(Expr::Continue(None, _), _) => return Ok(ArrayFlow::Continue),
                 Stmt::Expr(e @ Expr::Macro(..), _) if let Some(result) = prog.const_assert_statement(e, |condition| eval(prog, condition, env, None)) => {
                     result?;
