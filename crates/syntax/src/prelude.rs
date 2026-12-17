@@ -5156,6 +5156,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
+    // (and Ord's max / min / clamp of std's Box / Rc / Arc, `b.max(c)` of two Boxes, whose Ord is by the targets')
+    if ["Box", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
+        if need.contains("max") || need.contains("min") {
+            need.extend(["__exr_max", "__exr_min"]);
+        }
+        if need.contains("clamp") {
+            need.insert("__exr_clamp");
+        }
+    }
     if cmp_impl {
         need.extend(["eq", "cmp", "partial_cmp", "__exr_eq_marker", "Ordering", "__exr_copy_marker"]);
     }

@@ -133,11 +133,24 @@ fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
 
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
-pub fn __core_min<T: Ord + Copy>(a: T, b: T) -> T {
+pub fn __core_min<T: Ord>(a: T, b: T) -> T {
     if b < a { b } else { a }
 }
-pub fn __core_max<T: Ord + Copy>(a: T, b: T) -> T {
+pub fn __core_max<T: Ord>(a: T, b: T) -> T {
     if b < a { a } else { b }
+}
+// (core's min_by / max_by and their _by_key: the first of two equal ones for min, the second for max)
+pub fn __core_min_by<T, F: FnOnce(&T, &T) -> Ordering>(a: T, b: T, compare: F) -> T {
+    if compare(&a, &b).is_le() { a } else { b }
+}
+pub fn __core_max_by<T, F: FnOnce(&T, &T) -> Ordering>(a: T, b: T, compare: F) -> T {
+    if compare(&a, &b).is_gt() { a } else { b }
+}
+pub fn __core_min_by_key<T, F: FnMut(&T) -> K, K: Ord>(a: T, b: T, mut f: F) -> T {
+    if f(&b) < f(&a) { b } else { a }
+}
+pub fn __core_max_by_key<T, F: FnMut(&T) -> K, K: Ord>(a: T, b: T, mut f: F) -> T {
+    if f(&b) < f(&a) { a } else { b }
 }
 pub fn __core_swap<T>(a: &mut T, b: &mut T) {
     unsafe {

@@ -40,13 +40,17 @@ fn scalar_cmp_operator(cx: &Cx, t: Ty, method: &str) -> Option<&'static str> {
         b = *i;
     }
     let scalar = b.is_int() || b.is_float() || matches!(b, Ty::Bool | Ty::Char);
-    let user = cx.prog.fns_named(method).into_iter().flatten().any(|&id| {
+    (scalar && !user_trait_method(cx, method)).then_some(op)
+}
+
+/// Whether a trait of the program's declares or implements a method of the name
+fn user_trait_method(cx: &Cx, method: &str) -> bool {
+    cx.prog.fns_named(method).into_iter().flatten().any(|&id| {
         cx.prog.sigs[id as usize].trait_of.as_deref().or(cx.prog.sigs[id as usize].impl_trait.as_deref()).is_some_and(|tr| {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             cx.prog.tdb.user.contains(tr.rsplit("::").next().unwrap_or(tr))
         })
-    });
-    (scalar && !user).then_some(op)
+    })
 }
 
 fn let_stmt(name: &str, init: Expr) -> Stmt {
@@ -3971,6 +3975,23 @@ impl Cx<'_> {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
+            // (`a.eq(&b)` / `a.lt(&b)` .. of std's Rc / Arc / Box, whose PartialEq and PartialOrd are by the targets':
+            // the comparison of the two, where the argument is a reference to the same type. Not where a trait of
+            // the program's has a method of the name)
+            if gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(rt) = self.peek(recv)
+                && let p = self.strip_refs(rt)
+                && (matches!(p, Ty::Box(_)) || matches!(p, Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid))))
+                && self.peek(&margs[0]).is_some_and(|at| matches!(at, Ty::Ref(..)) && self.strip_refs(at) == p)
+                && !user_trait_method(self, method)
+            {
+                // (E0599 for a target that surely lacks the trait: `Box::new(No(1)).lt(&b)`)
+                let want = if matches!(&*method, "eq" | "ne") { "PartialEq" } else { "PartialOrd" };
+                if let Some(Some(m)) = self.unmet_ptr_cmp(rt, method, want) {
+                    return Err(self.at(msp.at, m));
+                }
+                return self.cmp_method_as_op(recv, method, &margs[0]);
+            }
             // (`x.ne(&y)` / `x.gt(&&0)` of a scalar behind n references: Self is x's type less one reference, the
             // argument a reference to Self, and std's impls for references compare what they point to: the comparison
             // of the two, each dereferenced n times (at least once for the argument). Not where a trait of the program's
@@ -4253,9 +4274,18 @@ impl Cx<'_> {
         // `x.clamp(lo, hi)` (整数も Ord な型も): prelude の __exr_clamp
         if method == "clamp" && margs.len() == 2 && self.prog.index.contains_key("__exr_clamp") {
             // (`rhs.clamp(0.0, 1.0)` with `rhs: &f32` (nu-ansi-term, #320): the float's own clamp, through `*rhs`, as
-            // rustc's probe reaches it (a float has no Ord, whose clamp a reference to an integer takes))
-            if let Some(Ty::Ref(_, i)) = self.peek(recv) {
-                if self.strip_refs(*i).is_float() {
+            // rustc's probe reaches it (a float has no Ord, whose clamp a reference to an integer takes). So too of a
+            // float in std's Box, Rc or Arc, which are Ord by the target's)
+            let float_behind = match self.peek(recv) {
+                Some(Ty::Ref(_, i)) => self.strip_refs(*i).is_float(),
+                Some(Ty::Box(i)) => i.is_float(),
+                Some(Ty::Struct(sid)) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                    self.prog.structs[sid as usize].args.first().is_some_and(|t| t.is_float())
+                }
+                _ => false,
+            };
+            {
+                if float_behind {
                     let d = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(recv.clone()), Default::default())));
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), vec![], margs.clone(), Default::default()));
                     if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
@@ -4263,6 +4293,12 @@ impl Cx<'_> {
                     }
                     return self.expr(ne, expected);
                 }
+            }
+            // (E0599: std's Box, Rc or Arc of a target that surely lacks Ord)
+            if self.explicit_trait.is_none() && let Some(rt) = self.peek(recv)
+                && let Some(Some(m)) = self.unmet_ptr_cmp(rt, "clamp", "Ord") && !user_trait_method(self, "clamp")
+            {
+                return Err(self.at(msp.at, m));
             }
             let own = match self.peek(recv).map(|t| self.strip_refs(t)) {
                 Some(t @ Ty::Struct(sid)) => self.prog.method(sid, "clamp").is_some() || self.deref_lacks_cmp(t, "clamp", "Ord"),
@@ -4277,6 +4313,14 @@ impl Cx<'_> {
         }
         // `a.max(b)` / `a.min(b)` (Ord を実装した struct / タプル / String): prelude の __exr_max / __exr_min
         if matches!(method, "max" | "min") && margs.len() == 1 && self.prog.index.contains_key("__exr_max") {
+            // (E0599: std's Box, Rc or Arc of a target that surely lacks Ord, `Rc::new(No(1)).max(b)`)
+            if gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(rt) = self.peek(recv)
+                && let Some(Some(m)) = self.unmet_ptr_cmp(rt, method, "Ord")
+                && !user_trait_method(self, method)
+            {
+                return Err(self.at(msp.at, m));
+            }
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
                 if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
@@ -4285,6 +4329,17 @@ impl Cx<'_> {
                     let e = Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]);
                     return self.expr(&e, expected);
                 }
+            }
+            // (a Box's, std's `impl<T: Ord> Ord for Box<T>`: `b.max(c)` of two Boxes. A Box of a float goes on to the
+            // float's own `max`, as `Box<f64>` is not Ord)
+            if gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(Ty::Box(inner)) = self.peek(recv)
+                && !inner.is_float()
+                && !user_trait_method(self, method)
+            {
+                let f = if method == "max" { "__exr_max" } else { "__exr_min" };
+                let e = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]));
+                return self.expr(e, expected);
             }
         }
         // (str / スライスへの trait 実装は、組み込みのメソッドより先に: `"x".hash(&mut h)`)

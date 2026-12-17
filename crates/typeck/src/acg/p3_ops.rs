@@ -241,6 +241,9 @@ impl Cx<'_> {
         if !self.user_code || self.prog.blanket.contains_key(name) {
             return None;
         }
+        if let Some(m) = self.unmet_ptr_cmp(rt, name, tr) {
+            return m;
+        }
         // (a method of the name the type has otherwise, of an impl or a trait's default, or through a Deref, which
         // rustc's probe goes on to)
         match self.strip_refs(rt) {
@@ -283,6 +286,34 @@ impl Cx<'_> {
         } else {
             self.env_rigid.then(|| format!("{message} {RIGID_METHOD_BOUND}"))
         }
+    }
+
+    /// A comparison method of std's Box, Rc or Arc (behind references), whose impls ask the target's trait (`impl<T:
+    /// ?Sized + Ord> Ord for Rc<T>`): Some(None) when the target surely lacks tr (E0599, as rustc's probe finds the
+    /// impl and reports its bound; marked as the solver's when the target holds a placeholder), None for any other
+    /// receiver. A float's `max` / `min` / `clamp` are the float's own, through the deref: not asked here
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unmet_ptr_cmp(&self, rt: Ty, name: &str, tr: &str) -> Option<Option<String>> {
+        let target = match self.strip_refs(rt) {
+            Ty::Box(i) => *i,
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => *self.prog.structs[sid as usize].args.first()?,
+            _ => return None,
+        };
+        if target.is_float() && matches!(name, "max" | "min" | "clamp") {
+            return None;
+        }
+        // (a float has no Ord: `Rc::new(1.5).cmp(&b)` is E0599, as its `max` / `min` / `clamp` are the float's own)
+        if !(tr == "Ord" && target.is_float()) && !self.lacks_cmp(target, &|| Some(target), tr, 0) {
+            return Some(None);
+        }
+        let what = if matches!(rt, Ty::Ref(..)) { "reference" } else { "struct" };
+        let message = format!("the method `{name}` exists for {what} `{}`, but its trait bounds were not satisfied", self.prog.tn(rt));
+        Some(if !self.prog.holds_placeholder(target, 0) {
+            Some(format!("{message} (E0599)"))
+        } else {
+            self.env_rigid.then(|| format!("{message} {RIGID_METHOD_BOUND}"))
+        })
     }
 
     /// std's maps and sets ask their key's traits of most of their methods: HashMap's and HashSet's are of an impl
@@ -374,6 +405,11 @@ impl Cx<'_> {
     pub(crate) fn deref_lacks_cmp(&self, t: Ty, name: &str, tr: &str) -> bool {
         let Ty::Struct(sid) = self.strip_refs(t) else { return false };
         let base = self.prog.base_of(sid);
+        // (std's Rc / Arc are by their targets' traits (unmet_ptr_cmp): only a float's, which is not Ord, goes on to
+        // the target's own methods, `rc.max(1.0)` of an `Rc<f64>`; a float has no `cmp`, E0599 at the Rc's)
+        if self.prog.is_prelude_rc(base) {
+            return tr == "Ord" && name != "cmp" && self.prog.structs[sid as usize].args.first().is_some_and(|a| a.is_float());
+        }
         (self.prog.has_deref(sid) || self.prog.has_deref(base))
             && self.prog.method(sid, name).is_none() && self.prog.self_default_method(sid, name).is_none()
             && (self.lacks_cmp(t, &|| Some(t), tr, 0)
@@ -417,6 +453,13 @@ impl Cx<'_> {
                 let whole = fs.iter().any(|&f| own(f) && (self.prog.names[f as usize].starts_with("__array::") || self.prog.names[f as usize].starts_with("__slice::")) && fits(f))
                     || self.prog.prim_method(t, if tr == "PartialEq" { "eq" } else { "partial_cmp" }).is_some_and(|f| own(f) && fits(f));
                 !whole
+            }
+            // (std's Box, Rc and Arc compare by their targets, `impl<T: ?Sized + PartialOrd> PartialOrd for Box<T>`)
+            Ty::Box(i) => self.lacks_cmp(*i, &|| match rt() { Some(Ty::Box(r)) => Some(*r), _ => None }, tr, depth + 1),
+            Ty::Struct(sid) if self.prog.is_prelude_rc(self.prog.base_of(sid)) => {
+                let Some(&i) = self.prog.structs[sid as usize].args.first() else { return false };
+                let r = rt();
+                self.lacks_cmp(i, &|| match r { Some(Ty::Struct(r)) => self.prog.structs[r as usize].args.first().copied(), _ => None }, tr, depth + 1)
             }
             Ty::Struct(sid) => {
                 if self.prog.is_placeholder(sid) {

@@ -7766,6 +7766,24 @@ impl Inf<'_> {
         })
     }
 
+    /// Whether the target of a std Rc / Arc receiver (variable rv) is a float, or a float literal's: such an Rc is
+    /// not Ord, so its `max` / `min` / `clamp` are the float's own, through the deref
+    fn rc_target_float(&mut self, rv: u32) -> bool {
+        let root = self.find(rv);
+        let target = match self.shape[root as usize] {
+            Some(Shape::Adt(_, start, len)) if len >= 1 => Some(self.adt_vars_of(start, 1)[0]),
+            _ => None,
+        };
+        match target {
+            Some(v) => {
+                let r = self.find(v);
+                self.float_lit[r as usize] || self.resolve(v).is_some_and(|t| t.is_float())
+            }
+            None => matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(sid)))
+                if self.prog.structs[sid as usize].args.first().is_some_and(|t| t.is_float())),
+        }
+    }
+
     fn written_receiver_arguments(&self, template: Ty, receiver: Ty, count: usize) -> Option<Vec<Ty>> {
         let prog = self.prog;
         // Matching two identical types does not bind the type parameters inside
@@ -8133,6 +8151,11 @@ impl Inf<'_> {
                 if self.prog.self_method(sid, n).is_some() {
                     break;
                 }
+                // (std's Rc / Arc's `clamp` is Ord's, at the pointer's step, `rc.clamp(Rc::new(1), Rc::new(9))`: not the
+                // target number's, unless the target is a float, which is not Ord)
+                if n == "clamp" && self.prog.is_prelude_rc(self.prog.base_of(sid)) && !self.rc_target_float(rv) {
+                    break;
+                }
                 let Some(did) = self.prog.method(sid, "deref") else { break };
                 let d = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(d);
@@ -8382,6 +8405,14 @@ impl Inf<'_> {
                 && self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
                 && (self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Ord"))
                     || self.prog.impls.contains(&(base, "Ord".to_string())));
+            // (and std's Rc / Arc, whose comparison traits are by the target's: `rc.max(Rc::new(5))` is
+            // `Rc<i32>`'s Ord::max, and `rc.lt(&other)` its PartialOrd's. A float's `max` / `min` / `clamp` go on to
+            // the float's own, as `Rc<f64>` is not Ord)
+            let own_ord = own_ord || self.prog.is_prelude_rc(base) && match n {
+                "ne" | "lt" | "le" | "gt" | "ge" => true,
+                "max" | "min" | "clamp" => !self.rc_target_float(rv),
+                _ => false,
+            };
             if !own_ord && (guard || clone_through || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq")) {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);
@@ -8457,6 +8488,15 @@ impl Inf<'_> {
             return self.adt(base, vec![r, element]);
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // (std's Rc / Arc's Ord `max` / `min`, at the pointer's step (above): the receiver's type, and the argument one
+        // of it, so a field of the result is reached through the deref, `p.max(q).tag`)
+        if callee.is_none() && tf.is_empty() && matches!(n, "max" | "min") && avs.len() == 1
+            && sid.is_some_and(|s| self.prog.is_prelude_rc(self.prog.base_of(s)))
+            && !self.rc_target_float(rv)
+        {
+            self.unify(avs[0], rv);
+            return rv;
+        }
         if self.gen_root.is_some() && !self.prog.num_trait_methods.is_empty()
             && !args.is_empty()
             && let Some(id) = callee
