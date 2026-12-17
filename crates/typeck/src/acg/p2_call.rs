@@ -10837,12 +10837,25 @@ impl Cx<'_> {
                 bounds.extend(bs.iter().map(String::as_str));
             }
         }
-        let wanted: Vec<Vec<Ty>> = bounds
+        let standard_borrow = matches!(tr, "Borrow" | "BorrowMut")
+            && !self.prog.tdb.user.contains("Borrow") && !self.prog.tdb.user.contains("BorrowMut");
+        let mut wanted: Vec<Vec<Ty>> = bounds
             .iter()
             .filter_map(|b| crate::ast_summary::bound_args(b))
-            .filter(|(n, xs)| n == tr && !xs.is_empty())
+            .filter(|(n, xs)| (n == tr || standard_borrow && tr == "Borrow" && n == "BorrowMut") && !xs.is_empty())
             .filter_map(|(_, xs)| xs.iter().map(|x| self.prog.resolve_g(x, &names).ok().map(|x| self.prog.subst(x, &types))).collect())
             .collect();
+        if standard_borrow {
+            wanted.dedup();
+        }
+        let by_method = |wanted: &[Ty]| {
+            let mut selected = fit.iter().copied().filter(|id| {
+                self.prog.impl_fn_targs.get(id).is_some_and(|args| args == wanted)
+                    || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, wanted))
+            });
+            let id = selected.next()?;
+            selected.next().is_none().then_some(id)
+        };
         if wanted.is_empty() && !self.prog.trait_super_args.is_empty() {
             // A concrete instantiation uses the trait arguments inherited from
             // its parameter bound, even when the type has several impls.
@@ -10856,14 +10869,13 @@ impl Cx<'_> {
             let mut inherited = bounds.iter().filter_map(|bound| resolve(bound));
             let wanted = inherited.next()?;
             if inherited.any(|args| args != wanted) { return None; }
-            let mut selected = fit.iter().copied().filter(|id| {
-                self.prog.impl_fn_targs.get(id).is_some_and(|args| *args == wanted)
-                    || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, &wanted))
-            });
-            let id = selected.next()?;
-            return selected.next().is_none().then_some(id);
+            return by_method(&wanted);
         }
         let [wanted] = &wanted[..] else { return None };
+        // The standard methods have no other arguments to disambiguate the borrowed type.
+        if standard_borrow && let Some(method) = by_method(wanted) {
+            return Some(method);
+        }
         let heads = self.prog.impl_targs.get(tr)?;
         let by_args = |c: u32| {
             let cs = &self.prog.sigs[c as usize];
