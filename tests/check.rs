@@ -10983,6 +10983,61 @@ fn main() {}
 }
 
 #[test]
+fn a_pin_receiver_bound_does_not_hide_an_unpinned_extension_method() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+pub trait Stream { type Item; fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>; }
+
+macro_rules! ready {
+    ($e:expr) => {
+        match $e {
+            Poll::Ready(value) => value,
+            Poll::Pending => return Poll::Pending,
+        }
+    };
+}
+
+pub trait StreamExt: Stream {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>
+    where
+        Self: Unpin,
+    {
+        Stream::poll_next(Pin::new(self), cx)
+    }
+}
+impl<S: Stream + ?Sized> StreamExt for S {}
+
+pub struct TryNextFuture<'a, S: ?Sized> {
+    stream: &'a mut S,
+}
+
+impl<S: Unpin + ?Sized> Unpin for TryNextFuture<'_, S> {}
+
+impl<T, E, S> Future for TryNextFuture<'_, S>
+where
+    S: Stream<Item = Result<T, E>> + Unpin + ?Sized,
+{
+    type Output = Result<Option<T>, E>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = ready!(self.stream.poll_next(cx));
+        Poll::Ready(res.transpose())
+    }
+}
+
+pub fn next<S: Stream + ?Sized>(stream: &mut S) -> TryNextFuture<'_, S> {
+    TryNextFuture { stream }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn expected_future_output_resolves_a_pinned_argument() {
     let source = r#"use std::future::Future;
 use std::pin::Pin;
