@@ -50,26 +50,26 @@
   {
    "id": "libs-2026-12-17",
    "date": "2026-12-17",
-   "commit": "41c32e9ba",
+   "commit": "ff8cb60f4",
    "machine": "4 CPUs, Intel(R) Xeon(R) Processor @ 2.10GHz; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
-   "source": "bench/scenarios.py --reps 3 on claude/inspiring-sagan-oxhv1y",
-   "url": "https://github.com/mizchi/zust/blob/claude/inspiring-sagan-oxhv1y/bench/scenarios.py",
+   "source": "bench/scenarios.py --reps 3 on main",
+   "url": "https://github.com/mizchi/zust/blob/main/bench/scenarios.py",
    "times": {
     "base64": {
-     "zust": {"cold": 250.5, "no-op": 3.8, "body": 52.8, "generic": 73.8, "add-fn": 66.3, "comment": 35.4, "sig": 58.2, "field": 78.2, "app": 30.5, "error": 36.7, "fix": 16.0, "check": 39.4, "test": 57.6, "revert": 83.4},
-     "cargo": {"cold": 998.9, "no-op": 48.4, "body": 262.5, "generic": 261.5, "add-fn": 246.5, "comment": 223.0, "sig": 254.2, "field": 272.7, "app": 139.4, "error": 146.5, "fix": 217.9, "check": 165.3, "test": 260.0, "revert": 280.1}
+     "zust": {"cold": 207.1, "no-op": 4.7, "body": 69.2, "generic": 98.4, "add-fn": 79.1, "comment": 43.4, "sig": 70.4, "field": 93.2, "app": 42.3, "error": 39.7, "fix": 16.5, "check": 39.8, "test": 67.3, "revert": 95.0},
+     "cargo": {"cold": 665.3, "no-op": 57.7, "body": 324.1, "generic": 314.4, "add-fn": 297.8, "comment": 275.6, "sig": 298.3, "field": 321.8, "app": 155.9, "error": 159.4, "fix": 243.4, "check": 195.4, "test": 293.9, "revert": 331.0}
     },
     "hashbrown": {
-     "zust": {"cold": 591.8, "no-op": 4.2, "body": 107.2, "generic": 190.9, "add-fn": 172.8, "comment": 104.6, "sig": 193.3, "field": 104.8, "app": 51.9, "error": 170.8, "fix": 51.8, "check": 100.0, "test": 115.1, "revert": 197.7},
-     "cargo": {"cold": 1174.3, "no-op": 47.5, "body": 383.7, "generic": 371.9, "add-fn": 377.3, "comment": 305.6, "sig": 402.4, "field": 378.9, "app": 174.7, "error": 247.4, "fix": 301.8, "check": 260.3, "test": 335.7, "revert": 499.5}
+     "zust": {"cold": 673.0, "no-op": 4.1, "body": 122.6, "generic": 214.1, "add-fn": 188.5, "comment": 104.3, "sig": 218.1, "field": 116.3, "app": 68.5, "error": 195.7, "fix": 65.3, "check": 118.6, "test": 130.9, "revert": 202.9},
+     "cargo": {"cold": 1321.1, "no-op": 62.6, "body": 444.6, "generic": 440.1, "add-fn": 427.5, "comment": 349.9, "sig": 471.2, "field": 405.1, "app": 194.3, "error": 274.1, "fix": 337.9, "check": 292.9, "test": 392.0, "revert": 521.7}
     },
     "rand": {
-     "zust": {"cold": 1817.3, "no-op": 5.2, "body": 117.5, "generic": 160.8, "add-fn": 177.2, "comment": 85.3, "sig": 189.7, "field": 135.1, "app": 50.1, "error": 152.7, "fix": 63.3, "check": 88.0, "test": 107.8, "revert": 190.3},
-     "cargo": {"cold": 1888.1, "no-op": 53.7, "body": 350.4, "generic": 362.8, "add-fn": 367.5, "comment": 317.3, "sig": 358.2, "field": 347.6, "app": 152.6, "error": 189.6, "fix": 307.8, "check": 247.8, "test": 362.9, "revert": 369.1}
+     "zust": {"cold": 1976.3, "no-op": 5.0, "body": 118.4, "generic": 185.7, "add-fn": 188.2, "comment": 93.8, "sig": 210.3, "field": 141.4, "app": 54.9, "error": 162.0, "fix": 67.1, "check": 89.0, "test": 106.7, "revert": 209.2},
+     "cargo": {"cold": 2042.2, "no-op": 54.5, "body": 392.5, "generic": 386.7, "add-fn": 392.5, "comment": 329.9, "sig": 384.1, "field": 398.8, "app": 163.0, "error": 205.4, "fix": 329.8, "check": 250.7, "test": 377.0, "revert": 900.9}
     },
     "syn": {
-     "zust": {"cold": 4170.2, "no-op": 5.5, "body": 308.1, "generic": 449.2, "add-fn": 456.4, "comment": 272.0, "sig": 479.5, "field": 312.1, "app": 73.1, "error": 347.1, "fix": 86.7, "check": 294.5, "test": 330.2, "revert": 558.3},
-     "cargo": {"cold": 3925.1, "no-op": 51.7, "body": 869.9, "generic": 857.1, "add-fn": 918.2, "comment": 759.0, "sig": 943.3, "field": 894.6, "app": 193.0, "error": 444.9, "fix": 765.5, "check": 600.5, "test": 837.9, "revert": 871.1}
+     "zust": {"cold": 4082.4, "no-op": 5.8, "body": 341.6, "generic": 451.9, "add-fn": 478.0, "comment": 302.4, "sig": 513.5, "field": 324.0, "app": 88.5, "error": 372.1, "fix": 98.6, "check": 324.5, "test": 350.7, "revert": 619.2},
+     "cargo": {"cold": 4112.0, "no-op": 57.0, "body": 979.1, "generic": 987.7, "add-fn": 1005.3, "comment": 815.2, "sig": 1002.2, "field": 955.9, "app": 224.8, "error": 520.6, "fix": 814.2, "check": 634.1, "test": 941.7, "revert": 1040.6}
     }
    }
   },
