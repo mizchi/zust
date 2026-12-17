@@ -902,7 +902,7 @@ impl TraitDb {
             let tr = tr.path_tail().unwrap_or(tr).to_string();
             let future_static = (tr == "Future" && !db.user.contains("Future")
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
-                .then(|| future_layout_regions(s)).flatten();
+                .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom" | "Unpin")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
@@ -1029,8 +1029,8 @@ impl TraitDb {
             let alias = aliased_head(p, s, &gn, user, &own);
             // The layout proof checks static bounds separately. The sole
             // unconstrained self lifetime carries no relationship to prove.
-            let head = if future_static.as_ref().is_some_and(|(parameters, elided_self)|
-                !parameters.is_empty() || *elided_self)
+            let head = if future_static.as_ref().is_some_and(|parameters|
+                !parameters.is_empty() || s.hdr_regions.as_deref().is_some_and(|regions| !regions.lts.is_empty()))
             {
                 None
             } else {
@@ -1048,7 +1048,7 @@ impl TraitDb {
             // Layout proofs also require the where predicates on projected types.
             let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose,
                 where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
-            if let Some((static_parameters, _)) = future_static {
+            if let Some(static_parameters) = future_static {
                 // These clauses are used only to normalize the shape of Future::Output.
                 // The normalization path proves the standard output equality it reads.
                 if db.has_only_future_output_equalities(&clause) {
@@ -3529,9 +3529,9 @@ pub fn impl_where_preds(p: &Program, t: Ty, bounds: &[&str], gn: &[&str], header
     })).collect()
 }
 
-/// The static bounds and the optional independent lifetime of the future's self type.
-fn future_layout_regions(summary: &Summary) -> Option<(Vec<usize>, bool)> {
-    let Some(regions) = &summary.hdr_regions else { return Some((Vec::new(), false)) };
+/// Accept static type bounds and one independent lifetime of the future's self type.
+fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
+    let Some(regions) = &summary.hdr_regions else { return Some(Vec::new()) };
     // A single lifetime used once in Self is independent of the other arguments.
     // This includes the anonymous lifetime in `impl Future for Next<'_, S>`.
     let independent_self = regions.lts.len() == 1 && regions.self_slots == [0] && regions.free.is_empty();
@@ -3541,13 +3541,12 @@ fn future_layout_regions(summary: &Summary) -> Option<(Vec<usize>, bool)> {
     {
         return None;
     }
-    let parameters = regions.ty_outlives.iter().map(|(name, code)| {
+    regions.ty_outlives.iter().map(|(name, code)| {
         if *code != crate::types::R_STATIC {
             return None;
         }
         summary.impl_generics.iter().position(|(parameter, _)| parameter == name)
-    }).collect::<Option<Vec<_>>>()?;
-    Some((parameters, independent_self))
+    }).collect()
 }
 
 struct Cx<'a> {
@@ -4604,12 +4603,8 @@ impl Cx<'_> {
             return Some((value, BindingOwner::Written(tr)));
         }
         // Future output can depend on an iterator item forwarded through another trait.
-        // Require both a unique binding and proof of the trait on the concrete receiver.
         if self.search.future_layout.is_some() && member == "Item" && args == Some(&[])
-            && self.db.user.contains(tr) && self.concrete(subject)
-            && let Some(item) = self.p.unique_assoc_of_targs(subject, tr, &[], member)
-            && self.concrete(item)
-            && self.p.evaluate(subject, tr) == crate::program::Certainty::Yes
+            && let Some(item) = self.future_layout_item(subject, tr)
         {
             return Some((item, BindingOwner::Written(tr)));
         }
@@ -4626,6 +4621,15 @@ impl Cx<'_> {
         let (owner, args) = self.inherited_binding_owner(subject, member, tr, with_defaults.as_deref().or(args))?;
         let value = self.normalize(subject, member, Some(owner), Some(&args))?;
         Some((value, BindingOwner::Inherited(owner, args)))
+    }
+
+    #[cold]
+    fn future_layout_item(&self, subject: Ty, tr: &str) -> Option<Ty> {
+        if !self.db.user.contains(tr) || !self.concrete(subject) {
+            return None;
+        }
+        let item = self.p.unique_assoc_of_targs(subject, tr, &[], "Item")?;
+        (self.concrete(item) && self.p.evaluate(subject, tr) == crate::program::Certainty::Yes).then_some(item)
     }
 
     fn declares_binding(&self, tr: &str, member: &str) -> bool {
