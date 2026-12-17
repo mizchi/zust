@@ -1540,12 +1540,14 @@ pub struct Program {
     /// The last segment of a name → its group of fns (ref_groups: `len` → `A::len`, `B::len`). For over-approximating
     /// references
     pub by_last: FxMap<String, u32>,
+    /// Additional reference groups for impls whose generated method name has a `__ref_` prefix.
+    ref_method_groups: FxMap<String, u32>,
     /// The groups of fns of one last segment (by_last), in the order the names were first met: the nodes of the
     /// reference graph between fns. A fn refers to a name, not to each fn of that name: `x.area()` to `area`, not to
     /// its 2400 definitions in a program that defines it 2400 times, so the graph, and the cache keys over it, grow
     /// with the calls plus the definitions, not with their product (#188). The same over-approximation: a change to
     /// any `area` still reaches every caller of `area`. A fn is in its name's group, and in a second one for a
-    /// `__core_` name (`swap` too). Each group's fns ascend; an edit that adds a name keeps the others' order
+    /// `__core_` name (`swap` too) or a reference impl method. Each group's fns ascend.
     pub ref_groups: Vec<Vec<u32>>,
     /// Trait name → the fns declared in that trait
     pub traits: FxMap<String, Vec<u32>>,
@@ -4209,6 +4211,7 @@ impl Program {
             unit_traits: vec![],
             item_lines: vec![],
             by_last: FxMap::default(),
+            ref_method_groups: FxMap::default(),
             ref_groups: vec![],
             traits: FxMap::default(),
             impls: HashSet::default(),
@@ -5975,6 +5978,25 @@ impl Program {
                 if blanket {
                     let id = p.names.len() as u32;
                     p.add_blanket(last.clone(), id);
+                }
+                // A call names the source method even when an impl for &T is lowered as T::__ref_m.
+                if ii < user && ss.impl_trait.is_some() && last.starts_with("__ref_")
+                    && let ItemKind::ImplMember(header) = it.kind
+                {
+                    let mut method = last.as_str();
+                    let mut self_ty = sums[header as usize].impl_self_ty.as_ref();
+                    while let Some(TySyn::Ref(_, inner)) = self_ty {
+                        let Some(short) = method.strip_prefix("__ref_") else {
+                            method = last.as_str();
+                            break;
+                        };
+                        method = short;
+                        self_ty = Some(inner);
+                    }
+                    if method != last {
+                        let id = p.names.len() as u32;
+                        Self::add_group_member(&mut p.ref_groups, &mut p.ref_method_groups, method.to_string(), id);
+                    }
                 }
                 p.add_to_group(last);
                 p.index.insert(name.clone(), p.names.len() as u32);
@@ -23604,12 +23626,15 @@ impl Program {
     /// The next fn (names.len()) into the group of the last segment `last` (by_last, ref_groups)
     fn add_to_group(&mut self, last: String) {
         let id = self.names.len() as u32;
-        let groups = &mut self.ref_groups;
-        let g = *self.by_last.entry(last).or_insert_with(|| {
+        Self::add_group_member(&mut self.ref_groups, &mut self.by_last, last, id);
+    }
+
+    fn add_group_member(groups: &mut Vec<Vec<u32>>, names: &mut FxMap<String, u32>, name: String, id: u32) {
+        let g = *names.entry(name).or_insert_with(|| {
             groups.push(vec![]);
             groups.len() as u32 - 1
         });
-        let v = &mut self.ref_groups[g as usize];
+        let v = &mut groups[g as usize];
         if v.last() != Some(&id) {
             v.push(id);
         }
@@ -23647,12 +23672,14 @@ impl Program {
         h.add(&sum(2, self.const_index.iter()));
         h.add(&sum(3, self.const_by_last.iter()));
         h.add(&sum(4, self.aliases.iter()));
+        h.add(&sum(5, self.ref_method_groups.iter()));
         h.finish()
     }
 
     pub fn ref_names(&self) -> FxSet<&str> {
         let mut s: FxSet<&str> = FxSet::default();
         s.extend(self.by_last.keys().map(|k| k.as_str()));
+        s.extend(self.ref_method_groups.keys().map(|k| k.as_str()));
         s.extend(self.struct_index.keys().map(|k| k.as_str()));
         s.extend(self.const_index.keys().map(|k| k.as_str()));
         s.extend(self.const_by_last.keys().map(|k| k.as_str()));
@@ -23670,6 +23697,7 @@ impl Program {
         let mut fns = vec![];
         let mut sts = vec![];
         let mut cs = vec![];
+        let has_ref_methods = !self.ref_method_groups.is_empty();
         let has_consts = !self.const_index.is_empty();
         let has_assoc = !self.const_by_last.is_empty();
         for &(a, b) in &it.idents {
@@ -23683,6 +23711,9 @@ impl Program {
             if let Some(&g) = self.by_last.get(s) {
                 fns.push(g);
                 hit = true;
+            }
+            if has_ref_methods && let Some(&g) = self.ref_method_groups.get(s) {
+                fns.push(g);
             }
             if let Some(&i) = self.struct_index.get(s) {
                 sts.push(i);
