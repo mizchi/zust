@@ -45,7 +45,36 @@ pub fn src_path_lts(src: &str) -> bool {
         }
         k >= 2 && &b[k - 2..k] == b"::"
     };
-    src.match_indices('\'').any(|(i, _)| {
+    // (a char literal's quotes, `'a'` / `'\n'` / `'\u{1F600}'` (a byte's too, `b'x'`), are no lifetime's: skipped
+    // whole. A table of them in one statement (regex-syntax's unicode tables) would make each scan its statement)
+    let char_end = |q: usize| -> Option<usize> {
+        if b.get(q + 1) == Some(&b'\\') {
+            let end = q + 3 + b.get(q + 3..(q + 14).min(b.len()))?.iter().position(|&c| c == b'\'')?;
+            return Some(end);
+        }
+        let c = *b.get(q + 1)?;
+        let len = match c {
+            b'\'' | b'\n' => return None,
+            0..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            _ => 4,
+        };
+        (b.get(q + 1 + len) == Some(&b'\'')).then_some(q + 1 + len)
+    };
+    let mut quotes = vec![];
+    let mut at = 0;
+    while let Some(off) = memchr::memchr(b'\'', &b[at..]) {
+        let q = at + off;
+        match char_end(q) {
+            Some(end) => at = end + 1,
+            None => {
+                quotes.push(q);
+                at = q + 1;
+            }
+        }
+    }
+    quotes.into_iter().any(|i| {
         let mut d = 0i32;
         for j in (0..i).rev() {
             match b[j] {

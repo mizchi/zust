@@ -157,7 +157,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
     }
     let (pat_starts, binders) = pattern_paths(src.get(base..end)?)?;
     // (a token's place as the parser counts it: its line, its column in chars)
-    let line_starts: Vec<usize> = std::iter::once(0).chain(region.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let line_starts: Vec<usize> = crate::session::line_starts(region);
     let pos_of = |k: usize| -> (u32, u32) {
         let off = toks[k].1;
         let li = line_starts.partition_point(|&s| s <= off) - 1;

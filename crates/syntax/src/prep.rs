@@ -23,10 +23,11 @@ pub struct Prep {
     pub text: String,
     /// When nested items were moved to the end: (start line in the input (0-based), number of newlines) of each moved item
     pub moved: Option<Vec<(usize, usize)>>,
-    expanded_lint_source: Option<String>,
-    module_scope_source: Option<Box<ModuleScopeSource>>,
+    pub(crate) expanded_lint_source: Option<String>,
+    pub(crate) module_scope_source: Option<Box<ModuleScopeSource>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModuleScopeSource {
     pub source: String,
     pub(crate) offsets: crate::macro_spans::ScopeOffsets,
@@ -45,13 +46,7 @@ impl Prep {
 }
 
 fn count_nl(b: &[u8]) -> usize {
-    let mut n = 0;
-    for &c in b {
-        if c == b'\n' {
-            n += 1;
-        }
-    }
-    n
+    crate::lexer::count_newlines(b)
 }
 
 fn fnv(h: u64, b: &[u8]) -> u64 {
@@ -139,26 +134,139 @@ fn has_compact_modules(src: &str) -> bool {
 
 /// Preprocesses the whole (in with_prelude_in's original order)
 pub fn prep_full(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>) -> R<Prep> {
-    prep_full_with_spans(src, crates, fix, cfg, None, None)
+    prep_full_with_spans(src, crates, fix, cfg, None, None, false)
 }
 
-fn prep_full_with_spans(
-    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
-    module_scope_lines: Option<usize>,
+/// input_expanded: the source is a workspace crate's expansion with its dependencies' expanded interfaces
+/// (PrepMemo::expanded), whose macros expand_for_prep finds nothing left of: it is not run (with
+/// ZUSTC_PREP_EXPAND_VERIFY it is, and must leave the text as it is)
+pub(crate) fn prep_full_with_spans(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool,
 ) -> R<Prep> {
+    prep_full_staged(src, crates, fix, cfg, spans, module_scope_lines, input_expanded, None)
+}
+
+/// prep_full_with_spans: the passes to the modules' flattening (prep_to_flattened), then the others
+/// (prep_after_flattening). With `mids`, what the first made of the input before the flattening and after it, when
+/// the others read nothing of it but its text, spans and column shifts (Flattened::only_text): the record of a
+/// workspace crate's preparation keeps them, for the next build to verify its prediction in stages beside each other
+/// (prep_spec)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_full_staged(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, mids: Option<&mut crate::prep_spec::Mids>,
+) -> R<Prep> {
+    // (ZUSTC_PREP_PROF: each pass's time)
+    let mut lap = PassLaps::new("prep_full");
+    let from = fix.len();
+    let a = prep_to_flatten(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, &mut lap)?;
+    let before = mids.is_some().then(|| a.mid(src, &fix[from..], spans.as_deref())).flatten();
+    let a = a.flatten(src, crates, fix, spans.as_deref_mut(), &mut lap);
+    if let Some(mids) = mids {
+        *mids = crate::prep_spec::Mids { before, flattened: a.mid(src, &fix[from..], spans.as_deref()) };
+    }
+    Ok(a.finish(src, crates, fix, spans, &mut lap))
+}
+
+/// What prep_full's passes to the modules' flattening made (prep_to_flattened), with what the later passes read of it
+pub(crate) struct Flattened {
+    /// The text of the last of them that rewrote it after the macros' expansion (None: the expansion's, else that of
+    /// thread_local!'s, else the input as it was given)
+    rewritten: Option<String>,
+    thread_local: Option<String>,
+    expanded: Option<String>,
+    scope_source: Option<String>,
+    /// (spans of its own for the module scopes' offsets, when it was given none)
+    local_spans: Option<MacroSpans>,
+}
+
+impl Flattened {
+    fn text_in<'a>(rewritten: &'a Option<String>, expanded: &'a Option<String>, thread_local: &'a Option<String>, src: &'a str) -> &'a str {
+        rewritten.as_deref().or(expanded.as_deref()).or(thread_local.as_deref()).unwrap_or(src)
+    }
+
+    /// Its text (src: the input it was made of)
+    pub(crate) fn text<'a>(&'a self, src: &'a str) -> &'a str {
+        Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src)
+    }
+
+    /// Whether the later passes read nothing of it but its text (and the spans and the column shifts beside it): no
+    /// expansion (its crate attributes), no module scopes' source
+    pub(crate) fn only_text(&self) -> bool {
+        self.expanded.is_none() && self.scope_source.is_none() && self.local_spans.is_none()
+    }
+
+    /// Its text with the column shifts and the spans after it, when the later passes read nothing else (only_text)
+    pub(crate) fn mid(&self, src: &str, fix: &[(u32, u32, i32)], spans: Option<&MacroSpans>) -> Option<crate::prep_spec::Mid> {
+        self.only_text().then(|| crate::prep_spec::Mid { text: self.text(src).to_owned(), fix: fix.to_vec(), spans: spans.cloned() })
+    }
+
+    /// What the passes before the modules' flattening made (prep_to_flatten), flattened (flatten_core): what
+    /// prep_to_flattened makes (src: the input they were made of, spans those they were made with)
+    pub(crate) fn flatten(mut self, src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Flattened {
+        let spans = spans.or(self.local_spans.as_mut());
+        let flat = flatten_core(Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src), crates, fix, spans, lap);
+        if flat.is_some() {
+            self.rewritten = flat;
+        }
+        self
+    }
+
+    /// A text the passes to the modules' flattening made, when the later passes read nothing else of it (only_text)
+    pub(crate) fn of_text(text: String) -> Flattened {
+        Flattened { rewritten: Some(text), thread_local: None, expanded: None, scope_source: None, local_spans: None }
+    }
+
+    /// prep_full's passes after the modules' flattening on it: prep_full's result (src: the input it was made of,
+    /// spans those it was made with)
+    pub(crate) fn finish(mut self, src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Prep {
+        let s3 = Flattened::text_in(&self.rewritten, &self.expanded, &self.thread_local, src);
+        let mut spans = spans.or(self.local_spans.as_mut());
+        let (text, moved) = prep_after_flattening(s3, crates, fix, spans.as_deref_mut(), lap);
+        let expanded_lint_source = self.expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
+        let module_scope_source = self.scope_source.map(|source| {
+            let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
+            Box::new(ModuleScopeSource { source, offsets })
+        });
+        Prep { text, moved, expanded_lint_source, module_scope_source }
+    }
+}
+
+/// prep_full's passes before the modules' flattening (Flattened::flatten): the text they made is that of the
+/// Flattened (Flattened::text), which the flattening goes on from
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_to_flatten(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, lap: &mut PassLaps,
+) -> R<Flattened> {
     let tl = lexer::expand_thread_local_with_spans(src, spans.as_deref_mut());
+    lap.lap("thread_local");
     let s1: &str = match &tl {
         Some(t) => t.as_str(),
         None => src,
     };
-    let (expanded, may_have_std_aliases) = crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?;
+    let (expanded, may_have_std_aliases) = if !input_expanded {
+        crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?
+    } else if std::env::var_os("ZUSTC_PREP_EXPAND_VERIFY").is_none() {
+        // (nothing expanded; alias lowering checks for itself whether the text may name one)
+        (None, true)
+    } else {
+        let before = spans.as_deref().map(|s| s.to_text());
+        let (out, aliases) = crate::macros::expand_for_prep_with_spans(s1, cfg, spans.as_deref_mut())?;
+        if out.as_deref().is_some_and(|t| t != s1) || spans.as_deref().map(|s| s.to_text()) != before {
+            return Err("internal: the macros of an expanded source expanded again".into());
+        }
+        (out, aliases)
+    };
+    lap.lap("expand");
     let s2: &str = match &expanded {
         Some(t) => t.as_str(),
         None => s1,
     };
     let scope_end = |text: &str| match module_scope_lines {
         Some(0) => 0,
-        Some(lines) => text.match_indices('\n').nth(lines - 1).map_or(text.len(), |(at, _)| at),
+        Some(lines) => memchr::memchr_iter(b'\n', text.as_bytes()).nth(lines - 1).unwrap_or(text.len()),
         None => text.len(),
     };
     let own = &s2[..scope_end(s2)];
@@ -172,20 +280,46 @@ fn prep_full_with_spans(
     }
     let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
+    lap.lap("scope, aliases");
     if let Some(p) = std::env::var_os("ZUSTC_DUMP_PRE") {
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
     let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut()) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
+    lap.lap("raw mods");
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
     let qualified = lexer::qualify_glob_variants_with_spans(s2, crates, fix, spans.as_deref_mut());
     let s2: &str = qualified.as_deref().unwrap_or(s2);
-    let flat = lexer::flatten_modules_fix_with_spans(s2, crates, fix, spans.as_deref_mut());
-    let s3: &str = match &flat {
-        Some(t) => t.as_str(),
-        None => s2,
-    };
+    lap.lap("glob variants");
+    let paths = lexer::flatten_modules_paths_with_spans(s2, crates, fix, spans.as_deref_mut());
+    lap.lap("module paths");
+    let rewritten = paths.or(qualified).or(unraw).or(aliases);
+    Ok(Flattened { rewritten, thread_local: tl, expanded, scope_source, local_spans })
+}
+
+/// prep_to_flattened: the passes before the modules' flattening (prep_to_flatten), then it
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prep_to_flattened(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<&mut MacroSpans>,
+    module_scope_lines: Option<usize>, input_expanded: bool, lap: &mut PassLaps,
+) -> R<Flattened> {
+    let a = prep_to_flatten(src, crates, fix, cfg, spans.as_deref_mut(), module_scope_lines, input_expanded, lap)?;
+    Ok(a.flatten(src, crates, fix, spans, lap))
+}
+
+/// The modules' flattening of a text (lexer::flatten_modules_core_with_spans), as prep_to_flattened does it after
+/// the passes before it: the text it made, if it rewrote it
+pub(crate) fn flatten_core(text: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, lap: &mut PassLaps) -> Option<String> {
+    let flat = lexer::flatten_modules_core_with_spans(text, crates, fix, spans);
+    lap.lap("flatten");
+    flat
+}
+
+/// prep_full's passes after the modules' flattening, on its text s3: the text and the items moved
+pub(crate) fn prep_after_flattening(
+    s3: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>, lap: &mut PassLaps,
+) -> (String, Option<Vec<(usize, usize)>>) {
     let mut moved = None;
     let hoisted = lexer::hoist_nested_items_parts_in(s3, crates, spans.as_deref_mut()).map(|(mut body, mut parts)| {
         let mut info: Vec<(usize, usize)> = Vec::new();
@@ -200,6 +334,8 @@ fn prep_full_with_spans(
             let mut line = 0;
             let (mut piece, mut piece_line) = (0, first_appended_line);
             let before_move = spans.as_deref().cloned();
+            // (the text before the items are appended: its tokens give the whole's, read again only past it)
+            let blanked = body.len();
             for (pos, item) in parts {
                 line += count_nl(&body.as_bytes()[at..pos]);
                 at = pos;
@@ -222,18 +358,21 @@ fn prep_full_with_spans(
                 }
                 body.push_str(&item);
             }
+            lexer::note_rewrite(&body.as_bytes()[..blanked], body.as_bytes(), &[(blanked, blanked, body.len() - blanked)]);
             if !nested { break; }
-            let Some((next, children)) = lexer::hoist_nested_items_parts_in(&body, crates, spans.as_deref_mut()) else { break };
+            let Some((next, children)) = lexer::hoist_tail_parts_in(&body, blanked, crates, spans.as_deref_mut()) else { break };
             multiple_layers |= !children.is_empty();
             body = next;
             parts = children;
         }
         if !info.is_empty() {
+            let unended = body.len();
             body.push('\n');
+            lexer::note_rewrite(&body.as_bytes()[..unended], body.as_bytes(), &[(unended, unended, 1)]);
             if multiple_layers {
                 // The incremental path joins chunks in input order. Keep children with the
                 // chunk they came from, including when several items start on the same line.
-                let mut newlines = body.match_indices('\n').map(|(i, _)| i);
+                let mut newlines = memchr::memchr_iter(b'\n', body.as_bytes());
                 let sep = newlines.nth(first_appended_line - 1).unwrap();
                 let mut start = sep;
                 let mut pieces = Vec::with_capacity(info.len());
@@ -255,30 +394,58 @@ fn prep_full_with_spans(
                     info.push((line, count));
                 }
                 ordered.push('\n');
+                lexer::note_rewrite(body.as_bytes(), ordered.as_bytes(), &[(sep, body.len(), ordered.len() - sep)]);
                 body = ordered;
             }
             moved = Some(info);
         }
         if has_mod { lexer::flatten_modules_fix_with_spans(&body, crates, fix, spans.as_deref_mut()).unwrap_or(body) } else { body }
     });
+    lap.lap("hoist");
     let s4: &str = match &hoisted {
         Some(t) => t.as_str(),
         None => s3,
     };
     let has_paths = s4.contains("::");
     let text = crate::ctors::rewrite_ctor_values_with_spans(s4, has_paths, spans.as_deref_mut());
+    lap.lap("ctors");
     // Only shorthand projections such as I::Output need the SliceIndex bound's argument.
     let text = if has_paths {
         crate::slice_index::qualify_outputs_with_spans(text.as_deref().unwrap_or(s4), spans.as_deref_mut()).or(text)
     } else {
         text
     }.unwrap_or_else(|| s4.to_owned());
-    let expanded_lint_source = expanded.filter(|source| crate::cfg::has_outer_crate_attr(source));
-    let module_scope_source = scope_source.map(|source| {
-        let offsets = spans.and_then(|spans| spans.scope_offsets.take()).unwrap_or_default();
-        Box::new(ModuleScopeSource { source, offsets })
-    });
-    Ok(Prep { text, moved, expanded_lint_source, module_scope_source })
+    lap.lap("slice index");
+    (text, moved)
+}
+
+/// (ZUSTC_PREP_PROF) The time of each of prep_full's passes, on stderr
+pub(crate) struct PassLaps(Option<(u64, String)>, &'static str);
+
+impl PassLaps {
+    /// (name: what the times are printed as)
+    pub(crate) fn new(name: &'static str) -> Self {
+        PassLaps(std::env::var_os("ZUSTC_PREP_PROF").map(|_| (now_ns(), String::new())), name)
+    }
+    fn lap(&mut self, name: &str) {
+        if let Some((t, out)) = &mut self.0 {
+            let now = now_ns();
+            out.push_str(&format!(" {name} {:.1}", (now - *t) as f64 / 1e6));
+            *t = now;
+        }
+    }
+}
+
+impl Drop for PassLaps {
+    fn drop(&mut self) {
+        if let Some((_, out)) = &self.0 {
+            eprintln!("{} (ms):{out}", self.1);
+        }
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// The start of a source file without a byte order mark and a shebang line (`#!/usr/bin/env ..`, blanked to keep the
@@ -333,6 +500,98 @@ struct ChunkOut {
     text: String,
     pieces: Vec<(usize, String)>,
     fix: Vec<(u32, u32, i32)>,
+    /// What the macro spans of the chunk's input become (made with spans: a prepared interface's chunks): the body's,
+    /// then each piece's with the newline before it
+    spans: Option<ChunkSpans>,
+}
+
+/// A chunk's output spans as any source that holds the chunk takes them (ChunkOut::spans)
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChunkSpans {
+    body: RelFrag,
+    pieces: Vec<RelFrag>,
+}
+
+/// Spans (MacroSpans::frag) told by what they are in the chunk's input: each origin as the index of where it first
+/// appears there (in_pattern; ROOT: the source's root, which no input has), each location's line from the chunk's
+/// first line. Another source with the chunk and its input spans of the same pattern gets the same, its own origins
+/// put in (decode): preparation copies origins and carries them with its edits, the root where it writes text of its
+/// own, and reads none of them
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RelFrag {
+    changes: Vec<(u32, u32)>,
+    locs: Vec<(u32, i32, u32)>,
+    occs: Vec<(u32, i32, u32)>,
+}
+
+const ROOT: u32 = u32::MAX;
+
+/// The input spans of a chunk at start..end whose first line is `line1` (1-based): its origins in the order they
+/// first appear, and the hash of its pattern (RelFrag): 0 for one origin and no location, which is how a source
+/// without spans reads
+struct InPattern {
+    origins: Vec<crate::macro_spans::TokenOrigin>,
+    key: u64,
+}
+
+fn in_pattern(spans: &MacroSpans, sorted: (bool, bool), text: &str, start: usize, line1: u32) -> InPattern {
+    // (without the white space it ends with: the newline after a crate's text is the root's, which is another in a
+    // prepared interface's source than in a dependent's, and white space is no token whose origin preparation keeps
+    // apart from the text's)
+    let f = spans.frag_with(start, start + text.trim_end().len().max(1).min(text.len()), sorted);
+    let mut origins: Vec<crate::macro_spans::TokenOrigin> = vec![];
+    let mut changes: Vec<(u32, u32)> = Vec::with_capacity(f.changes.len());
+    for &(at, o) in &f.changes {
+        let i = match origins.iter().position(|&x| x == o) {
+            Some(i) => i,
+            None => {
+                origins.push(o);
+                origins.len() - 1
+            }
+        };
+        // (a change to the origin in effect says nothing: one source has it where another has not)
+        if changes.last().is_some_and(|&(_, p)| p == i as u32) {
+            continue;
+        }
+        changes.push((at, i as u32));
+    }
+    if changes.len() <= 1 && f.locs.is_empty() && f.occs.is_empty() {
+        return InPattern { origins, key: 0 };
+    }
+    let rel = |l: &[(u32, u32, u32)]| l.iter().map(|&(at, line, col)| (at, line as i64 - line1 as i64, col)).collect::<Vec<_>>();
+    let mut h = crate::key::KeyHasher::new();
+    h.add(&changes);
+    h.add(&rel(&f.locs));
+    h.add(&rel(&f.occs));
+    InPattern { origins, key: (h.finish() as u64) | 1 }
+}
+
+/// An output fragment told by the chunk's input (RelFrag); None if it has an origin that is neither in the input nor
+/// the root
+fn encode_frag(f: &crate::macro_spans::SpanFrag, origins: &[crate::macro_spans::TokenOrigin], root: crate::macro_spans::TokenOrigin, line1: u32) -> Option<RelFrag> {
+    let mut changes = Vec::with_capacity(f.changes.len());
+    for &(at, o) in &f.changes {
+        let i = match origins.iter().position(|&x| x == o) {
+            Some(i) => i as u32,
+            None if o == root => ROOT,
+            None => return None,
+        };
+        changes.push((at, i));
+    }
+    let rel = |l: &[(u32, u32, u32)]| l.iter().map(|&(at, line, col)| (at, (line as i64 - line1 as i64) as i32, col)).collect::<Vec<_>>();
+    Some(RelFrag { changes, locs: rel(&f.locs), occs: rel(&f.occs) })
+}
+
+/// What encode_frag told, with this source's origins and lines; None if it names an origin the input has not
+fn decode_frag(r: &RelFrag, origins: &[crate::macro_spans::TokenOrigin], root: crate::macro_spans::TokenOrigin, line1: u32) -> Option<crate::macro_spans::SpanFrag> {
+    let mut changes = Vec::with_capacity(r.changes.len());
+    for &(at, i) in &r.changes {
+        changes.push((at, if i == ROOT { root } else { *origins.get(i as usize)? }));
+    }
+    let abs = |l: &[(u32, i32, u32)]| -> Option<Vec<(u32, u32, u32)>> {
+        l.iter().map(|&(at, d, col)| Some((at, u32::try_from(line1 as i64 + d as i64).ok()?, col))).collect()
+    };
+    Some(crate::macro_spans::SpanFrag { changes, locs: abs(&r.locs)?, occs: abs(&r.occs)? })
 }
 
 /// A dependency crate's prepared interface: its chunks' results, by (chunk hash, hash of what encloses it), from
@@ -381,6 +640,27 @@ impl Rmeta {
                 num(&mut b, c as u64);
                 num(&mut b, d as i64 as u64);
             }
+            match &o.spans {
+                None => num(&mut b, 0),
+                Some(sp) => {
+                    num(&mut b, 1 + sp.pieces.len() as u64);
+                    for f in std::iter::once(&sp.body).chain(&sp.pieces) {
+                        num(&mut b, f.changes.len() as u64);
+                        for &(at, i) in &f.changes {
+                            num(&mut b, at as u64);
+                            num(&mut b, i as u64);
+                        }
+                        for l in [&f.locs, &f.occs] {
+                            num(&mut b, l.len() as u64);
+                            for &(at, d, col) in l {
+                                num(&mut b, at as u64);
+                                num(&mut b, d as i64 as u64);
+                                num(&mut b, col as u64);
+                            }
+                        }
+                    }
+                }
+            }
         }
         b
     }
@@ -411,7 +691,27 @@ impl Rmeta {
             for _ in 0..num(&mut at)? {
                 fix.push((num(&mut at)? as u32, num(&mut at)? as u32, num(&mut at)? as i64 as i32));
             }
-            out.insert(k, ChunkOut { text: t, pieces, fix });
+            let mut frags = vec![];
+            for _ in 0..num(&mut at)? {
+                let mut f = RelFrag::default();
+                for _ in 0..num(&mut at)? {
+                    f.changes.push((num(&mut at)? as u32, num(&mut at)? as u32));
+                }
+                for l in [&mut f.locs, &mut f.occs] {
+                    for _ in 0..num(&mut at)? {
+                        l.push((num(&mut at)? as u32, num(&mut at)? as i64 as i32, num(&mut at)? as u32));
+                    }
+                }
+                frags.push(f);
+            }
+            let spans = (!frags.is_empty()).then(|| {
+                let body = frags.remove(0);
+                ChunkSpans { body, pieces: frags }
+            });
+            if spans.as_ref().is_some_and(|sp| sp.pieces.len() != pieces.len()) {
+                return None;
+            }
+            out.insert(k, ChunkOut { text: t, pieces, fix, spans });
         }
         (at == b.len()).then_some(Rmeta { out })
     }
@@ -437,7 +737,7 @@ pub fn has_hoist_mark(text: &str) -> bool {
     text.len() >= HOIST_MARK.len() && hoist_mark_offsets(text).next().is_some()
 }
 
-fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn hoist_mark_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     hoist_mark_offsets(text).filter(|&start| start == 0 || text.as_bytes()[start - 1] == b'\n')
 }
 
@@ -464,24 +764,15 @@ pub fn marked(p: Prep) -> String {
     marked_with_spans(p, None)
 }
 
-fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
+pub(crate) fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
     let Some(info) = &p.moved else { return p.text };
     let b = p.text.as_bytes();
-    let total_nl = b.iter().filter(|&&c| c == b'\n').count();
+    let total_nl = crate::newlines::count(b);
     let tail_nl: usize = info.iter().map(|&(_, nl)| nl + 1).sum::<usize>() + 1;
     // (the body has the input's lines; then `\n` and each piece, then a last `\n`)
     let Some(body_nl) = total_nl.checked_sub(tail_nl) else { return p.text };
-    let mut nl = 0;
-    let mut sep = 0;
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'\n' {
-            if nl == body_nl {
-                sep = i;
-                break;
-            }
-            nl += 1;
-        }
-    }
+    // (the body's last `\n`: the text's (body_nl + 1)-th)
+    let sep = crate::newlines::after_nth(b, body_nl + 1).map_or(0, |e| e - 1);
     let mut out = String::with_capacity(p.text.len() + info.len() * 20);
     out.push_str(&p.text[..sep]);
     let mut at = sep;
@@ -495,14 +786,8 @@ fn marked_with_spans(p: Prep, spans: Option<&mut MacroSpans>) -> String {
         if spans.is_some() {
             edits.push((start, start, mark.len()));
         }
-        let mut e = start;
-        let mut seen = 0;
-        while e < b.len() && !(b[e] == b'\n' && seen == pnl) {
-            if b[e] == b'\n' {
-                seen += 1;
-            }
-            e += 1;
-        }
+        // (to its (pnl + 1)-th `\n` from start, or the end)
+        let e = b.get(start..).and_then(|r| crate::newlines::after_nth(r, pnl + 1)).map_or(b.len().max(start), |x| start + x - 1);
         out.push_str(&p.text[start..e]);
         at = e;
     }
@@ -528,7 +813,14 @@ pub fn hoist_marks(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// With hoist_marks: the line a line of a hoisted item was written on (None before every mark)
+#[inline]
 pub fn hoisted_at(marks: &[(usize, usize)], line: usize) -> Option<usize> {
+    // (the hoisted items are a tail of a few hundred lines: most lines asked of are before every mark, told by the
+    // first, with no search)
+    let &(first, _) = marks.first()?;
+    if line < first {
+        return None;
+    }
     let k = marks.partition_point(|&(at, _)| at <= line);
     let &(at, orig) = marks.get(k.checked_sub(1)?)?;
     Some(orig + (line - at))
@@ -587,6 +879,35 @@ pub struct PrepMemo {
     /// as they are (prep_reusing)
     pub rmeta: Vec<std::sync::Arc<Rmeta>>,
     pub rmeta_from: usize,
+    /// The source is a workspace crate's expansion with its dependencies' expanded interfaces (build_workspace's):
+    /// its macros are not expanded again (prep_full_with_spans)
+    pub expanded: bool,
+    /// The last build's record of this crate's full preparation, which the next preparation predicts its result from
+    /// (prep_spec), set by the session that keeps it
+    pub spec_record: Option<crate::prep_spec::PrepRecord>,
+    /// The record being read and decoded beside the analysis's start (taken instead of spec_record when that is None)
+    pub spec_record_load: Option<std::thread::JoinHandle<Option<crate::prep_spec::PrepRecord>>>,
+    /// Whether to keep the record of the full preparation (spec_new): the session will write it for the next build
+    pub spec_keep: bool,
+    /// The record to keep, of the last preparation
+    pub spec_new: Option<crate::prep_spec::PrepRecord>,
+    /// Where the session keeps the record (with spec_keep): the full preparation running beside the analysis writes
+    /// its record there itself, on a thread of its own once it is made (spec_write), not the session after the analysis
+    pub spec_record_path: Option<std::path::PathBuf>,
+    /// The thread writing the record of the last full preparation beside an analysis (spec_record_path): the session
+    /// waits for it before it exits
+    pub spec_write: Option<std::thread::JoinHandle<()>>,
+    /// The full preparation running beside an analysis of the prediction
+    spec: Option<crate::prep_spec::Speculation>,
+    /// The full preparation's result, for the analysis done again after a prediction it is not
+    spec_real: Option<crate::prep_spec::Real>,
+    /// std_renames' renames of the source the next preparation is given (std_renames_noting), for its record
+    pub spec_renames: Option<Vec<(u32, u8)>>,
+    /// The prediction of std_renames' result and of the preparation of it (guess_renamed), which the next preparation
+    /// takes, its renames verified beside the analysis too
+    spec_guess: Option<crate::prep_spec::Guess>,
+    /// The raw source's tokens, when the renames verified beside the analysis read them (prep_spec::Stage0)
+    pub raw_tokens: Option<std::sync::mpsc::Receiver<Option<std::sync::Arc<Vec<(u8, usize, usize)>>>>>,
 }
 
 impl PrepMemo {
@@ -602,11 +923,167 @@ impl PrepMemo {
         self.keep_first = true;
     }
 
-    /// Forgets the chunks (not the number of calls, nor keep_from_first)
+    /// Forgets the chunks (not the number of calls, nor keep_from_first, nor the speculation's state)
     fn forget(&mut self) {
         let rmeta = std::mem::take(&mut self.rmeta);
-        *self = PrepMemo { calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, ..PrepMemo::default() };
+        let (spec_record, spec_new, spec, spec_real) = (self.spec_record.take(), self.spec_new.take(), self.spec.take(), self.spec_real.take());
+        let (spec_record_load, spec_renames, spec_guess) = (self.spec_record_load.take(), self.spec_renames.take(), self.spec_guess.take());
+        let raw_tokens = self.raw_tokens.take();
+        let (spec_record_path, spec_write) = (self.spec_record_path.take(), self.spec_write.take());
+        *self = PrepMemo {
+            calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
+            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, spec_renames, spec_guess,
+            raw_tokens, spec_record_path, spec_write, ..PrepMemo::default()
+        };
     }
+
+    /// Whether the full preparation running beside the analysis has found its result is not the prediction
+    pub fn speculation_missed(&self) -> bool {
+        self.spec.as_ref().is_some_and(crate::prep_spec::Speculation::missed)
+    }
+
+    /// Waits for the full preparation that runs beside the analysis: None without one, Some(true) when its result is
+    /// the prediction, Some(false) when not (the next preparation then takes its result, or prepares in full). The
+    /// record to keep is spec_new after it
+    pub fn finish_speculation(&mut self) -> Option<bool> {
+        let (same, real, record, write) = self.spec.take()?.finish();
+        self.spec_new = record;
+        if let Some(w) = write {
+            self.spec_write = Some(w);
+        }
+        if !same {
+            self.spec_real = real;
+        }
+        Some(same)
+    }
+
+    /// The number of calls, to put back for an analysis done again
+    pub fn calls(&self) -> u32 {
+        self.calls
+    }
+
+    pub fn set_calls(&mut self, calls: u32) {
+        self.calls = calls;
+    }
+}
+
+/// std_renames' result predicted from the record of the last preparation (prep_spec::predict_renamed), when the
+/// preparation of src's renamed text will take its prediction (spec_prep): that prediction is made here too, and the
+/// renames are verified beside the analysis with it. None where std_renames is to run (std_renames_noting): no record,
+/// no prediction, or a source the preparation reads otherwise (prep_with_spans: a byte order mark, a shebang, the
+/// dependencies' prepared interfaces). `ZUSTC_NO_PREP_SPEC0=1` turns it off
+pub(crate) fn guess_renamed(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo, spans: Option<&MacroSpans>,
+) -> Option<String> {
+    memo.spec_guess = None;
+    let spans_in = spans?;
+    if !(memo.spec_keep && memo.expanded && memo.spec_real.is_none() && memo.rmeta.is_empty())
+        || std::env::var_os("ZUSTC_NO_PREP_SPEC").is_some() || std::env::var_os("ZUSTC_NO_PREP_SPEC0").is_some()
+        || src.starts_with('\u{feff}') || src.starts_with("#!")
+    {
+        return None;
+    }
+    if memo.spec_record.is_none() {
+        memo.spec_record = memo.spec_record_load.take().and_then(|h| h.join().ok().flatten());
+    }
+    let rec = memo.spec_record.as_ref()?;
+    let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
+    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), true);
+    let (renamed, _) = crate::prep_spec::predict_renamed(rec, src)?;
+    let predicted = crate::prep_spec::predict(rec, key, &renamed, Some(spans_in))?;
+    memo.spec_guess = Some(crate::prep_spec::Guess { raw: src.to_string(), predicted });
+    Some(renamed)
+}
+
+/// Whether the preparation predicted is verified in stages beside each other (prep_spec::start_split): not when it
+/// has the source of module scopes, nor with ZUSTC_NO_PREP_SPLIT
+fn splits(predicted: &crate::prep_spec::Predicted) -> bool {
+    predicted.scope.is_none() && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none()
+}
+
+/// The preparation of a workspace crate whose session keeps its record (PrepMemo::spec_keep): the result a missed
+/// prediction found, a prediction (prep_spec) with the full preparation beside it, or the full preparation, recorded
+fn spec_prep(
+    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo,
+    mut spans: Option<&mut MacroSpans>, scope_lines: Option<usize>,
+) -> R<String> {
+    if let Some(real) = memo.spec_real.take() {
+        let (text, f, spans_out, lint, scope) = real?;
+        fix.extend(f);
+        if let (Some(s), Some(out)) = (spans, spans_out) {
+            *s = out;
+        }
+        memo.expanded_lint_source = lint;
+        memo.module_scope_source = scope;
+        return Ok(text);
+    }
+    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
+    let spans_in = spans.as_deref().cloned();
+    // (std_renames' result predicted (guess_renamed), and the preparation of that prediction: src is it)
+    if let Some(guess) = memo.spec_guess.take() {
+        let rec = memo.spec_record.take().map(std::sync::Arc::new);
+        let predicted = std::sync::Arc::new(guess.predicted);
+        fix.extend(predicted.fix.iter().copied());
+        if let (Some(s), Some(out)) = (spans, &predicted.spans) {
+            *s = out.clone();
+        }
+        memo.module_scope_source = predicted.scope.clone();
+        let text = predicted.text.clone();
+        let (tokens, rx) = std::sync::mpsc::channel();
+        memo.raw_tokens = Some(rx);
+        let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
+        let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
+        memo.spec = Some(match rec.filter(|_| splits(&predicted)) {
+            Some(rec) => crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
+            None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
+        });
+        return Ok(text);
+    }
+    let renames = memo.spec_renames.take();
+    let record = memo.spec_record.take().or_else(|| memo.spec_record_load.take().and_then(|h| h.join().ok().flatten()));
+    let predicted = record.as_ref().filter(|_| memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none())
+        .and_then(|rec| crate::prep_spec::predict(rec, key, src, spans_in.as_ref()));
+    if let (Some(predicted), Some(rec)) = (predicted, record) {
+        // (the text after the modules' flattening predicted too, on the thread of the second stage: the full
+        // preparation's two stages are verified beside each other, the second on the predicted text)
+        let rec = std::sync::Arc::new(rec);
+        let predicted = std::sync::Arc::new(predicted);
+        fix.extend(predicted.fix.iter().copied());
+        if let (Some(s), Some(out)) = (spans, &predicted.spans) {
+            *s = out.clone();
+        }
+        memo.module_scope_source = predicted.scope.clone();
+        let text = predicted.text.clone();
+        let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
+        memo.spec = Some(if splits(&predicted) {
+            crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
+        } else {
+            crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
+        });
+        return Ok(text);
+    }
+    let mut f = vec![];
+    let mut mids = crate::prep_spec::Mids::default();
+    let mut p = prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mids))?;
+    memo.expanded_lint_source = p.expanded_lint_source.take();
+    memo.module_scope_source = p.module_scope_source.take();
+    let text = marked_with_spans(p, spans.as_deref_mut());
+    if memo.expanded_lint_source.is_none()
+        && crate::prep_spec::spans_recordable(spans_in.as_ref())
+        && crate::prep_spec::spans_recordable(spans.as_deref())
+    {
+        memo.spec_new = Some(crate::prep_spec::PrepRecord {
+            key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
+            scope: memo.module_scope_source.clone(),
+            mid: mids.flattened.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())), renames,
+            mid0: mids.before.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
+        });
+    } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+        eprintln!("prep: not recordable: lint source {} spans in {} out {}", memo.expanded_lint_source.is_some(),
+            crate::prep_spec::spans_recordable(spans_in.as_ref()), crate::prep_spec::spans_recordable(spans.as_deref()));
+    }
+    fix.extend(f);
+    Ok(text)
 }
 
 /// Chunk start position (byte), and the hash of what encloses it (the sequence of mod names / impl / trait)
@@ -1464,6 +1941,17 @@ fn blank_signatures(s: &[u8], toks: &[(u8, usize, usize)], kind: &[u8], blank: &
 /// Splits the result of preprocessing per chunk (lines: each chunk's start line (0-based), the last is the total line count).
 /// None if the number of lines does not match the input
 fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) -> Option<Vec<Option<ChunkOut>>> {
+    split_out_with_spans(p, lines, fix, want, None).map(|(outs, _)| outs)
+}
+
+/// A wanted chunk's output spans (split_out_with_spans): its body's, and each piece's from the newline before it
+type AbsChunkSpans = (crate::macro_spans::SpanFrag, Vec<crate::macro_spans::SpanFrag>);
+
+/// split_out, and with the output's spans each wanted chunk's (AbsChunkSpans)
+#[allow(clippy::type_complexity)]
+fn split_out_with_spans(
+    p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool], spans: Option<&MacroSpans>,
+) -> Option<(Vec<Option<ChunkOut>>, Vec<Option<AbsChunkSpans>>)> {
     let total = lines[lines.len() - 1];
     let b = p.text.as_bytes();
     let mut nls: Vec<usize> = vec![];
@@ -1477,7 +1965,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
         Some(info) => {
             let sep = *nls.get(total - 1)?;
             let t = &p.text[sep + 1..p.text.len().checked_sub(1)?];
-            let mut pieces: Vec<(usize, String)> = vec![];
+            let mut pieces: Vec<(usize, String, usize)> = vec![];
             let mut at = 0usize;
             let tb = t.as_bytes();
             for &(line, nl) in info {
@@ -1490,7 +1978,8 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
                     }
                     e += 1;
                 }
-                pieces.push((line, t[at..e].to_string()));
+                // (and where it starts in the text, at the newline before it)
+                pieces.push((line, t[at..e].to_string(), sep + at));
                 at = e + 1;
             }
             (sep, pieces)
@@ -1507,15 +1996,19 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
     }
     let line_start = |l: usize| -> usize { if l == 0 { 0 } else { nls[l - 1] + 1 } };
     let mut outs: Vec<Option<ChunkOut>> = vec![];
+    let mut frags: Vec<Option<AbsChunkSpans>> = vec![];
+    let sorted = spans.map_or((true, true), MacroSpans::locations_sorted);
     for j in 0..lines.len() - 1 {
         if !want[j] {
             outs.push(None);
+            frags.push(None);
             continue;
         }
         let (l0, l1) = (lines[j], lines[j + 1]);
         let a = line_start(l0);
         let e = if l1 >= total { body_end } else { line_start(l1) };
-        outs.push(Some(ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![] }));
+        outs.push(Some(ChunkOut { text: p.text[a..e].to_string(), pieces: vec![], fix: vec![], spans: None }));
+        frags.push(spans.map(|sp| (sp.frag_with(a, e, sorted), vec![])));
     }
     // (The moved items and the column fixes go to the chunk whose lines hold them, found by its first line: in their
     // order, as each chunk read all of them before)
@@ -1523,7 +2016,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
         let j = lines.partition_point(|&x| x <= l).checked_sub(1)?;
         (j + 1 < lines.len() && l < lines[j + 1]).then_some(j)
     };
-    for (line, t) in &tail {
+    for (line, t, at) in &tail {
         let Some(j) = chunk_of(*line) else { continue };
         let Some(c) = outs[j].as_mut() else { continue };
         // (Not used if a moved item runs past the end of the chunk)
@@ -1531,6 +2024,9 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
             return None;
         }
         c.pieces.push((*line - lines[j], t.clone()));
+        if let (Some(sp), Some(f)) = (spans, frags[j].as_mut()) {
+            f.1.push(sp.frag_with(*at, at + 1 + t.len(), sorted));
+        }
     }
     for &(fl, col, cum) in fix {
         let l = fl as usize - 1;
@@ -1539,7 +2035,7 @@ fn split_out(p: &Prep, lines: &[usize], fix: &[(u32, u32, i32)], want: &[bool]) 
             c.fix.push(((l - lines[j]) as u32, col, cum));
         }
     }
-    Some(outs)
+    Some((outs, frags))
 }
 
 /// The prelude's name for std's `module::name` that std_renames renames (`fmt`, `Write`: `__FWr`): the trait a bound's
@@ -1551,61 +2047,106 @@ pub fn std_rename_of(module: &str, name: &str) -> Option<&'static str> {
 /// Rename them where they come from that module: `module::Name`, or `Name` imported by a `use` of that module (and
 /// neither imported from elsewhere nor defined in the file). In the code only: a literal's or a comment's text stays
 pub fn std_renames(src: &str) -> Option<String> {
+    std_renames_with_tokens(src, &std::cell::OnceCell::new())
+}
+
+/// std_renames, with src's tokens in toks when it read them (to be read again by a later scan of src)
+pub fn std_renames_with_tokens(src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>) -> Option<String> {
+    std_renames_edits(src, toks).map(|(out, _)| out)
+}
+
+/// std_renames_with_tokens, keeping its renames in memo (PrepMemo::spec_renames) for the record of the preparation of
+/// its result
+pub fn std_renames_noting(src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>, memo: &mut PrepMemo) -> Option<String> {
+    let r = std_renames_edits(src, toks);
+    memo.spec_renames = Some(r.as_ref().map_or_else(Vec::new, |(_, e)| e.clone()));
+    r.map(|(out, _)| out)
+}
+
+/// std_renames_with_tokens with its renames: (the place, the index of the rename in STD_RENAMES), in order
+pub(crate) fn std_renames_edits(
+    src: &str, toks: &std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>,
+) -> Option<(String, Vec<(u32, u8)>)> {
     // A qualified path or an import from one of these modules needs a path separator.
-    if !src.contains("::") {
+    let b = src.as_bytes();
+    let has = |w: &str| memchr::memmem::find(b, w.as_bytes()).is_some();
+    if !has("::") {
         return None;
     }
     // (each module name is looked for once: this runs on every build)
-    let has_atomic = src.contains("atomic");
-    let has_mpsc = src.contains("mpsc");
-    let has_fmt_write = src.contains("Write") && src.contains("fmt");
-    let has_bt_entry = src.contains("btree_map") && src.contains("Entry");
-    let has_env = src.contains("env") && (src.contains("vars_os") || src.contains("var_os"));
+    let has_atomic = has("atomic");
+    let has_mpsc = has("mpsc");
+    let has_fmt_write = has("Write") && has("fmt");
+    let has_bt_entry = has("btree_map") && has("Entry");
+    let has_env = has("env") && (has("vars_os") || has("var_os"));
     if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env {
         return None;
     }
-    let b = src.as_bytes();
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = src.to_string();
-    let mut changed = false;
-    // (src's tokens, when a name is to be renamed or a `use` is read)
-    let toks: std::cell::OnceCell<Vec<(u8, usize, usize)>> = std::cell::OnceCell::new();
+    // (each rename's place: the names are replaced by names of their length, `out` in place, and its tokens are src's
+    // worked out by these (lexer::note_rewrite))
+    let mut edits: Vec<(usize, usize, usize)> = vec![];
+    // (src's tokens (toks), when a name is to be renamed or a `use` is read)
     let scopes_base: std::cell::OnceCell<UseScopesBase> = std::cell::OnceCell::new();
-    for &(m, name, to) in STD_RENAMES {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc }) || !src.contains(name) {
+    // (what follows each `mod` and `as` keyword, the words around it no identifier's: where a local module of a
+    // rename's module name is declared or imported. Found once for every rename that asks, not again for each)
+    let module_tails: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
+    let module_tails = || module_tails.get_or_init(|| {
+        let mut tails = vec![];
+        for keyword in ["mod", "as"] {
+            for at in memchr::memmem::find_iter(b, keyword.as_bytes()) {
+                let end = at + keyword.len();
+                if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
+                    continue;
+                }
+                tails.push(src[end..].trim_start());
+            }
+        }
+        tails
+    });
+    // (the text of each `use`, from the keyword to its `;`: read by imports_from for every rename, found once)
+    let use_texts: std::cell::OnceCell<Vec<&str>> = std::cell::OnceCell::new();
+    let use_texts = || use_texts.get_or_init(|| {
+        memchr::memmem::find_iter(b, b"use ").map(|i| {
+            let u = &src[i + 4..];
+            &u[..memchr::memchr(b';', u.as_bytes()).unwrap_or(u.len())]
+        }).collect()
+    });
+    let mut renamed: Vec<(u32, u8)> = vec![];
+    for (ri, &(m, name, to)) in STD_RENAMES.iter().enumerate() {
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc })
+            || !has(name)
+        {
             continue;
         }
         // (nothing is renamed without a `m::name` path or a `use` that may import the name from m (imports_from
         // holds for every one the scans below take): those read the whole source several times, for a program that
         // has the name only otherwise (`Write` a variant, and `fmt` a module). A macro's expansion writes the path
         // spaced, `core :: fmt :: Write`: a crate's (build_workspace) is expanded before this rename (#264))
-        let has_imports = imports_from(src, m, name);
+        let has_imports = imports_from(use_texts(), m, name);
         if !crate::lexer::may_have_module_function(src, m, name) && !has_imports {
             continue;
         }
-        let local_module = ["mod", "as"].iter().any(|&keyword| src.match_indices(keyword).any(|(at, _)| {
-            let end = at + keyword.len();
-            if (at > 0 && is_id(b[at - 1])) || b.get(end).is_some_and(|&c| is_id(c)) {
-                return false;
-            }
-            let tail = src[end..].trim_start();
+        let local_module = module_tails().iter().any(|tail| {
             let starts_with_name = |name| tail.strip_prefix(name).is_some_and(|rest| rest.bytes().next().is_none_or(|c| !is_id(c)));
             tail.starts_with("/*") || tail.starts_with("//") || starts_with_name(m)
                 || (m == "mpsc" && ["std", "core", "alloc"].into_iter().any(starts_with_name))
-        }));
+        });
         let scoped = (has_imports || local_module)
-            .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize(b)))), src, m, name));
-        let cur = std::mem::take(&mut out);
-        let cb = cur.as_bytes();
+            .then(|| use_scopes(scopes_base.get_or_init(|| use_scopes_base(src, toks.get_or_init(|| crate::lexer::tokenize_shared(b)))), src, m, name));
+        // (the places of this name to rename, read in the text the renames before it made; written after)
+        let mut renames: Vec<usize> = vec![];
+        let cb = out.as_bytes();
         let mut i = 0;
-        while let Some(k) = cur[i..].find(name) {
+        let finder = memchr::memmem::Finder::new(name);
+        while let Some(k) = finder.find(&cb[i..]) {
             let at = i + k;
             let end = at + name.len();
             let word = (at == 0 || !is_id(cb[at - 1])) && (end == cb.len() || !is_id(cb[end]));
-            out.push_str(&cur[i..at]);
             // All replacements preserve byte offsets. The lexer excludes comments and literal contents.
             let token = || {
-                let t = toks.get_or_init(|| crate::lexer::tokenize(b));
+                let t = toks.get_or_init(|| crate::lexer::tokenize_shared(b));
                 let k = t.partition_point(|x| x.1 < at);
                 t.get(k).is_some_and(|x| x.0 == 0 && x.1 == at).then_some((t.as_slice(), k))
             };
@@ -1642,16 +2183,24 @@ pub fn std_renames(src: &str) -> Option<String> {
                     }
                 });
             if rename && token().is_some() {
-                out.push_str(to);
-                changed = true;
-            } else {
-                out.push_str(name);
+                renames.push(at);
             }
             i = end;
         }
-        out.push_str(&cur[i..]);
+        debug_assert!(name.len() == to.len());
+        for at in renames {
+            out.replace_range(at..at + name.len(), to);
+            edits.push((at, at + name.len(), to.len()));
+            renamed.push((at as u32, ri as u8));
+        }
     }
-    changed.then_some(out)
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_unstable();
+    renamed.sort_unstable();
+    crate::lexer::note_rewrite(b, out.as_bytes(), &edits);
+    Some((out, renamed))
 }
 
 /// The first token of an identifier path and whether it starts with `::`.
@@ -1691,6 +2240,8 @@ enum ModuleTarget {
 struct UseScopes<'a> {
     /// (start, end, a module's body) of each block, in the order they open
     blocks: Vec<(usize, usize, bool)>,
+    /// by block: the block it opens in (usize::MAX: none). The blocks nest, as their braces do
+    parents: Vec<usize>,
     /// (from m, from elsewhere), by block: 0 the root, k + 1 the block k
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
@@ -1709,21 +2260,30 @@ impl UseScopes<'_> {
             .then(|| self.from_module.contains(&i))
     }
 
-    /// The innermost block at byte i (0: none)
+    /// The innermost block at byte i (0: none): the last one opened before i, or the nearest one it opens in that is
+    /// still open at i (a block that holds i holds all opened inside it before i)
     fn block_at(&self, i: usize) -> usize {
-        let mut best: Option<usize> = None;
-        for (k, &(a, b, _)) in self.blocks.iter().enumerate() {
-            if a < i && i < b && best.is_none_or(|j| self.blocks[j].0 < a) {
-                best = Some(k);
+        let mut k = match self.blocks.partition_point(|t| t.0 < i) {
+            0 => return 0,
+            n => n - 1,
+        };
+        while i >= self.blocks[k].1 {
+            k = self.parents[k];
+            if k == usize::MAX {
+                return 0;
             }
         }
-        best.map_or(0, |k| k + 1)
+        k + 1
     }
 
+    /// The blocks around byte i, the innermost first
     fn enclosing_blocks(&self, i: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
-        self.blocks.iter().enumerate().rev()
-            .filter(move |(_, t)| t.0 < i && i < t.1)
-            .map(|(k, &(_, _, module))| (k + 1, module))
+        let mut slot = self.block_at(i);
+        std::iter::from_fn(move || {
+            let k = slot.checked_sub(1)?;
+            slot = self.parents[k].wrapping_add(1);
+            Some((k + 1, self.blocks[k].2))
+        })
     }
 
     fn module_at(&self, slot: usize, name: &str) -> Option<ModuleTarget> {
@@ -1950,19 +2510,15 @@ fn classify_use<'a>(
     (from_m, other)
 }
 
-/// Some `use` (from the keyword to its `;`) names module m and the name, or m's glob: a cheap look before
-/// use_scopes tokenizes the source
-fn imports_from(src: &str, m: &str, name: &str) -> bool {
+/// Some `use` (from the keyword to its `;`: uses, each `use ` of the source and what follows it to the next `;`) names
+/// module m and the name, or m's glob: a cheap look before use_scopes tokenizes the source
+fn imports_from(uses: &[&str], m: &str, name: &str) -> bool {
     let word = |u: &str, w: &str| u.match_indices(w).any(|(i, _)| {
         let b = u.as_bytes();
         let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         (i == 0 || !id(b[i - 1])) && b.get(i + w.len()).is_none_or(|&c| !id(c))
     });
-    src.match_indices("use ").any(|(i, _)| {
-        let u = &src[i + 4..];
-        let u = &u[..u.find(';').unwrap_or(u.len())];
-        word(u, m) && (word(u, name) || u.contains('*'))
-    })
+    uses.iter().any(|u| word(u, m) && (word(u, name) || u.contains('*')))
 }
 
 /// What use_scopes reads of a source whatever the module and the name: its blocks, its imports and local modules, and
@@ -1981,49 +2537,77 @@ struct UseScopesBase<'a> {
 fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBase<'a> {
     let b = src.as_bytes();
     let tk = |k: usize| &src[toks[k].1..toks[k].2];
-    let sym = |k: usize, c: &str| toks[k].0 == 1 && tk(k) == c;
+    // (by bytes: these read each of the source's tokens, hundreds of thousands in a workspace's joined source. A
+    // symbol token is one byte)
+    let sym = |k: usize, c: u8| toks[k].0 == 1 && b[toks[k].1] == c;
+    let word = |k: usize, w: &[u8]| toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
     // (every brace block, with whether it is a module's body: a `use` in a fn body is that body's)
     let mut blocks: Vec<(usize, usize, bool)> = vec![];
+    let mut parents: Vec<usize> = vec![];
     // (a macro call's braces, `name! {` / `macro_rules! name {`: what they hold is the enclosing block's)
     let mut macro_blocks: Vec<bool> = vec![];
     let mut open: Vec<usize> = vec![];
     // (an enum's body: the first brace after the keyword, before any `;` or `}`)
     let mut enum_bodies: Vec<bool> = vec![];
     let mut after_enum = false;
-    for k in 0..toks.len() {
-        if sym(k, "{") {
-            let is_mod = k >= 2 && toks[k - 1].0 == 0 && toks[k - 2].0 == 0 && tk(k - 2) == "mod";
-            open.push(blocks.len());
-            blocks.push((toks[k].1, b.len(), is_mod));
-            macro_blocks.push(k >= 1 && sym(k - 1, "!") || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, "!"));
-            enum_bodies.push(std::mem::take(&mut after_enum));
-        } else if sym(k, "}") {
-            after_enum = false;
-            if let Some(o) = open.pop() {
-                blocks[o].1 = toks[k].1;
+    // (the `use` and `mod` keywords and those of the type definitions, read below once the blocks are known)
+    let mut keywords: Vec<usize> = vec![];
+    for (k, &(kind, a, e)) in toks.iter().enumerate() {
+        if kind == 1 {
+            match b[a] {
+                b'{' => {
+                    let is_mod = k >= 2 && toks[k - 1].0 == 0 && word(k - 2, b"mod");
+                    parents.push(open.last().copied().unwrap_or(usize::MAX));
+                    open.push(blocks.len());
+                    blocks.push((a, b.len(), is_mod));
+                    macro_blocks.push(k >= 1 && sym(k - 1, b'!') || k >= 2 && toks[k - 1].0 == 0 && sym(k - 2, b'!'));
+                    enum_bodies.push(std::mem::take(&mut after_enum));
+                }
+                b'}' => {
+                    after_enum = false;
+                    if let Some(o) = open.pop() {
+                        blocks[o].1 = a;
+                    }
+                }
+                b';' => after_enum = false,
+                _ => {}
             }
-        } else if sym(k, ";") {
-            after_enum = false;
-        } else if toks[k].0 == 0 && tk(k) == "enum" {
-            after_enum = true;
+        } else if kind == 0 && matches!(e - a, 3..=6) {
+            match &b[a..e] {
+                b"enum" => {
+                    after_enum = true;
+                    keywords.push(k);
+                }
+                b"use" | b"mod" | b"struct" | b"trait" | b"type" | b"union" => keywords.push(k),
+                _ => {}
+            }
         }
     }
     let mut sc = UseScopes {
         uses: vec![(false, false); blocks.len() + 1],
         super_globs: vec![false; blocks.len() + 1],
         blocks,
+        parents,
         imports: vec![],
         from_module: vec![],
         modules: vec![],
         enum_bodies,
     };
     let mut imports = vec![];
-    let mut k = 0;
-    while k < toks.len() {
-        if toks[k].0 == 0 && tk(k) == "use" {
+    let mut definitions = vec![];
+    // (the tokens a `use` holds, to its `;`, are no keywords of their own)
+    let mut next = 0;
+    for &k in &keywords {
+        if k + 1 < toks.len() && toks[k + 1].0 == 0 && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
+            definitions.push((tk(k + 1), toks[k].1));
+        }
+        if k < next {
+            continue;
+        }
+        if word(k, b"use") {
             let start = toks[k].2;
             let mut j = k + 1;
-            while j < toks.len() && !sym(j, ";") {
+            while j < toks.len() && !sym(j, b';') {
                 j += 1;
             }
             let end = toks.get(j).map_or(b.len(), |t| t.1);
@@ -2033,23 +2617,15 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
             sc.imports.push((start, end));
             imports.push((at, slot, use_leaves(tree)));
             // (`use super::*;`: the module's parent's imports are its own too)
-            let flat: String = tree.chars().filter(|c| !c.is_whitespace()).collect();
-            if flat == "super::*" {
+            if tree.chars().filter(|c| !c.is_whitespace()).eq("super::*".chars()) {
                 sc.super_globs[slot] = true;
             }
-            k = j;
-        } else if toks[k].0 == 0 && tk(k) == "mod" && toks.get(k + 2).is_some()
-            && toks[k + 1].0 == 0 && (sym(k + 2, "{") || sym(k + 2, ";"))
+            next = j + 1;
+        } else if word(k, b"mod") && toks.get(k + 2).is_some()
+            && toks[k + 1].0 == 0 && (sym(k + 2, b'{') || sym(k + 2, b';'))
         {
             let body = sc.blocks.binary_search_by_key(&toks[k + 2].1, |t| t.0).ok().map(|index| index + 1);
             sc.modules.push((sc.block_at(toks[k].1), tk(k + 1), ModuleTarget::Local(body)));
-        }
-        k += 1;
-    }
-    let mut definitions = vec![];
-    for k in 0..toks.len().saturating_sub(1) {
-        if toks[k].0 == 0 && toks[k + 1].0 == 0 && matches!(tk(k), "struct" | "enum" | "trait" | "type" | "union") {
-            definitions.push((tk(k + 1), toks[k].1));
         }
     }
     UseScopesBase { sc, macro_blocks, imports, definitions }
@@ -2108,6 +2684,10 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     memo.inc = false;
     let start = file_start(src);
     let src: &str = start.as_deref().unwrap_or(src);
+    if (memo.spec_keep || memo.spec_real.is_some()) && memo.rmeta.is_empty() && !memo.keep_first {
+        memo.forget();
+        return spec_prep(src, crates, fix, cfg, memo, None, None);
+    }
     // Once an expansion changes attribute or module scopes, keep a complete source for those scopes
     // across edits. A reduced source omits the unchanged expansions that define them.
     let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
@@ -2117,7 +2697,7 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
     if !memo.rmeta.is_empty()
         && !needs_scope_source
         && !memo.keep_first
-        && let Some((text, fx, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from)?
+        && let Some((text, fx, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from, None)?
     {
         if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
             let mut f2 = vec![];
@@ -2143,14 +2723,14 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
         return Ok(text);
     }
     if needs_scope_source || std::env::var_os("ZUSTC_NO_PREP_INC").is_some() || (memo.calls == 1 && !memo.keep_first && std::env::var_os("ZUSTC_PREP_VERIFY").is_none()) {
-        return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
+        return prep_full_with_spans(src, crates, fix, cfg, None, None, memo.expanded).map(|p| remember_scope_source(p, memo));
     }
     let r = prep_inc(src, crates, cfg, memo);
     let (text, fx) = match r {
         Ok(Some(x)) => x,
         Ok(None) => {
             memo.forget();
-            return prep_full(src, crates, fix, cfg).map(|p| remember_scope_source(p, memo));
+            return prep_full_with_spans(src, crates, fix, cfg, None, None, memo.expanded).map(|p| remember_scope_source(p, memo));
         }
         Err(e) => {
             memo.forget();
@@ -2184,7 +2764,43 @@ pub(crate) fn prep_with_spans(
     }
     let start = file_start(src);
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
-    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines)?;
+    // (the dependencies' prepared interfaces, their chunks' output spans with them, as prep takes them without spans)
+    let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
+    if !memo.rmeta.is_empty() && !needs_scope_source && !memo.keep_first {
+        let src1 = start.as_deref().unwrap_or(src);
+        let mut out = spans.clone();
+        if let Some((text, fx, _)) = prep_reusing(src1, crates, cfg, &memo.rmeta, memo.rmeta_from, Some(&mut out))? {
+            if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
+                let mut f2 = vec![];
+                let mut sp2 = spans.clone();
+                let p = prep_full_with_spans(src1, crates, &mut f2, cfg, Some(&mut sp2), scope_lines, memo.expanded)?;
+                let full = marked_with_spans(p, Some(&mut sp2));
+                sp2.normalize();
+                let by_line = |f: &[(u32, u32, i32)]| {
+                    let mut f = f.to_vec();
+                    f.sort_by_key(|x| x.0);
+                    f
+                };
+                if full != text || by_line(&f2) != by_line(&fx) || sp2 != out {
+                    if let Ok(p) = std::env::var("ZUSTC_PREP_VERIFY_DUMP") {
+                        let _ = std::fs::write(format!("{p}.rmeta"), &text);
+                        let _ = std::fs::write(format!("{p}.full"), &full);
+                        let _ = std::fs::write(format!("{p}.rmeta.spans"), out.to_text().replace(' ', "\n"));
+                        let _ = std::fs::write(format!("{p}.full.spans"), sp2.to_text().replace(' ', "\n"));
+                    }
+                    let what = if full != text { "text" } else if sp2 != out { "macro spans" } else { "column shifts" };
+                    return Err(format!("internal: preprocessing with the dependencies' prepared interfaces differs from the full preprocessing ({what})").into());
+                }
+            }
+            fix.extend(fx);
+            *spans = out;
+            return Ok(text);
+        }
+    }
+    if memo.spec_keep || memo.spec_real.is_some() {
+        return spec_prep(start.as_deref().unwrap_or(src), crates, fix, cfg, memo, Some(spans), scope_lines);
+    }
+    let mut p = prep_full_with_spans(start.as_deref().unwrap_or(src), crates, fix, cfg, Some(spans), scope_lines, memo.expanded)?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     Ok(marked_with_spans(p, Some(spans)))
@@ -2415,12 +3031,40 @@ fn assemble(outs: &[&ChunkOut], lines: &[usize], len: usize) -> (String, Vec<(u3
     (text, fx)
 }
 
+/// The spans of what assemble makes of the chunks' outputs (each one's AbsChunkSpans): the bodies in order, then
+/// each piece from the newline before it, and the newline after the last one the root's (the marks are the
+/// caller's to insert)
+fn assemble_spans(outs: &[&ChunkOut], frags: &[crate::macro_spans::SpanFrag], pieces: &[(usize, &crate::macro_spans::SpanFrag)], like: &MacroSpans) -> MacroSpans {
+    let mut sp = like.empty_like();
+    let mut at = 0usize;
+    for (o, f) in outs.iter().zip(frags) {
+        sp.push_frag(at, f);
+        at += o.text.len();
+    }
+    if !pieces.is_empty() {
+        for &(len, f) in pieces {
+            sp.push_frag(at, f);
+            at += 1 + len;
+        }
+        sp.push_origin(at, like.root_origin());
+    }
+    sp
+}
+
 /// A crate's interface preprocessed with its dependencies' prepared ones (src: the dependencies' interfaces, then
-/// its own last, from line `from` (0-based) on): its chunks' results. None when that cannot be used
+/// its own last, from line `from` (0-based) on): its chunks' results. None when that cannot be used. With spans
+/// (src's, where its crates' texts carry their own), the chunks' output spans too
 pub fn rmeta(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize) -> R<Option<Rmeta>> {
+    rmeta_with_spans(src, crates, cfg, deps, from, None)
+}
+
+pub fn rmeta_with_spans(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize, spans: Option<MacroSpans>,
+) -> R<Option<Rmeta>> {
     let renamed = std_renames(src);
     let src: &str = renamed.as_deref().unwrap_or(src);
-    let Some((_, _, made)) = prep_reusing(src, crates, cfg, deps, 0)? else { return Ok(None) };
+    let mut spans = spans;
+    let Some((_, _, made)) = prep_reusing(src, crates, cfg, deps, 0, spans.as_mut())? else { return Ok(None) };
     let out = made.into_iter().filter(|&(line, _, _)| line >= from).map(|(_, k, o)| (k, o)).collect();
     Ok(Some(Rmeta { out }))
 }
@@ -2431,9 +3075,12 @@ type Reused = (String, Vec<(u32, u32, i32)>, Vec<(usize, (u64, u64), ChunkOut)>)
 /// Preprocessing that takes the chunks the dependencies' prepared interfaces hold (from line `from` (0-based) on)
 /// as they are: the other chunks are preprocessed in a source where those are skeletons (as prep_inc does with the
 /// unchanged ones). (text, column shifts, the chunks preprocessed here: (start line, key, result)); Ok(None) if it
-/// cannot be used (the caller preprocesses the whole)
+/// cannot be used (the caller preprocesses the whole). With spans (src's), they become the text's, as
+/// prep_full_with_spans and marked_with_spans make them (normalized), and a chunk is taken only with its output
+/// spans, for input spans of the same pattern (InPattern)
 fn prep_reusing(
     src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, deps: &[std::sync::Arc<Rmeta>], from: usize,
+    spans: Option<&mut MacroSpans>,
 ) -> R<Option<Reused>> {
     let (starts, balanced) = chunk_starts(src, &mut None);
     if !balanced {
@@ -2449,11 +3096,18 @@ fn prep_reusing(
     }
     lines.push(line + count_nl(&sb[at..]) + 1);
     let nchunk = starts.len();
-    let text_of = |j: usize| -> &str {
-        let e = if j + 1 < nchunk { starts[j + 1].0 } else { src.len() };
-        &src[starts[j].0..e]
-    };
+    let end_of = |j: usize| if j + 1 < nchunk { starts[j + 1].0 } else { src.len() };
+    let text_of = |j: usize| -> &str { &src[starts[j].0..end_of(j)] };
     let hs: Vec<u64> = (0..nchunk).map(|j| fnv(FNV0, text_of(j).as_bytes())).collect();
+    // (each chunk's input spans: what its key adds, and the origins its output's are told by)
+    let pats: Vec<InPattern> = match spans.as_deref() {
+        Some(sp) => {
+            let sorted = sp.locations_sorted();
+            (0..nchunk).map(|j| in_pattern(sp, sorted, text_of(j), starts[j].0, lines[j] as u32 + 1)).collect()
+        }
+        None => vec![],
+    };
+    let key_of = |j: usize| (hs[j], starts[j].1 ^ pats.get(j).map_or(0, |p| p.key));
     // (the delimiters must match chunk by chunk, as in prep_inc: a skeleton keeps a chunk's)
     let mut open: Vec<u8> = vec![];
     for j in 0..nchunk {
@@ -2481,37 +3135,71 @@ fn prep_reusing(
     }
     names.sort();
     let free = item_free(&defs, &names);
-    // (a chunk a dependency holds: its result, and the skeleton that stands for it)
+    let root = spans.as_deref().map(MacroSpans::root_origin);
+    // (a chunk a dependency holds: its result, and the skeleton that stands for it; with spans, its output spans told
+    // by its input's)
     let mut reused: Vec<Option<(&ChunkOut, String)>> = Vec::with_capacity(nchunk);
+    let mut reused_spans: Vec<Option<AbsChunkSpans>> = (0..nchunk).map(|_| None).collect();
     for j in 0..nchunk {
-        let hit = (lines[j] >= from).then(|| deps.iter().find_map(|d| d.out.get(&(hs[j], starts[j].1)))).flatten();
+        let hit = (lines[j] >= from).then(|| deps.iter().find_map(|d| d.out.get(&key_of(j)))).flatten();
+        let hit = match (hit, root) {
+            (Some(o), Some(root)) => {
+                let line1 = lines[j] as u32 + 1;
+                let origins = &pats[j].origins;
+                let got = o.spans.as_ref().and_then(|sp| {
+                    let body = decode_frag(&sp.body, origins, root, line1)?;
+                    let pieces = sp.pieces.iter().map(|f| decode_frag(f, origins, root, line1)).collect::<Option<Vec<_>>>()?;
+                    Some((body, pieces))
+                });
+                match got {
+                    Some(g) => {
+                        reused_spans[j] = Some(g);
+                        Some(o)
+                    }
+                    None => None,
+                }
+            }
+            (hit, _) => hit,
+        };
         reused.push(hit.and_then(|o| {
             let (sk, _, keeps) = skeleton(text_of(j), &names, &free);
             (!keeps).then_some((o, sk))
         }));
+        if reused[j].is_none() {
+            reused_spans[j] = None;
+        }
     }
     let missing: Vec<bool> = reused.iter().map(Option::is_none).collect();
     let mut made: Vec<Option<ChunkOut>> = (0..nchunk).map(|_| None).collect();
+    let mut made_spans: Vec<Option<AbsChunkSpans>> = (0..nchunk).map(|_| None).collect();
     if missing.iter().any(|&m| m) {
         let mut red = String::with_capacity(src.len() / 2);
+        // (the reduced source's spans: a preprocessed chunk's own, from the input's, at its place there)
+        let mut red_spans = spans.as_deref().map(MacroSpans::empty_like);
         for (j, r) in reused.iter().enumerate() {
             match r {
                 Some((_, sk)) => red.push_str(sk),
-                None => red.push_str(text_of(j)),
+                None => {
+                    if let (Some(rs), Some(sp)) = (red_spans.as_mut(), spans.as_deref()) {
+                        rs.copy_into_tail(red.len(), sp, starts[j].0, text_of(j).len());
+                    }
+                    red.push_str(text_of(j))
+                }
             }
         }
         let mut f = vec![];
         // Only the current crate uses its item positions for aggregate trait lookup.
         // An interface being prepared for storage has no current-crate callers.
-        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, None, Some(from)) {
+        let p = match prep_full_with_spans(&red, crates, &mut f, cfg, red_spans.as_mut(), Some(from), false) {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
         if p.keeps_scope_source() {
             return Ok(None);
         }
-        let Some(got) = split_out(&p, &lines, &f, &missing) else { return Ok(None) };
+        let Some((got, frags)) = split_out_with_spans(&p, &lines, &f, &missing, red_spans.as_ref()) else { return Ok(None) };
         made = got;
+        made_spans = frags;
     }
     let mut outs: Vec<&ChunkOut> = Vec::with_capacity(nchunk);
     for j in 0..nchunk {
@@ -2522,7 +3210,51 @@ fn prep_reusing(
         }
     }
     let (text, fx) = assemble(&outs, &lines, src.len());
-    let made = made.into_iter().enumerate().filter_map(|(j, o)| o.map(|o| (lines[j], (hs[j], starts[j].1), o))).collect();
+    if let (Some(sp), Some(root)) = (spans, root) {
+        let mut bodies = Vec::with_capacity(nchunk);
+        let mut pieces: Vec<(usize, &crate::macro_spans::SpanFrag)> = vec![];
+        for j in 0..nchunk {
+            let Some((body, ps)) = reused_spans[j].as_ref().or(made_spans[j].as_ref()) else { return Ok(None) };
+            if ps.len() != outs[j].pieces.len() {
+                return Ok(None);
+            }
+            bodies.push(body.clone());
+            for (f, (_, t)) in ps.iter().zip(&outs[j].pieces) {
+                pieces.push((t.len(), f));
+            }
+        }
+        let mut out = assemble_spans(&outs, &bodies, &pieces, sp);
+        // (the marks assemble wrote before the pieces, each after the newline before its piece: inserted text, which
+        // takes the origin at the piece's start, as marked_with_spans gives it)
+        if !pieces.is_empty() {
+            let mut edits = Vec::with_capacity(pieces.len());
+            let mut at: usize = outs.iter().map(|o| o.text.len()).sum();
+            let mut k = 0;
+            for (j, o) in outs.iter().enumerate() {
+                for (l, t) in &o.pieces {
+                    edits.push((at + 1, at + 1, hoist_mark(lines[j] + l).len()));
+                    at += 1 + t.len();
+                    k += 1;
+                }
+            }
+            debug_assert_eq!(k, pieces.len());
+            out.rewrite(edits);
+        }
+        out.normalize();
+        // (the outputs made here, told by their inputs for a prepared interface: none if one cannot be)
+        for j in 0..nchunk {
+            if let (Some(o), Some((body, ps))) = (made[j].as_mut(), made_spans[j].as_ref()) {
+                let line1 = lines[j] as u32 + 1;
+                let origins = &pats[j].origins;
+                o.spans = encode_frag(body, origins, root, line1).and_then(|body| {
+                    let pieces = ps.iter().map(|f| encode_frag(f, origins, root, line1)).collect::<Option<Vec<_>>>()?;
+                    Some(ChunkSpans { body, pieces })
+                });
+            }
+        }
+        *sp = out;
+    }
+    let made = made.into_iter().enumerate().filter_map(|(j, o)| o.map(|o| (lines[j], key_of(j), o))).collect();
     Ok(Some((text, fx, made)))
 }
 
@@ -2572,11 +3304,77 @@ mod tests {
         let src = format!("{own}\n{a}\n");
         let crates: Vec<String> = ["a", ":a=a"].iter().map(|x| x.to_string()).collect();
         let from = own.matches('\n').count() + 1;
-        let (text, fx, made) = prep_reusing(&src, &crates, None, &[r], from).unwrap().unwrap();
+        let (text, fx, made) = prep_reusing(&src, &crates, None, &[r], from, None).unwrap().unwrap();
         assert!(made.iter().all(|m| m.0 < from), "a dependency chunk was preprocessed again");
         let mut f2 = vec![];
         assert_eq!(text, marked(prep_full(&src, &crates, &mut f2, None).unwrap()));
         assert_eq!(fx, f2);
+    }
+
+    /// With macro spans: a dependency chunk's output spans, taken from its prepared interface and told by the
+    /// dependent's input spans, are those the full preparation gives (normalized), its contexts, a hoisted item's and
+    /// a proc-macro location included, also read back from the interface's bytes
+    #[test]
+    fn prepared_interface_spans_are_the_full_preparations() {
+        use super::{Rmeta, marked_with_spans, prep_full_with_spans, prep_reusing, rmeta_with_spans};
+        use crate::macro_spans::MacroSpans;
+        // (a hoisted item, whose piece carries the macro's context; proc-macro locations where nothing is hoisted:
+        // the full preparation's locations do not follow the rename of a hoisted fn's calls)
+        let hoisting = "pub mod a {\npub fn f() -> u8 {\n    fn g() -> u8 { S(1).0 }\n    g()\n}\npub struct S(pub u8);\npub fn h() -> u8 { S(2).0 }\n}\n";
+        let plain = "pub mod a {\npub fn f() -> u8 { 1 }\npub struct S(pub u8);\npub fn h() -> u8 { S(2).0 }\n}\n";
+        for (a, located) in [(hoisting, false), (plain, true)] {
+            // (the dependency's own spans: a 2018 macro's tokens in g's and h's bodies, proc-macro locations)
+            let mut sa = MacroSpans::new(2021);
+            let e = sa.expansion(2018, true);
+            for (at, _) in a.match_indices("S(") {
+                if a[..at].ends_with("{ ") {
+                    sa.replace(at, 4, 4, [(0, e.into())]);
+                }
+            }
+            if located {
+                sa.set_proc_locations(vec![(a.find("1 }").unwrap(), 2, 19), (a.find("pub struct").unwrap(), 3, 0)]);
+            }
+            // (its interface, as ws_rmetas makes it: from a root none of the texts has)
+            let canon = format!("{a}\n");
+            let mut rs = MacroSpans::new(0);
+            rs.append(0, a.len(), 2021, Some(&sa));
+            rs.append_proc_locations(0, a.len(), 0, &sa);
+            let r = rmeta_with_spans(&canon, &["a".to_string()], None, &[], 0, Some(rs)).unwrap().unwrap();
+            assert!(!r.is_empty());
+            let r = std::sync::Arc::new(Rmeta::from_bytes(&r.to_bytes()).unwrap());
+            let own = "fn main() { let _ = a::f() + a::h(); }\n";
+            let src = format!("{own}\n{a}\n");
+            let crates: Vec<String> = ["a", ":a=a"].iter().map(|x| x.to_string()).collect();
+            let from = own.matches('\n').count() + 1;
+            // (the dependent's: its own root, of an edition of its own or the dependency's, the dependency's text after
+            // its own lines)
+            for own_edition in [2021, 2024] {
+                let mut joined = MacroSpans::new(own_edition);
+                let start = own.len() + 1;
+                joined.append(start, a.len(), 2021, Some(&sa));
+                joined.append_proc_locations(start, a.len(), from as u32, &sa);
+                let mut got = joined.clone();
+                let (text, fx, made) = prep_reusing(&src, &crates, None, &[r.clone()], from, Some(&mut got)).unwrap().unwrap();
+                assert!(made.iter().all(|m| m.0 < from), "a dependency chunk was preprocessed again");
+                let mut f2 = vec![];
+                let mut want = joined.clone();
+                let p = prep_full_with_spans(&src, &crates, &mut f2, None, Some(&mut want), Some(from), false).unwrap();
+                assert_eq!(p.moved.is_some(), !located);
+                let full = marked_with_spans(p, Some(&mut want));
+                want.normalize();
+                assert_eq!(text, full);
+                let by_line = |f: &[(u32, u32, i32)]| {
+                    let mut f = f.to_vec();
+                    f.sort_by_key(|x| x.0);
+                    f
+                };
+                assert_eq!(by_line(&fx), by_line(&f2));
+                assert_eq!(got.to_text(), want.to_text());
+                assert_eq!(got, want);
+                assert!(want.has_macro_context());
+                assert_eq!(want.has_proc_locations(), located);
+            }
+        }
     }
 
     /// chunk_range: a chunk starts at the start of a line that holds nothing but white space before the item, also

@@ -224,6 +224,7 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         ));
     }
     let lock = lock::read(&lock_path)?;
+    let prefetch = Prefetch::start(&lock);
     let resolver = start
         .package
         .as_ref()
@@ -260,6 +261,7 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         of_lock.insert(li, k);
         queue.push(k);
     }
+    let mut fetched = prefetch.finish();
     while let Some(k) = queue.pop() {
         // Read the named path packages before resolving their lock entries.
         // Two paths can give the same package name with different versions.
@@ -290,18 +292,18 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
                 Some(&t) => t,
                 None => {
                     let lp = &lock.packages[target_li];
-                    let (dir, id) = match &lp.source {
+                    let (dir, id, read) = match &lp.source {
                         None => {
                             let dir = d.path.clone()
                                 .or_else(|| path_dirs.get(&(lp.name.clone(), lp.version.clone())).cloned())
                                 .ok_or_else(|| format!("no directory for the path package `{} v{}`", lp.name, lp.version))?;
                             let id = path_id(&dir, &lp.name, &lp.version);
-                            (dir, id)
+                            (dir, id, None)
                         }
                         Some(s) if lock::is_registry(s) => {
                             let id = format!("{}#{}@{}", lock::CRATES_IO, lp.name, lp.version);
-                            match lock::registry_dir(&lp.name, &lp.version) {
-                                Some(dir) => (dir, id),
+                            match fetched.remove(&target_li).unwrap_or_else(|| registry_manifest(&lp.name, &lp.version)) {
+                                Some((dir, m)) => (dir, id, Some(m)),
                                 None => {
                                     // (not downloaded: its dependencies and features from the index cache, when there)
                                     let m = match lock::index_entry(&lp.name, &lp.version) {
@@ -319,7 +321,10 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
                         }
                         Some(s) => return Err(format!("`{} v{}`: source `{s}` is not supported yet (only crates.io and paths)", lp.name, lp.version)),
                     };
-                    let m = manifest::load(&dir.join("Cargo.toml"), if lp.source.is_none() { ws.as_ref() } else { None })?;
+                    let m = match read {
+                        Some(m) => m,
+                        None => manifest::load(&dir.join("Cargo.toml"), if lp.source.is_none() { ws.as_ref() } else { None }),
+                    }?;
                     let p = m.package.ok_or_else(|| format!("{}: not a package", dir.display()))?;
                     let t = g.pkgs.len();
                     g.pkgs.push(Pkg { id, source: lp.source.clone(), checksum: lp.checksum.clone(), m: p, member: false, missing: false });
@@ -337,6 +342,64 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
     }
     g.edges.resize_with(g.pkgs.len(), Vec::new);
     Ok(Graph(Arc::new(g)))
+}
+
+/// A registry package's directory and manifest; None where it is not downloaded
+fn registry_manifest(name: &str, version: &str) -> Option<(PathBuf, R<manifest::Manifest>)> {
+    let dir = lock::registry_dir(name, version)?;
+    let m = manifest::load(&dir.join("Cargo.toml"), None);
+    Some((dir, m))
+}
+
+/// The registry packages a lock lists, their manifests read (registry_manifest) on threads beside the caller's own
+/// work, and then on the caller's when it asks for them (Prefetch::finish). A registry manifest names no workspace's
+/// fields, so it reads the same before the walk that reaches it
+struct Prefetch {
+    todo: Arc<(Vec<(usize, String, String)>, std::sync::atomic::AtomicUsize)>,
+    threads: Vec<std::thread::JoinHandle<Vec<Fetched>>>,
+}
+
+type Fetched = (usize, Option<(PathBuf, R<manifest::Manifest>)>);
+
+impl Prefetch {
+    fn start(lock: &Lock) -> Prefetch {
+        let todo: Vec<(usize, String, String)> = lock
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(_, lp)| lp.source.as_deref().is_some_and(lock::is_registry))
+            .map(|(i, lp)| (i, lp.name.clone(), lp.version.clone()))
+            .collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let n = (todo.len() / 8).min(cores.saturating_sub(1)).min(3);
+        let todo = Arc::new((todo, std::sync::atomic::AtomicUsize::new(0)));
+        let threads = (0..n)
+            .filter_map(|_| {
+                let t = todo.clone();
+                std::thread::Builder::new().spawn(move || Self::work(&t)).ok()
+            })
+            .collect();
+        Prefetch { todo, threads }
+    }
+
+    fn work(todo: &(Vec<(usize, String, String)>, std::sync::atomic::AtomicUsize)) -> Vec<Fetched> {
+        let mut out = vec![];
+        loop {
+            let j = todo.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((i, name, version)) = todo.0.get(j) else { return out };
+            out.push((*i, registry_manifest(name, version)));
+        }
+    }
+
+    /// Each listed package's directory and manifest, by its place in the lock (none for a thread that failed: those
+    /// are read where the walk reaches them)
+    fn finish(self) -> BTreeMap<usize, Option<(PathBuf, R<manifest::Manifest>)>> {
+        let mut all = Self::work(&self.todo);
+        for h in self.threads {
+            all.extend(h.join().unwrap_or_default());
+        }
+        all.into_iter().collect()
+    }
 }
 
 /// The locked package a declaration resolved to: among the dependent's locked dependencies, those of the declared

@@ -18,18 +18,52 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The linker executable to use. The default is wild > mold > ld.lld > ld.
+/// The linker executable to use. The default is wild > mold > rustup's rust-lld > ld.lld > ld.
 pub fn pick(requested: Option<&str>) -> Result<PathBuf, String> {
     let cands: Vec<&str> = match requested {
-        Some("lld") => vec!["ld.lld"],
+        Some("lld") => vec!["rust-lld", "ld.lld"],
         Some("bfd") => vec!["ld.bfd", "ld"],
         Some(l) => vec![l],
-        None => vec!["wild", "mold", "ld.lld", "ld"],
+        None => vec!["wild", "mold", "rust-lld", "ld.lld", "ld"],
     };
     cands
         .iter()
-        .find_map(|c| which(c))
+        .find_map(|&c| if c == "rust-lld" { rust_lld() } else { which(c) })
         .ok_or_else(|| format!("linker not found: {cands:?}"))
+}
+
+/// rustup's lld for the host (`<toolchain>/lib/rustlib/<host>/bin/rust-lld`), of the default toolchain (settings.toml)
+/// or else of any toolchain: it is linked statically, where a system's ld.lld loads libLLVM.so, which takes as long as
+/// linking a small program does (10 ms of the 20 an edit build's link took)
+fn rust_lld() -> Option<PathBuf> {
+    if std::env::consts::OS != "linux" {
+        return None;
+    }
+    let home = match std::env::var_os("RUSTUP_HOME") {
+        Some(h) => PathBuf::from(h),
+        None => Path::new(&std::env::var_os("HOME")?).join(".rustup"),
+    };
+    let host = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    let at = |toolchain: &str| -> Option<PathBuf> {
+        let p = home.join("toolchains").join(toolchain).join("lib").join("rustlib").join(&host).join("bin").join("rust-lld");
+        if p.is_file() { Some(p) } else { None }
+    };
+    let settings = std::fs::read_to_string(home.join("settings.toml")).unwrap_or_default();
+    for line in settings.lines() {
+        if let Some(v) = line.trim().strip_prefix("default_toolchain") {
+            let v = v.trim().trim_start_matches('=').trim().trim_matches('"');
+            if !v.is_empty() {
+                if let Some(p) = at(v).or_else(|| at(&format!("{v}-{host}"))) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let mut names: Vec<String> = std::fs::read_dir(home.join("toolchains")).ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.iter().find_map(|n| at(n))
 }
 
 // (libm is needed only when floating-point fns are used: with --as-needed it is not linked if unused)
@@ -131,7 +165,13 @@ pub fn link_many(requested: Option<&str>, objs: &[&Path], out: &Path) -> Result<
     } else {
         args
     };
+    // (rust-lld is told which linker it is by its first arguments)
+    let flavor: &[&str] = if linker.file_name().is_some_and(|n| n == "rust-lld") { &["-flavor", "gnu"] } else { &[] };
+    // (the last build's executable removed first: lld renames its output onto `out`, and a rename onto a file that has
+    // data waits on ext4 until the new file is on its way to the disk (fsw))
+    let _ = std::fs::remove_file(out);
     let st = Command::new(&linker)
+        .args(flavor)
         .args(&args)
         .status()
         .map_err(|e| format!("failed to run {}: {e}", linker.display()))?;
@@ -168,6 +208,8 @@ pub fn link_many_with(cc: &str, requested: Option<&str>, objs: &[&Path], out: &P
         };
         c.arg(format!("-fuse-ld={sel}"));
     }
+    // (the last build's output removed first, as link_many does)
+    let _ = std::fs::remove_file(out);
     let st = c.status().map_err(|e| format!("failed to run {cc}: {e}"))?;
     if !st.success() {
         return Err(format!("{cc} failed: {st}"));

@@ -22,10 +22,13 @@ unsafe extern "C" {
     fn c_getpid() -> i32;
 }
 
-/// The cache file: MAGIC, number of entries (varint), (low 64 bits of the key, length (varint), contents) *
+/// The cache file: MAGIC, number of entries (varint), (low 64 bits of the key, length (varint), contents) *, and the
+/// segments appended to it (append), each a number of entries and the entries
+/// (shared: a clone is another handle to the same bytes, read on another thread, Session::prefetch_summaries)
+#[derive(Clone)]
 pub struct BuildCache {
-    data: Vec<u8>,
-    index: FxMap<u64, (usize, usize)>,
+    data: std::sync::Arc<Vec<u8>>,
+    index: std::sync::Arc<FxMap<u64, (usize, usize)>>,
 }
 
 pub struct Rd<'a> {
@@ -96,7 +99,7 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 
 impl BuildCache {
     pub fn empty() -> BuildCache {
-        BuildCache { data: vec![], index: FxMap::default() }
+        BuildCache { data: Default::default(), index: Default::default() }
     }
 
     /// Reads the file (empty if it cannot be read or has a different format)
@@ -107,23 +110,36 @@ impl BuildCache {
             return c;
         }
         let mut r = Rd { d: &data, pos: 8 };
-        let Some(n) = r.uv() else { return c };
         let mut idx = FxMap::default();
-        for _ in 0..n {
-            let (Some(k), Some(len)) = (r.u64(), r.uv()) else { return c };
-            let start = r.pos;
-            if r.take(len as usize).is_none() {
-                return c;
-            }
-            idx.insert(k, (start, start + len as usize));
+        if !read_segment(&mut r, &mut idx) {
+            return c;
         }
-        c.index = idx;
-        c.data = data;
+        // (the segments appended to it (append), each read whole or not at all: one cut short is being written, or its
+        // writer stopped. A later segment's entry of a key is the one kept)
+        while r.pos < data.len() && read_segment(&mut r, &mut idx) {}
+        c.index = std::sync::Arc::new(idx);
+        c.data = std::sync::Arc::new(data);
         c
     }
 
     pub fn len(&self) -> usize {
         self.index.len()
+    }
+
+    /// Appends entries to the file at path as a segment of its own (the number of entries, then the entries as save
+    /// writes them), in one write: for a few entries beside many kept, as a failed build's (the file must be there,
+    /// and is what save wrote, with its segments). The number of bytes written
+    pub fn append(path: &std::path::Path, entries: &[(Key, &[u8])]) -> Result<usize, String> {
+        use std::io::Write;
+        let mut out = vec![];
+        put_uv(&mut out, entries.len() as u64);
+        for (k, b) in entries {
+            out.extend_from_slice(&(*k as u64).to_le_bytes());
+            put_bytes(&mut out, b);
+        }
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&out).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(out.len())
     }
 
     /// The keys of every entry (the low 64 bits a key is written with: get finds each)
@@ -136,7 +152,7 @@ impl BuildCache {
         Some(&self.data[s..e])
     }
 
-    /// Writes the entries (to a temporary file, then rename). The number of bytes written
+    /// Writes the entries (to a temporary file, then rename, after the old file is removed). The number of bytes written
     /// (the temporary file's name is per process: if another zustc saving to the same output at the same time kept writing to the file after it was renamed,
     ///  the reader could accept a mix of the two writes; formal/tla/CacheSave.tla)
     pub fn save(path: &std::path::Path, entries: &[(Key, &[u8])]) -> Result<usize, String> {
@@ -148,10 +164,13 @@ impl BuildCache {
         }
         // SAFETY: getpid takes no arguments and does not fail
         let tmp = format!("{}.{}.tmp", path.display(), unsafe { c_getpid() });
-        if let Err(e) = std::fs::write(&tmp, &out) {
+        if let Err(e) = crate::fsw::write(&tmp, &out) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{tmp}: {e}"));
         }
+        // (the old file removed first: a rename onto a file that has data waits for the disk on ext4 (crate::fsw); a
+        // reader between the two finds no cache)
+        let _ = std::fs::remove_file(path);
         let a = format!("{tmp}\0");
         let b = format!("{}\0", path.display());
         // SAFETY: both are NUL-terminated strings
@@ -162,6 +181,23 @@ impl BuildCache {
         }
         Ok(out.len())
     }
+}
+
+/// Reads a segment of a cache file into idx (its number of entries, then each: the key's low 64 bits, the length, the
+/// bytes): false, idx as it was, if it is cut short
+fn read_segment(r: &mut Rd<'_>, idx: &mut FxMap<u64, (usize, usize)>) -> bool {
+    let Some(n) = r.uv() else { return false };
+    let mut seg = Vec::with_capacity((n as usize).min(1 << 20));
+    for _ in 0..n {
+        let (Some(k), Some(len)) = (r.u64(), r.uv()) else { return false };
+        let start = r.pos;
+        if r.take(len as usize).is_none() {
+            return false;
+        }
+        seg.push((k, (start, start + len as usize)));
+    }
+    idx.extend(seg);
+    true
 }
 
 /// A reference to a fn: an ordinary fn by name (tag 0), an instance by (original fn name, type arguments) (tag 2), an empty vtable slot (tag 6), a vtable's number entry (tag 7)
@@ -205,7 +241,7 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
             }
             out.push(inst.args.len() as u8);
             for &t in &inst.args {
-                crate::types_enc::put_ty(out, &prog.ty_syn(t));
+                crate::types_enc::put_ty(out, &prog.with_placeholder_names(|| prog.ty_syn(t)));
             }
         }
     }
@@ -264,7 +300,7 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
         let mut pos = r.pos;
         let ts = crate::types_enc::read_ty(r.d, &mut pos)?;
         r.pos = pos;
-        args.push(prog.resolve(&ts).ok()?);
+        args.push(prog.resolve_with(&ts, &|n| prog.placeholder_named(n)).ok()?);
     }
     let mut insts = insts.lock().unwrap();
     let target = insts.request(prog, id, args).ok()?;
@@ -365,7 +401,12 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
         pl = line as i64;
         put_uv(out, col as u64);
     }
-    put_uv(out, b.line_base.map_or(0, |l| l as u64 + 1));
+    // (0: neither; else the base and 1 bit: whether it is Blob::trap_base)
+    put_uv(out, match (b.line_base, b.trap_base) {
+        (Some(l), _) => (l as u64 + 1) << 1,
+        (None, Some(l)) => ((l as u64 + 1) << 1) | 1,
+        (None, None) => 0,
+    });
     // (what the lowering told the closures it makes: by the body's name)
     if b.clo_facts.is_empty() {
         return;
@@ -530,9 +571,10 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let m = (km >> 4) as u32;
         traps.push((po as u32, info, m.wrapping_sub(1)));
     }
-    let line_base = match r.uv()? {
-        0 => None,
-        l => Some(l as u32 - 1),
+    let (line_base, trap_base) = match r.uv()? {
+        0 => (None, None),
+        v if v & 1 == 0 => (Some((v >> 1) as u32 - 1), None),
+        v => (None, Some((v >> 1) as u32 - 1)),
     };
     // (the closures' facts go back to insts: their bodies are checked as the lowering, not made here, told them)
     let nf = if a0 & 1 != 0 { r.uv()? as usize } else { 0 };
@@ -544,7 +586,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let mut g = insts.lock().unwrap();
         g.give_facts(&clo_facts);
     }
-    Some(Blob { align, code, relocs, datas, data_relocs, data_syms, vtables, traps, line_base, code_ref: None, clo_facts })
+    Some(Blob { align, code, relocs, datas, data_relocs, data_syms, vtables, traps, line_base, trap_base, code_ref: None, clo_facts })
 }
 
 #[cfg(test)]

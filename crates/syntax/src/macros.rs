@@ -14,7 +14,9 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod splice;
 mod unused;
+pub use splice::{Splice, splice_expansion};
 
 /// パターン / 本体のトークン (区切りの付いた繰り返しは Rep)
 /// (a group keeps its span, and a variable its `$`'s: where a body's delimiters and `$x` are in its definition)
@@ -118,7 +120,71 @@ impl DefinitionSite {
     }
 }
 
-type MacroRules = HashMap<String, std::rc::Rc<[Rule]>>;
+/// The macros by name (and dependency_macro_key), their rules read when first asked for where they are a
+/// dependency's (after DEP_MACROS_MARKER, checked by the dependency's own build): a call reads the macros it uses,
+/// not every exported one of every dependency
+#[derive(Default)]
+struct MacroRules(HashMap<String, Rules>);
+
+impl MacroRules {
+    fn get(&self, key: &str) -> Option<&std::rc::Rc<[Rule]>> {
+        self.0.get(key).map(Rules::get)
+    }
+
+    fn insert(&mut self, key: String, rules: Rules) {
+        self.0.insert(key, rules);
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+}
+
+/// A macro's rules, or the definition's text to read them from when first asked for
+#[derive(Clone)]
+struct Rules(std::rc::Rc<RulesCell>);
+
+struct RulesCell {
+    rules: std::cell::OnceCell<std::rc::Rc<[Rule]>>,
+    later: Option<(Box<str>, u16, bool, Option<std::rc::Rc<DefinitionSite>>)>,
+}
+
+impl Rules {
+    fn now(rules: std::rc::Rc<[Rule]>) -> Self {
+        Rules(std::rc::Rc::new(RulesCell { rules: rules.into(), later: None }))
+    }
+
+    fn later(inner: &str, edition: u16, external: bool, site: Option<std::rc::Rc<DefinitionSite>>) -> Self {
+        Rules(std::rc::Rc::new(RulesCell { rules: std::cell::OnceCell::new(), later: Some((inner.into(), edition, external, site)) }))
+    }
+
+    fn get(&self) -> &std::rc::Rc<[Rule]> {
+        self.0.rules.get_or_init(|| {
+            let (inner, edition, external, site) = self.0.later.as_ref().expect("a macro's rules or its text");
+            match parse_rules(inner, *edition, *external, None) {
+                Ok(mut rules) => {
+                    for rule in &mut rules {
+                        rule.site = site.clone();
+                    }
+                    rules.into()
+                }
+                // (a text that is no token stream: no rules, rustc's error at the definition then)
+                Err(_) => {
+                    BAD_DEF.with(|c| c.set(true));
+                    Vec::new().into()
+                }
+            }
+        })
+    }
+}
 
 /// Public aliases of an exported macro in a directly depended-on crate.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -3414,6 +3480,7 @@ fn collect_defs(
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut cut: Vec<(usize, usize)> = vec![];
+        let dependencies_from = memchr::memmem::find(b, DEP_MACROS_MARKER.as_bytes()).unwrap_or(usize::MAX);
         // (the `#[macro_export]` ones defined here: two of one name are E0428, as both are at the crate's root)
         let mut exported_here: Vec<String> = vec![];
         let lint_scopes = usage.is_some().then(|| unused::Scope::all(b, &toks, &close));
@@ -3443,15 +3510,20 @@ fn collect_defs(
             let (deny_macro, deny_rules) = lint_scopes.as_ref().filter(|_| !external && dependency.is_none())
                 .map_or((false, false), |scopes| unused::Scope::denied(scopes, i));
             let mut lint_sites = Vec::new();
-            let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
             // (a dependency's macro is reported at its calls, as rustc reports an external macro)
-            if let Some(site_at) = site_at.filter(|_| !external) {
-                let site = std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1));
-                for rule in &mut rules {
-                    rule.site = Some(site.clone());
+            let site = site_at.filter(|_| !external).map(|site_at| std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1)));
+            // (a dependency's, after the marker: read when a call asks for it)
+            let rules = if toks[i].1 > dependencies_from && !deny_macro && !deny_rules {
+                Rules::later(&text[body_start..toks[ge].1], edition, external, site)
+            } else {
+                let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
+                if let Some(site) = site {
+                    for rule in &mut rules {
+                        rule.site = Some(site.clone());
+                    }
                 }
-            }
-            let rules: std::rc::Rc<[Rule]> = rules.into();
+                Rules::now(rules.into())
+            };
             if let Some(start) = dependency {
                 macros.insert(dependency_macro_key(start, &name), rules.clone());
             }
@@ -3483,7 +3555,7 @@ fn collect_defs(
                 }
             }
             if !exported && (deny_macro || deny_rules) && let Some((usage, location)) = &mut usage {
-                usage.add(&rules, &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
+                usage.add(rules.get(), &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
             if dependency.is_none() {
@@ -3531,11 +3603,11 @@ struct LocalMacro {
     range: std::ops::Range<usize>,
     edit_count: usize,
     key: String,
-    rules: std::rc::Rc<[Rule]>,
+    rules: Rules,
 }
 
 impl LocalMacros {
-    fn add(&mut self, name: &str, range: std::ops::Range<usize>, edit_count: usize, rules: std::rc::Rc<[Rule]>) {
+    fn add(&mut self, name: &str, range: std::ops::Range<usize>, edit_count: usize, rules: Rules) {
         let id = self.definitions.len();
         if let Some(indices) = self.names.get_mut(name) {
             indices.push(id);
@@ -3583,7 +3655,7 @@ impl LocalMacros {
 
     fn get(&self, key: &str) -> Option<&std::rc::Rc<[Rule]>> {
         let id = key.strip_prefix('\0')?.parse::<usize>().ok()?;
-        Some(&self.definitions.get(id)?.rules)
+        Some(self.definitions.get(id)?.rules.get())
     }
 
     fn rules<'a>(&'a self, key: &str, macros: &'a MacroRules) -> Option<&'a std::rc::Rc<[Rule]>> {
@@ -4109,9 +4181,23 @@ impl<'a> MacroAliases<'a> {
         let mut module_paths = HashMap::default();
         let mut module_parents = HashMap::default();
         let mut exported_imports = Vec::new();
+        let bytes = text.as_bytes();
         let mut self_aliases = Vec::new();
         let mut k = start;
         while k < end {
+            // (only an opening bracket, `use` or `extern` does anything: the others are passed over in a tight loop.
+            // The scopes a token ends are popped at the next one that does something: the same ones, as their ends only
+            // grow toward the top)
+            let (_, a, e) = toks[k];
+            if !match e - a {
+                1 => matches!(bytes[a], b'{' | b'(' | b'['),
+                3 => &bytes[a..e] == b"use",
+                6 => &bytes[a..e] == b"extern",
+                _ => false,
+            } {
+                k += 1;
+                continue;
+            }
             while scopes.last().is_some_and(|s| k >= s.1) {
                 scopes.pop();
             }
@@ -4630,6 +4716,52 @@ fn overlap_from_back(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
 /// themselves when theirs overlap (overlap_from_back), as before. Edits that move less than the whole text in place
 /// (each moves the text after it; building the text anew copies all of it) are still made in place: the few edits
 /// near its end of most rounds of a small crate
+/// The tokens of `text` once splice_from_back has made its `edits` (from the back, none over another), from its tokens
+/// now (`toks`): each replacement's own, in its place, and the others moved by what the edits before them changed. None
+/// where an edit does not start and end at tokens' edges, or where a replacement's first or last byte and the byte
+/// beside it may be one token (`1` before `u32`, `r` before `"`, `/` before `/`): the text is tokenized again
+fn spliced_tokens(text: &[u8], toks: &[(u8, usize, usize)], edits: &[(usize, usize, String)]) -> Option<Vec<(u8, usize, usize)>> {
+    // (a byte no token goes on past: tokens are a byte's symbol, an identifier, a literal)
+    let apart = |c: u8| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';');
+    let mut out = Vec::with_capacity(toks.len() + toks.len() / 8);
+    let (mut k, mut delta) = (0usize, 0isize);
+    let moved = |t: (u8, usize, usize), d: isize| (t.0, (t.1 as isize + d) as usize, (t.2 as isize + d) as usize);
+    for (a, e, r) in edits.iter().rev() {
+        let (a, e, r) = (*a, *e, r.as_bytes());
+        if a == 0 || e <= a {
+            return None;
+        }
+        while k < toks.len() && toks[k].1 < a {
+            if toks[k].2 > a {
+                return None;
+            }
+            out.push(moved(toks[k], delta));
+            k += 1;
+        }
+        if toks.get(k).map(|t| t.1) != Some(a) {
+            return None;
+        }
+        let mut end = a;
+        while k < toks.len() && toks[k].1 < e {
+            end = toks[k].2;
+            k += 1;
+        }
+        let (left, right) = (text[a - 1], text.get(e).copied());
+        let joins = match (r.first(), r.last()) {
+            (Some(&first), Some(&last)) => !(apart(left) || apart(first)) || !(right.is_none_or(apart) || apart(last)),
+            _ => !(apart(left) || right.is_none_or(apart)),
+        };
+        if end != e || joins {
+            return None;
+        }
+        let at = (a as isize + delta) as usize;
+        out.extend(crate::lexer::tokenize(r).into_iter().map(|(kind, s, t)| (kind, s + at, t + at)));
+        delta += r.len() as isize - (e - a) as isize;
+    }
+    out.extend(toks[k..].iter().map(|&t| moved(t, delta)));
+    Some(out)
+}
+
 fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
     let moved = edits.iter().map(|(_, e, _)| text.len() - e).fold(0usize, usize::saturating_add);
     if moved <= text.len() {
@@ -4653,9 +4785,14 @@ fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
 fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
-    let preps = crate::pm::expand_items_spanned(text, pms, env, |offset, message| {
-        origins.proc_diagnostic(source, text, offset, message)
-    })?;
+    // (the items before the dependencies' macros, with the scope their uses add (pm::tail_uses): the macros' text,
+    // which no round changes, is not read again each round)
+    let diagnostic = |offset: usize, message: &str| origins.proc_diagnostic(source, text, offset, message);
+    let tail = text.find(DEP_MACROS_MARKER).and_then(|m| Some((m, crate::pm::tail_uses(&text[m..])?)));
+    let preps = match &tail {
+        Some((m, uses)) => crate::pm::expand_items_spanned(&text[..*m], pms, env, Some(uses), diagnostic)?,
+        None => crate::pm::expand_items_spanned(text, pms, env, None, diagnostic)?,
+    };
     if preps.is_empty() {
         return Ok(false);
     }
@@ -5079,6 +5216,14 @@ fn expand_joined(
     let mut deep: Option<(String, usize)> = None;
     let mut recheck_local_imports = true;
     let mut may_have_local_imports = false;
+    // (whether the last round's expansions wrote `macro_rules`: a definition they gave)
+    let mut defined = false;
+    // (the tokens of the text as the last round's expansions left it, where they could be told from the tokens
+    // before (spliced_tokens): nothing else changed the text since)
+    let mut next_toks: Option<Vec<(u8, usize, usize)>> = None;
+    let verify_toks = std::env::var_os("ZUSTC_MACRO_TOKENS_VERIFY").is_some();
+    // (each round as before both: the definitions read again and the text tokenized again, to compare with)
+    let full_rounds = std::env::var_os("ZUSTC_MACRO_FULL_ROUNDS").is_some();
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
@@ -5089,12 +5234,18 @@ fn expand_joined(
             {
                 return Ok((None, may_have_std_aliases));
             }
-            origins.rename_forwarded(&mut text, src, crate_module);
-            let lint_location = |at| lint_at(&origins, at);
-            exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
-                &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                track_locations.then_some(&|start, end| site_at(&origins, start, end)),
-                usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
+            // (only after expansions that gave one: the text's other `macro_rules!` are where the reading and the
+            // renaming left them a round before, in the arguments of calls not expanded, in comments and in strings.
+            // syn's doc comments kept both running, over the whole text, at each of its 45 rounds)
+            if defined || full_rounds {
+                next_toks = None;
+                origins.rename_forwarded(&mut text, src, crate_module);
+                let lint_location = |at| lint_at(&origins, at);
+                exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
+                    &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
+                    track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                    usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
+            }
             recheck_local_imports = true;
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
@@ -5113,7 +5264,16 @@ fn expand_joined(
                 usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
         }
         let b = text.as_bytes();
-        let toks = crate::lexer::tokenize(b);
+        // (a proc macro's items may have changed the text: tokenized again)
+        let toks = match next_toks.take().filter(|_| !pm_done) {
+            Some(toks) => {
+                if verify_toks && toks != crate::lexer::tokenize(b) {
+                    panic!("internal: the tokens moved with the expansions differ from the text's");
+                }
+                toks
+            }
+            None => crate::lexer::tokenize(b),
+        };
         let (close, depth) = brackets(b, &toks);
         let local = LocalMacroSources { macros: &local_macros, edits: &origins.edits };
         if recheck_local_imports && !may_have_local_imports {
@@ -5131,7 +5291,7 @@ fn expand_joined(
         if pm_done && !has_pin_module {
             has_pin_module = may_use_pin_module(&text);
         }
-        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file) {
+        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (origins.track_file || may_import_as_stringify(&text)) {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
@@ -5586,6 +5746,7 @@ fn expand_joined(
             }
             return Ok((Some(text), may_have_std_aliases));
         }
+        defined = reps.iter().any(|r| r.2.contains("macro_rules"));
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
         reps.sort_by_key(|r| std::cmp::Reverse(r.0));
         // (展開したものの中にマクロの名前が無ければ、もう一周しなくてよい。proc macro の出力は次の周でも読む)
@@ -5676,6 +5837,7 @@ fn expand_joined(
             }
             if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
+        next_toks = if one_pass && !full_rounds { spliced_tokens(text.as_bytes(), &toks, &edits) } else { None };
         splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
@@ -5691,17 +5853,20 @@ fn expand_joined(
         if has_cfg {
             if let Some(t) = origins.strip_cfg(&text, cfg.unwrap()) {
                 text = t;
+                next_toks = None;
             }
         } else if has_select {
             // (`cfg_select!` an expansion produced, without a configuration given: the default one's)
             if let Some(t) = crate::cfg::expand_select_noting(&text, &crate::cfg::CfgSet { debug_assertions: true, ..Default::default() }, &mut |at, len| origins.record(at, 0, len)) {
                 text = t;
+                next_toks = None;
             }
         }
         if has_env {
             let none = crate::cfg::CfgSet::default();
             if let Some(t) = expand_env_with_origins(&text, cfg.unwrap_or(&none), Some(&mut origins)) {
                 text = t;
+                next_toks = None;
             }
             // (`env!` values can grow it too)
             if text.len() > limit {
@@ -6252,7 +6417,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     }
                 }
                 let name = name.to_string();
-                let rules: std::rc::Rc<[Rule]> = rules.into();
+                let rules = Rules::now(rules.into());
                 // `#[macro_export]` などの属性も消す
                 let mut st = toks[i].span().byte_range().start;
                 local.add(&name, st..scope_end, edit_count, rules.clone());
@@ -6738,8 +6903,15 @@ fn standard_aliases_for_definitions<'a>(
     let mut aliases = MacroAliases::new(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES));
     if !aliases.names.is_empty() {
         let tk = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+        let bytes = src.as_bytes();
         let mut i = 0;
         while i + 2 < toks.len() {
+            // (both cases below are a name and `!`: the other tokens are passed over in a tight loop)
+            let (_, a, e) = toks[i + 1];
+            if toks[i].0 != 0 || e - a != 1 || bytes[a] != b'!' {
+                i += 1;
+                continue;
+            }
             if toks[i].0 == 0 && tk(i) == "macro_rules" && tk(i + 1) == "!" && toks[i + 2].0 == 0
                 && let Some(end) = close.get(i + 3).copied().filter(|&end| end != usize::MAX)
             {
@@ -6770,7 +6942,7 @@ pub fn lower_std_macro_aliases_with_spans(
         return None;
     }
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let (close, _) = brackets(s, &toks);
     let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
     let id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
@@ -6809,15 +6981,14 @@ pub fn lower_std_macro_aliases_with_spans(
             out.extend(src[toks[start].1..toks[i].1].chars().filter(|&c| c == '\n'));
             out.push_str(target);
             at = toks[i].2;
-            if spans.is_some() {
-                edits.push((toks[start].1, at, out.len() - out_start));
-            }
+            edits.push((toks[start].1, at, out.len() - out_start));
         }
     }
     if at == 0 {
         return None;
     }
     out.push_str(&src[at..]);
+    crate::lexer::note_rewrite(s, out.as_bytes(), &edits);
     if let Some(spans) = spans {
         spans.rewrite(edits);
     }
@@ -6847,7 +7018,7 @@ pub fn crate_name_attribute(src: &str) -> Option<&str> {
 
 #[cold]
 fn contains_file_macro_token(src: &str) -> bool {
-    src.match_indices("file").any(|(at, name)| {
+    memchr::memmem::find_iter(src.as_bytes(), b"file").map(|at| (at, "file")).any(|(at, name)| {
         if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
         }

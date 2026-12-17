@@ -82,7 +82,7 @@ pub fn intern_assoc(a: AssocTy) -> &'static AssocTy {
 }
 
 #[cold]
-fn intern_const_argument(value: u128) -> &'static u128 {
+pub(crate) fn intern_const_argument(value: u128) -> &'static u128 {
     static TABLE: OnceLock<Mutex<HashSet<&'static u128>>> = OnceLock::new();
     let mut table = TABLE.get_or_init(|| Mutex::new(HashSet::default())).lock().unwrap();
     if let Some(&value) = table.get(&value) {
@@ -242,6 +242,54 @@ pub fn intern(t: Ty) -> &'static Ty {
     let r: &'static Ty = Box::leak(Box::new(t));
     tab.insert(r);
     r
+}
+
+// (PEnc of the interned values: what they point to, interned again)
+impl crate::penc::PEnc for &'static Ty {
+    #[inline]
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::PEnc::penc(&**self, w)
+    }
+    #[inline]
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        <Ty as crate::penc::PEnc>::pdec(r).map(intern)
+    }
+}
+
+impl crate::penc::PEnc for &'static AssocTy {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::PEnc::penc(&**self, w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        <AssocTy as crate::penc::PEnc>::pdec(r).map(intern_assoc)
+    }
+}
+
+impl crate::penc::PEnc for &'static FnTy {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::PEnc::penc(&**self, w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        <FnTy as crate::penc::PEnc>::pdec(r).map(intern_fn)
+    }
+}
+
+impl crate::penc::PEnc for &'static String {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::PEnc::penc(&**self, w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        <String as crate::penc::PEnc>::pdec(r).map(|s| intern_str(&s))
+    }
+}
+
+impl crate::penc::PEnc for &'static u128 {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::PEnc::penc(&**self, w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        <u128 as crate::penc::PEnc>::pdec(r).map(intern_const_argument)
+    }
 }
 
 impl Ty {
@@ -891,3 +939,6 @@ pub fn written_args_differ(a: &Summary, b: &Summary, sums: &[Summary]) -> bool {
     };
     xs.iter().zip(ys).any(|(x, y)| matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q))
 }
+
+#[path = "types_penc.rs"]
+mod penc_impl;

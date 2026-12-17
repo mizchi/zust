@@ -3269,6 +3269,9 @@ fn unreachable_code_tracks_never_calls_and_scoped_levels() {
         ("#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nasync fn f() {\n    stop().await;\n    println!();\n}\nfn main() {}", 5, "unreachable statement"),
         ("fn main() {\n    #[deny(unreachable_code)]\n    loop {\n        break;\n        println!();\n    }\n}", 5, "unreachable statement"),
         ("#![deny(unreachable_code)]\nfn main() {\n    while {return} {\n        println!();\n    }\n}", 3, "unreachable block"),
+        // (an item's own `deny`, beside the `allow` of another, as tracing's `#[instrument]` writes it)
+        ("#[allow(unknown_lints, unreachable_code)]\nfn g() {}\n#[deny(unreachable_code)]\nfn main() {\n    return;\n    println!();\n}", 6, "unreachable statement"),
+        ("#[allow(unknown_lints)]\n#[cfg_attr(all(), deny(unreachable_code))]\nfn main() {\n    return;\n    println!();\n}", 5, "unreachable statement"),
     ] {
         let diagnostics = check(source);
         assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
@@ -3280,6 +3283,8 @@ fn unreachable_code_tracks_never_calls_and_scoped_levels() {
         "#![deny(unreachable_code)]\nasync fn stop() -> ! { loop {} }\nfn main() { let _future = stop(); println!(); }",
         "#![deny(unreachable_code)]\n#[allow(unreachable_code)] mod m { pub fn f() { return; println!(); } }\nfn main() { m::f(); }",
         "#![deny(unreachable_code)]\nfn main() { 'outer: loop { loop { break 'outer; } } println!(); }",
+        // (named only where it is allowed: no level is raised)
+        "#[allow(unknown_lints, unreachable_code, clippy::needless_return)]\nfn main() { return; println!(); }",
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");

@@ -63,7 +63,163 @@ impl DisabledItems {
     }
 }
 
+/// The bytes of a loaded crate's text and map (SrcMap::encode): varint lengths, counts and numbers
+struct Enc<'a>(&'a mut Vec<u8>);
+
+impl Enc<'_> {
+    fn n(&mut self, v: usize) {
+        crate::enc::put_varint(self.0, v as u64);
+    }
+    fn s(&mut self, s: &str) {
+        self.n(s.len());
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn p(&mut self, p: &Path) {
+        self.s(p.to_str().unwrap_or_default());
+    }
+}
+
+struct Dec<'a>(crate::enc::Rd<'a>);
+
+impl<'a> Dec<'a> {
+    fn n(&mut self) -> Option<usize> {
+        usize::try_from(self.0.varint()?).ok()
+    }
+    fn s(&mut self) -> Option<&'a str> {
+        let n = self.n()?;
+        std::str::from_utf8(self.0.take(n)?).ok()
+    }
+    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.n()?;
+        // (a count past what is left is no list: each element takes at least one byte)
+        if n > self.0.d.len() - self.0.pos {
+            return None;
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(f(self)?);
+        }
+        Some(v)
+    }
+}
+
 impl SrcMap {
+    /// A loaded crate's text and map as bytes, for a workspace build's cache of its loading (decode reads them back).
+    /// None for a map that holds what is not kept: macro spans (not made by loading), an editor's texts, a path that
+    /// is not UTF-8
+    pub fn encode(&self, text: &str) -> Option<Vec<u8>> {
+        if self.macro_spans.is_some() || !self.overlay.is_empty() {
+            return None;
+        }
+        let paths = self.inputs.iter().chain(&self.probes).chain(&self.included);
+        if paths.clone().any(|p| p.to_str().is_none()) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(text.len() + 4096);
+        let mut e = Enc(&mut out);
+        e.s(text);
+        e.n(self.segs.len());
+        for &(a, b, c) in &self.segs {
+            for v in [a, b, c] {
+                e.n(v as usize);
+            }
+        }
+        for list in [&self.files] {
+            e.n(list.len());
+            for s in list {
+                e.s(s);
+            }
+        }
+        for list in [&self.inputs, &self.probes, &self.included] {
+            e.n(list.len());
+            for p in list {
+                e.p(p);
+            }
+        }
+        e.n(self.colfix.len());
+        for &(l, c, d) in &self.colfix {
+            e.n(l as usize);
+            e.n(c as usize);
+            e.n(d as u32 as usize);
+        }
+        e.n(self.externs.len());
+        for (at, s) in &self.externs {
+            e.n(*at);
+            e.s(s);
+        }
+        e.n(self.crate_aliases.len());
+        for (a, b) in &self.crate_aliases {
+            e.s(a);
+            e.s(b);
+        }
+        match &self.cfg_err {
+            Some(s) => {
+                e.n(1);
+                e.s(s);
+            }
+            None => e.n(0),
+        }
+        e.n(self.disabled_items.len());
+        for d in &self.disabled_items {
+            e.s(&d.src);
+            e.s(&d.file);
+            e.n(d.spans.len());
+            for &(a, b) in &d.spans {
+                e.n(a);
+                e.n(b);
+            }
+        }
+        let flags = self.volatile as usize | (self.keep_externs as usize) << 1 | (self.defer_disabled_syntax as usize) << 2;
+        e.n(flags);
+        Some(out)
+    }
+
+    /// What encode wrote: (text, map), or None if the bytes are not such
+    pub fn decode(b: &[u8]) -> Option<(String, SrcMap)> {
+        let (text, map) = SrcMap::decode_in(b)?;
+        Some((std::str::from_utf8(&b[text]).ok()?.to_string(), map))
+    }
+
+    /// As decode, with the text left where it is in `b`: its range, not checked to be UTF-8 (a caller that makes a
+    /// String of it in place checks it then, once)
+    pub fn decode_in(b: &[u8]) -> Option<(std::ops::Range<usize>, SrcMap)> {
+        let mut d = Dec(crate::enc::Rd::new(b));
+        let n = d.n()?;
+        let start = d.0.pos;
+        d.0.take(n)?;
+        let text = start..start + n;
+        let segs = d.list(|d| Some((d.n()? as u32, d.n()? as u32, d.n()? as u32)))?;
+        let files = d.list(|d| d.s().map(str::to_string))?;
+        let path = |d: &mut Dec| d.s().map(PathBuf::from);
+        let inputs = d.list(path)?;
+        let probes = d.list(path)?;
+        let included = d.list(path)?;
+        let colfix = d.list(|d| Some((d.n()? as u32, d.n()? as u32, d.n()? as u32 as i32)))?;
+        let externs = d.list(|d| Some((d.n()?, d.s()?.to_string())))?;
+        let crate_aliases = d.list(|d| Some((d.s()?.to_string(), d.s()?.to_string())))?;
+        let cfg_err = match d.n()? {
+            0 => None,
+            1 => Some(d.s()?.to_string()),
+            _ => return None,
+        };
+        let disabled_items = d.list(|d| {
+            let (src, file) = (d.s()?.to_string(), d.s()?.to_string());
+            let spans = d.list(|d| Some((d.n()?, d.n()?)))?;
+            // (each span is in its file's text)
+            spans.iter().all(|&(a, e)| a <= e && src.is_char_boundary(a) && src.is_char_boundary(e) && e <= src.len())
+                .then_some(DisabledItems { src, file, spans })
+        })?;
+        let flags = d.n()?;
+        if d.0.pos != b.len() || flags > 7 {
+            return None;
+        }
+        let map = SrcMap {
+            segs, files, inputs, probes, volatile: flags & 1 != 0, included, colfix, macro_spans: None, externs, crate_aliases,
+            keep_externs: flags & 2 != 0, cfg_err, overlay: vec![], defer_disabled_syntax: flags & 4 != 0, disabled_items,
+        };
+        Some((text, map))
+    }
+
     /// A single file (one range)
     pub fn single(name: &str) -> SrcMap {
         SrcMap { segs: vec![(1, 0, 1)], files: vec![name.to_string()], inputs: vec![], probes: vec![], volatile: false, colfix: vec![], externs: vec![], keep_externs: false, cfg_err: None, ..SrcMap::default() }
@@ -192,7 +348,18 @@ impl SrcMap {
 }
 
 fn line_count(s: &str) -> u32 {
-    s.as_bytes().iter().filter(|&&c| c == b'\n').count() as u32
+    crate::lexer::count_newlines(s.as_bytes()) as u32
+}
+
+/// line_count of a text that grows (a prefix of it longer each time), counting what was added since the last call
+/// (`seen`: the length and the lines counted)
+fn lines_so_far(text: &str, seen: &mut (usize, u32)) -> u32 {
+    if text.len() < seen.0 {
+        *seen = (0, 0);
+    }
+    seen.1 += line_count(&text[seen.0..]);
+    seen.0 = text.len();
+    seen.1
 }
 
 /// Reads the crate root file (main.rs / lib.rs), expanding `mod x;`; display names the root (as `src/main.rs`)
@@ -447,6 +614,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     // (a `mod x;` inside inline modules: its file goes in that place, `pub mod x { .. }` on lines of its own; the
     // rest of the line continues on the line of the closing brace)
     let mut text = String::new();
+    let mut seen = (0, 0);
+    let mut blanked_seen = (0, 0);
     let mut last = 0;
     let mut top = vec![];
     for ModuleFile { name, path_attr, nested, private, import_macros } in kids {
@@ -457,7 +626,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         text.push_str(&blanked[last..pos]);
         last = pos;
-        let file_line = 1 + line_count(&blanked[..pos]);
+        let file_line = 1 + lines_so_far(&blanked[..pos], &mut blanked_seen);
         let mut dir = mod_dir.to_path_buf();
         let mut ddisp = disp_dir.to_string();
         for p in &parts {
@@ -518,11 +687,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         let attribute = if import_macros { "#[macro_use] " } else { "" };
         text.push_str(&format!("\n{attribute}{vis} mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}");
-        map.segs.push((start + line_count(&text), fi, file_line));
+        map.segs.push((start + lines_so_far(&text, &mut seen), fi, file_line));
     }
     text.push_str(&blanked[last..]);
     if top.is_empty() {
@@ -539,11 +708,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             let disp = join_disp(disp_dir, &pa);
             let sub = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             text.push_str(&format!("{vis} mod {name} {{\n"));
-            let at = start + line_count(&text);
+            let at = start + lines_so_far(&text, &mut seen);
             let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open)?;
             text.push_str(&body);
             text.push_str("\n}\n");
-            map.segs.push((start + line_count(&text) - 1, fi, 1 + line_count(&src)));
+            map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
             continue;
         }
         let a = mod_dir.join(format!("{}.rs", fs_name(&name)).as_str());
@@ -558,12 +727,12 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             return Err(mod_not_found(display, &src, &name));
         };
         text.push_str(&format!("{vis} mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}\n");
         // (the `}` line counts as following the last line of the original file)
-        map.segs.push((start + line_count(&text) - 1, fi, 1 + line_count(&src)));
+        map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
     }
     hoist_macro_mods(text, path, mod_dir, disp_dir, start, map, cfg, open, fi, end_line)
 }
@@ -701,6 +870,8 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         }
     }
     let mut text = String::from_utf8(out).map_err(|e| e.to_string())?;
+    // (the text's lines, counted on from the last count as it grows: lines_so_far)
+    let mut seen = (0, 0);
     // 3. the modules' files, beside the invoking file, appended as at the top level
     for (name, pa) in mods {
         let (p, disp, sub, sub_disp) = if let Some(pa) = pa {
@@ -722,11 +893,11 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             }
         };
         text.push_str(&format!("\npub mod {name} {{\n"));
-        let at = start + line_count(&text);
+        let at = start + lines_so_far(&text, &mut seen);
         let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
         text.push_str(&body);
         text.push_str("\n}\n");
-        map.segs.push((start + line_count(&text) - 1, fi, end_line));
+        map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
     }
     Ok(text)
 }
@@ -1133,6 +1304,31 @@ mod circular_tests {
             let r = super::load_crate(&dir.join("p/a.rs"), "src/main.rs", &cfg);
             assert!(r.is_ok(), "{:?}", r.err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loaded crate's text and map come back from their bytes as they were (a workspace build's load cache), and
+    /// bytes cut short or with more after them are none
+    #[test]
+    fn encoded_load_reads_back() {
+        let dir = std::env::temp_dir().join(format!("srcmap_encode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "extern crate core as kore;\nmod a;\n#[cfg(feature = \"x\")]\nfn off() { é }\npub fn f() -> u32 { a::g() }\n").unwrap();
+        std::fs::write(dir.join("a.rs"), "pub fn g() -> u32 { 7 }\n").unwrap();
+        let cfg = crate::cfg::CfgSet::default();
+        let (text, mut map) = super::load_crate_overlay(&dir.join("lib.rs"), "src/lib.rs", &cfg, &[]).unwrap();
+        map.colfix.push((3, 4, -2));
+        map.externs.push((5, "extern crate x;".into()));
+        map.cfg_err = Some("bad cfg".into());
+        let bytes = map.encode(&text).unwrap();
+        let (t2, m2) = super::SrcMap::decode(&bytes).unwrap();
+        assert_eq!(t2, text);
+        assert_eq!(format!("{m2:?}"), format!("{map:?}"));
+        assert!(super::SrcMap::decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut more = bytes.clone();
+        more.push(0);
+        assert!(super::SrcMap::decode(&more).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1611,3 +1807,6 @@ mod missing_mod_tests {
 fn fs_name(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
+
+#[path = "srcmap_penc.rs"]
+mod penc_impl;

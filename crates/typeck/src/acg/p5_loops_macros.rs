@@ -1771,7 +1771,14 @@ impl Cx<'_> {
             (kind as u32) << 27
         } else {
             // (the crate mark in the line's high bits is not in the trap table: lines are shifted when the .o is written)
-            let (l, c) = self.loc(span);
+            // (a place only here moves with its item: Blob::trap_base, unless the table has places of two origins)
+            let base = self.origin.line_base;
+            match self.loc_trap {
+                None => self.loc_trap = Some(base),
+                Some(b) if b != base => self.loc_used = true,
+                _ => {}
+            }
+            let (l, c) = (span.line + base, span.col + 1);
             let l = l & 0xFFFFF;
             ((kind as u32) << 27) | (l.min(0xFFFF) << 11) | c.min(0x7FF)
         };

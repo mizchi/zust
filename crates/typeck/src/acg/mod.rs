@@ -332,7 +332,12 @@ pub struct Blob {
     pub data_syms: Vec<(u32, u32, DataSym)>,
     pub vtables: Vec<Vec<u32>>,
     pub traps: Vec<(u32, u32, u32)>,
+    /// The start of the item (Session::line_base_for) the places written into its code or data count from: a cached
+    /// one is used only where its item still starts there
     pub line_base: Option<u32>,
+    /// Where its places are only its trap table's, each the start of its own item plus the place in it: that start.
+    /// A cached one is used where its item has moved, its table's lines moved with it (shift_trap_lines)
+    pub trap_base: Option<u32>,
     pub code_ref: Option<(u32, u64)>,
     /// What the function's lowering told the closures it makes (Insts::fx_log): given back to Insts with the Blob
     pub clo_facts: Vec<crate::program::CloFact>,
@@ -748,7 +753,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
             let s = g.sig(prog, id);
             let sig = s.params.iter().flat_map(|&t| if t.is_fat() { [Some(PTR), Some(PTR)] } else { [clif_ty(t), None] }).flatten().collect();
             drop(g);
-            (Compiled { rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base: origin.line_base }, vec![])
+            (Compiled { rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base: origin.line_base }, vec![])
         }
     })
 }
@@ -837,6 +842,7 @@ impl<'p> Cx<'p> {
             fn_aliases: vec![],
             stmt_i: 0,
             loc_used: false,
+            loc_trap: None,
             index_panic_block: None,
             caller_loc: false,
             caller_locs: vec![],
@@ -1392,7 +1398,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's mismatch holds, unless a bound equates its parameter with another type (`Tr<X = T>`))
     let mut bound_eqs: Vec<&str> = vec![];
@@ -1566,7 +1572,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance of an unknown result not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
@@ -1582,7 +1588,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, line_base }, vec![]));
+        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
@@ -1618,8 +1624,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let vtables = std::mem::take(&mut cx.vtables);
     let infos = std::mem::take(&mut cx.traps);
     let loc_used = cx.loc_used;
+    let loc_trap = cx.loc_trap;
     let b = cx.b;
-    Ok((Compiled { rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, line_base }, requested))
+    Ok((Compiled { rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
 }
 
 /// コード生成の結果: 記録した命令の列と、Blob を作るのに要るもの。機械語にするのはバックエンド
@@ -1636,6 +1643,8 @@ pub struct Compiled {
     pub vtables: Vec<Vec<u32>>,
     infos: Vec<(u32, u32)>,
     loc_used: bool,
+    /// The origin the trap table's places were counted from (Cx::loc_trap)
+    loc_trap: Option<u32>,
     line_base: u32,
 }
 
@@ -1654,12 +1663,12 @@ impl Blob {
 impl Compiled {
     /// 機械語なしの Blob (check の検査済みの印)
     pub fn empty_blob() -> Blob {
-        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, code_ref: None, clo_facts: vec![] }
+        Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, trap_base: None, code_ref: None, clo_facts: vec![] }
     }
 
     /// バックエンドが作った (機械語, 再配置, trap) から Blob を作る
     pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Result<Blob, String> {
-        let Compiled { datas, data_relocs, data_syms, vtables, infos, loc_used, line_base, .. } = self;
+        let Compiled { datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base, .. } = self;
         let mut out = Vec::with_capacity(relocs.len());
         for r in relocs {
             // (ELF の種類 → Blob の番号: RELOC_KINDS)
@@ -1677,7 +1686,11 @@ impl Compiled {
                 traps.push((off, info, msg));
             }
         }
-        Ok(Blob { align: 16, code, relocs: out, datas, data_relocs, data_syms, vtables, traps, line_base: loc_used.then_some(line_base), code_ref: None, clo_facts: vec![] })
+        Ok(Blob { align: 16, code, relocs: out, datas, data_relocs, data_syms, vtables, traps,
+            // (a trap table's lines from another origin (an inlined callee's) do not move with this item: as places
+            // in the code)
+            line_base: (loc_used || loc_trap.is_some_and(|b| b != line_base)).then_some(line_base),
+            trap_base: (!loc_used && loc_trap == Some(line_base)).then_some(line_base), code_ref: None, clo_facts: vec![] })
     }
 }
 
@@ -2213,6 +2226,9 @@ pub struct Cx<'p> {
     /// the index of the statement being compiled in the innermost block, for errors that carry no position of their own
     pub stmt_i: usize,
     pub loc_used: bool,
+    /// The origin's line base of the places in the trap table (trap_site), where every one is of one origin; a place
+    /// of another sets loc_used
+    pub loc_trap: Option<u32>,
     pub index_panic_block: Option<Block>,
     pub caller_loc: bool,
     /// The method calls being lowered that store their location for a panic in the callee (`unwrap`, a RefCell's

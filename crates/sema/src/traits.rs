@@ -1172,22 +1172,34 @@ impl TraitDb {
         })
     }
 
-    /// The where clauses of impl `item` on what is not one of its parameters, read by the driver from its header
-    /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): added to its clause; `all`: every one was read
-    pub fn add_where(&mut self, item: usize, preds: Vec<Pred>, all: bool) {
-        let lt = !preds.is_empty();
-        self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
-        let projected_subject = preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_)));
-        for (trait_name, clauses) in &mut self.clauses {
-            for c in clauses.iter_mut().filter(|c| c.item == item) {
-                if projected_subject {
-                    self.projected_subject_traits.insert(trait_name.clone());
+    /// The where clauses of impls on what is not one of their parameters, read by the driver from their headers
+    /// (`where T::Assoc: Foo`, `where (): Array<Element = &()>`): (impl `item`, its clauses, `all`: every one was read),
+    /// added to its clause. All at once, in their order (an impl named twice takes both's clauses and the last's
+    /// `all`): the clauses read once, and lt_traits closed once (a closure: the same as after each)
+    pub fn add_wheres(&mut self, adds: Vec<(usize, Vec<Pred>, bool)>) {
+        if adds.is_empty() {
+            return;
+        }
+        let mut lt = false;
+        let mut by_item: FxMap<usize, (Vec<Pred>, bool)> = FxMap::default();
+        for (item, preds, all) in adds {
+            lt |= !preds.is_empty();
+            self.hr_where |= preds.iter().any(|w| w.hr.as_ref().is_some_and(|h| !h.1.is_empty()));
+            let e = by_item.entry(item).or_insert_with(|| (vec![], all));
+            e.0.extend(preds);
+            e.1 = all;
+        }
+        for (trait_name, cs) in &mut self.clauses {
+            for c in cs.iter_mut() {
+                if let Some((preds, all)) = by_item.get(&c.item) {
+                    if preds.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))) {
+                        self.projected_subject_traits.insert(trait_name.clone());
+                    }
+                    c.body.extend(preds.iter().cloned());
+                    c.where_ok = *all;
                 }
-                c.body.extend(preds.iter().cloned());
-                c.where_ok = all;
             }
         }
-        // (its trait relates regions now, if such a clause does)
         if lt {
             self.close_lt_traits();
         }
@@ -5993,3 +6005,6 @@ mod tests {
         }
     }
 }
+
+#[path = "traits_penc.rs"]
+mod penc_impl;

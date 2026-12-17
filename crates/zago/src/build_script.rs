@@ -177,7 +177,9 @@ impl<'a> Runner<'a> {
         env.push(("OPT_LEVEL".into(), if self.release { "3" } else { "0" }.into()));
         env.push(("DEBUG".into(), (!self.release).to_string()));
         env.push(("PROFILE".into(), if self.release { "release" } else { "debug" }.into()));
-        env.push(("RUSTC".into(), rustc()));
+        // (RUSTC: what selects the compiler in the run's stamp, the toolchain's own rustc (rustc()) only when the script
+        //  runs: rustup's proxy takes tens of ms to name the sysroot, and a run whose stamp is fresh needs no compiler)
+        env.push(("RUSTC".into(), rustc_selected()));
         env.push(("RUSTDOC".into(), std::env::var("RUSTDOC").unwrap_or_else(|_| "rustdoc".into())));
         env.push(("CARGO".into(), std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())));
         env.push(("CARGO_ENCODED_RUSTFLAGS".into(), String::new()));
@@ -203,6 +205,9 @@ impl<'a> Runner<'a> {
             eprintln!("     Running build script of `{} v{}`", pk.name, pk.version);
         }
         let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "RUSTC") {
+            *v = rustc();
+        }
         let res = Command::new(&exe).current_dir(&pk.dir).envs(env.iter().map(|(k, v)| (k, v))).output().map_err(|e| format!("{}: {e}", exe.display()))?;
         let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
         let _ = std::fs::write(dir.join("stderr"), &res.stderr);
@@ -221,8 +226,7 @@ impl<'a> Runner<'a> {
         //  two zago processes never leave one run's stdout beside the other's stamp)
         if let Some(stamp) = stamp_text(&stdout, &exe_fp, &env_fp, &pk.dir, &self.skip, start) {
             let tmp = dir.join(format!("run.{}", std::process::id()));
-            std::fs::write(&tmp, format!("{stamp}{RUN_SEP}{stdout}")).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &run_path).map_err(|e| format!("{}: {e}", run_path.display()))?;
+            zust_core::fsw::replace(&tmp, &run_path, format!("{stamp}{RUN_SEP}{stdout}")).map_err(|e| format!("{}: {e}", run_path.display()))?;
         }
         self.done.insert(n, Some(o.clone()));
         Ok(Some(o))
@@ -273,15 +277,22 @@ impl<'a> Runner<'a> {
         let g = self.g;
         let pk = &g.pkgs[n.0].m;
         // (auto: the compiler that built it last time, while the sources it is built from are the same)
-        let srcs = hash(&std::iter::once(n).chain(closure.iter().copied()).map(|m| src_fp(&g.pkgs[m.0].m.dir, &self.skip)).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+        let srcs = hash(&std::iter::once(n).chain(closure.iter().copied()).map(|m| self.pkg_src_fp(m)).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
         let memo = dir.join("compiler");
-        let last_rustc = self.compiler == Compiler::Auto && std::fs::read_to_string(&memo).is_ok_and(|t| t == format!("rustc {srcs}"));
+        let last = std::fs::read_to_string(&memo).ok();
+        let last_rustc = self.compiler == Compiler::Auto && last.as_deref() == Some(format!("rustc {srcs}").as_str());
+        // (written when it changes: a file written over waits for the disk on ext4 (fsw))
+        let note = |t: String| {
+            if last.as_deref() != Some(t.as_str()) {
+                let _ = zust_core::fsw::write(&memo, t);
+            }
+        };
         let zustc_err = if self.compiler == Compiler::Rustc || last_rustc {
             None
         } else {
             match self.compile_zustc(n, script, dir, &closure, &outs) {
                 Ok(exe) => {
-                    let _ = std::fs::write(&memo, format!("zustc {srcs}"));
+                    note(format!("zustc {srcs}"));
                     return Ok(exe);
                 }
                 Err(e) if self.compiler == Compiler::Zustc => return Err(format!("the build script of `{} v{}`: {e}", pk.name, pk.version)),
@@ -297,8 +308,15 @@ impl<'a> Runner<'a> {
             Some(z) => format!("{e}\n(zustc could not compile it either: {})", z.lines().next().unwrap_or("")),
             None => e,
         })?;
-        let _ = std::fs::write(&memo, format!("rustc {srcs}"));
+        note(format!("rustc {srcs}"));
         Ok(exe)
+    }
+
+    /// The fingerprint of the sources of n's package: a registry or git package's do not change, and its id says what
+    /// they are (as for its host library, and as cargo takes them); a path package's, its files' (src_fp), walked
+    fn pkg_src_fp(&self, n: Node) -> String {
+        let p = &self.g.pkgs[n.0];
+        if p.source.is_some() { format!("id {}", p.id) } else { src_fp(&p.m.dir, &self.skip) }
     }
 
     /// The extern names of the build-dependencies of n (or the normal ones of a host library m), with their nodes
@@ -504,13 +522,13 @@ impl<'a> Runner<'a> {
         env.retain(|(k, _)| k != "OUT_DIR");
         c.envs(env.iter().map(|(k, v)| (k, v))).current_dir(&pk.dir).arg(script);
         // (not again while the command and the package's files are the same)
-        let key = hash(&[&rustc_id(), &format!("{c:?}"), &deps_fp.join(","), &src_fp(&pk.dir, &self.skip)]);
+        let key = hash(&[&rustc_id(), &format!("{c:?}"), &deps_fp.join(","), &self.pkg_src_fp(n)]);
         let kp = rd.join("key");
         if exe.is_file() && std::fs::read_to_string(&kp).is_ok_and(|k| k == key) {
             return Ok(exe);
         }
         run_rustc(c, &format!("the build script of `{} v{}`", pk.name, pk.version))?;
-        let _ = std::fs::write(&kp, key);
+        let _ = zust_core::fsw::write(&kp, key);
         Ok(exe)
     }
 
@@ -567,7 +585,7 @@ impl<'a> Runner<'a> {
                     let after = src_fp(&p.dir, &self.skip);
                     let (outside, newest) = outside_fp(&b.dep_info, &p.dir);
                     if b.before == after && newest <= b.started {
-                        let _ = std::fs::write(b.file.with_extension("fp"), format!("{}|{outside}", b.before));
+                        let _ = zust_core::fsw::write(b.file.with_extension("fp"), format!("{}|{outside}", b.before));
                     } else {
                         let _ = std::fs::remove_file(b.file.with_extension("fp"));
                     }
@@ -1047,10 +1065,7 @@ impl Contents {
                 t.push_str(&format!("{n}\t{m}\t{h}\t{f}\n"));
             }
         }
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, t).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        let _ = zust_core::fsw::replace(self.path.with_extension("tmp"), &self.path, t);
     }
 }
 
@@ -1176,6 +1191,11 @@ fn rustc_command(member: bool) -> Command {
     let mut c = Command::new(&chain[0]);
     c.args(&chain[1..]);
     c
+}
+
+/// What selects the rustc a build script is given (rustc()): `RUSTC`, or rustup's `rustc`
+fn rustc_selected() -> String {
+    std::env::var("RUSTC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "rustc".into())
 }
 
 /// `RUSTC`, or the toolchain's own rustc as the directory zago runs in selects it. rustup's `rustc` is a proxy that

@@ -240,6 +240,8 @@ pub struct StructDef {
     /// A placeholder for a type parameter of a generic fn `zustc check` instantiates though nothing calls it: the
     /// traits the parameter's bounds name (Program::placeholder)
     pub placeholder: Option<Vec<String>>,
+    /// The placeholder's (fn, index of the type parameter) (Program::placeholder's key)
+    pub placeholder_of: Option<(u32, u32)>,
     /// That placeholder's parameter is declared `?Sized` (Program::fn_unsized_gens): it may be unsized
     pub maybe_unsized: bool,
     /// A definition whose layout the build has computed (size, align, fields' offsets): what a constant's `size_of`
@@ -265,6 +267,7 @@ impl StructDef {
             args: vec![],
             symbolic: false,
             placeholder: None,
+            placeholder_of: None,
             maybe_unsized: false,
             laid: false,
         }
@@ -276,6 +279,14 @@ impl StructDef {
 type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>);
 // (the third: the error of its untyped value, reported if no use evaluates it: `let _x = 1 / 0;`; the fourth: whether
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
+
+/// The start of a placeholder's name in ty_syn while with_placeholder_names runs
+const PLACEHOLDER_NAME: &str = "\u{2}placeholder\u{2}";
+
+thread_local! {
+    /// Program::with_placeholder_names is running
+    static PLACEHOLDER_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 thread_local! {
     // (the type parameters bound while a generic constant's instance is evaluated (const_int_with_params), and the
@@ -464,6 +475,36 @@ impl Clone for AdtTable {
             assoc_placeholders: Mutex::new(self.assoc_placeholders.lock().unwrap().clone()),
             any_placeholder: std::sync::atomic::AtomicBool::new(self.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)),
         }
+    }
+}
+
+/// As Clone: the elements (not the ones `replace` took out) and the instance tables
+impl crate::penc::PEnc for AdtTable {
+    fn penc(&self, w: &mut Vec<u8>) {
+        let v = self.v.lock().unwrap();
+        crate::penc::put_var(w, v.len() as u64);
+        for e in v.iter() {
+            // SAFETY: the elements are live until the table drops (see AdtElem)
+            unsafe { &*e.0 }.penc(w);
+        }
+        self.inst.penc(w);
+        self.tuples.penc(w);
+        self.placeholders.penc(w);
+        self.assoc_placeholders.penc(w);
+        self.any_placeholder.penc(w);
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        use crate::penc::PEnc;
+        let mut t = AdtTable::new();
+        for _ in 0..r.len()? {
+            t.push(StructDef::pdec(r)?);
+        }
+        t.inst = PEnc::pdec(r)?;
+        t.tuples = PEnc::pdec(r)?;
+        t.placeholders = PEnc::pdec(r)?;
+        t.assoc_placeholders = PEnc::pdec(r)?;
+        t.any_placeholder = PEnc::pdec(r)?;
+        Some(t)
     }
 }
 
@@ -975,6 +1016,14 @@ pub struct CloneMutex<T>(pub Mutex<T>);
 impl<T: Clone> Clone for CloneMutex<T> {
     fn clone(&self) -> Self {
         CloneMutex(Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+impl<T: crate::penc::PEnc> crate::penc::PEnc for CloneMutex<T> {
+    fn penc(&self, w: &mut Vec<u8>) {
+        self.0.penc(w)
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        crate::penc::PEnc::pdec(r).map(CloneMutex)
     }
 }
 impl<T> std::ops::Deref for CloneMutex<T> {
@@ -1735,6 +1784,22 @@ pub struct Program {
     pub struct_item: Vec<u32>,
     /// The regions of the struct / enum definitions that name lifetimes (by definition id): region checking
     pub adt_regions: FxMap<u32, std::sync::Arc<RAdtSyn>>,
+    /// The crate's own definitions whose deep hash is their shape's (SrcItem::shape, which leaves their member names
+    /// out); and each of their member names' parts, by definition (of its name, the member's place among its
+    /// members (member_names) and its deep hash). A fn's cache key takes the parts of the names its text writes, so
+    /// a field renamed changes the keys of the fns that name it only, and of none that move the struct whole
+    pub member_parts: (Vec<u32>, FxMap<String, Vec<(u32, Key)>>),
+}
+
+/// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
+/// an enum's variants, each followed by its named fields
+fn member_names(sd: &StructDef) -> impl Iterator<Item = &str> {
+    let fields = (!sd.is_enum).then(|| sd.fields.iter().map(|f| f.0.as_str())).into_iter().flatten();
+    let variants = sd.variants.iter().flat_map(|v| {
+        let named = matches!(v.kind, VariantKind::Struct).then(|| v.fields.iter().map(|f| f.0.as_str())).into_iter().flatten();
+        std::iter::once(v.name.as_str()).chain(named)
+    });
+    fields.chain(variants)
 }
 
 /// Written OS text types that share their lowered representation with String and str.
@@ -3581,7 +3646,18 @@ impl Program {
     }
 
     fn blanket_trait_hidden_at(&self, tr: &str, line: u32) -> bool {
-        let (names, chunks) = self.dyn_blanket_trait_scopes.get_or_init(|| {
+        let (names, chunks) = self.dyn_blanket_scopes();
+        let Some(at) = names.iter().position(|name| name == trait_short_name(tr)) else { return false };
+        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return false;
+        };
+        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+    }
+
+    /// The blanket extension traits for a dynamic receiver, and the block scopes of the own source that have each 63 of
+    /// them (blanket_trait_hidden_at)
+    fn dyn_blanket_scopes(&self) -> &(Vec<String>, Vec<Vec<(u32, u32, u64)>>) {
+        self.dyn_blanket_trait_scopes.get_or_init(|| {
             let mut out: Vec<_> = self.blanket.values().chain(self.blanket_all.values().flatten())
                 .filter_map(|&id| {
                     let sig = &self.sigs[id as usize];
@@ -3600,12 +3676,7 @@ impl Program {
                 crate::lexer::trait_name_block_scopes(&self.own_src, Some(&tokens), &refs)
             }).collect();
             (out, chunks)
-        });
-        let Some(at) = names.iter().position(|name| name == trait_short_name(tr)) else { return false };
-        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
-            return false;
-        };
-        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+        })
     }
 
     /// The traits of the program (not the prelude's, which every module has in scope: `impl IntoIterator for S` beside
@@ -4225,6 +4296,7 @@ impl Program {
             pord: vec![],
             struct_item: vec![],
             adt_regions: FxMap::default(),
+            member_parts: Default::default(),
         };
         // 0. Type aliases (before the types of struct fields)
         // (a struct / enum of the same name wins: the user's `struct Path` over the prelude's `type Path = str`)
@@ -5228,6 +5300,20 @@ impl Program {
             .filter(|sm| sm.impl_trait.as_deref() == Some("Drop"))
             .filter_map(|sm| sm.impl_self.as_deref())
             .collect();
+        // (a definition of the crate's own by its shape, where the names the split left out of it are its members as it
+        // reads them (a definition its item writes with another, or a field the split did not see, is by its text))
+        let shaped: Vec<bool> = (0..n_defs)
+            .map(|sid| {
+                let ii = sdefs[sid].0;
+                items[ii].shape.as_ref().is_some_and(|sh| {
+                    ii < user && dependency_items.get(ii) != Some(&true) && {
+                        let mut h = KeyHasher::new();
+                        member_names(&p.structs[sid]).for_each(|n| h.add(n));
+                        h.finish() == sh.1
+                    }
+                })
+            })
+            .collect();
         let deeps: Vec<Key> = (0..n_defs)
             .map(|id| {
                 let mut seen = HashSet::default();
@@ -5256,7 +5342,14 @@ impl Program {
                                 kh.add(&sdefs[sid as usize].1);
                                 hs.push(kh.finish());
                             } else if (sid as usize) < n_defs {
-                                hs.push(items[sdefs[sid as usize].0].hash);
+                                // (the definition's hash: its doc attributes are not its layout's, and a doc comment
+                                // a derive's input has is one; its shape's, which leaves its member names out, where
+                                // it has one (member_parts))
+                                let it = &items[sdefs[sid as usize].0];
+                                hs.push(match &it.shape {
+                                    Some(sh) if shaped[sid as usize] => sh.0,
+                                    _ => it.def_hash,
+                                });
                                 if drop_names.contains(sdefs[sid as usize].1.as_str()) {
                                     hs.push(0xd0d0);
                                 }
@@ -5279,6 +5372,15 @@ impl Program {
             .collect();
         for (i, d) in deeps.into_iter().enumerate() {
             p.structs.get_mut(i).deep = d;
+        }
+        for sid in (0..n_defs).filter(|&sid| shaped[sid]) {
+            let sd = &p.structs[sid];
+            for (k, n) in member_names(sd).enumerate() {
+                let mut h = KeyHasher::new();
+                h.add(&("member", sd.name.as_str(), k, sd.deep));
+                p.member_parts.1.entry(n.to_string()).or_default().push((sid as u32, h.finish()));
+            }
+            p.member_parts.0.push(sid as u32);
         }
         // The types of consts / statics
         let mut k = 0;
@@ -6247,6 +6349,9 @@ impl Program {
         // impls record whether their self type is unsized.
         let mut unbounded_blankets: Vec<(String, usize, bool)> = vec![];
         let mut other_impls: Vec<(String, usize, bool)> = vec![];
+        // (the (type, trait) pairs of the impls that are no dependency's: those the checks below read; a dependency's
+        // were checked when it was)
+        let mut own_impls: FxSet<(u32, String)> = FxSet::default();
         let trait_const_types: FxMap<&str, Vec<(usize, &str)>> = sums.iter().filter_map(|summary| {
             let name = summary.trait_decl.as_deref()?;
             let parameters: Vec<_> = summary.trait_generics.iter().filter(|(param, _)| !param.starts_with('#')).enumerate()
@@ -6376,6 +6481,9 @@ impl Program {
                 }
                 if let Some(&sid) = p.struct_index.get(sn) {
                     p.impls.insert((sid, tr.clone()));
+                    if dependency_items.get(ii) != Some(&true) {
+                        own_impls.insert((sid, tr.clone()));
+                    }
                 }
                 continue;
             }
@@ -6485,7 +6593,7 @@ impl Program {
                     p.prim_ref_only.remove(&(pt, tr.clone()));
                 }
                 let dup = !p.prim_impls.insert((pt, tr.clone()));
-                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup) {
+                if impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items) {
                     return Err(format!(
                         "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
                         it.line
@@ -6604,6 +6712,9 @@ impl Program {
             // (a trait with parameters, `impl Tr<u8> for S` and `impl Tr<u16> for S`, or self types that differ in their
             // arguments, `impl Tr for Vec<i32>` and `impl Tr for Vec<Box<i32>>`)
             let dup = !p.impls.insert((sid, tr.clone()));
+            if dependency_items.get(ii) != Some(&true) {
+                own_impls.insert((sid, tr.clone()));
+            }
             // (an impl for an instance, `impl A for W<u8>`: its self type, for the method lookup to tell W<u16> apart;
             // one it cannot read is for every instance)
             // (an alias of an instance too, `impl A for Alias`; and the bounds of the impl's parameters, `impl<T: Marker>
@@ -6631,7 +6742,7 @@ impl Program {
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
                         | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "Extend" | "FromIterator" | "AsRef"
                 )
-                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup)
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items)
             {
                 return Err(format!(
                     "{}:1: conflicting implementations of trait `{tr}` for `{sn}`",
@@ -6776,6 +6887,9 @@ impl Program {
         // (`impl Tr for ()`), whose impl the loop below does not list)
         {
             for &(mi, ii) in &user_impl_methods {
+                if dependency_items.get(ii) == Some(&true) {
+                    continue;
+                }
                 let ms = &p.sigs[mi];
                 let (Some(tr), true) = (ms.impl_trait.as_deref(), ms.has_body) else { continue };
                 if ms.impl_of.is_some_and(|sid| !p.is_tuple(sid) || p.impls.contains(&(sid, tr.to_string()))) {
@@ -6804,6 +6918,9 @@ impl Program {
         // (an impl's method whose `impl Trait` result captures more of its arguments' lifetimes than the trait's
         // declaration's, captures_more: of any impl, `impl Trait for ()` too, which the loops around do not all reach)
         for &(mi, ii) in &user_impl_methods {
+            if dependency_items.get(ii) == Some(&true) {
+                continue;
+            }
             let ms = &p.sigs[mi];
             if ms.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) != crate::types::OPAQUE_FROM || !ms.has_body {
                 continue;
@@ -6816,8 +6933,9 @@ impl Program {
                 return Err(format!("{}:1: return type captures more lifetimes than trait definition", items[ii].line));
             }
         }
-        for (sid, tr) in &p.impls {
-            if derived.contains(&(*sid, tr.as_str())) {
+        for e in &p.impls {
+            let (sid, tr) = e;
+            if derived.contains(&(*sid, tr.as_str())) || (!dependency_items.is_empty() && !own_impls.contains(e)) {
                 continue;
             }
             let Some(decls) = p.traits.get(tr) else {
@@ -6905,6 +7023,9 @@ impl Program {
         let user_traits = &p.user_traits;
         if !user_traits.is_empty() {
             for &(fi, ii) in &user_impl_methods {
+                if dependency_items.get(ii) == Some(&true) {
+                    continue;
+                }
                 let s = &p.sigs[fi];
                 let Some(tr) = s.impl_trait.as_deref() else { continue };
                 // (`impl Tr<u8> for S`: the trait's own name)
@@ -10539,14 +10660,18 @@ impl Program {
     }
 
     fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
-        let scopes = self.deferred_trait_imports.as_ref().map_or(&self.trait_import_scopes, |input| {
+        self.trait_import_scope_list().iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
+            .map(|(_, _, visible)| visible.as_slice())
+    }
+
+    /// The scopes traits_imported_at looks in: the deferred ones made now, where they were deferred
+    pub fn trait_import_scope_list(&self) -> &[crate::lexer::TraitScope] {
+        self.deferred_trait_imports.as_ref().map_or(&self.trait_import_scopes, |input| {
             input.scopes.get_or_init(|| {
                 let traits: Vec<_> = input.traits.iter().map(String::as_str).collect();
                 crate::lexer::selected_trait_scopes(&input.source, None, input.root.as_deref(), &input.crates, &traits)
             })
-        });
-        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-            .map(|(_, _, visible)| visible.as_slice())
+        })
     }
 
     /// #360: rustc's probe for `recv.m(..)` of a receiver of type rt whose type under its references is a number's,
@@ -11394,6 +11519,19 @@ impl Program {
         }));
     }
 
+    /// The traits whose imports the deferred blanket scopes are of (root_scopes)
+    pub fn blanket_import_traits(&self) -> Option<&[String]> {
+        self.deferred_blanket_imports.as_ref().map(|input| input.traits.as_slice())
+    }
+
+    /// Give the root crate's blanket import scopes as root_scopes would read them of the whole source (a session's
+    /// are kept by their skeleton): none read before
+    pub fn preset_blanket_root_scopes(&self, scopes: Vec<crate::lexer::TraitScope>) {
+        if let Some(input) = &self.deferred_blanket_imports {
+            let _ = input.root_scopes.set(scopes);
+        }
+    }
+
     pub fn blanket_import_source(&self) -> Option<&str> {
         self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
     }
@@ -11643,7 +11781,7 @@ impl Program {
     }
 
     /// Asks names to resolve a name first, then looks up struct names
-    fn resolve_with(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> R<Ty> {
+    pub fn resolve_with(&self, t: &TySyn, names: &dyn Fn(&str) -> Option<Ty>) -> R<Ty> {
         self.resolve_with_edition(t, names, self.edition)
     }
 
@@ -16673,15 +16811,38 @@ impl Program {
         }
     }
 
+    /// ty_syn's name for placeholders while with_placeholder_names runs: the fn's name and the parameter's index after
+    /// PLACEHOLDER_NAME (what the cache writes of a placeholder instance's arguments)
+    pub fn with_placeholder_names<T>(&self, f: impl FnOnce() -> T) -> T {
+        let was = PLACEHOLDER_NAMES.with(|c| c.replace(true));
+        let r = f();
+        PLACEHOLDER_NAMES.with(|c| c.set(was));
+        r
+    }
+
+    /// The placeholder a name of with_placeholder_names stands for, if this program has made it
+    pub fn placeholder_named(&self, n: &str) -> Option<Ty> {
+        let (owner, k) = n.strip_prefix(PLACEHOLDER_NAME)?.rsplit_once('\u{1}')?;
+        let id = *self.index.get(owner)?;
+        let k: u32 = k.parse().ok()?;
+        self.structs.placeholders.lock().unwrap().get(&(id, k)).map(|&s| Ty::Struct(s))
+    }
+
     pub fn placeholder(&self, id: u32, k: u32, name: &str, bounds: &[String]) -> u32 {
         if let Some(&s) = self.structs.placeholders.lock().unwrap().get(&(id, k)) {
             return s;
         }
         let mut d = StructDef::blank(format!("{name}#"), false);
         d.placeholder = Some(bounds.to_vec());
+        d.placeholder_of = Some((id, k));
         d.maybe_unsized = self.fn_unsized_gens.get(&id).is_some_and(|v| v.contains(&(k as usize)));
+        // (by the fn's name, not its number, which another build of the program may give another fn: an instance's
+        // check is cached by the key this makes (placeholder_named reads the name back))
         let mut h = KeyHasher::new();
-        h.add(&("placeholder", id, k));
+        match self.names.get(id as usize) {
+            Some(owner) => h.add(&("placeholder", owner.as_str(), k, bounds)),
+            None => h.add(&("placeholder", id, k)),
+        }
         d.deep = h.finish();
         let mut g = self.structs.placeholders.lock().unwrap();
         if let Some(&s) = g.get(&(id, k)) {
@@ -21644,7 +21805,12 @@ impl Program {
                         self.structs[b as usize].name.clone(),
                         sd.args.iter().map(|&a| self.ty_syn(a)).collect(),
                     ),
-                    None => TySyn::Named(sd.name.clone()),
+                    None => match sd.placeholder_of {
+                        Some((owner, k)) if (owner as usize) < self.names.len() && PLACEHOLDER_NAMES.with(|c| c.get()) => {
+                            TySyn::Named(format!("{PLACEHOLDER_NAME}{}\u{1}{k}", self.names[owner as usize]))
+                        }
+                        _ => TySyn::Named(sd.name.clone()),
+                    },
                 }
             }
             t => TySyn::Prim(t),
@@ -22900,6 +23066,46 @@ impl Program {
         })
     }
 
+    /// What scoped_io_blanket_method reads of the own source, for a cache key: the I/O traits' import scopes and the
+    /// blanket traits' block scopes (blanket_trait_hidden_at). All of them, or (`item`: the item's line base, first and
+    /// last line) those over the item, at their places from its line base, so that an edit elsewhere that moves the
+    /// item leaves its part as it was. Nothing without scoped I/O methods
+    pub fn io_scope_key(&self, item: Option<(u32, u32, u32)>, h: &mut KeyHasher) {
+        let Some(scopes) = self.io_trait_scopes.as_ref() else { return };
+        let scopes = scopes.get_or_init(|| crate::lexer::io_trait_import_scopes(&self.own_src));
+        let (names, chunks) = self.dyn_blanket_scopes();
+        h.add(names);
+        let Some((line_base, first, last)) = item else {
+            h.add(scopes);
+            h.add(chunks);
+            return;
+        };
+        // (as item_trait_scope_key cuts the trait import scopes: one that begins before the item from its start, one
+        // that ends after it at its end; the last over a place is the one taken, so their order stays)
+        for &(lo, hi, bits) in scopes {
+            if hi.0 < line_base || lo.0 > last {
+                continue;
+            }
+            let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
+            let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
+            h.add(&(lo, hi, bits));
+        }
+        // (the block scope blanket_trait_hidden_at takes at each line of the item, the smallest over it, where it
+        // changes: a scope's size is not the item's, which an edit elsewhere in the scope changes)
+        for chunk in chunks {
+            let over: Vec<&(u32, u32, u64)> = chunk.iter().filter(|(lo, hi, _)| *hi >= first && *lo <= last).collect();
+            let mut taken = None;
+            for line in first..=last {
+                let bits = over.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo).map(|s| s.2);
+                if bits != taken || line == first {
+                    h.add(&(line - first, bits));
+                    taken = bits;
+                }
+            }
+            h.add(&u32::MAX);
+        }
+    }
+
     /// A visible blanket method can take the receiver when a concrete I/O impl
     /// was loaded for a different scope.
     #[cold]
@@ -23742,8 +23948,11 @@ pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, 
 
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool, dependency_items: &[bool]) -> bool {
     let list = seen.entry((sn, tr)).or_default();
+    // (two impls of dependencies were checked when those were: only a pair with one of the crate's is compared)
+    let dep = |i: usize| dependency_items.get(i) == Some(&true);
+    let compared = |k: usize| !(dep(ii) && dep(k));
     // (only compared when the type already implements the trait: most impls are the first of their pair)
     let key = |sm: &Summary| {
         let mut v = vec![sm.impl_self_ty.clone().unwrap_or(TySyn::Named(sn.to_string()))];
@@ -23753,9 +23962,9 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
-    let r = dup && {
+    let r = dup && list.iter().any(|&k| compared(k)) && {
         let (t, gs) = key(&sums[ii]);
-        list.iter().any(|&k| {
+        list.iter().filter(|&&k| compared(k)).any(|&k| {
             let (u, g) = key(&sums[k]);
             if crate::types::fn_quals_differ(&sums[ii], &sums[k]) {
                 return false;
@@ -27057,6 +27266,9 @@ mod adt_table_tests {
         assert_eq!(copy[id as usize].name, "Filled");
     }
 }
+
+#[path = "program_penc.rs"]
+mod penc_impl;
 
 /// A trait object's text as rustc shows it, from its tokens as join_tokens joins them (`Future < Output =() >`,
 /// `Fn(u8 , & u16) ->(u8 , u16)`): `Future<Output = ()>`, `Fn(u8, &u16) -> (u8, u16)`
