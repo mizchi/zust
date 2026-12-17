@@ -817,7 +817,9 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 }
                 // (not a lifetime's name: `'a` names no item)
                 if toks[q].0 == 0 && !(toks[q].1 > 0 && s[toks[q].1 - 1] == b'\'') {
-                    let path = !member_position(s, &toks, q);
+                    // (an attribute's name, `#[must_use]`, `#![allow(..)]`, is no path: `must_use(u)` is one)
+                    let attr = q >= 2 && sym(q - 1, b'[') && (sym(q - 2, b'#') || q >= 3 && sym(q - 2, b'!') && sym(q - 3, b'#'));
+                    let path = !member_position(s, &toks, q) && !attr;
                     let dot = after_dot(s, &toks, q);
                     let sig = !(body_open != usize::MAX && body_open < q && q <= body_end);
                     match at.get(t(q)) {
@@ -1141,7 +1143,19 @@ fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: u
     let lifetime = |x: usize| toks[x].1 > 0 && s[toks[x].1 - 1] == b'\'';
     let prefix = |x: usize| t(x + 1) == b"::" || (t(x + 1) == b":" && t(x + 2) == b":");
     let mut local: Vec<&[u8]> = vec![];
+    // (the names it imports from core, alloc or std, `use core::arch::x86_64::{__m128i, ..};`: as std's types, an impl
+    //  for one is named by its trait, zerocopy's `impl FromBytes for __m128i`)
+    let mut imported_std: Vec<&[u8]> = vec![];
     for q in from..=to {
+        if id(q, b"use") && matches!(t(q + 1), b"core" | b"alloc" | b"std") {
+            let mut r = q + 1;
+            while r <= to && !sym(r, b';') {
+                if toks[r].0 == 0 {
+                    imported_std.push(t(r));
+                }
+                r += 1;
+            }
+        }
         // (not `'static`)
         if toks[q].0 != 0 || lifetime(q) {
             continue;
@@ -1201,7 +1215,7 @@ fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: u
                 let std_ty = std_ty(w, own_std);
                 let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
                     || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
-                    || params.contains(&w) || lifetime(r) || prefix(r) || t(r + 1) == b"=" || (after && std_ty);
+                    || params.contains(&w) || lifetime(r) || prefix(r) || t(r + 1) == b"=" || (after && (std_ty || imported_std.contains(&w)));
                 if !skip {
                     if !after && depth == 0 {
                         tr_key = Some(w);
@@ -1725,6 +1739,17 @@ mod tests {
         // (kept by encode_items)
         let back = decode_items(&encode_items(&its).unwrap()).unwrap();
         assert_eq!(back, its);
+    }
+
+    /// An attribute's name is no path (path_idents): `#[must_use]`, `#![allow(..)]`; a call of a fn of that name is
+    #[test]
+    fn attribute_names_are_no_paths() {
+        let its = items("#[must_use] #[inline(always)] pub fn f() -> u8 { #![allow(unused)] g() }\n\
+            pub fn h(u: u8) -> u8 { must_use(u) }\n");
+        let path = |k: usize, w: &str| its[k].idents.iter().position(|x| x == w).map(|q| its[k].path_idents[q]);
+        assert_eq!((path(0, "must_use"), path(0, "inline"), path(0, "allow"), path(0, "always"), path(0, "g")),
+            (Some(false), Some(false), Some(false), Some(true), Some(true)));
+        assert_eq!(path(1, "must_use"), Some(true));
     }
 
     /// The bodies zust reads without compiling them are kept whatever is asked: const fns, `-> impl Trait`, the fns of

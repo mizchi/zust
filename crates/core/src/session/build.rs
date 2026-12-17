@@ -2876,6 +2876,19 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         .filter(|it| !it.is_impl && !it.is_use && it.keys.is_none() && it.parent.is_none())
         .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
     let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
+    // (a type alias's targets among the crates' types, `pub type AnsiString<'a> = AnsiGenericString<'a, str>;`: an impl
+    //  for the alias is one for them, reached by their names too, as a value of the type names no alias)
+    let mut alias_targets: FxMap<&str, Vec<&str>> = FxMap::default();
+    for it in (0..n).flat_map(|p| items(p).iter()) {
+        let [name] = it.names.as_slice() else { continue };
+        if it.is_impl || it.is_use || it.keys.is_some() || it.parent.is_some()
+            || it.idents.iter().position(|w| w == name).is_none_or(|q| q == 0 || it.idents[q - 1] != "type")
+        {
+            continue;
+        }
+        let targets = it.idents.iter().map(String::as_str).filter(|w| *w != name && defined_any.contains(w));
+        alias_targets.entry(name.as_str()).or_default().extend(targets);
+    }
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
     //  any; gated ones are impls that wait for their trait)
     #[derive(Clone, Copy)]
@@ -2909,11 +2922,21 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
+                        for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                            by_name.entry(t).or_default().push((p, k, Via::Gated(defined[p].contains(t))));
+                        }
                     }
                 }
                 // (an impl for a type of no dependency, `impl Value for fmt::Arguments<'_>` (`format_args!` makes one
                 //  without naming it): by its trait's name, as one for no crate's type)
-                Some(gate) => by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped)),
+                Some(gate) => {
+                    by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
+                    // (and by the crates' types among its trait's arguments, gated by the trait: `.into()` of a
+                    //  PercentDecode reaches `impl<'a> From<PercentDecode<'a>> for Cow<'a, [u8]>`)
+                    for w in it.names.iter().filter(|w| *w != gate && defined_any.contains(w.as_str())) {
+                        by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
+                    }
+                }
                 None => {
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, via));
@@ -2950,8 +2973,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
     const KEYWORDS: &[&str] = &[
         "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
         "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-        "unsafe", "use", "where", "while", "derive", "doc", "inline", "cfg", "allow", "repr", "must_use",
+        "unsafe", "use", "where", "while",
     ];
+    // (an attribute's name, `#[inline]`, names no item either, but as a path or after a dot it is a fn's or a
+    //  method's: zerocopy's `must_use(u)`, smallvec's `self.data.inline()`)
+    const ATTRIBUTES: &[&str] = &["derive", "doc", "inline", "cfg", "allow", "repr", "must_use"];
     // (the crates each word was read in, as bits)
     let mut read_in: FxMap<&str, u128> = FxMap::default();
     let trait_ok = |gate: &str, read_in: &FxMap<&str, u128>, read_as_path: &FxMap<&str, u128>| STD_TRAITS.contains(&gate)
@@ -3129,7 +3155,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             let it = &items(p)[k];
             let sig = sig_only.is_some_and(|s| s[p].get(k).copied().unwrap_or(false));
             for (q, (x, &path)) in it.idents.iter().zip(it.path_idents.iter().chain(std::iter::repeat(&true))).enumerate() {
-                if KEYWORDS.contains(&x.as_str()) || sig && !it.sig_idents.get(q).copied().unwrap_or(true) {
+                if KEYWORDS.contains(&x.as_str()) || sig && !it.sig_idents.get(q).copied().unwrap_or(true)
+                    || ATTRIBUTES.contains(&x.as_str()) && !path && !it.dot_idents.get(q).copied().unwrap_or(false) {
                     continue;
                 }
                 let any = read_in.entry(x.as_str()).or_default();

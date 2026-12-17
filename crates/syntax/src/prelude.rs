@@ -430,6 +430,24 @@ fn str_separators_are_seen_in_spaced_expansions() {
     assert!(!may_split_by_str("fn f(s: &str) { s.split(','); s  .  split  (  '='  ) ; s.split_at(1); split(x); }"));
 }
 
+/// A `#![no_std]` crate that uses alloc compares a Vec with a slice as std does (serde without its `std` feature)
+#[cfg(test)]
+#[test]
+fn no_std_crates_with_alloc_compare_vecs_and_slices() {
+    let src = "#![no_std]\npub use alloc :: vec :: Vec ;\npub fn f(v: Vec<u8>, s: &str) -> bool { v == s.as_bytes() || v[0] == 1 }\n";
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("PartialEq<&[U]> for Vec<T>"));
+}
+
+/// A path spaced by one space, `env :: var` (tracing-subscriber's `feature! { .. }` bodies), selects as `env::var` does
+#[cfg(test)]
+#[test]
+fn paths_spaced_by_one_space_select_their_items() {
+    let src = r#"fn f() -> bool { env :: var ("NO_COLOR" ) . is_ok () }"#;
+    let items = crate::lexer::split(src).unwrap();
+    assert!(select(src, &items).contains("__exr_env_var"));
+}
+
 #[cfg(test)]
 #[test]
 fn escaped_pattern_literals_skip_character_collection_helpers() {
@@ -2237,6 +2255,8 @@ struct PreludeScan<'a> {
     /// Whether the source has a macro's expansion, whose paths are spaced (`std  ::  io  ::  Error`): asked once, at
     /// the first `has` of a path that finds nothing
     spaced: Option<bool>,
+    /// Whether the source has paths spaced by one space, `env :: var` (tracing-subscriber's `feature! { .. }` bodies)
+    spaced_one: Option<bool>,
     /// The dependencies' part of a workspace crate's source (front::DepMemo): has_text looks in the rest, and keeps
     /// what it finds in the part by the part's text
     part: Option<ScanPart<'a>>,
@@ -2350,7 +2370,7 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, part: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None }
     }
 
     /// Looks for a text by part: the dependencies' part (deps.range) by what was kept for it
@@ -2588,10 +2608,14 @@ impl<'a> PreludeScan<'a> {
         }
         // (a path in a macro's expansion is spaced, `std  ::  io  ::  Error` for `std::io::Error` (getrandom's
         // `cfg_if! { .. std::io::Error::from_raw_os_error(e) .. }`): looked for so too, where the source has one)
-        if pat.contains("::") && *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) {
-            return self.has_text(&pat.replace("::", "  ::  "));
+        if !pat.contains("::") {
+            return false;
         }
-        false
+        if *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) && self.has_text(&pat.replace("::", "  ::  ")) {
+            return true;
+        }
+        // (or by one space: `env :: var ("NO_COLOR")` of tracing-subscriber's fmt_layer.rs, in a `feature! { .. }`)
+        *self.spaced_one.get_or_insert_with(|| self.src.contains(" :: ")) && self.has_text(&pat.replace("::", " :: "))
     }
 
     /// Whether the source is one has_text indexes (any_text_match then finds its matches as fast as `any` reads it)
@@ -5160,8 +5184,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
-    // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`))
-    if uses_std && sc.has("[")
+    // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`)
+    // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`)
+    if (uses_std || sc.has("alloc::")) && sc.has("[")
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
     {
         need.insert("__exr_seq_eq");
