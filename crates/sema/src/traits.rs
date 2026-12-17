@@ -1027,8 +1027,11 @@ impl TraitDb {
                 exact = false;
             }
             let alias = aliased_head(p, s, &gn, user, &own);
-            // A layout clause checks explicit static bounds on its substituted parameters.
-            let head = if future_static.as_ref().is_some_and(|parameters| !parameters.is_empty()) {
+            // The layout proof checks static bounds separately. The sole
+            // unconstrained self lifetime carries no relationship to prove.
+            let head = if future_static.as_ref().is_some_and(|parameters|
+                !parameters.is_empty() || s.hdr_regions.as_deref().is_some_and(|regions| !regions.lts.is_empty()))
+            {
                 None
             } else {
                 s.impl_head.clone()
@@ -3526,11 +3529,15 @@ pub fn impl_where_preds(p: &Program, t: Ty, bounds: &[&str], gn: &[&str], header
     })).collect()
 }
 
-/// Accept only nameable type parameters that must outlive 'static.
+/// Accept static type bounds and one independent lifetime of the future's self type.
 fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
     let Some(regions) = &summary.hdr_regions else { return Some(Vec::new()) };
-    if !regions.lts.is_empty() || !regions.outlives.is_empty() || !regions.trait_lts.is_empty()
-        || regions.self_slots.iter().any(|&slot| slot != crate::types::R_ELIDED_ADT)
+    // A single lifetime used once in Self is independent of the other arguments.
+    // This includes the anonymous lifetime in `impl Future for Next<'_, S>`.
+    let independent_self = regions.lts.len() == 1 && regions.self_slots == [0] && regions.free.is_empty();
+    if !regions.outlives.is_empty() || !regions.trait_lts.is_empty()
+        || !independent_self && (!regions.lts.is_empty()
+            || regions.self_slots.iter().any(|&slot| slot != crate::types::R_ELIDED_ADT))
     {
         return None;
     }
@@ -4595,6 +4602,12 @@ impl Cx<'_> {
         if let Some(value) = self.normalize(subject, member, Some(tr), args) {
             return Some((value, BindingOwner::Written(tr)));
         }
+        // Future output can depend on an iterator item forwarded through another trait.
+        if self.search.future_layout.is_some() && member == "Item" && args == Some(&[])
+            && let Some(item) = self.future_layout_item(subject, tr)
+        {
+            return Some((item, BindingOwner::Written(tr)));
+        }
         let with_defaults = args.filter(|args| args.len() < self.p.trait_parameters(tr).len()).and_then(|args| {
             let mut args = args.to_vec();
             self.p.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
@@ -4608,6 +4621,15 @@ impl Cx<'_> {
         let (owner, args) = self.inherited_binding_owner(subject, member, tr, with_defaults.as_deref().or(args))?;
         let value = self.normalize(subject, member, Some(owner), Some(&args))?;
         Some((value, BindingOwner::Inherited(owner, args)))
+    }
+
+    #[cold]
+    fn future_layout_item(&self, subject: Ty, tr: &str) -> Option<Ty> {
+        if !self.db.user.contains(tr) || !self.concrete(subject) {
+            return None;
+        }
+        let item = self.p.unique_assoc_of_targs(subject, tr, &[], "Item")?;
+        (self.concrete(item) && self.p.evaluate(subject, tr) == crate::program::Certainty::Yes).then_some(item)
     }
 
     fn declares_binding(&self, tr: &str, member: &str) -> bool {
