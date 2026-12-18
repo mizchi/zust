@@ -9978,9 +9978,15 @@ fn param_lack(prog: &Program, owner: u32, env: &[(Ty, Vec<String>)], t: Ty, tr: 
     let copy_like = matches!(tr, "Clone" | "Copy");
     let auto = matches!(tr, "Send" | "Sync");
     match t {
-        // (one of the fn's parameters: another placeholder is not known here)
+        // (one of the fn's parameters, or an associated type of one whose bounds are all that may give it a trait
+        // (assoc_placeholder_closed: the trait's on it and the fn's where clauses on it), `<T as Iterator>::Item`:
+        // another placeholder is not known here; nor one of a generic associated type, `<T as Tr>::A<'a>`, which an
+        // error shows with arguments its placeholder does not keep)
         Ty::Struct(sid) if prog.is_placeholder(sid) => {
-            if prog.placeholder_of(sid).is_none_or(|(o, _)| o != owner) {
+            let owned = |s: u32| prog.placeholder_of(s).is_some_and(|(o, _)| o == owner);
+            if !owned(sid) && !prog.assoc_placeholder_of(sid).is_some_and(|(base, _, name)| owned(base) && prog.assoc_placeholder_closed(sid)
+                && !prog.gat_declared.contains(crate::ast_types::split_trait_assoc(&name).0))
+            {
                 return None;
             }
             let no = if auto { prog.tdb.holds_rigid(prog, t, tr) == Ans::No } else { prog.tdb.placeholder_lacks(prog, t, tr) };
@@ -10676,7 +10682,14 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let mut env = vec![];
         for (subject, qualifier, bounds) in preds {
-            env.push((prog.pred_subject(subject, qualifier, sig, &names, &inst)?, bounds.clone()));
+            match prog.pred_subject(subject, qualifier, sig, &names, &inst) {
+                Some(t) => env.push((t, bounds.clone())),
+                // (one on a parameter's associated type that is not normalized, `where T::Item: Clone`: its
+                // placeholder's, whose bounds the fn's where clauses on it are (param_lack, assoc_placeholder_closed))
+                None if matches!(subject, crate::types::TySyn::Assoc(b, n) if matches!(b.as_ref(), crate::types::TySyn::Named(g) if names.contains(&g.as_str()))
+                    && !n.starts_with(crate::ast_types::TARGS_PREFIX) && !crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX)) => {}
+                None => return None,
+            }
         }
         let decl = crate::program::FnSig { params: sig.params.iter().map(|&t| prog.subst(t, &inst)).collect(), ..sig.clone() };
         let tenv = TyEnv {
@@ -10685,7 +10698,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             self_ty: if sig.trait_of.is_some() { inst.first().copied() } else { sig.self_ty.map(|t| prog.subst(t, &inst)) },
         };
         let t = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, &decl, &tenv, None, id)
-            .filter(|&t| !prog.has_param(t) && !has_hole_ty(t) && (prog.names_placeholder(t, 0) || names_param_const(prog, t, 0)))?;
+            .filter(|&t| !prog.has_param(t) && !has_hole_ty(t))?;
         Some((t, env))
     };
     for &id in &prog.opaque {
@@ -10702,7 +10715,9 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                     let Some((t, e)) = placeholder_hidden(id, &f, ii) else { continue };
                     parsed = Some(f);
                     env = e;
-                    (t, true)
+                    // (one that names none, a projection normalized by a binding (`T: Iterator<Item = u8>`), is a
+                    // non-generic fn's)
+                    (t, prog.names_placeholder(t, 0) || names_param_const(prog, t, 0))
                 }
             }
         } else {

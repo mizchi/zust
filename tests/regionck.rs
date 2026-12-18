@@ -20395,3 +20395,89 @@ fn part200_hidden_types_through_nested_impls_where_clauses_and_iterators_that_me
         ("struct S<T>(T);\nimpl<T> S<T> where T: Clone { fn f(self) -> impl Clone { self.0 } }\n", None, None),
     ]);
 }
+
+#[test]
+fn part201_impl_trait_bounds_ask_of_associated_types_of_type_parameters() {
+    // Part 200's check of hidden types naming type parameters, through their associated types: `T::Item`,
+    // `<T as Tr>::A`, `Self::A` of a trait's default method, a method's result of one (`x.get()`), inside other types
+    // (`Vec<T::Item>`, `(T::A, u8)`, `&T::A`). An associated type implements what its trait's declaration bounds it
+    // by, its trait's supertraits' and the fn's where clauses on it (`where T::Item: Clone`), and no more (`trait Sub:
+    // Tr where Self::A: Clone` is not implied); one a binding normalizes (`T: Tr<A = String>`) is its value. Each as
+    // rustc 1.97
+    part118_cases(&[
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Clone { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Clone { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Send { v }\n", Some((1, "`<T as Iterator>::Item` cannot be sent between threads safely")), Some((1, "`<T as Iterator>::Item` cannot be sent between threads safely"))),
+        ("fn t<T: Iterator>(v: Option<T::Item>) -> impl Copy { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Copy` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: T::A) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: Option<T::A>) -> impl Copy { v }\n", Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied"))),
+        ("trait Tr { type A; fn f(a: Self::A) -> impl Clone { a } }\n", Some((1, "the trait bound `<Self as Tr>::A: Clone` is not satisfied")), Some((1, "the trait bound `<Self as Tr>::A: Clone` is not satisfied"))),
+        ("trait Tr { type A; fn f(a: Self::A) -> impl std::fmt::Debug { a } }\n", Some((1, "`<Self as Tr>::A` doesn't implement `Debug`")), Some((1, "`<Self as Tr>::A` doesn't implement `Debug`"))),
+        ("trait Tr { type A: Clone; }\nfn t<T: Tr>(v: T::A) -> impl Copy { v }\n", Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied"))),
+        ("fn t<T: Iterator<Item = u8>>(v: Vec<T::Item>) -> impl Copy { v }\n", Some((1, "the trait bound `Vec<u8>: Copy` is not satisfied")), Some((1, "the trait bound `Vec<u8>: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: (T::A, u8)) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied in `(<T as Tr>::A, u8)`")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied in `(<T as Tr>::A, u8)`"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: T::A) -> impl Send { v }\n", Some((2, "`<T as Tr>::A` cannot be sent between threads safely")), Some((2, "`<T as Tr>::A` cannot be sent between threads safely"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: &T::A) -> impl Send + '_ { v }\n", Some((2, "`&<T as Tr>::A` cannot be sent between threads safely")), Some((2, "`&<T as Tr>::A` cannot be sent between threads safely"))),
+        ("trait Tr { type A; fn f(&self) -> Self::A; }\nfn t<T: Tr>(x: T) -> impl Clone { x.f() }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(mut v: T) -> impl Clone { v.next() }\n", Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Eq { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Eq` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Eq` is not satisfied"))),
+        ("trait Tr { type A: Ord; }\nfn t<T: Tr>(v: Vec<T::A>) -> impl std::hash::Hash { v }\n", Some((2, "the trait bound `<T as Tr>::A: Hash` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Hash` is not satisfied"))),
+        ("trait Tr { type A: Iterator; }\nfn t<T: Tr>(v: T::A) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Clone where T: Clone { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied"))),
+        ("trait Tr<U> { type A; }\nfn t<U, T: Tr<U>>(v: T::A) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr<U>>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr<U>>::A: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl std::fmt::Debug { v }\n", Some((1, "`<T as Iterator>::Item` doesn't implement `Debug`")), Some((1, "`<T as Iterator>::Item` doesn't implement `Debug`"))),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Copy where T::Item: Clone { v }\n", Some((1, "the trait bound `<T as Iterator>::Item: Copy` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr<A = String>>(v: T::A) -> impl Copy { v }\n", Some((2, "the trait bound `String: Copy` is not satisfied")), Some((2, "the trait bound `String: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: Vec<T::A>) -> Option<impl Clone> { Some(v) }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("trait Tr: Clone { type A; fn f(self, a: Self::A) -> impl Clone { (self, a) } }\n", Some((1, "the trait bound `<Self as Tr>::A: Clone` is not satisfied in `(Self, <Self as Tr>::A)`")), Some((1, "the trait bound `<Self as Tr>::A: Clone` is not satisfied in `(Self, <Self as Tr>::A)`"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: <T as Tr>::A) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("trait Tr { type A; }\ntrait Sub: Tr where Self::A: Clone {}\nfn t<T: Sub>(v: T::A) -> impl Clone { v }\n", Some((3, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((3, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Sync where T::Item: Send { v }\n", Some((1, "`<T as Iterator>::Item` cannot be shared between threads safely")), Some((1, "`<T as Iterator>::Item` cannot be shared between threads safely"))),
+        ("trait Tr { type A: Send; }\nfn t<T: Tr>(v: T::A) -> impl Sync { v }\n", Some((2, "`<T as Tr>::A` cannot be shared between threads safely")), Some((2, "`<T as Tr>::A` cannot be shared between threads safely"))),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Copy where T::Item: Clone { v }\n", Some((1, "the trait bound `Vec<<T as Iterator>::Item>: Copy` is not satisfied")), Some((1, "the trait bound `Vec<<T as Iterator>::Item>: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: T::A) -> impl Copy where T::A: Clone { v }\n", Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied"))),
+        ("trait Tr { type A; }\ntrait Sub: Tr {}\nfn t<T: Sub>(v: T::A) -> impl Clone { v }\n", Some((3, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((3, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("trait Tr { type A: Clone; }\nfn t<T: Tr>(v: (T::A, T)) -> impl Clone { v }\n", Some((2, "the trait bound `T: Clone` is not satisfied in `(<T as Tr>::A, T)`")), Some((2, "the trait bound `T: Clone` is not satisfied in `(<T as Tr>::A, T)`"))),
+        ("trait Tr { type A; }\nfn t<T: Tr<A: Clone>>(v: T::A) -> impl Copy { v }\n", Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Copy` is not satisfied"))),
+        ("trait Tr { type A: PartialOrd; }\nfn t<T: Tr>(v: T::A) -> impl Ord { v }\n", Some((2, "the trait bound `<T as Tr>::A: Ord` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Ord` is not satisfied"))),
+        ("trait Tr { type A; fn get(&self) -> Self::A; }\nfn t<T: Tr>(x: &T) -> impl Clone { x.get() }\n", Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::A: Clone` is not satisfied"))),
+        ("fn t<T: Iterator>(v: Vec<T::Item>, i: T) -> impl Clone { (v, i) }\n", Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied")), Some((1, "the trait bound `<T as Iterator>::Item: Clone` is not satisfied"))),
+        ("trait Tr { type A<'a>; type B; }\nfn t<T: Tr>(v: T::B) -> impl Clone { v }\n", Some((2, "the trait bound `<T as Tr>::B: Clone` is not satisfied")), Some((2, "the trait bound `<T as Tr>::B: Clone` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part201_hidden_types_of_associated_types_that_meet_the_bounds() {
+    // The other side of the test above: bounds of the declaration (`type A: Copy` of Clone), the fn's where clauses
+    // (`where <T as Iterator>::Item: Clone`), associated type bounds (`T: Iterator<Item: Clone>`), bindings that
+    // normalize (`T: Tr<A = u8>`, `trait Sub: Tr<A = u8>`), supertraits' declarations and a trait's where clause on
+    // its own associated type. Each accepted, as by rustc 1.97
+    part118_cases(&[
+        ("trait Tr { type A: Copy; }\nfn t<T: Tr>(v: Vec<T::A>) -> impl Clone { v }\n", None, None),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Clone where T::Item: Clone { v }\n", None, None),
+        ("fn t<T: Iterator<Item = u8>>(v: T::Item) -> impl Copy { v }\n", None, None),
+        ("fn t<T: Iterator<Item: Clone>>(v: T::Item) -> impl Clone { v }\n", None, None),
+        ("trait Tr { type A; }\nfn t<T: Tr>(v: T::A) -> impl Clone where T::A: Clone { v }\n", None, None),
+        ("trait Sup { type A: Clone; }\ntrait Tr: Sup {}\nfn t<T: Tr>(v: T::A) -> impl Clone { v }\n", None, None),
+        ("trait Tr { type A: Send; }\nfn t<T: Tr>(v: T::A) -> impl Send { v }\n", None, None),
+        ("trait Tr where Self::A: Clone { type A; }\nfn t<T: Tr>(v: T::A) -> impl Clone { v }\n", None, None),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Clone where T::Item: Copy { v }\n", None, None),
+        ("trait Tr { type A: Eq; }\nfn t<T: Tr>(v: Vec<T::A>) -> impl PartialEq { v }\n", None, None),
+        ("trait Tr { type A: std::hash::Hash; }\nfn t<T: Tr>(v: Vec<T::A>) -> impl std::hash::Hash { v }\n", None, None),
+        ("trait Tr { type A; fn f(a: Self::A) -> impl Clone where Self::A: Clone { a } }\n", None, None),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Clone where <T as Iterator>::Item: Clone { v }\n", None, None),
+        ("trait Tr { type A: Clone; }\nstruct S<T>(T);\nimpl<T: Tr> S<T> { fn f(v: T::A) -> impl Clone { v } }\n", None, None),
+        ("trait Tr { type A; }\nfn t<T: Tr<A = u8>>(v: T::A) -> impl Copy { v }\n", None, None),
+        ("trait Tr { type A: Sync; }\nfn t<T: Tr>(v: &T::A) -> impl Send + '_ { v }\n", None, None),
+        ("trait Tr { type A; }\ntrait Sub: Tr<A = u8> {}\nfn t<T: Sub>(v: T::A) -> impl Copy { v }\n", None, None),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Send where T::Item: Send { v }\n", None, None),
+        ("fn t<T: Iterator>(v: Vec<T::Item>) -> impl Sync where T::Item: Sync { v }\n", None, None),
+        ("trait Tr { type A: Sync; }\nfn t<T: Tr>(v: Vec<T::A>) -> impl Sync { v }\n", None, None),
+        ("fn t<T: Iterator>(v: T::Item) -> impl Copy where <T as Iterator>::Item: Copy { v }\n", None, None),
+        ("trait Tr { type A; }\nfn t<T: Tr<A: Clone>>(v: T::A) -> impl Clone { v }\n", None, None),
+        ("trait Tr { type A: PartialOrd; }\nfn t<T: Tr>(v: T::A) -> impl PartialEq { v }\n", None, None),
+        ("trait Tr { type A: Default + Clone; }\nfn t<T: Tr>() -> impl Clone { T::A::default() }\n", None, None),
+        ("trait Tr { type A: Clone; fn get(&self) -> Self::A; }\nfn t<T: Tr>(x: &T) -> impl Clone { x.get() }\n", None, None),
+        ("trait Tr { type A<'a>: Clone where Self: 'a; fn get(&self) -> Self::A<'_>; }\nfn t<T: Tr>(x: &T) -> impl Clone + '_ { x.get() }\n", None, None),
+    ]);
+}
