@@ -1484,6 +1484,11 @@ impl Cx<'_> {
                 if let Some(f) = self.bk.frames.last_mut() {
                     f.truncate(k);
                 }
+            } else if self.bk.frames.len() == n && let Some(source) = self.bk_project_call_field(e) {
+                if let Some(frame) = self.bk.frames.last_mut() {
+                    frame.truncate(k);
+                    frame.push(source);
+                }
             } else if self.bk.frames.len() == n && self.bk_on() && self.derived_clone_of_place(e, *t).is_some() {
                 // (a derived `Clone`'s `clone()` of a place (`SignalData::clone(&lock)` of a guard, as `(**(&lock)).clone()`
                 // (derived_ufcs), signal-hook-registry): a copy of what the place holds, not its borrow. What the
@@ -8988,7 +8993,10 @@ impl Cx<'_> {
             }
             return r;
         }
-        self.call_bound(c, expected)
+        self.bk.last_call = None;
+        let result = self.call_bound(c, expected);
+        if let Ok((_, ty)) = result { self.bk_record_call_fields(c, ty); }
+        result
     }
 
     fn call_bound(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
