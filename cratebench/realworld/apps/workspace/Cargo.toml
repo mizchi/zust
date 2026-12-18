@@ -1,0 +1,18 @@
+[package]
+name = "realworld-workspace"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# (a workspace of its own, not a member of zust's: the app at the root, its model and store in ws-core, and a derive of
+# its own in ws-derive)
+[workspace]
+members = ["core", "derive"]
+
+[dependencies]
+anyhow = "=1.0.105"
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "serde"] }
+regex = "=1.13.2"
+serde_json = "=1.0.154"
+tracing = "=0.1.44"
+ws-core = { path = "core" }
