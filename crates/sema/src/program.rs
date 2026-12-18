@@ -2761,7 +2761,12 @@ impl Insts {
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
                 // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
                 // where_clause_meets_impl)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param) {
+                // (but not the `T: Clone` of the prelude's Cow of a sized type (`__CowSized<T>`), which stands for std's
+                // `B: ToOwned` (std's `impl<T: Clone> ToOwned for T`): a placeholder bounded by ToOwned meets it, `u.clone()`
+                // of `u: &Cow<'a, S>` with `S: ToOwned + ?Sized`)
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                    && !(tr.trim() == "Clone" && prog.cow_sized_clone_by_to_owned(b.self_ty, t))
+                {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
                 // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
@@ -17690,6 +17695,18 @@ impl Program {
     /// What a placeholder's associated type is of: (the placeholder, the bound whose trait declares it, its name)
     pub fn assoc_placeholder_of(&self, s: u32) -> Option<(u32, String, String)> {
         self.structs.assoc_placeholders.lock().unwrap().1.get(&s).cloned()
+    }
+
+    /// Whether self_ty, the self type of an impl a bound of whose is asked, is the prelude's Cow of a sized type
+    /// (`__CowSized<T>`) and t a placeholder bounded by ToOwned: the impl's `T: Clone` stands for std's `B: ToOwned`
+    #[cold]
+    pub fn cow_sized_clone_by_to_owned(&self, self_ty: Option<Ty>, t: Ty) -> bool {
+        let (Some(Ty::Struct(s)), Ty::Struct(sid)) = (self_ty, t) else { return false };
+        self.cow_sized_base == Some(self.base_of(s))
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| {
+                let head = b.split('<').next().unwrap_or(b).trim();
+                head.path_tail().unwrap_or(head) == "ToOwned"
+            }))
     }
 
     /// Whether the associated type `name` of the trait a bound names as written (`b`, `Tr<'a>`, assoc_placeholder_of's)

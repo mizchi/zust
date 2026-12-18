@@ -20542,6 +20542,31 @@ fn part202_closure_arguments_and_qualified_where_clauses_of_placeholders() {
 }
 
 #[test]
+fn part202_cows_of_parameters_bounded_by_to_owned() {
+    // A Cow of a type parameter bounded by ToOwned (`Cow<'a, S>` with `S: ToOwned + ?Sized`) clones, and makes its owned
+    // value, by the bound alone: std's `impl<B: ?Sized + ToOwned> Clone for Cow<'_, B>` asks no `S: Clone` (nu-ansi-term's
+    // `Self::Link { url: u.clone() }`). The type parameter itself still has no Clone: a derived Clone of a struct
+    // holding the Cow asks `S: Clone`, so `w.clone()` of `w: &W<S>` clones the reference (E0308). Each as rustc 1.97
+    part118_cases(&[
+        ("use std::borrow::Cow;\nfn f<'a, S: 'a + ToOwned + ?Sized>(u: &Cow<'a, S>) -> Cow<'a, S> { u.clone() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + ?Sized>(u: Cow<'a, S>) -> Cow<'a, S> { u.clone() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned>(u: &Cow<'a, S>) -> Cow<'a, S> { u.clone() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + ?Sized>(u: &Cow<'a, S>) -> Cow<'a, S> { Clone::clone(u) }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + ?Sized>(u: &Cow<'a, S>) -> Cow<'a, S> where S::Owned: std::fmt::Debug { u.clone() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + ?Sized>(u: Cow<'a, S>) -> S::Owned { u.into_owned() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, 'b, S: ToOwned + ?Sized>(u: &'b mut Cow<'a, S>) -> &'b mut S::Owned { u.to_mut() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned<Owned = S>>(u: &Cow<'a, S>) -> S { u.clone().into_owned() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + ?Sized + 'a>(u: Vec<Cow<'a, S>>) -> Vec<Cow<'a, S>> { u.clone() }\n", None, None),
+        ("use std::borrow::Cow;\nfn f<'a, S: ToOwned + 'a>(u: Cow<'a, S>) -> impl Clone + 'a { u }\n", None, None),
+        ("use std::borrow::Cow;\nenum E<'a, S: 'a + ToOwned + ?Sized> { T, L { url: Cow<'a, S> } }\nimpl<'a, S: 'a + ToOwned + ?Sized> Clone for E<'a, S> {\n    fn clone(&self) -> Self { match self { Self::L { url: u } => Self::L { url: u.clone() }, Self::T => Self::T } }\n}\n", None, None),
+        ("use std::borrow::Cow;\n#[derive(Clone)]\nstruct W<'a, S: ToOwned + ?Sized + 'a> { c: Cow<'a, S> }\nfn d<'a, S: ToOwned + ?Sized>(w: &W<'a, S>) -> W<'a, S> { w.clone() }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        // (an impl of the program's that asks `T: Clone` is not met by a ToOwned bound: rustc's E0599, the method's
+        // trait bounds not satisfied)
+        ("struct W<T>(T);\nimpl<T: Clone> W<T> { fn c(&self) -> T { self.0.clone() } }\nfn f<S: ToOwned>(w: &W<S>) -> S { w.c() }\n", Some((3, "Clone")), Some((3, "Clone"))),
+    ]);
+}
+
+#[test]
 fn part202_impl_trait_bounds_ask_of_parameters_bounded_by_std_traits_with_arguments() {
     // A type parameter bounded by std's traits whose supertraits give none of Copy, Clone, Debug, Default, the
     // comparison traits and Hash (`IntoIterator`, `AsRef<str>`, `Extend<u8>`, `Fn(u8) -> u8`, `From<u8>`, the
