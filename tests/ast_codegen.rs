@@ -43,15 +43,20 @@ fn private_dir(prefix: &str) -> PrivateDir {
 #[path = "common/par.rs"]
 mod par;
 
-#[test]
-fn acg_like_rustc() {
+// (in 4 parts, each a test of its own: all of it is ~250 CPU-seconds)
+mod acg_like_rustc {
+    crate::par::shards!(super::acg_like_rustc; part_1, part_2, part_3, part_4);
+}
+
+fn acg_like_rustc(part: usize, parts: usize) {
     let dir = private_dir("acg");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("tests/acg").unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
-    // (ACG_FILE=path tries just one file)
+    // (ACG_FILE=path tries just one file: in the first part)
     if let Ok(f) = std::env::var("ACG_FILE") {
         files = vec![std::path::PathBuf::from(f)];
     }
+    let files = par::part(files, part, parts);
     let bad: Vec<String> = par::par_map(&files, |p| -> Result<(), String> {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(p).unwrap();

@@ -35,9 +35,14 @@ fn main() {
     assert_eq!(output.stdout, b"ok\n");
 }
 
-#[test]
-fn inline_keeps_behavior() {
-    let dir = std::env::temp_dir().join(format!("drv2inl_{}", std::process::id()));
+// (in 4 parts, each a test of its own: all of it is ~200 CPU-seconds)
+mod inline_keeps_behavior {
+    crate::par::shards!(super::inline_keeps_behavior; part_1, part_2, part_3, part_4);
+}
+
+fn inline_keeps_behavior(part: usize, parts: usize) {
+    // (a directory of its own for each part: they run side by side in one process under cargo test)
+    let dir = std::env::temp_dir().join(format!("drv2inl_{}_{part}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut files: Vec<PathBuf> = vec![];
     for d in ["tests/probe", "examples", "tests/acg"] {
@@ -49,6 +54,7 @@ fn inline_keeps_behavior() {
         }
     }
     files.sort();
+    let files = par::part(files, part, parts);
     let results = par::par_map(&files, |p| -> Option<Result<(), String>> {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(p).unwrap();
@@ -74,5 +80,6 @@ fn inline_keeps_behavior() {
     let bad: Vec<String> = results.into_iter().filter_map(|r| r?.err()).collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(ok >= 130, "{ok}");
+    // (at least 130 programs compared in all: a share of them in each part)
+    assert!(ok >= 130 / parts, "{ok}");
 }

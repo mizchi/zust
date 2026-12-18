@@ -17,8 +17,20 @@ env:
 
 jobs:
   test:
+    # (the tests on two runners side by side, in halves of the same size: each builds the workspace and runs its half of
+    # the nextest run (`--partition slice:K/2`, every other test), and one of the checks that come after it: the first
+    # the doc tests, tests/compare.sh, bench/rt, cratebench, formal/connect and rustc's tests/ui, the second AArch64 under
+    # qemu. A test that takes minutes on every core is split in parts (`par::shards!` in tests/common/par.rs), so that
+    # each half gets half of it. On one runner the tests took ~10 of the job's ~18 minutes, more than the build, and the
+    # longest of them (cranelift_backend_matches_minclif, 7.5 minutes beside the others) ended the run alone. The
+    # tests/ui and AArch64 checks were jobs of their own that built zustc again: here they use the build of their half)
+    name: test (${{ matrix.part }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     env:
       # (the workspace's crates are built again on every run: without the crate-local ThinLTO they build in ~2/3 of
       # the time, and zustc runs ~15% slower, which the tests spend less on. bench.yml measures the release profile
@@ -58,8 +70,12 @@ jobs:
           # (the "Wait for valgrind" step waits for it: the build does not need valgrind. Nothing of the step's stdout or
           # stderr stays open in the background, or the runner waits for it before the next step)
           { scripts/ci_install_valgrind.sh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
+      # (the workspace and the test binaries in one cargo run: the test binaries build beside the longest crate of the
+      # workspace (zust-sema), and the test run builds nothing. 4m31s on 4 cores, where a build and then the test run's
+      # own build took 5m22s. The same bins as a build of the workspace alone, with the features the tests build them with)
       - name: Build
-        run: cargo build --release --workspace
+        id: build
+        run: cargo build --release --workspace --bins --tests
       - name: Wait for valgrind
         run: |
           while [ ! -s ~/valgrind-install.done ]; do sleep 1; done
@@ -67,80 +83,71 @@ jobs:
           [ "$(cat ~/valgrind-install.done)" = 0 ] || { echo "valgrind's install failed"; exit 1; }
           valgrind --version
       # (nextest runs the test binaries side by side too, where cargo test runs them one after another: 71s -> 50s
-      # on 4 cores. `cargo test` runs the same tests. .config/nextest.toml has the ci profile)
-      - name: Test
-        run: |
-          cargo nextest run --release --workspace --profile ci
-          cargo test --release --workspace --doc
+      # on 4 cores. `cargo test` runs the same tests. .config/nextest.toml has the ci profile. Each half lists every
+      # test and runs every other one: the two halves together run them all)
+      - name: Test (half ${{ matrix.part }} of 2)
+        run: cargo nextest run --release --workspace --profile ci --partition slice:${{ matrix.part }}/2
+
+      # The first half's checks. (Each one runs once the build is there, whatever the test run and the checks before it
+      # found, as when they were jobs of their own)
+      - name: Doc tests
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
+        run: cargo test --release --workspace --doc
       - name: Compare with rustc (examples)
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: tests/compare.sh
       # (bench.yml's programs: one that stops building stops the Benchmark workflow on main, as #930 did for a day)
       - name: The benchmark programs build (bench/rt)
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: |
           mkdir -p out/rt
           for f in bench/rt/*.rs; do ./target/release/zustc -O "$f" -o "out/rt/$(basename "$f" .rs)" || exit 1; done
       # (the cratebench crates' own tests, under zago test and cargo test, test by test: the crates that matched,
       # cratebench/test_passing.txt. Only their submodules are fetched)
       - name: cratebench's tests against cargo test
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: |
           git submodule update --init --depth 1 $(grep -v '^#' cratebench/test_passing.txt | sed 's|^|cratebench/vendor/|')
           python3 cratebench/test.py --check
       # (zustc's prelude, compiled by zustc, against TLA+ models: formal/connect)
       - name: Implementation against the models
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: cargo test --release --manifest-path formal/connect/Cargo.toml
-
-  rust-ui:
-    # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # (as in the test job: kache for what rustc makes, rust-cache for the registry and the tools)
-      - uses: kunobi-ninja/kache-action@v1
-        with:
-          version: v2.3.1
-          cache-executables: true
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "false"
-      - name: Install wild
-        run: command -v wild || cargo install --locked wild-linker@0.11.0
-      - name: Build zustc
-        run: cargo build --release --bin zustc
+      # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes)
       - name: Fetch rust-lang/rust tests/ui
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: python3 bench/rust_ui.py --fetch
       - name: Run tests/ui against the baseline
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check
 
-  aarch64:
-    # (`--target aarch64-unknown-linux-gnu`: the example programs built for AArch64 run under qemu as tests/expected
-    # says (tests/compare_aarch64.sh), and tests/aarch64.rs with its tools. Optional while the port is new: a failure
-    # here does not fail the run. The test job checks the AArch64 objects without qemu)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # (as in the test job: kache for what rustc makes, rust-cache for the registry and the tools)
-      - uses: kunobi-ninja/kache-action@v1
-        with:
-          version: v2.3.1
-          cache-executables: true
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "false"
+      # The second half's checks: `--target aarch64-unknown-linux-gnu`, the example programs built for AArch64 run under
+      # qemu as tests/expected says (tests/compare_aarch64.sh), and tests/aarch64.rs with its tools. Optional while the
+      # port is new: a failure here does not fail the job, and gives a warning (the last step). The test run above checks
+      # the AArch64 objects without qemu (it runs before qemu is installed)
       - name: Install qemu and an AArch64 C compiler
+        id: qemu
+        if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
+        continue-on-error: true
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - name: Build zustc
-        run: cargo build --release --bin zustc
-      - name: tests/aarch64.rs
-        run: cargo test --release --test aarch64
+      - name: tests/aarch64.rs under qemu
+        id: aarch64-tests
+        if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
+        continue-on-error: true
+        # (the workspace's test binaries as the test run built them, the one of tests/aarch64.rs run again: a build of
+        # the zustc package alone could choose its dependencies' features differently and build them again)
+        run: cargo nextest run --release --workspace --profile ci -E 'binary_id(zustc::aarch64)'
       - name: Example programs under qemu
+        id: aarch64-examples
+        if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
+        continue-on-error: true
         run: tests/compare_aarch64.sh
+      - name: AArch64 (optional)
+        if: matrix.part == 2 && !cancelled() && (steps.qemu.outcome == 'failure' || steps.aarch64-tests.outcome == 'failure' || steps.aarch64-examples.outcome == 'failure')
+        run: |
+          echo "::warning title=AArch64 (optional)::AArch64 under qemu failed (qemu ${{ steps.qemu.outcome }}, tests/aarch64.rs ${{ steps.aarch64-tests.outcome }}, examples ${{ steps.aarch64-examples.outcome }}): see those steps"
 
   docs:
     # (英語の文書と日本語訳: 組がそろっているか・記録した jev-lint の判定が今の文書のものか。API キーは要らない)

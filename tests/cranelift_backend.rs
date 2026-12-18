@@ -15,9 +15,14 @@ fn build(src: &str, out: &PathBuf, opt: bool, cl: bool) -> Result<zustc::session
     zustc::session::Session::new(o).build(src, out)
 }
 
-#[test]
-fn cranelift_backend_matches_minclif() {
-    let dir = std::env::temp_dir().join(format!("drv2cl_{}", std::process::id()));
+// (in 8 parts, each a test of its own: all of it is ~510 CPU-seconds, the most of any test)
+mod cranelift_backend_matches_minclif {
+    crate::par::shards!(super::cranelift_backend_matches_minclif; part_1, part_2, part_3, part_4, part_5, part_6, part_7, part_8);
+}
+
+fn cranelift_backend_matches_minclif(part: usize, parts: usize) {
+    // (a directory of its own for each part: they run side by side in one process under cargo test)
+    let dir = std::env::temp_dir().join(format!("drv2cl_{}_{part}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut files: Vec<PathBuf> = vec![];
     for d in ["tests/probe", "examples", "tests/acg"] {
@@ -29,6 +34,7 @@ fn cranelift_backend_matches_minclif() {
         }
     }
     files.sort();
+    let files = par::part(files, part, parts);
     // (one case per file and -O setting, on every core: a case builds with both backends and runs the two)
     let cases: Vec<(&PathBuf, bool)> = files.iter().flat_map(|p| [(p, false), (p, true)]).collect();
     let results = par::par_map(&cases, |&(p, opt)| -> Option<Result<(), String>> {
@@ -59,5 +65,6 @@ fn cranelift_backend_matches_minclif() {
     let bad: Vec<String> = results.into_iter().filter_map(|r| r?.err()).collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(ok >= 260, "{ok}");
+    // (at least 260 cases compared in all: a share of them in each part)
+    assert!(ok >= 260 / parts, "{ok}");
 }
