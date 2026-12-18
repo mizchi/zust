@@ -23814,3 +23814,127 @@ fn part226_probe_passes_over_impls_whose_bounds_fail() {
         ("use std::fmt::Display;\ntrait Tr { fn show(&self) -> String; }\nimpl<T: Display> Tr for Box<T> { fn show(&self) -> String { format!(\"[{}]\", self) } }\nstruct N;\nimpl Tr for N { fn show(&self) -> String { \"n\".into() } }\nfn use_it() { println!(\"{} {}\", Box::new(N).show(), Box::new(7).show()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part227_literal_receivers_take_the_one_impl_that_fits() {
+    // A numeric literal's receiver takes the type of the one impl of a trait of the program's that has the method, at
+    // every level a literal hides: a slice or an array of literals (`[1, 2].m()`, `vec![1].m()` with `impl M for
+    // [u8]`), a `&mut [_]` (`impl M for &mut [u8]`), a float (`2.5.m()` with `impl M for f32`, and f64 when both
+    // impls are there). Two impls for instances the receiver may yet be (`impl M for Vec<u8>` and `.. for Vec<u16>`)
+    // leave the literal open for a later use, and else to its default, which neither is for (E0277 at the call). A
+    // `&self` method of `impl M for &mut [u8]` at a receiver of that type takes the reference to it. Each as rustc 1.97
+    part118_cases(&[
+        // (g1 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { *self as u32 + 1 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p02)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8; 2] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = [1, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p03)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p04)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for Vec<u8> { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p05)
+        ("trait M { fn m(self) -> u32; }\nimpl<I: Iterator<Item = u8>> M for I { fn m(self) -> u32 { self.map(|d| d as u32).sum() } }\nfn run() { let xs = vec![1, 2, 3]; println!(\"{}\", xs.into_iter().m()); }\n", None, None),
+        // (g1 p06)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&mut self) -> usize { self.len() } }\nfn run() { let mut b = [0; 4]; let mut w: &mut [_] = &mut b; println!(\"{}\", w.m()); }\n", None, None),
+        // (g1 p07)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u32; 0] {}\nfn run() { let p = [0; 0]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g1 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for (u8, u16) { fn m(&self) -> u32 { self.0 as u32 + self.1 as u32 } }\nfn run() { let t = (1, 2); println!(\"{}\", t.m()); }\n", None, None),
+        // (g1 p09)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u64> { fn m(&self) -> u32 { 7 } }\nfn run() { let o = Some(4); println!(\"{}\", o.m()); }\n", None, None),
+        // (g1 p10)
+        ("struct W<T>(T);\ntrait M { fn m(&self) -> u32; }\nimpl M for W<u16> { fn m(&self) -> u32 { self.0 as u32 } }\nfn run() { let w = W(9); println!(\"{}\", w.m()); }\n", None, None),
+        // (g1 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nimpl M for i32 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p13)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 2.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 5.m()); }\n", None, None),
+        // (g1 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for &[u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = [1, 2]; let s: &[_] = &v; println!(\"{}\", s.m()); }\n", None, None),
+        // (g1 p16)
+        ("trait M { fn m(self) -> u32; }\nimpl M for u8 { fn m(self) -> u32 { self as u32 * 2 } }\nfn run() { let x = 21; let y = x; println!(\"{} {}\", x.m(), y); }\n", None, None),
+        // (g1 p17)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = [1, 2, 3]; println!(\"{}\", v[..].m()); }\n", None, None),
+        // (g2 p01)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32; 0] { fn m(&self) -> usize { 3 } }\nfn run() { let p = [0; 0]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p02)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u32; 2] {}\nfn run() { let p = [0; 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p03)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u8; 2] {}\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p04)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u8] {}\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p05)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8] { fn m(&self) -> usize { self.len() } }\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p06)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u16] { fn m(&self) -> u32 { self.iter().map(|&x| x as u32).sum() } }\nfn run() { let v = vec![300, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p07)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u16] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = vec![1, 2]; let r = &v; println!(\"{}\", r.m()); }\n", None, None),
+        // (g2 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for &[u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let a = [1, 2, 3]; let s = &a[..]; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p09)
+        ("trait M { fn m(self) -> u32; }\nimpl M for &[u8] { fn m(self) -> u32 { self.len() as u32 } }\nfn run() { let a = [1, 2, 3]; let s: &[_] = &a; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p10)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl M for [u8] { fn m(&mut self) -> usize { self[0] = 9; self.len() } }\nfn run() { let mut b = [0; 4]; let w: &mut [_] = &mut b; println!(\"{}\", w.m()); }\n", None, None),
+        // (g2 p11)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 2.5.m()); }\n", None, None),
+        // (g2 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { (*self * 2.0) as u32 } }\nfn run() { let x = 1.5; let y = x; println!(\"{} {}\", x.m(), y); }\n", None, None),
+        // (g2 p13)
+        ("trait M { fn m(&self) -> u32 { 4 } }\nimpl M for f32 {}\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g2 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nimpl M for f64 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g2 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [f32] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = vec![1.0, 2.0]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p16)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [f32; 2] { fn m(&self) -> u32 { (self[0] + self[1]) as u32 } }\nfn run() { let v = [1.5, 2.5]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p17)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; let n = v.m(); let w: Vec<u32> = v; println!(\"{} {}\", n, w.len()); }\n", None, None),
+        // (g2 p18)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nimpl M for [u8] { fn m(&self) -> usize { self.len() + 10 } }\nfn run() { let v: Vec<u8> = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p19)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for Vec<u32> { fn m(&self) -> usize { self.len() } }\nimpl M for [u8] { fn m(&self) -> usize { self.len() + 10 } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p20)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8; 3] { fn m(&self) -> usize { 3 } }\nimpl M for [u16] { fn m(&self) -> usize { 10 } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); }\n", None, None),
+        // (g2 p21)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; let s = &v[..]; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p24)
+        ("trait M { fn m(&self) -> usize; }\nimpl<const N: usize> M for [u8; N] { fn m(&self) -> usize { N } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); }\n", None, None),
+        // (g3 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nimpl M for [i32] { fn m(&self) -> u32 { 2 } }\nfn run() { println!(\"{}\", [1, 2].m()); }\n", None, None),
+        // (g3 p02)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nimpl M for f64 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g3 p03)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 2.0; println!(\"{}\", x.m()); let y: f64 = x; println!(\"{}\", y); }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        // (g3 p04)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { (*self * 2.0) as u32 } }\nfn run() { let x = 2.5; println!(\"{}\", x.m()); println!(\"{}\", x / 2.0); }\n", None, None),
+        // (g3 p05)
+        ("trait M { fn m(&self) -> usize { 7 } }\nimpl M for [u16] {}\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); println!(\"{}\", v[0] + 65535); }\n", None, None),
+        // (g3 p06)
+        ("trait M { fn m(&self) -> usize; }\nimpl<T> M for [T] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); println!(\"{}\", v[0] + 1); }\n", None, None),
+        // (g3 p07)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8] { fn m(&self) -> usize { self.len() } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); println!(\"{}\", a[0] + 250); }\n", None, None),
+        // (g3 p08)
+        ("trait M { fn m(self) -> usize; }\nimpl M for &[u8] { fn m(self) -> usize { self.len() } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", (&a[..]).m()); }\n", None, None),
+        // (g3 p10)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl M for [u8] { fn m(&mut self) -> usize { self[0] = 9; self.len() } }\nfn run() { let mut a = [1, 2]; println!(\"{}\", a.m()); println!(\"{:?}\", a); }\n", None, None),
+        // (g3 p11)
+        ("trait M { fn m(&self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&self) -> usize { self.len() + self[1] as usize } }\nfn run() { let mut b = [0, 5]; let w = &mut b[..]; println!(\"{}\", w.m()); }\n", None, None),
+        // (g3 p12)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&mut self) -> usize { self[0] = 4; self.len() } }\nfn run() { let mut b = [0u8, 5]; let mut w: &mut [u8] = &mut b; println!(\"{}\", w.m()); println!(\"{:?}\", b); }\n", None, None),
+        // (g3 p13)
+        ("trait M { fn reverse(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn reverse(&mut self) -> usize { 99 } }\nfn run() { let mut b = [1u8, 2]; let w: &mut [u8] = &mut b; w.reverse(); println!(\"{:?}\", b); }\n", None, None),
+        // (g3 p14)
+        ("trait M { fn len(&self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn len(&self) -> usize { 99 } }\nfn run() { let mut b = [1u8, 2]; let w: &mut [u8] = &mut b; println!(\"{}\", w.len()); }\n", None, None),
+        // (g3 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Vec<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for Vec<i32> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g3 p17)
+        ("trait M { fn m(&self) -> u32; }\nstruct W<T>(T);\nimpl M for W<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for W<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = W(1); println!(\"{}\", v.m()); let _x: u16 = v.0; }\n", None, None),
+        // (g3 p18)
+        ("use std::io::Read;\nfn run() { let mut c = std::io::Cursor::new(vec![1u8, 2, 3]); let mut b = [0; 2]; let n = c.read(&mut b).unwrap(); println!(\"{} {:?}\", n, b); }\n", None, None),
+        // (g3 p19)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f64 { fn m(&self) -> u32 { 3 } }\nfn run() { println!(\"{}\", 2.0.m()); let x = 1.0; println!(\"{}\", x.m()); }\n", None, None),
+        // (g3 p21)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [f32] { fn m(&self) -> usize { self.len() } }\nfn run() { let a = [1.0, 2.0]; println!(\"{}\", a.m()); let s: f32 = a[0]; println!(\"{}\", s); }\n", None, None),
+    ]);
+}

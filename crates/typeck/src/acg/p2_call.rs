@@ -8412,13 +8412,18 @@ impl Cx<'_> {
         // (not one of a name the slice has a `&self` method of its own: `s.iter()` is the slice's, as rustc picks it
         // first. One with `&mut self`, `s.reverse()`, is reached only by the `&mut` autoref, after the trait's method,
         // whose self is the receiver as it is)
-        if let Ty::Ref(false, Ty::Slice(_)) = t {
+        // (and `impl Tr for &mut [T]`'s, of the same name, at a receiver of type &mut [T]: there the slice's `&mut self`
+        // method, `w.reverse()`, comes first, at the probe's by-value step, and a `&self` one, `w.len()`, after the trait's)
+        if let Ty::Ref(mutable, Ty::Slice(_)) = t {
             let f = format!("__slice::__ref_{method}");
             let st = self.strip_refs(t);
-            let inherent_first = crate::program::Program::std_inherent(st, method) && !crate::program::Program::mut_self_inherent(st, method);
+            let inherent_first = crate::program::Program::std_inherent(st, method) && mutable == crate::program::Program::mut_self_inherent(st, method);
             // (not one that takes the receiver by reference, `impl Read for &[u8]`'s `read(&mut self)`, when a trait's
             // default method for `&[T]` takes it as it is: object's `ReadRef::read(self)`, an earlier probe step)
-            let own = self.prog.index.get(&f).copied().filter(|_| !inherent_first);
+            let own = self.prog.index.get(&f).copied().filter(|_| !inherent_first).filter(|&id| {
+                !mutable || !self.prog.overloads.contains_key(&f)
+                    && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(true, Ty::Slice(_))) | Ty::Ref(true, Ty::Slice(_))))
+            });
             let by_value_default = own
                 .filter(|&id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))))
                 .filter(|_| self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method))
