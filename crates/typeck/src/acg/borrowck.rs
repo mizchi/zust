@@ -5251,6 +5251,65 @@ impl Cx<'_> {
         named || elided
     }
 
+    /// A receiver bound fixes the method's associated result for every
+    /// lifetime of its borrowed argument. Only the argument's contents
+    /// can flow to that result, independently of its outer borrow.
+    #[cold]
+    pub(crate) fn bk_hrtb_argument_apart(&self, id: u32) -> Option<()> {
+        use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+        use crate::program::PathTail;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let trait_name = sig.impl_trait.as_deref().or(sig.trait_of.as_deref())?;
+        if prog.trait_parameters(trait_name).len() != 1 || self.bound_call == 0 {
+            return None;
+        }
+        let Expr::MethodCall(receiver, method, ..) = (unsafe { &*(self.bound_call as *const Expr) }) else {
+            return None;
+        };
+        let Ty::Param(receiver_index) = self.strip_refs(self.gen_ty(receiver, 0)?) else {
+            return None;
+        };
+        let root = &prog.sigs[self.root as usize];
+        let (_, bounds) = root.generics.get(receiver_index as usize)?;
+        let mut candidates = bounds.iter().filter(|bound| {
+            bound.split('<').next().is_some_and(|name| name.trim() == trait_name)
+        });
+        let bound = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let parsed = crate::parse::parse_file(&format!("type __Bound = impl {bound};")).ok()?;
+        let ItemKind::Type(_, _, _, Some(PTy::Impl(bounds))) = &parsed.items.first()?.kind else { return None };
+        let [Bound::Trait(false, path)] = bounds.as_slice() else { return None };
+        let [GArg::Ty(PTy::Ref(Some(lifetime), false, _)), GArg::Bind(member, PTy::Path(None, output))]
+            = path.segs.last()?.args.as_slice() else { return None };
+        if lifetime == "'static" || lifetime == "'_"
+            || root.regions.as_deref().is_some_and(|regions| regions.lts.contains(lifetime))
+            || output.global || output.segs.len() != 1 || !output.segs[0].args.is_empty()
+            || !root.generics.iter().any(|(name, _)| *name == output.segs[0].name)
+        {
+            return None;
+        }
+        let declaration = prog.traits.get(trait_name)?.iter().find(|&&id| {
+            prog.names[id as usize].path_tail() == Some(method.as_str())
+        })?;
+        let declaration = &prog.sigs[*declaration as usize];
+        if !matches!(declaration.params.as_slice(), [Ty::Ref(_, Ty::Param(0)), Ty::Param(1)]) {
+            return None;
+        }
+        let Ty::Assoc(projection) = declaration.ret else { return None };
+        let (projected, _) = crate::ast_types::split_trait_assoc(&projection.name);
+        if projection.base == Ty::Param(0) && projected == member {
+            return Some(());
+        }
+        // Trait arguments can also be retained with the projection.
+        let (owner, projected) = projection.name.strip_prefix(crate::ast_types::TARGS_PREFIX)?.split_once('#')?;
+        let Ty::Struct(tuple) = projection.base else { return None };
+        (owner == trait_name && projected == member && prog.is_tuple(tuple)
+            && prog.structs[tuple as usize].args == [Ty::Param(0), Ty::Param(1)]).then_some(())
+    }
+
     /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
     /// a type parameter the result's type names (`fn id<T>(t: T) -> T`, `fn new(t: T) -> W<T>`, the prelude's
     /// `Mutex::new`), whose regions are the argument's. Not through a reference or a pointer, whose referent the
