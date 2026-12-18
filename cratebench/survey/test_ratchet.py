@@ -122,17 +122,34 @@ class WasmSurveyTests(unittest.TestCase):
 
 
 class NativeMacroSurveyTests(unittest.TestCase):
-    def test_native_compiler_panic_is_visible_in_fixes(self):
+    def test_native_compiler_panic_counts_once_in_reports(self):
         message = "thread 'main' panicked at src/compiler.rs:1:2:\ncompiler invariant\nbacktrace note"
+        profile = row("sample") | dict(rank=1, downloads=42, kind="proc-macro", category="other")
+        result = survey.base(profile, probe="native-proc-macro")
+        packages = {}
         with TemporaryDirectory() as work:
-            profile = row("sample") | dict(rank=1, downloads=42, kind="proc-macro", probe="native-proc-macro")
-            with patch.object(survey, "sh", return_value=(101, "", message, 0)):
-                survey.probe_macro_consumer(profile, Path(work), 1, profile, "sample")
-        self.assertEqual(profile["status"], "panic")
-        self.assertIn("compiler invariant", profile["first_error"])
-        fixes = survey.fixes(dict(crates={"sample": profile}, packages={}))
-        self.assertIn("compiler invariant", fixes[0]["example"])
-        self.assertEqual(fixes[0]["alone"], ["sample"])
+            package = dict(id="sample", name="sample", version="1.0.0", source="registry",
+                           targets=[dict(name="sample", kind=["proc-macro"])], manifest_path=f"{work}/Cargo.toml")
+            metadata = dict(packages=[package], resolve=dict(root="probe", nodes=[
+                dict(id="probe", deps=[dict(pkg="sample", dep_kinds=[dict(kind=None)])]),
+                dict(id="sample", deps=[]),
+            ]))
+            with patch.object(survey, "sh", side_effect=[
+                (0, json.dumps(metadata), "", 0), (101, "", message, 0),
+            ]):
+                survey.probe_in(profile, Path(work), work, 1, False, result, packages)
+        self.assertEqual(result["status"], "panic")
+        self.assertIn("compiler invariant", result["first_error"])
+        report = dict(crates={"sample": result}, packages=packages)
+        self.assertEqual(survey.summarize(report)["n_err"], 1)
+        [(kind, counts)] = survey.kinds(report)
+        self.assertIn("compiler invariant", kind)
+        self.assertEqual(counts["errors"], 1)
+        for package_errors in (packages, {}):
+            [fix] = survey.fixes(dict(report, packages=package_errors))
+            self.assertIn("compiler invariant", fix["example"])
+            self.assertEqual(fix["errors"], 1)
+            self.assertEqual(fix["alone"], ["sample"])
 
     def test_consumer_requires_a_native_worker_and_successful_execution(self):
         cases = [

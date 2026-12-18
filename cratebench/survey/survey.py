@@ -505,13 +505,15 @@ def probe(r, work, jobs, tests):
     return out, packages
 
 def probe_macro_consumer(r, d, jobs, out, worker):
+    """Build and run a consumer, returning the full diagnostic if the compiler panics."""
     target_dir = d / "target"
     code, _, err, _ = sh([ZAGO, "build", "--offline", "--locked", "--time", "--proc-macro-compiler", "zustc",
                           "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)})
     (d / "build.log").write_text(err)
     if panic := panic_of(code, err):
-        out.update(status="panic", first_error=short(panic, [str(d)])[:300], errors=1)
-        return
+        diagnostic = short(panic, [str(d)])
+        out.update(status="panic", first_error=diagnostic[:300], errors=1)
+        return diagnostic
     if code != 0:
         first = next((line for line in err.splitlines() if line.startswith("error")),
                      (err.strip().splitlines() or [f"zago build exited with {code}"])[-1])
@@ -550,7 +552,9 @@ def probe_in(r, d, work, jobs, tests, out, packages):
             out.update(status="survey-error", first_error=f"{name} has no proc-macro target")
             return
         out["graph"] = len(graph(meta, include_proc_macros=True))
-        probe_macro_consumer(r, d, jobs, out, worker.replace("-", "_"))
+        if diagnostic := probe_macro_consumer(r, d, jobs, out, worker.replace("-", "_")):
+            packages[f'{name} {r["version"]}'] = dict(name=name, version=r["version"], lines=out["lines"],
+                                                      errors=[diagnostic], unchecked=None)
         return
     if worker:
         out.update(kind="proc-macro", status="skipped")
@@ -982,22 +986,25 @@ def fixes(res):
             pkg_fixes.setdefault(k, set()).add(key)
     for c in sorted(s["C"], key=lambda c: c["rank"]):
         need = set()
-        native_panic = c["status"] == "panic" and c.get("probe") == "native-proc-macro"
+        package = f'{c["name"]} {c["version"]}'
+        # Older reports kept native panics only on the profile row.
+        native_panic = (c["status"] == "panic" and c.get("probe") == "native-proc-macro"
+                        and not any(e.startswith(c["first_error"]) for e in s["with_err"].get(package, {}).get("errors", [])))
         if native_panic or c["status"] in ("graph-fail", "build-fail", "runtime-fail", "timeout"):
             # (the message without its envelope: the dependency's name, zago's probe name, so that one error in
             #  several probes is one fix; the package it names, or the crate's own, for the name's class)
             m = BUILD_ENVELOPE.match(c["first_error"])
             msg = c["first_error"][m.end():]
-            pkg = m.group("pkg") or f'{c["name"]} {c["version"]}'
+            pkg = m.group("pkg") or package
             key, num, closed = fix_of(msg, pkg, known)
             if num is None and closed is None and c["status"] == "build-fail":
                 key = "build: " + key
             g = entry(key, num, closed, f'{c["id"]}: {c["first_error"]}')
-            g["packages"].add(f'{c["name"]} {c["version"]}')
+            g["packages"].add(package)
             g["errors"] += 1
             need.add(key)
         elif c["status"] in ("errors", "blocked", "panic"):
-            for p in [f'{c["name"]} {c["version"]}'] + list(c.get("blocked_by") or []):
+            for p in [package, *(c.get("blocked_by") or [])]:
                 need |= pkg_fixes.get(p, set())
         for key in need:
             F[key]["score"] += c["downloads"] / len(need)
