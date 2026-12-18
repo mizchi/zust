@@ -9439,6 +9439,14 @@ impl Program {
     /// bounds on the associated type, just as the projection itself does.
     fn apply_projected_self_bounds(&self, items: &[SrcItem], sums: &mut [Summary], projected_impls: &[usize]) -> R<()> {
         let mut projected = FxMap::default();
+        // (the marker and auto supertraits the program's traits declare (`trait Partial<X>: Copy + Send`), not yet
+        // recorded)
+        let markers: FxMap<String, Vec<String>> = sums.iter().filter_map(|sm| {
+            let tr = sm.trait_decl.as_deref()?;
+            let ms: Vec<String> = sm.trait_generics.iter().filter(|g| g.0 == "#marker_supers" || g.0 == "#auto_supers")
+                .flat_map(|g| g.1.iter().cloned()).collect();
+            (!ms.is_empty()).then(|| (tr.to_string(), ms))
+        }).collect();
         for &index in projected_impls {
             let summary = &mut sums[index];
             let Some(name) = summary.impl_self.as_ref() else { continue };
@@ -9451,6 +9459,23 @@ impl Program {
                     }
                     if let Some(bounds) = self.assoc_bounds_of(&owner, &member) {
                         inherited.extend(bounds.iter().filter(|b| b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).cloned());
+                        // (and the supertraits their traits name: `type Assoc: Partial<Self>` with `trait Partial<X>: Copy`
+                        // gives the projection Copy)
+                        let mut todo: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
+                        let mut seen = todo.clone();
+                        while let Some(tr) = todo.pop() {
+                            for sup in self.trait_supers.get(tr).into_iter().flatten().chain(markers.get(tr).into_iter().flatten()) {
+                                let sup = sup.split('<').next().unwrap_or(sup).trim();
+                                if seen.contains(&sup) {
+                                    continue;
+                                }
+                                seen.push(sup);
+                                todo.push(sup);
+                                if sup.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                                    inherited.push(sup.to_string());
+                                }
+                            }
+                        }
                     } else if self.trait_decls.contains(&owner) {
                         return Err(format!("{}:1: associated type `{member}` not found in trait `{owner}` (E0220)", items[index].line));
                     }

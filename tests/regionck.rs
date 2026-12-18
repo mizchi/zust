@@ -21986,3 +21986,125 @@ fn part208_object_types_shown_as_rustc() {
         ("trait Foo {}\ntrait Bar {}\nimpl Foo for dyn Bar + Send {}\n", None, None),
     ]);
 }
+
+#[test]
+fn part209_impls_for_projected_self_types() {
+    // An impl for a projection (`impl<T> Partial<T> for T::Assoc where T: Complete`) has what the trait's bounds on
+    // the associated type give it, and the supertraits of their traits (`type Assoc: Partial<Self>` with `trait
+    // Partial<X>: Copy + Send` gives Copy and Send), as rustc 1.97 proves the impl's supertraits; what the bounds do
+    // not give is E0277. An associated type's value against a bound that writes Self is shown with Self as the impl's
+    // type (`T: Partial<T>`)
+    part118_cases(&[
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\nimpl<T: Copy> Complete for T { type Assoc = T; }\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\nimpl<T> Complete for T { type Assoc = T; }\n", Some((4, "the trait bound `T: Partial<T>` is not satisfied")), Some((4, "the trait bound `T: Partial<T>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for <T as Complete>::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T: Complete> Partial<T> for T::Assoc {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Clone {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Base {}\npub trait Partial<X: ?Sized>: Base {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Base: Copy {}\npub trait Partial<X: ?Sized>: Base {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Base<X: ?Sized>: Copy {}\npub trait Partial<X: ?Sized>: Base<X> {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Base<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self> + Copy; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy + Send {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Copy; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Other: Copy {}\npub trait Complete { type Assoc: Other; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Clone {}\npub trait Complete { type Assoc: Copy; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Other: Partial<u8> {}\npub trait Complete { type Assoc: Other; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Sup { type Assoc: Partial<Self>; }\npub trait Complete: Sup {}\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", Some((3, "the trait bound `__ZustImplSelf: Copy` is not satisfied")), Some((3, "the trait bound `__ZustImplSelf: Copy` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Other {}\npub trait Complete { type Assoc: Other; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", Some((4, "the trait bound `__ZustImplSelf: Copy` is not satisfied")), Some((4, "the trait bound `__ZustImplSelf: Copy` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Clone; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", Some((3, "the trait bound `__ZustImplSelf: Copy` is not satisfied")), Some((3, "the trait bound `__ZustImplSelf: Copy` is not satisfied"))),
+        ("pub trait Base {}\npub trait Partial<X: ?Sized>: Base {}\npub trait Complete { type Assoc; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", Some((4, "the trait bound `__ZustImplSelf: Base` is not satisfied")), Some((4, "the trait bound `__ZustImplSelf: Base` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized>: Copy + Send {}\npub trait Complete { type Assoc: Copy; }\nimpl<T> Partial<T> for T::Assoc where T: Complete {}\n", Some((3, "`__ZustImplSelf` cannot be sent between threads safely")), Some((3, "`__ZustImplSelf` cannot be sent between threads safely"))),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\npub trait Other { type Assoc; }\nimpl<T> Partial<T> for <T as Other>::Assoc where T: Other {}\n", Some((4, "the trait bound `__ZustImplSelf: Copy` is not satisfied")), Some((4, "the trait bound `__ZustImplSelf: Copy` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Complete for T { type Assoc = T; }\n", Some((3, "the trait bound `T: Partial<T>` is not satisfied")), Some((3, "the trait bound `T: Partial<T>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T {}\nimpl<T> Complete for T { type Assoc = T; }\n", None, None),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nstruct S;\nimpl Complete for S { type Assoc = u8; }\n", Some((4, "the trait bound `u8: Partial<S>` is not satisfied")), Some((4, "the trait bound `u8: Partial<S>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nstruct S;\nimpl Partial<S> for u8 {}\nimpl Complete for S { type Assoc = u8; }\n", None, None),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nstruct S<T>(T);\nimpl<T> Complete for S<T> { type Assoc = T; }\n", Some((4, "the trait bound `T: Partial<S<T>>` is not satisfied")), Some((4, "the trait bound `T: Partial<S<T>>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nstruct S<T>(T);\nimpl<T> Partial<S<T>> for T {}\nimpl<T> Complete for S<T> { type Assoc = T; }\n", None, None),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Vec<Self>>; }\nimpl<T> Complete for T { type Assoc = T; }\n", Some((3, "the trait bound `T: Partial<Vec<T>>` is not satisfied")), Some((3, "the trait bound `T: Partial<Vec<T>>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T: Partial<T>> Complete for T { type Assoc = T; }\n", None, None),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T> Partial<T> for T {}\nimpl<T> Complete for T { type Assoc = T; }\n", Some((3, "the trait bound `T: Copy` is not satisfied")), Some((3, "the trait bound `T: Copy` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized>: Copy {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<T: Copy> Partial<T> for T {}\nimpl<T: Copy> Complete for T { type Assoc = T; }\n", None, None),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete { type Assoc: Partial<Self>; }\nimpl<'a, T> Complete for &'a T { type Assoc = T; }\n", Some((3, "the trait bound `T: Partial<&T>` is not satisfied")), Some((3, "the trait bound `T: Partial<&T>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete<U> { type Assoc: Partial<U>; }\nimpl<T, U> Complete<U> for T { type Assoc = T; }\n", Some((3, "the trait bound `T: Partial<U>` is not satisfied")), Some((3, "the trait bound `T: Partial<U>` is not satisfied"))),
+        ("pub trait Partial<X: ?Sized> {}\npub trait Complete<U> { type Assoc: Partial<(Self, U)>; }\nimpl<T, U> Complete<U> for T { type Assoc = T; }\n", Some((3, "the trait bound `T: Partial<(T, U)>` is not satisfied")), Some((3, "the trait bound `T: Partial<(T, U)>` is not satisfied"))),
+    ]);
+}
+
+#[test]
+fn part209_associated_item_names_in_bounds_and_paths() {
+    // A binding of a trait bound names one of the trait's associated types: a constant or a function of the name is
+    // rustc 1.97's "expected constant, found type" (`Trait<K = u8>`) or "expected type, found constant" (`Trait<K:
+    // Copy>`), and another name E0220, of the bound's trait (`Trait<Z: Copy>`). A type parameter's `T::Z` names an
+    // associated type of one of its bounds' traits (their supertraits too): E0220, or "expected type, found constant"
+    // where one has a constant of the name
+    part118_cases(&[
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<K = u8>>(_: T) {}\n", Some((3, "expected constant, found type")), Some((3, "expected constant, found type"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<K: Copy>>(_: T) {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a(_: impl Trait<K = u8>) {}\n", Some((3, "expected constant, found type")), Some((3, "expected constant, found type"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a(_: impl Trait<K: Copy>) {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T) where T: Trait<K = u8> {}\n", Some((3, "expected constant, found type")), Some((3, "expected constant, found type"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T) where T: Trait<K: Copy> {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<f = u8>>(_: T) {}\n", Some((3, "expected function, found type")), Some((3, "expected function, found type"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<f: Copy>>(_: T) {}\n", Some((3, "expected type, found function")), Some((3, "expected type, found function"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait U: Trait<K: Copy> {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T: Trait<K: Copy>>(T);\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<Z = u8>>(_: T) {}\n", Some((3, "associated type `Z` not found for `Trait`")), Some((3, "associated type `Z` not found for `Trait`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<Z: Copy>>(_: T) {}\n", Some((3, "associated type `Z` not found for `Trait`")), Some((3, "associated type `Z` not found for `Trait`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T) where T: Trait<Z: Copy> {}\n", Some((3, "associated type `Z` not found for `Trait`")), Some((3, "associated type `Z` not found for `Trait`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T: Trait<Z: Copy>>(T);\n", Some((3, "associated type `Z` not found for `Trait`")), Some((3, "associated type `Z` not found for `Trait`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<X = u8>>(_: T) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<X: Copy>>(_: T) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a(_: impl Trait<X: Copy>) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Other<Z: Copy>>(_: T) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Sub: Other {}\npub fn a<T: Sub<Z: Copy>>(_: T) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Iterator<Item: Copy>>(_: T) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T::Z) {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T::K) {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T::f) {}\n", Some((3, "expected type, found function")), Some((3, "expected type, found function"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>() -> T::K { loop {} }\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: Vec<T::K>) {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) where T::Z: Copy {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) where T::K: Copy {}\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T: Trait>(T::K);\n", Some((3, "expected type, found constant")), Some((3, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T: Trait>(T::Z);\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T) where T: Trait, T::Z: Copy {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) { let _x: Option<T::Z> = None; }\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a(_: T::Z) {} }\n", Some((4, "associated type `Z` not found for `T`")), Some((4, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T> S<T> where T: Trait { pub fn a(_: T::K) {} }\n", Some((4, "expected type, found constant")), Some((4, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Sub: Trait {}\npub fn a<T: Sub>(_: T::Z) {}\n", Some((4, "associated type `Z` not found for `T`")), Some((4, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Sub: Trait {}\npub fn a<T: Sub>(_: T::K) {}\n", Some((4, "expected type, found constant")), Some((4, "expected type, found constant"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Iterator>(_: T::Itm) {}\n", Some((3, "associated type `Itm` not found for `T`")), Some((3, "associated type `Itm` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T::X) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait + Other>(_: T::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) where T: Other, T::Z: Copy {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T) where T: Trait + Other, T::Z: Copy {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Sub: Other {}\npub fn a<T: Sub>(_: T::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Iterator>(_: T::Item) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: IntoIterator>(_: T::IntoIter) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Other> S<T> { pub fn a(_: T::Z) {} }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T> S<T> where T: Other { pub fn a(_: T::Z) {} }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait W { type A: Other; }\npub fn a<T: W>(_: <T::A as Other>::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) -> i32 { T::K }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait>(_: T) { T::f() }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait<X = u8> + Other>(_: T::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Trait, U: Other<Z = T>>(_: U::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Tr2 { type Z; }\npub fn a<T: Trait>(_: T) where T: Tr2 { let _x: Option<T::Z> = None; }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a(_: T::Z) where T: Other {} }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a(_: T) -> Option<T::Z> where T: Other { None } }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a(_: T::Z) where T: Copy + Other {} }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a<U: Copy>(_: T::Z, _: U) where T: Other {} }\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub struct S<T>(T);\nimpl<T: Trait> S<T> { pub fn a(_: T::Z) where T: Copy {} }\n", Some((4, "associated type `Z` not found for `T`")), Some((4, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Clone + Send>(_: T::Z) {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Clone>(_: T::Z) {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T>(_: T::Z) where T: Copy {}\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Send>(_: T::Item) {}\n", Some((3, "associated type `Item` not found for `T`")), Some((3, "associated type `Item` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Sized + Sync>(_: T) -> Option<T::Z> { None }\n", Some((3, "associated type `Z` not found for `T`")), Some((3, "associated type `Z` not found for `T`"))),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub fn a<T: Clone + Other>(_: T::Z) {}\n", None, None),
+        ("pub trait Trait { const K: i32; fn f(); type X; }\npub trait Other { type Z; }\npub trait Copy { type Z; }\npub fn a<T: Copy>(_: T::Z) {}\n", None, None),
+        ("pub trait Data { type EdgeWeight; }\npub trait Build: Data {}\npub trait Visitable { type Map; }\npub struct A<G>(G);\nimpl<G: Visitable> A<G> { pub fn t(&mut self, w: G::EdgeWeight) -> Option<G::EdgeWeight> where G: Build { let _ = w; None } }\n", None, None),
+        ("pub trait Layout { type Meta; }\npub trait SplitAt: Layout { type Elem; }\npub struct P<'a, T: ?Sized>(&'a T);\nimpl<'a, T: 'a + ?Sized + Layout> P<'a, T> { pub fn s(self) -> Option<&'a [T::Elem]> where T: SplitAt { None } }\n", None, None),
+    ]);
+}

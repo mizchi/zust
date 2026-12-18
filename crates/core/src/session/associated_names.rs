@@ -11,6 +11,7 @@ use crate::types::{Summary, Ty as ResolvedTy};
 struct TraitMembers {
     types: Vec<String>,
     constants: Vec<String>,
+    functions: Vec<String>,
     supers: Vec<(String, Option<String>)>,
 }
 
@@ -148,6 +149,10 @@ impl<'s> Check<'s> {
                 members.types.extend(summary.assoc_bounds.iter().map(|(_, name, _)| name.clone()));
                 continue;
             }
+            if let [(name, _)] = summary.fns.as_slice() {
+                members.functions.push(name.rsplit(':').next().unwrap_or(name).to_string());
+                continue;
+            }
             // Associated types with defaults do not have an entry in the summary.
             let item = &self.items[i];
             let (text, _) = super::after_attrs(&self.src[item.start..item.end]);
@@ -172,12 +177,12 @@ impl<'s> Check<'s> {
         types_only: bool,
         seen: &mut FxSet<&'a str>,
     ) -> Option<bool> {
-        let member = member.trim_start_matches("r#");
+        let member = unraw(member);
         if let Some(decl) = self.traits.get(tr) {
             let decl = decl.as_ref()?;
             let entry = decl.members.get_or_init(|| self.read_trait(decl)).as_ref()?;
             let contains =
-                |names: &[String]| names.iter().any(|name| name.trim_start_matches("r#") == member);
+                |names: &[String]| names.iter().any(|name| unraw(name) == member);
             if contains(&entry.types) || !types_only && contains(&entry.constants) {
                 return Some(true);
             }
@@ -205,6 +210,119 @@ impl<'s> Check<'s> {
     fn known(&self, tr: &str, member: &str, types_only: bool) -> bool {
         !member.is_empty()
             && self.has_member(tr, member, types_only, &mut FxSet::default()) == Some(true)
+    }
+
+    /// Whether trait tr, or one of its supertraits, declares a function of the name. None when that is not known (a
+    /// trait of std's, or a supertrait the program does not declare)
+    fn has_function<'a>(&'a self, tr: &'a str, member: &str, seen: &mut FxSet<&'a str>) -> Option<bool> {
+        let decl = self.traits.get(tr)?.as_ref()?;
+        let entry = decl.members.get_or_init(|| self.read_trait(decl)).as_ref()?;
+        if entry.functions.iter().any(|name| unraw(name) == member) {
+            return Some(true);
+        }
+        if entry.supers.is_empty() || !seen.insert(tr) {
+            return Some(false);
+        }
+        let mut complete = true;
+        for (parent, _) in &entry.supers {
+            match self.has_function(parent, member, seen) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => complete = false,
+            }
+        }
+        complete.then_some(false)
+    }
+
+    /// What a name that trait tr has no associated type of is instead: rustc's words for a constant or a function of
+    /// the name where an associated type was expected, or None
+    fn value_member(&self, tr: &str, member: &str) -> Option<&'static str> {
+        if self.has_member(tr, member, false, &mut FxSet::default()) == Some(true) {
+            return Some("constant");
+        }
+        (self.has_function(tr, member, &mut FxSet::default()) == Some(true)).then_some("function")
+    }
+
+    /// `T::Z` of a type parameter whose bounds' traits, all of them the program's or std's with their members known,
+    /// have no associated type Z (`fn f<T: Trait>(_: T::Z)`): rustc's E0220, or "expected type, found constant" where
+    /// one of them has a constant of the name (a function too). The parameter's bounds: the item's own (its
+    /// declaration and its where clauses), else the enclosing impl's or trait's with the item's where clauses on
+    /// it. None when one bound is not such a trait, or the parameter has none (projection_error's)
+    fn missing_member(&self, scope: Scope<'_>, parameter: &str, member: &str, desugared: bool) -> Option<String> {
+        if parameter == "Self" || self.shadowing {
+            return None;
+        }
+        let member = unraw(member);
+        let mut traits: Vec<String> = vec![];
+        let mut markers = false;
+        let own = scope.generics.filter(|g| g.params.iter().any(|p| matches!(p, GParam::Ty(name, ..) if name == parameter)));
+        let declared = own.into_iter().flat_map(|g| g.params.iter()).filter_map(|p| match p {
+            GParam::Ty(name, bounds, _) if name == parameter => Some(bounds),
+            _ => None,
+        });
+        // (the item's where clauses, also on an enclosing parameter: `where G: Build` on a method of
+        // `impl<G: Visitable>` (petgraph's try_add_edge) bounds G by Build as well)
+        let predicates = scope.generics.into_iter().flat_map(|g| g.preds.iter());
+        let predicates = predicates.filter_map(|(ty, bounds)| (parameter_name(ty) == Some(parameter)).then_some(bounds));
+        for bound in declared.chain(predicates).flatten() {
+            match bound {
+                Bound::Trait(true, _) => {}
+                Bound::Trait(false, path) => {
+                    let last = path.segs.last()?;
+                    if last.fn_args.is_some() {
+                        return None;
+                    }
+                    if (standard_path(&path.segs) || unqualified(path)) && self.no_assoc_std_trait(&last.name) {
+                        markers = true;
+                        continue;
+                    }
+                    traits.push(if standard_path(&path.segs) {
+                        format!("std::{}", last.name)
+                    } else if unqualified(path) {
+                        last.name.clone()
+                    } else {
+                        return None;
+                    });
+                }
+                _ => {}
+            }
+        }
+        if own.is_none() {
+            let (_, bounds) = scope.enclosing.iter().find(|(name, _)| name == parameter)?;
+            for bound in bounds {
+                if bound.starts_with('\'') || bound.starts_with('?') {
+                    continue;
+                }
+                let tr = bound.split(['<', '(']).next().unwrap_or(bound).trim();
+                // (under a binder, Fn sugar, or a path: not read)
+                if tr == "for" || bound.contains('(') || tr.contains("::") && tr.strip_prefix("std::").is_none_or(|t| t.contains("::")) {
+                    return None;
+                }
+                if self.no_assoc_std_trait(tr.strip_prefix("std::").unwrap_or(tr)) {
+                    markers = true;
+                    continue;
+                }
+                traits.push(tr.to_string());
+            }
+        }
+        if traits.is_empty() && !markers || traits.iter().any(|tr| self.has_member(tr, member, true, &mut FxSet::default()) != Some(false)) {
+            return None;
+        }
+        // (of a bound's associated type bound, `T: Trait<Z: Copy>`, which the parser made `T::Z: Copy`: the trait's)
+        let owner = match traits.as_slice() {
+            [tr] if desugared => display(tr.strip_prefix("std::").unwrap_or(tr)).to_string(),
+            _ => parameter.to_string(),
+        };
+        Some(match traits.iter().find_map(|tr| self.value_member(tr, member)) {
+            Some(kind) => format!("expected type, found {kind}"),
+            None => format!("associated type `{}` not found for `{owner}` (E0220)", display(member)),
+        })
+    }
+
+    /// Whether name is one of std's traits without associated items of a type, which a parameter's bound by it adds no
+    /// member to (`T: Copy`): not the program's own trait of the name
+    fn no_assoc_std_trait(&self, name: &str) -> bool {
+        matches!(name, "Copy" | "Clone" | "Send" | "Sync" | "Sized" | "Unpin") && !self.traits.contains_key(name)
     }
 
     fn has_super_member<'a>(
@@ -305,7 +423,7 @@ impl<'s> Check<'s> {
         };
         if let Some(Some(decl)) = local {
             let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
-            let defines = members.types.iter().any(|name| name.trim_start_matches("r#") == member);
+            let defines = members.types.iter().any(|name| unraw(name) == member);
             let mut supers = members.supers.iter()
                 .map(|(name, written)| (name.as_str(), written.as_deref().unwrap_or(name)));
             return visit(defines, &mut supers);
@@ -334,11 +452,18 @@ impl<'s> Check<'s> {
             return true;
         }
         let tr = root.split(['<', '(']).next().unwrap_or(root).trim();
+        // (one whose trait has no associated type of the name, or is one of std's without any (`T: Clone`):
+        // missing_member's)
+        if self.has_member(tr, member, true, &mut FxSet::default()) == Some(false)
+            || self.no_assoc_std_trait(tr.strip_prefix("std::").unwrap_or(tr))
+        {
+            return true;
+        }
         let Some(Some(decl)) = self.traits.get(tr) else { return false };
         let Some(members) = decl.members.get_or_init(|| self.read_trait(decl)) else { return false };
         // A single bound is ambiguous only if its supertraits contribute more than one candidate.
         !members.supers.is_empty() && self.multiple_owners(
-            tr, false, root, None, member.trim_start_matches("r#"), &mut ProjectionCandidates::default(), 0,
+            tr, false, root, None, unraw(member), &mut ProjectionCandidates::default(), 0,
         )
     }
 
@@ -346,7 +471,7 @@ impl<'s> Check<'s> {
         if self.shadowing {
             return false;
         }
-        let member = member.trim_start_matches("r#");
+        let member = unraw(member);
         let enclosing = scope.enclosing.iter().filter(|(name, _)| name == parameter);
         let declared = scope.generics.into_iter().flat_map(|g| g.params.iter()).filter_map(|p| match p {
             GParam::Ty(name, bounds, _) if name == parameter => Some(bounds),
@@ -385,8 +510,21 @@ impl<'s> Check<'s> {
         };
         let last = path.segs.last()?;
         for arg in &last.args {
-            if let GArg::Bind(member, _) = arg {
-                if self.missing(path.global, &path.segs, member, false) {
+            if let GArg::Bind(member, value) = arg {
+                if self.missing(path.global, &path.segs, member, true) {
+                    // (a constant or a function of the name: rustc's words for what it expected instead, at the
+                    // binding's type, or at the name of one that bounds it (`Trait<K: Copy>`))
+                    let tr = if standard_path(&path.segs) { format!("std::{}", last.name) } else { last.name.clone() };
+                    if let Some(kind) = self.value_member(&tr, member) {
+                        if matches!(value, Ty::Impl(_)) && parse::bind_is_bound(last, member) {
+                            return Some(Error::new(path.pos, member, format!("expected type, found {kind}")));
+                        }
+                        let at = match value {
+                            Ty::Path(None, p) if !p.global && p.segs.first().is_some_and(|s| s.name != *member) => p.segs[0].name.as_str(),
+                            _ => member.as_str(),
+                        };
+                        return Some(Error::new(path.pos, at, format!("expected {kind}, found type")));
+                    }
                     return Some(Error::new(
                         path.pos,
                         member,
@@ -452,6 +590,9 @@ impl<'s> Check<'s> {
                     }
                     if self.ambiguous(scope, base, &member.name) {
                         return Some(Error::new(path.pos, &member.name, format!("ambiguous associated type `{name}` in bounds of `{base}` (E0221)")));
+                    }
+                    if q.is_none() && let Some(message) = self.missing_member(scope, base, &member.name, path.pos == Pos::default()) {
+                        return Some(Error::new(path.pos, &member.name, message));
                     }
                 }
                 if let Some(base) = q {
@@ -641,6 +782,11 @@ impl<'s> Check<'s> {
     }
 }
 
+/// A name without its raw prefix (`r#type` is `type`): a prefix test, cheaper than a pattern search
+fn unraw(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 fn display(name: &str) -> &str {
     name.rsplit_once("__u_")
         .map_or_else(|| name.rsplit("__").next().unwrap_or(name), |(_, plain)| plain)
@@ -673,8 +819,7 @@ impl Error {
             .iter()
             .find_map(|&(kind, lo, hi)| {
                 (kind == 0
-                    && tail[lo..hi].trim_start_matches("r#")
-                        == self.member.trim_start_matches("r#"))
+                    && unraw(&tail[lo..hi]) == unraw(&self.member))
                 .then_some(start + lo)
             })
             .unwrap_or(start)
@@ -756,7 +901,7 @@ fn candidate<'a>(
         let (name, qualified) = angle_head(text, i);
         (prog.user_traits.contains(name) || standard_members(name).is_some())
             && unchecked_angle_binding(text, i, |member| {
-                !qualified && check().known(name, member, false)
+                !qualified && check().known(name, member, true)
             })
     })
 }
