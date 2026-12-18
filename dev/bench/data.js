@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797637128651,
+  "lastUpdate": 1797637137424,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -545872,6 +545872,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b5343e8e37c45a2a2bf5d5f3d6e2d2f4615ea646"
         },
         "date": 1797635364662,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "80212a5d03e156b46b9c617a18340f9220be8e53",
+          "message": "End higher-ranked callback argument borrows at the call (#2151)\n\n* Keep higher-ranked callback borrows out of their result\n\n* Skip higher-ranked checks on ordinary call arguments",
+          "timestamp": "2026-12-19T07:49:30+09:00",
+          "tree_id": "03b5945346f780a740c1f67550d019156f4a9384",
+          "url": "https://github.com/mizchi/zust/commit/80212a5d03e156b46b9c617a18340f9220be8e53"
+        },
+        "date": 1797637136129,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
