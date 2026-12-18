@@ -122,6 +122,18 @@ class WasmSurveyTests(unittest.TestCase):
 
 
 class NativeMacroSurveyTests(unittest.TestCase):
+    def test_native_compiler_panic_is_visible_in_fixes(self):
+        message = "thread 'main' panicked at src/compiler.rs:1:2:\ncompiler invariant\nbacktrace note"
+        with TemporaryDirectory() as work:
+            profile = row("sample") | dict(rank=1, downloads=42, kind="proc-macro", probe="native-proc-macro")
+            with patch.object(survey, "sh", return_value=(101, "", message, 0)):
+                survey.probe_macro_consumer(profile, Path(work), 1, profile, "sample")
+        self.assertEqual(profile["status"], "panic")
+        self.assertIn("compiler invariant", profile["first_error"])
+        fixes = survey.fixes(dict(crates={"sample": profile}, packages={}))
+        self.assertIn("compiler invariant", fixes[0]["example"])
+        self.assertEqual(fixes[0]["alone"], ["sample"])
+
     def test_consumer_requires_a_native_worker_and_successful_execution(self):
         cases = [
             ("proc-macro helper built by rustc", None, "build-fail"),

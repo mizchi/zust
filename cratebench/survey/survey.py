@@ -509,6 +509,9 @@ def probe_macro_consumer(r, d, jobs, out, worker):
     code, _, err, _ = sh([ZAGO, "build", "--offline", "--locked", "--time", "--proc-macro-compiler", "zustc",
                           "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)})
     (d / "build.log").write_text(err)
+    if panic := panic_of(code, err):
+        out.update(status="panic", first_error=short(panic, [str(d)])[:300], errors=1)
+        return
     if code != 0:
         first = next((line for line in err.splitlines() if line.startswith("error")),
                      (err.strip().splitlines() or [f"zago build exited with {code}"])[-1])
@@ -979,7 +982,8 @@ def fixes(res):
             pkg_fixes.setdefault(k, set()).add(key)
     for c in sorted(s["C"], key=lambda c: c["rank"]):
         need = set()
-        if c["status"] in ("graph-fail", "build-fail", "runtime-fail", "timeout"):
+        native_panic = c["status"] == "panic" and c.get("probe") == "native-proc-macro"
+        if native_panic or c["status"] in ("graph-fail", "build-fail", "runtime-fail", "timeout"):
             # (the message without its envelope: the dependency's name, zago's probe name, so that one error in
             #  several probes is one fix; the package it names, or the crate's own, for the name's class)
             m = BUILD_ENVELOPE.match(c["first_error"])
