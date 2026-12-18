@@ -86,6 +86,70 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
+    let project = Scratch::new("tokio-pinned-read");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-pinned-read"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Its AsyncRead implementation for Pin competes with Tokio's method on the pointee.
+futures-io = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["io-util"] }
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use std::io::{self, ErrorKind, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+struct Adapter<S>(S);
+
+impl<S: Unpin> Adapter<S> {
+    fn with_context<F, R>(&mut self, callback: F) -> Poll<io::Result<R>>
+    where
+        F: FnOnce(&mut Context<'_>, Pin<&mut S>) -> Poll<io::Result<R>>,
+    {
+        let mut context = Context::from_waker(Waker::noop());
+        callback(&mut context, Pin::new(&mut self.0))
+    }
+}
+
+impl<S: AsyncRead + Unpin> Read for Adapter<S> {
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        let mut buffer = ReadBuf::new(destination);
+        match self.with_context(|context, stream| stream.poll_read(context, &mut buffer)) {
+            Poll::Ready(Ok(_)) => Ok(buffer.filled().len()),
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending => Err(io::Error::from(ErrorKind::WouldBlock)),
+        }
+    }
+}
+
+fn main() {
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(&mut writer).poll_write(&mut context, b"abc"), Poll::Ready(Ok(3))));
+    let mut buffer = [0; 3];
+    println!("{:?}", Adapter(reader).read(&mut buffer));
+    println!("{buffer:?}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, error) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {error}");
+    let (ok, output, error) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{error}");
+    assert_eq!(output, "Ok(3)\n[97, 98, 99]\n");
+}
+
+#[test]
 fn primitive_try_from_resolves_a_dependency_impl() {
     let project = Scratch::new("primitive-try-from-dependency");
     project.write(&[
