@@ -21627,3 +21627,154 @@ fn part205_member_constraints_of_generic_fns() {
         ("trait Cap<'a> {}\nimpl<T> Cap<'_> for T {}\nfn t<'a, 'b, 'c, T>() -> impl Cap<'a> + Cap<'b> + Cap<'c> where 'a: 'b, 'a: 'c { &0 }\n", None, None),
     ]);
 }
+
+#[test]
+fn part206_dyn_async_fn_traits() {
+    // `dyn AsyncFn()` / `dyn AsyncFnMut()` anywhere a type is written: E0038 "the trait `AsyncFnMut` is not dyn
+    // compatible" in a signature (fn parameters and results, fields, aliases, statics, impl headers, where clauses,
+    // trait methods), the trait as written in a body (lets, turbofish, closure parameters); `dyn AsyncFnOnce(..)`
+    // E0191 for its `CallOnceFuture`, shown with its bound lifetimes renamed 'a, 'b, .. in order. At the bound's start,
+    // after the program's resolution errors. A trait of the program's own named `AsyncFn` is its own. Each as rustc 1.97
+    part118_cases(&[
+        ("fn foo(x: &dyn AsyncFn()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &dyn AsyncFnMut()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce()>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified"))),
+        ("fn foo(x: &dyn AsyncFn() -> u8) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &(dyn AsyncFn(u8) + Send)) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo() { let x: Option<&dyn AsyncFn()> = None; }", Some((1, "the trait `AsyncFn` is not dyn compatible")), Some((1, "the trait `AsyncFn` is not dyn compatible"))),
+        ("type T = dyn AsyncFn();", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("struct S { f: Box<dyn AsyncFnMut(&u8)> }", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo() -> Box<dyn AsyncFn()> { todo!() }", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &dyn std::ops::AsyncFn()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce() -> u8>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(u8, &str)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(u8, &'a str)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(u8, &'a str)` must be specified"))),
+        ("fn foo<T: AsyncFn()>(x: &T) {}", None, None),
+        ("fn foo(x: impl AsyncFn()) {}", None, None),
+        ("fn foo(x: &dyn Fn()) {}", None, None),
+        ("trait A { fn a(&self, f: &dyn AsyncFn()); }", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &mut dyn AsyncFnMut()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &dyn for<'a> AsyncFn(&'a u8)) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo() { let _ = None::<&dyn AsyncFn()>; }", Some((1, "the trait `AsyncFn` is not dyn compatible")), Some((1, "the trait `AsyncFn` is not dyn compatible"))),
+        ("static X: Option<&dyn AsyncFn()> = None;", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("const X: Option<&dyn AsyncFn()> = None;", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("struct W<T: ?Sized>(Box<T>); impl W<dyn AsyncFn()> {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo<T>() where T: Into<Box<dyn AsyncFn()>> {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("trait A { fn a() { let x: Option<&dyn AsyncFn()> = None; } }", Some((1, "the trait `AsyncFn` is not dyn compatible")), Some((1, "the trait `AsyncFn` is not dyn compatible"))),
+        ("fn foo() { let f = |x: &dyn AsyncFn()| {}; }", Some((1, "the trait `AsyncFn` is not dyn compatible")), Some((1, "the trait `AsyncFn` is not dyn compatible"))),
+        ("fn foo() { let x: Option<&(dyn AsyncFn() + Send)> = None; }", Some((1, "the trait `AsyncFn` is not dyn compatible")), Some((1, "the trait `AsyncFn` is not dyn compatible"))),
+        ("fn foo() { let x: Option<&dyn AsyncFnOnce(&u8, &mut u16)> = None; }", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a u8, &'b mut u16)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a u8, &'b mut u16)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(Vec<u8>, (u8, u16), [u8; 3])>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Vec<u8>, (u8, u16), [u8; 3])` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Vec<u8>, (u8, u16), [u8; 3])` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce() + Send>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce()` must be specified"))),
+        ("fn foo(x: Box<dyn Send + AsyncFn()>) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &dyn AsyncFnOnce(&u8, &u8) -> u8) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a u8, &'b u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a u8, &'b u8)` must be specified"))),
+        ("mod m { pub trait AsyncFn {} } use m::AsyncFn; fn foo(x: &dyn AsyncFn) {}", None, None),
+        ("fn foo(x: Box<dyn AsyncFnOnce(&'static str)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(&'static str)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(&'static str)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(&'_ u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8)` must be specified"))),
+        ("fn foo(x: Box<dyn for<'x> AsyncFnOnce(&'x u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8)` must be specified"))),
+        ("fn foo<'x>(x: Box<dyn AsyncFnOnce(&u8, &'x u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8, &'x u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a u8, &'x u8)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(fn(&u8))>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(fn(&u8))` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(fn(&u8))` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(&[u8], Option<&u8>)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a [u8], Option<&'b u8>)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a [u8], Option<&'b u8>)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(Vec<u8>,)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Vec<u8>)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Vec<u8>)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(  u8 ,u16 )>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8, u16)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8, u16)` must be specified"))),
+        ("fn foo(x: Box<dyn std::ops::AsyncFnOnce(u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(&&u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a &'b u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b> AsyncFnOnce(&'a &'b u8)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(String, std::string::String)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(String, String)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(String, String)` must be specified"))),
+        ("fn foo(x: Box<dyn Send + AsyncFnOnce(u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(u8) -> u8 + Send>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified"))),
+        ("fn foo<'a>(x: Box<dyn AsyncFnOnce(&u8, &'a u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'b> AsyncFnOnce(&'b u8, &'a u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'b> AsyncFnOnce(&'b u8, &'a u8)` must be specified"))),
+        ("fn foo(x: Box<dyn for<'b, 'c> AsyncFnOnce(&'c u8, &'b u8, &u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b, 'c> AsyncFnOnce(&'a u8, &'b u8, &'c u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a, 'b, 'c> AsyncFnOnce(&'a u8, &'b u8, &'c u8)` must be specified"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(&mut u8)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a mut u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `for<'a> AsyncFnOnce(&'a mut u8)` must be specified"))),
+        ("struct S; fn foo(x: Box<dyn AsyncFnOnce(S, (), [u8; 3], *const u8, (u8,))>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(S, (), [u8; 3], *const u8, (u8,))` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(S, (), [u8; 3], *const u8, (u8,))` must be specified"))),
+        ("fn foo() { let _: &dyn AsyncFnOnce(u8); }", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(u8)` must be specified"))),
+        ("trait AsyncFn {} fn foo(x: &dyn AsyncFn) {}", None, None),
+        ("fn foo(x: &dyn Fn() -> u8) {}", None, None),
+        ("fn foo(x: &dyn Fn(&dyn std::any::Any)) {}", None, None),
+        ("// dyn AsyncFn()\nfn foo() {}", None, None),
+        ("fn foo() { let s = \"dyn AsyncFn()\"; }", None, None),
+        ("fn foo(x: Box<dyn Fn() + Send>, y: &dyn AsyncFn()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("use std::ops::AsyncFn as F; fn foo(x: &dyn F()) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &(dyn AsyncFnMut(u8) -> u8 + Sync + Send)) {}", Some((1, "the trait `AsyncFnMut` is not dyn compatible")), Some((1, "the trait `AsyncFnMut` is not dyn compatible"))),
+        ("fn foo(x: &dyn 'static + AsyncFn()) {}", Some((1, "expected an identifier (found `'static`)")), Some((1, "expected an identifier (found `'static`)"))),
+        ("fn foo(x: Box<dyn AsyncFnOnce(Box<dyn Fn(&u8)>)>) {}", Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Box<dyn Fn(&u8)>)` must be specified")), Some((1, "the value of the associated type `CallOnceFuture` in `AsyncFnOnce(Box<dyn Fn(&u8)>)` must be specified"))),
+    ]);
+}
+
+#[test]
+fn part206_async_fn_impl_signatures() {
+    // A trait method's future result against its impl's (`async fn` or `-> impl Future<Output = T>`, both
+    // `__AsyncFut<T>`): two futures of different outputs are E0271 "expected `impl Future<Output = u8>` to be a future
+    // that resolves to `i32`, but it resolves to `u8`", a future for a concrete declaration (`Pin<Box<dyn Future>>`,
+    // `i32`) E0053, at the impl's result. Outputs that name the impl's or the trait's parameters, associated types and
+    // lifetimes are compared substituted; a result written as `impl Sized` on either side is not compared. Each as
+    // rustc 1.97
+    part118_cases(&[
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> Pin<Box<dyn Future<Output = i32> + '_>>; }\nimpl T for i32 { async fn foo(&self) -> i32 { *self } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = i32>; }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`")), Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = i32>; }\nimpl T for i32 { async fn foo(&self) -> i32 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> i32; }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`")), Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> i32; }\nimpl T for i32 { fn foo(&self) -> impl Future<Output = i32> { async { 1 } } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> i32; }\nimpl T for i32 { fn foo(&self) -> impl Future<Output = u8> { async { 1 } } }", Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`")), Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `i32`, but it resolves to `u8`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> i32; }\nimpl T for i32 { async fn foo(&self) -> i32 { 1 } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> i32; }\nimpl T for i32 { fn foo(&self) -> i32 { 1 } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> Box<dyn Future<Output = i32>>; }\nimpl T for i32 { async fn foo(&self) -> i32 { 1 } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> u8; }\nimpl T for i32 { fn foo(&self) -> impl Future<Output = u8> { async { 1 } } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo() -> Pin<Box<dyn Future<Output = ()>>>; }\nimpl T for () { async fn foo() {} }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self); }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `()`, but it resolves to `u8`")), Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `()`, but it resolves to `u8`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = ()>; }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `()`, but it resolves to `u8`")), Some((3, "expected `impl Future<Output = u8>` to be a future that resolves to `()`, but it resolves to `u8`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = ()> + Send; }\nimpl T for i32 { async fn foo(&self) {} }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = Vec<u8>>; }\nimpl T for i32 { async fn foo(&self) -> Vec<u16> { vec![] } }", Some((3, "expected `impl Future<Output = Vec<u16>>` to be a future that resolves to `Vec<u8>`, but it resolves to `Vec<u16>`")), Some((3, "expected `impl Future<Output = Vec<u16>>` to be a future that resolves to `Vec<u8>`, but it resolves to `Vec<u16>`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self, x: &u8) -> &u8; }\nimpl T for i32 { async fn foo(&self, x: &u8) -> &u8 { x } }", Some((3, "lifetime may not live long enough (`'_` must outlive `'_`)")), Some((3, "lifetime may not live long enough (`'_` must outlive `'_`)"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo<X: Send>(&self, t: X) -> X; }\nimpl T for i32 { async fn foo<X: Send>(&self, t: X) -> X { t } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T<X> { async fn foo(&self) -> X; }\nimpl T<u8> for i32 { async fn foo(&self) -> u8 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T<X> { async fn foo(&self) -> X; }\nimpl T<u8> for i32 { async fn foo(&self) -> u16 { 1 } }", Some((3, "expected `impl Future<Output = u16>` to be a future that resolves to `u8`, but it resolves to `u16`")), Some((3, "expected `impl Future<Output = u16>` to be a future that resolves to `u8`, but it resolves to `u16`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { type O; async fn foo(&self) -> Self::O; }\nimpl T for i32 { type O = u8; async fn foo(&self) -> u8 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { type O; async fn foo(&self) -> Self::O; }\nimpl T for i32 { type O = u8; async fn foo(&self) -> u16 { 1 } }", Some((3, "expected `impl Future<Output = u16>` to be a future that resolves to `u8`, but it resolves to `u16`")), Some((3, "expected `impl Future<Output = u16>` to be a future that resolves to `u8`, but it resolves to `u16`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T: Sized { async fn foo(self) -> Self; }\nimpl T for i32 { async fn foo(self) -> i32 { self } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T: Sized { async fn foo(&self) -> Option<Self>; }\nimpl T for i32 { async fn foo(&self) -> Option<Self> { None } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> u8; }\nimpl<X: Clone> T for Vec<X> { async fn foo(&self) -> u8 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> Vec<Self> where Self: Sized; }\nimpl<X: Clone> T for Vec<X> { async fn foo(&self) -> Vec<Vec<X>> { vec![] } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = i32>; }\nimpl T for i32 { fn foo(&self) -> i32 { 1 } }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> i32; }\nimpl T for i32 { async fn foo(&self) {} }", Some((3, "expected `impl Future<Output = ()>` to be a future that resolves to `i32`, but it resolves to `()`")), Some((3, "expected `impl Future<Output = ()>` to be a future that resolves to `i32`, but it resolves to `()`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> i32; }\nimpl T for i32 { async fn foo(&self) {} }", Some((3, "method `foo` has an incompatible type for trait `T`")), Some((3, "method `foo` has an incompatible type for trait `T`"))),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = i32> + Send; }\nimpl T for i32 { fn foo(&self) -> impl Future<Output = i32> + Send { async { 1 } } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> Box<dyn std::fmt::Debug>; }\nimpl T for i32 { async fn foo(&self) -> Box<dyn std::fmt::Debug> { Box::new(1) } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> Result<(), String>; }\nimpl T for i32 { async fn foo(&self) -> Result<(), String> { Ok(()) } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = Result<u8, ()>>; }\nimpl T for i32 { async fn foo(&self) -> Result<u8, ()> { Ok(1) } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo<'a>(&'a self, x: &'a str) -> &'a str; }\nimpl T for i32 { async fn foo<'a>(&'a self, x: &'a str) -> &'a str { x } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\nstruct S<'a>(&'a u8);\ntrait T { async fn foo(&self) -> S<'_>; }\nimpl T for i32 { async fn foo(&self) -> S<'_> { S(&1) } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> impl Sized; }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { fn foo(&self) -> impl Future<Output = impl Sized>; }\nimpl T for i32 { async fn foo(&self) -> u8 { 1 } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> [u8; 3]; }\nimpl T for i32 { async fn foo(&self) -> [u8; 3] { [0; 3] } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> fn(u8) -> u8; }\nimpl T for i32 { async fn foo(&self) -> fn(u8) -> u8 { |x| x } }", None, None),
+        ("use std::future::Future; use std::pin::Pin;\ntrait T { async fn foo(&self) -> (u8, String); }\nimpl T for i32 { async fn foo(&self) -> (u8, String) { (1, String::new()) } }", None, None),
+    ]);
+}
+
+#[test]
+fn part206_trait_default_body_errors() {
+    // A trait's default method (and a generic fn) whose placeholder instance leaves a type undecided (`Ok(())` with no
+    // error type) but has another error: the body checked again with `!` for what nothing decides, as a concrete fn's,
+    // and that error kept when the placeholder instance keeps it (`Ok(())` as the tail of `fn e()`: E0308). Each as
+    // rustc 1.97
+    part118_cases(&[
+        ("trait A { fn e() { Ok(()) } }\n", Some((1, "mismatched types: expected `()`, found `Result<(), _>`")), Some((1, "mismatched types: expected `()`, found `Result<(), _>`"))),
+        ("trait A { fn e(&self) { Ok(()) } }\n", Some((1, "mismatched types: expected `()`, found `Result<(), _>`")), Some((1, "mismatched types: expected `()`, found `Result<(), _>`"))),
+        ("trait A { fn e() { Some(1) } }\n", Some((1, "mismatched types: expected `()`, found `Option<i32>`")), Some((1, "mismatched types: expected `()`, found `Option<i32>`"))),
+        ("trait A { fn e() { None } }\n", Some((1, "mismatched types: expected `()`, found `Option<_>`")), Some((1, "mismatched types: expected `()`, found `Option<_>`"))),
+        ("trait A { fn e() { Vec::new() } }\n", Some((1, "mismatched types: expected `()`, found `Vec<_>`")), Some((1, "mismatched types: expected `()`, found `Vec<_>`"))),
+        ("trait A { fn e() -> u8 { Ok(()) } }\n", Some((1, "mismatched types: expected `u8`, found `Result<(), _>`")), Some((1, "mismatched types: expected `u8`, found `Result<(), _>`"))),
+        ("trait A { fn e() { let x: u8 = None; } }\n", Some((1, "mismatched types: expected `u8`, found `Option<_>`")), Some((1, "mismatched types: expected `u8`, found `Option<_>`"))),
+        ("trait A { fn e() { let x = None; let y: u8 = 1u16; } }\n", Some((1, "mismatched types: expected `u8`, found `u16`")), Some((1, "mismatched types: expected `u8`, found `u16`"))),
+        ("trait A { fn e() -> Result<(), ()> { Ok(()) } }\n", None, None),
+        ("trait A { fn e() -> Option<u8> { None } }\n", None, None),
+        ("trait A { fn e(&self) -> Vec<u8> { Vec::new() } }\n", None, None),
+        ("fn f<T>(x: T) { Ok(()) }\n", Some((1, "mismatched types: expected `()`, found `Result<(), _>`")), Some((1, "mismatched types: expected `()`, found `Result<(), _>`"))),
+        ("fn f<T>(x: T) { let v = Vec::new(); let y: u8 = 1u16; }\n", Some((1, "mismatched types: expected `u8`, found `u16`")), Some((1, "mismatched types: expected `u8`, found `u16`"))),
+        ("fn f<T>(x: T) -> Result<(), ()> { Ok(()) }\n", None, None),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn e(&self) { Ok(()) } }\n", Some((2, "mismatched types: expected `()`, found `Result<(), _>`")), Some((2, "mismatched types: expected `()`, found `Result<(), _>`"))),
+        ("trait B {}\nimpl<T> B for T {}\ntrait A: B { fn e(&self) { Ok(()) } }\n", Some((3, "mismatched types: expected `()`, found `Result<(), _>`")), Some((3, "mismatched types: expected `()`, found `Result<(), _>`"))),
+        ("trait A { fn e() { Err(1) } }\n", Some((1, "mismatched types: expected `()`, found `Result<_, i32>`")), Some((1, "mismatched types: expected `()`, found `Result<_, i32>`"))),
+        ("trait A { fn e() { let x = None; x } }\n", Some((1, "mismatched types: expected `()`, found `Option<_>`")), Some((1, "mismatched types: expected `()`, found `Option<_>`"))),
+        ("trait A { fn e() where Self: Sized { Ok(()) } }\n", Some((1, "mismatched types: expected `()`, found `Result<(), _>`")), Some((1, "mismatched types: expected `()`, found `Result<(), _>`"))),
+    ]);
+}

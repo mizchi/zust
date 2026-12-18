@@ -285,3 +285,246 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
     }
     None
 }
+
+/// E0038 / E0191 of an object of std's async closure traits, which rustc 1.100 takes as no `dyn`: `dyn AsyncFn(..)`
+/// and `dyn AsyncFnMut(..)` are not dyn compatible (AsyncFnMut's generic associated type `CallRefFuture`: rustc names
+/// AsyncFnMut where it lowers a signature's types, the trait written where the type check lowers a body's, async-await/
+/// async-fn/dyn-pos.rs), and `dyn AsyncFnOnce(..)` leaves its `CallOnceFuture` unbound (E0191, the trait shown as rustc
+/// shows it). At the bound, from its `for<..>`. The first in the program's own items, unless one of them declares a
+/// trait of the name
+pub(super) fn async_fn_object(src: &str, orig: &str, items: &[crate::lexer::SrcItem]) -> Option<String> {
+    const NAMES: [&str; 3] = ["AsyncFn", "AsyncFnMut", "AsyncFnOnce"];
+    let end = items.last().map_or(0, |l| l.end.min(src.len()));
+    if memchr::memmem::find(&src.as_bytes()[..end], b"AsyncFn").is_none() {
+        return None;
+    }
+    // (a trait of the program's of one of the names: its `dyn` is the program's)
+    let own = |n: &str| {
+        items.iter().any(|it| {
+            let text = &src[it.start..it.end.min(src.len())];
+            text.match_indices("trait").any(|(i, _)| {
+                let rest = text[i + 5..].trim_start();
+                rest.len() < text.len() - i - 5 && rest.starts_with(n) && !rest[n.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        })
+    };
+    for it in items {
+        let Some(text) = src.get(it.start..it.end) else { continue };
+        if !text.contains("AsyncFn") || !text.contains("dyn") {
+            continue;
+        }
+        let b = text.as_bytes();
+        let t = crate::lexer::tokenize(b);
+        let sym = |q: usize, c: u8| q < t.len() && t[q].0 == 1 && b[t[q].1] == c;
+        let ident = |q: usize| q < t.len() && t[q].0 == 0 && !(t[q].1 > 0 && b[t[q].1 - 1] == b'\'');
+        let w = |q: usize| if q < t.len() && t[q].0 == 0 { &text[t[q].1..t[q].2] } else { "" };
+        // (the token that closes the `<` / `(` at q: the `>` of a `->` is none)
+        let close = |q: usize| {
+            let (o, c) = if sym(q, b'<') { (b'<', b'>') } else { (b'(', b')') };
+            let mut d = 0i32;
+            for r in q..t.len() {
+                if sym(r, o) {
+                    d += 1;
+                } else if sym(r, c) && !(c == b'>' && r > 0 && sym(r - 1, b'-')) {
+                    d -= 1;
+                    if d == 0 {
+                        return r;
+                    }
+                }
+            }
+            t.len()
+        };
+        // (a fn's body: from the first `{` past its name outside parentheses and brackets)
+        let body = (0..t.len()).find(|&q| w(q) == "fn" && ident(q + 1)).and_then(|f| {
+            let mut d = 0i32;
+            (f..t.len()).find(|&q| {
+                if sym(q, b'(') || sym(q, b'[') {
+                    d += 1;
+                } else if sym(q, b')') || sym(q, b']') {
+                    d -= 1;
+                }
+                d == 0 && sym(q, b'{')
+            })
+        });
+        for k in 0..t.len() {
+            if w(k) != "dyn" || !ident(k) {
+                continue;
+            }
+            // (the object's bounds, `+` between them: lifetimes, `?Sized`, paths with their `<..>` or `(..)`)
+            let mut j = k + 1;
+            while j < t.len() {
+                let at = j;
+                if t[j].0 == 0 && !ident(j) {
+                    j += 1;
+                } else if sym(j, b'(') {
+                    j = close(j) + 1;
+                } else {
+                    if sym(j, b'?') {
+                        j += 1;
+                    }
+                    let binder = (w(j) == "for" && sym(j + 1, b'<')).then(|| (j + 1, close(j + 1)));
+                    if let Some((_, c)) = binder {
+                        j = c + 1;
+                    }
+                    if sym(j, b':') && sym(j + 1, b':') {
+                        j += 2;
+                    }
+                    if !ident(j) {
+                        break;
+                    }
+                    while ident(j) && sym(j + 1, b':') && sym(j + 2, b':') && ident(j + 3) {
+                        j += 3;
+                    }
+                    let name = w(j);
+                    j += 1;
+                    if sym(j, b'<') {
+                        j = close(j) + 1;
+                    } else if sym(j, b'(') {
+                        let (open, shut) = (j, close(j));
+                        if let Some(&n) = NAMES.iter().find(|&&n| n == name).filter(|&&n| !own(n)) {
+                            let (line, col) = super::item_pos(src, orig, &crate::prep::hoist_marks(src), it, t[at].1);
+                            if n == "AsyncFnOnce" {
+                                let shown = shown_async_once(text, &t, binder, open, shut);
+                                return Some(format!("{line}:{col}: the value of the associated type `CallOnceFuture` in `{shown}` must be specified (E0191)"));
+                            }
+                            let c = if body.is_some_and(|q| k > q) { n } else { "AsyncFnMut" };
+                            return Some(format!("{line}:{col}: the trait `{c}` is not dyn compatible (E0038)"));
+                        }
+                        j = shut + 1;
+                        // (`-> T`: to the next `+`, or where the object's type ends)
+                        if sym(j, b'-') && sym(j + 1, b'>') {
+                            j += 2;
+                            let mut d = 0i32;
+                            while j < t.len() {
+                                if sym(j, b'<') || sym(j, b'(') || sym(j, b'[') {
+                                    d += 1;
+                                } else if (sym(j, b'>') && !sym(j - 1, b'-')) || sym(j, b')') || sym(j, b']') {
+                                    d -= 1;
+                                    if d < 0 {
+                                        break;
+                                    }
+                                } else if d == 0 && (sym(j, b'+') || sym(j, b',') || sym(j, b';') || sym(j, b'=') || sym(j, b'{') || sym(j, b'|')) {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                if !sym(j, b'+') {
+                    break;
+                }
+                j += 1;
+            }
+        }
+    }
+    None
+}
+
+/// `AsyncFnOnce(..)` of the tokens open..=shut (its parentheses) as rustc shows it in E0191: each argument's paths by
+/// their last segment, its anonymous lifetimes and those of its own `for<..>` (binder, the `<`..`>` tokens) named
+/// `'a`, `'b`, .. in order, past the names of the others it writes, under a `for<..>` of those names. An argument with
+/// a binder of its own (`fn(&u8)`, `dyn Fn(&u8)`) is shown as written
+fn shown_async_once(text: &str, t: &[(u8, usize, usize)], binder: Option<(usize, usize)>, open: usize, shut: usize) -> String {
+    let b = text.as_bytes();
+    let sym = |q: usize, c: u8| q < t.len() && t[q].0 == 1 && b[t[q].1] == c;
+    let lifetime = |q: usize| t[q].0 == 0 && t[q].1 > 0 && b[t[q].1 - 1] == b'\'';
+    let w = |q: usize| &text[t[q].1..t[q].2];
+    let bound: Vec<&str> = binder.map_or(vec![], |(a, z)| (a + 1..z).filter(|&q| lifetime(q)).map(w).collect());
+    let nested = (open + 1..shut).any(|q| t[q].0 == 0 && !lifetime(q) && (matches!(w(q), "dyn" | "impl") || sym(q + 1, b'(') && (w(q) == "fn" || w(q).starts_with("Fn") || w(q).starts_with("AsyncFn"))));
+    // (the names the arguments write that are no binder's: the fresh names pass them)
+    let taken: Vec<&str> = (open + 1..shut).filter(|&q| lifetime(q) && !bound.contains(&w(q)) && w(q) != "_").map(w).collect();
+    let mut names: Vec<String> = vec![];
+    let mut of_bound: Vec<(&str, String)> = vec![];
+    let fresh = |names: &mut Vec<String>| {
+        let mut c = b'a';
+        loop {
+            let n = format!("'{}", c as char);
+            if !taken.contains(&&n[1..]) && !names.contains(&n) {
+                names.push(n.clone());
+                return n;
+            }
+            c += 1;
+        }
+    };
+    let mut args: Vec<String> = vec![String::new()];
+    let mut d = 0i32;
+    let mut prev_word = false;
+    let mut q = open + 1;
+    while q < shut {
+        let cur = args.last_mut().unwrap();
+        let word = t[q].0 != 1;
+        if word && prev_word {
+            cur.push(' ');
+        }
+        prev_word = word;
+        if t[q].0 == 1 {
+            let c = b[t[q].1];
+            match c {
+                b'<' | b'(' | b'[' => d += 1,
+                b'>' if !sym(q.wrapping_sub(1), b'-') => d -= 1,
+                b')' | b']' => d -= 1,
+                _ => {}
+            }
+            if c == b',' && d == 0 {
+                args.push(String::new());
+                prev_word = false;
+                q += 1;
+                continue;
+            }
+            match c {
+                // (`(u8,)` as written)
+                b',' if sym(q + 1, b')') => cur.push(','),
+                b',' | b';' => {
+                    cur.push(c as char);
+                    cur.push(' ');
+                    prev_word = false;
+                }
+                b'+' => cur.push_str(" + "),
+                b'-' if sym(q + 1, b'>') => {
+                    cur.push_str(" -> ");
+                    q += 2;
+                    continue;
+                }
+                _ => cur.push(c as char),
+            }
+            // (an anonymous reference's lifetime)
+            if c == b'&' && !nested && !(q + 1 < shut && lifetime(q + 1)) {
+                let n = fresh(&mut names);
+                cur.push_str(&n);
+                cur.push(' ');
+            }
+        } else if lifetime(q) {
+            let l = w(q);
+            if !nested && (l == "_" || bound.contains(&l)) {
+                let n = if l == "_" {
+                    fresh(&mut names)
+                } else if let Some((_, n)) = of_bound.iter().find(|(o, _)| *o == l) {
+                    n.clone()
+                } else {
+                    let n = fresh(&mut names);
+                    of_bound.push((l, n.clone()));
+                    n
+                };
+                cur.push_str(&n);
+            } else {
+                cur.push('\'');
+                cur.push_str(l);
+            }
+        } else if t[q].0 == 0 && sym(q + 1, b':') && sym(q + 2, b':') && q + 3 < shut && t[q + 3].0 == 0 {
+            // (a path by its last segment)
+            q += 3;
+            prev_word = false;
+            continue;
+        } else {
+            cur.push_str(w(q));
+        }
+        q += 1;
+    }
+    if args.last().is_some_and(|a| a.is_empty()) {
+        args.pop();
+    }
+    let args: Vec<String> = args.into_iter().map(|a| a.trim().replace("  ", " ")).collect();
+    let binder = if names.is_empty() { String::new() } else { format!("for<{}> ", names.join(", ")) };
+    format!("{binder}AsyncFnOnce({})", args.join(", "))
+}

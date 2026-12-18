@@ -191,6 +191,28 @@ impl Program {
                 _ if opaque_return(signature) || matches!(signature.ret, Ty::Struct(sid) if self.is_async_fut(sid)) => None,
                 _ => Some(signature.ret),
             };
+            // (an `async fn`'s future or a written `-> impl Future<Output = T>`, both kept as `__AsyncFut<T>`: against a
+            // declaration's that is one too, its output (E0271, async-await/in-trait/async-example-desugared-boxed-in-trait.rs's
+            // relatives); against a concrete one, no future it names (E0053, "found future"))
+            let future_output = |t: Ty| match t {
+                Ty::Struct(sid) if self.is_async_fut(sid) => self.structs[sid as usize].args.first().copied(),
+                _ => None,
+            };
+            // (not where either writes an `impl Trait` (`async fn f() -> impl Sized`, `impl Future<Output = impl Sized>`):
+            // the opaque type is a placeholder here)
+            let written_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|sig| syn_has_opaque(&sig.ret));
+            if !written_opaque(declaration) && !written_opaque(implementation) {
+                match (future_output(decl.ret), future_output(method.ret)) {
+                    (Some(expected), Some(found)) if differs(expected, found) => {
+                        let (expected, found) = (self.tn(self.subst(expected, args)), self.tn(found));
+                        return Err(format!("{line}:1: \u{6}r\u{6}expected `impl Future<Output = {found}>` to be a future that resolves to `{expected}`, but it resolves to `{found}` (E0271)"));
+                    }
+                    (None, Some(_)) if !opaque_return(decl) && return_shape(decl, declaration).is_some() => {
+                        return Err(signature_error(line, "r", name, tr));
+                    }
+                    _ => {}
+                }
+            }
             if return_shape(decl, declaration).zip(return_shape(method, implementation)).is_some_and(|(a, b)| differs(a, b)) {
                 return Err(signature_error(line, "r", name, tr));
             }
@@ -324,4 +346,15 @@ fn opaque_return(sig: &FnSig) -> bool {
 
 fn signature_error(line: usize, part: &str, method: &str, tr: &str) -> String {
     format!("{line}:1: \u{6}{part}\u{6}method `{method}` has an incompatible type for trait `{tr}` (E0053)")
+}
+
+/// Whether a written type holds an `impl Trait` (`impl Sized`, `Option<impl Debug>`)
+fn syn_has_opaque(t: &TySyn) -> bool {
+    match t {
+        TySyn::Named(n) => n == OPAQUE_RET,
+        TySyn::App(n, a) => n == OPAQUE_NESTED || a.iter().any(syn_has_opaque),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => syn_has_opaque(i),
+        TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_has_opaque),
+        _ => false,
+    }
 }

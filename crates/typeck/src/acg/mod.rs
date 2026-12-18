@@ -1656,6 +1656,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (nor a hidden type's region that is none of the lifetimes the `impl Trait` result captures (E0700, rustc's member
     // constraints): of the placeholders' own regions, which are none, whatever the parameters are)
     let member_capture = |e: &str| e.ends_with("captures lifetime that does not appear in bounds (E0700)");
+    // (a type that nothing decides in a placeholder instance (rustc's E0282) is no error of the fn's, but rustc reports
+    // the body's other error first: the fn again with `!` for what nothing decides, as for a concrete fn, and that
+    // error when the placeholder instance keeps it (`Ok(())` as the tail of a trait's default `fn e()`, E0308)
+    if placeholder && !crate::program::infer_fallback() && r.as_ref().is_err_and(|e| infer_failure(e))
+        && let Some(e) = error_after_infer_failure(prog, insts, id, f, origin, inl)
+    {
+        return Err(e);
+    }
     if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
