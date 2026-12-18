@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797601514001,
+  "lastUpdate": 1797601522940,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -542162,6 +542162,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2baa7dd6e9cb0d1587325d82759ad8e960216b32"
         },
         "date": 1797597151214,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6583,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb16126ad806c00bd47e9daedc9f53445c7d154b",
+          "message": "KPI: run cachegrind with --fair-sched=yes, so background threads do not move the counts (#2240)\n\nThe crates edit KPI moved by about 0.8% from run to run with the same zustc: zustc's background threads (prefetch_summaries, drop_aside, prep_spec's speculative split) got as far as valgrind's default lock let them before the main thread ended. ci_bench.CACHEGRIND runs cachegrind with --fair-sched=yes for the counts of zustc and zago; the zust-analyzer session keeps its command.\n\nFixes #2233\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-18T13:33:22Z",
+          "tree_id": "37ef38505270d5fb2ec45d9b0155ab3308d2293f",
+          "url": "https://github.com/mizchi/zust/commit/eb16126ad806c00bd47e9daedc9f53445c7d154b"
+        },
+        "date": 1797601521588,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
