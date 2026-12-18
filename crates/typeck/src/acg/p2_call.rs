@@ -1334,6 +1334,11 @@ impl Cx<'_> {
                 continue;
             };
             let tr = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim());
+            // (not an impl whose bounds surely fail of the receiver, `impl<T: Clone> A for W<T>` at a `W<N>`: rustc's
+            // probe passes over it, and B's method of the name is the only one)
+            if self.prog.impl_bounds_surely_fail(c, base) {
+                continue;
+            }
             explicit.extend(tr);
             if matches!(sg.self_ty, Some(Ty::Ref(..))) {
                 of_ref.extend(tr);
@@ -5583,6 +5588,15 @@ impl Cx<'_> {
             // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
             let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid, expected))
                 .map(|id| prog.inherent_overload_for(id, receiver));
+            // (kept for the call where the lookup passed over another impl's method of the name, whose bounds fail of
+            // this instance (impl_bounds_surely_fail): pick_overload would take that one again, `impl<T: Clone> W<T>`'s
+            // `get` beside `impl<T> Tr for W<T>`'s of a `W<N>`)
+            if let Some(c) = found && prog.probe_sibling(c)
+                && let Some(group) = prog.overloads.get(prog.names[c as usize].split('#').next().unwrap_or(""))
+                && group.iter().any(|&o| o != c && prog.sigs[o as usize].has_self && prog.impl_bounds_surely_fail(o, receiver))
+            {
+                self.keep_overload.set(Some(c));
+            }
             // The receiver may only be known after evaluating the place. Display and Debug take
             // &self, which can occur before the receiver of the otherwise selected method.
             if name == "fmt" && gargs.is_empty() && self.explicit_trait.is_none()
@@ -5832,6 +5846,25 @@ impl Cx<'_> {
                 {
                     return err(SP, format!("`{}` doesn't implement `std::fmt::Display` {}", crate::traits::display_ty(prog, t), super::RIGID_METHOD_BOUND));
                 }
+            }
+            // (a method of the name whose impl's bounds fail of this instance, which the lookup passed over
+            // (impl_bounds_surely_fail): rustc's E0599, `the method `get` exists for struct `W<N>`, but ..`)
+            let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
+            if self.user_code && prog.index.get(&key).into_iter().chain(prog.overloads.get(&key).into_iter().flatten())
+                .any(|&c| prog.sigs[c as usize].has_self && prog.impl_bounds_surely_fail(c, t))
+            {
+                let what = if prog.is_tuple(sid) { "tuple" } else if prog.structs[prog.base_of(sid) as usize].is_enum { "enum" } else { "struct" };
+                return err(SP, format!("the method `{name}` exists for {what} `{}`, but its trait bounds were not satisfied (E0599)", crate::traits::display_ty(prog, t)));
+            }
+            // (and of an impl for the receiver's Box, `impl<T: Clone> Tr for Box<T>` at a `Box<N>` (prim_trait_method
+            // passed over it): rustc's E0599 names the Box)
+            if self.user_code
+                && let Some(boxed @ Ty::Box(_)) = self.peek(recv).map(|r| self.strip_refs(r))
+                && let key = format!("Box::{name}")
+                && prog.index.get(&key).into_iter().chain(prog.overloads.get(&key).into_iter().flatten())
+                    .any(|&c| prog.sigs[c as usize].has_self && prog.sigs[c as usize].impl_trait.is_some() && prog.impl_bounds_surely_fail(c, boxed))
+            {
+                return err(SP, format!("the method `{name}` exists for struct `{}`, but its trait bounds were not satisfied (E0599)", crate::traits::display_ty(prog, boxed)));
             }
             return err(SP, format!("no method named `{name}` found for `{sname}`"));
         };
@@ -8859,6 +8892,15 @@ impl Cx<'_> {
             if matches!(sig.params.first(), Some(Ty::Struct(pin)) if self.prog.is_prelude_pin(*pin))
                 || matches!(t, Ty::Box(Ty::Dyn(_))) && overloads.is_some() && sig.impl_trait.is_some()
                     && !self.prog.impl_bounds_hold(id, t)
+                // (an impl for `Box<T>` whose bounds surely fail of this Box, `impl<T: Clone> Tr for Box<T>` at a
+                // `Box<N>`, or whose sized parameter is the Box's unsized target (`Box<dyn Tr>`): rustc's probe passes
+                // over it, to another impl for the Box or through the deref to the target's method)
+                || sig.impl_trait.is_some() && sig.has_self && matches!(sig.self_ty, Some(Ty::Box(_)))
+                    && self.explicit_trait.as_ref().is_none_or(|(written, _)| written.as_str() != method)
+                    && (self.prog.impl_bounds_surely_fail(id, t) || sig.self_ty.is_some_and(|owner| {
+                        let mut solution = vec![None; sig.generics.len()];
+                        self.prog.match_ty_exact(owner, t, &mut solution) && !self.prog.impl_sized_args_fit(id, &solution)
+                    }))
             {
                 let candidate = overloads.into_iter().flatten().copied().find(|&candidate| {
                     let sig = &self.prog.sigs[candidate as usize];

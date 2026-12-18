@@ -23705,3 +23705,112 @@ fn part225_blanket_impl_methods_in_the_probe_order() {
         ("struct A;\ntrait T { fn h(&self) -> i32 { 1 } }\nimpl<X> T for X {}\nimpl A { fn h(&mut self) -> i32 { 2 } }\nfn use_it() { let mut a = A; println!(\"{}\", a.h()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part226_probe_passes_over_impls_whose_bounds_fail() {
+    // An impl whose header's bounds surely fail of the receiver's type (`impl<T: Clone> W<T>` of `W<N>` where `N` has
+    // no Clone, `impl<T: Clone> Tr for Box<T>` of `Box<N>`, the same for the program's own traits and for Display of
+    // the program's types) is passed over by rustc's probe: the probe goes on to the other impls at that step and then
+    // to the deref targets (`W<N>` to `N`, `Box<N>` to `N`, `Box<dyn Tr>` to the dyn), and with nothing left it is
+    // E0599 "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied". Two traits whose
+    // methods share a name are not ambiguous (E0034) where one impl's bounds fail. A method's own where clause is not
+    // a probe filter, and is checked after selection. Each as rustc 1.97
+    part118_cases(&[
+        // (g1 p01)
+        ("trait Rep<A> { fn get(&self) -> A; }\nimpl<A: Clone + 'static> Rep<A> for Box<A> { fn get(&self) -> A { (**self).clone() } }\nfn repeater<A: Clone + 'static>(v: Box<A>) -> Box<dyn Rep<A> + 'static> { Box::new(v) as Box<dyn Rep<A> + 'static> }\nfn use_it() { let y = repeater(Box::new(3)); println!(\"{}\", y.get()); }\n", None, None),
+        // (g1 p02)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p03)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g1 p04)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\ntrait Tr { fn get(&self) -> i32; }\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p05)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T> W<T> where T: Clone { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p06)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\ntrait U {}\nimpl<T: U> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p07)
+        ("use std::ops::{Deref, DerefMut};\nstruct W<T>(T);\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nimpl<T> DerefMut for W<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }\nstruct N { n: i32 }\nimpl<T: Clone> W<T> { fn bump(&mut self) -> i32 { 1 } }\nimpl N { fn bump(&mut self) -> i32 { self.n += 5; self.n } }\nfn use_it() { let mut w = W(N { n: 0 }); let a = w.bump(); println!(\"{} {}\", a, w.0.n); }\n", None, None),
+        // (g1 p08)
+        ("struct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", Some((4, "the method `get` exists for struct `W<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `W<N>`, but its trait bounds were not satisfied"))),
+        // (g1 p09)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nimpl<T: Copy> W<T> { fn len(&self) -> usize { 1 } }\nfn use_it() { let w = W(String::from(\"hello\")); println!(\"{}\", w.len()); }\n", None, None),
+        // (g1 p10)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(W(N)); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p12)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Copy> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g1 p13)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Tr> Tr for Box<T> { fn get(&self) -> i32 { 10 + (**self).get() } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b: Box<dyn Tr> = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g1 p17)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Default> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p18)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: PartialEq> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p19)
+        ("struct W<T>(T);\nstruct N;\ntrait Tr { fn get(&self) -> i32; }\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl<T> Tr for W<T> { fn get(&self) -> i32 { 3 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p20)
+        ("use std::ops::Deref;\nstruct W<A, B>(A, B);\nimpl<A, B> Deref for W<A, B> { type Target = B; fn deref(&self) -> &B { &self.1 } }\nstruct N;\nimpl<A: Clone, B> W<A, B> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N, N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g1 p21)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); let r = &w; println!(\"{}\", r.get()); }\n", None, None),
+        // (g1 p22)
+        ("struct W<T>(T);\nstruct N;\ntrait Tr { fn get(&self) -> i32; }\nimpl<T: Clone> Tr for W<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", Some((5, "the method `get` exists for struct `W<N>`, but its trait bounds were not satisfied")), Some((5, "the method `get` exists for struct `W<N>`, but its trait bounds were not satisfied"))),
+        // (g1 p23)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied"))),
+        // (g1 p24)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b: Box<dyn Tr> = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g1 p25)
+        ("enum E<T> { A(T) }\nstruct N;\nimpl<T: Clone> E<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let e = E::A(N); println!(\"{}\", e.get()); }\n", Some((4, "the method `get` exists for enum `E<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for enum `E<N>`, but its trait bounds were not satisfied"))),
+        // (g1 p26)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self, k: i32) -> i32 { k } }\nimpl N { fn get(&self, k: i32) -> i32 { k * 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get(4)); }\n", None, None),
+        // (g1 p27)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> &'static str { \"n\" } }\nfn use_it() { let w = W(N); let s: &str = w.get(); println!(\"{}\", s); }\n", None, None),
+        // (g1 p29)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn show(b: &Box<N>) -> i32 { b.get() }\nfn use_it() { let b = Box::new(N); println!(\"{}\", show(&b)); }\n", None, None),
+        // (g1 p30)
+        ("use std::ops::Deref;\nimpl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let v = vec![W(N), W(N)]; println!(\"{}\", v[0].get() + v[1].get()); }\n", None, None),
+        // (g2 p02)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied"))),
+        // (g2 p03)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); let r = &b; println!(\"{}\", r.get()); }\n", None, None),
+        // (g2 p04)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(Box::new(N)); println!(\"{}\", b.get()); }\n", None, None),
+        // (g2 p08)
+        ("trait Tr { fn get(&mut self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&mut self) -> i32 { 1 } }\nimpl Tr for N { fn get(&mut self) -> i32 { 2 } }\nfn use_it() { let mut b = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g2 p09)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn f<T: Tr>(b: Box<T>) -> i32 { b.get() }\nfn use_it() { println!(\"{}\", f(Box::new(N))); }\n", None, None),
+        // (g2 p11)
+        ("trait A { fn get(&self) -> i32; }\ntrait B { fn get(&self) -> i32; }\nstruct W<T>(T);\nstruct N;\nimpl<T: Clone> A for W<T> { fn get(&self) -> i32 { 1 } }\nimpl<T> B for W<T> { fn get(&self) -> i32 { 2 } }\nfn use_it() { let w = W(N); println!(\"{}\", w.get()); }\n", None, None),
+        // (g2 p15)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T> Tr for Box<T> where T: Clone { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g2 p16)
+        ("trait Tr { fn get(&self) -> i32; }\ntrait Mark {}\nstruct N; struct M;\nimpl Mark for M {}\nimpl<T: Mark> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nimpl Tr for M { fn get(&self) -> i32 { 3 } }\nfn use_it() { println!(\"{} {}\", Box::new(N).get(), Box::new(M).get()); }\n", None, None),
+        // (g2 p17)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let v = vec![Box::new(N)]; println!(\"{}\", v[0].get()); }\n", None, None),
+        // (g2 p19)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nstruct S { b: Box<N> }\nfn use_it() { let s = S { b: Box::new(N) }; println!(\"{}\", s.b.get()); }\n", None, None),
+        // (g2 p20)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn mk() -> Box<N> { Box::new(N) }\nfn use_it() { println!(\"{}\", mk().get()); }\n", None, None),
+        // (g2 p21)
+        ("trait Tr { fn get(&self) -> String; }\nimpl<T: std::fmt::Debug> Tr for Box<T> { fn get(&self) -> String { format!(\"{:?}\", self) } }\nstruct N;\nimpl Tr for N { fn get(&self) -> String { \"n\".to_string() } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); let c = Box::new(3); println!(\"{}\", c.get()); }\n", None, None),
+        // (g2 p22)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: PartialEq> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); println!(\"{} {}\", b.get(), Box::new(5u8).get()); }\n", None, None),
+        // (g2 p23)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Default> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied"))),
+        // (g2 p24)
+        ("trait Tr<X> { fn get(&self) -> X; }\nstruct N;\nimpl<T: Clone> Tr<i32> for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr<i32> for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); let x: i32 = b.get(); println!(\"{}\", x); }\n", None, None),
+        // (g3 p04)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T> Tr for Box<T> where T: Clone { fn get(&self) -> i32 { 1 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for struct `Box<N>`, but its trait bounds were not satisfied"))),
+        // (g3 p05)
+        ("use std::ops::Deref;\nstruct N;\nimpl N { fn get(&self) -> i32 { 2 } }\nstruct W<T>(T, N);\nimpl<T: Clone> W<T> { fn get(&self) -> i32 { 1 } }\nimpl<T> Deref for W<T> { type Target = N; fn deref(&self) -> &N { &self.1 } }\nstruct M;\nfn use_it() { let w = W(M, N); println!(\"{}\", w.get()); let v = W(5u8, N); println!(\"{}\", v.get()); }\n", None, None),
+        // (g3 p07)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let b: Box<N> = Box::new(N); let f = |x: &Box<N>| x.get(); println!(\"{}\", f(&b)); }\n", None, None),
+        // (g3 p08)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(&self) -> i32 { 1 } }\nimpl Tr for N { fn get(&self) -> i32 { 2 } }\nfn use_it() { let v: Vec<Box<N>> = vec![Box::new(N), Box::new(N)]; let s: i32 = v.iter().map(|b| b.get()).sum(); println!(\"{}\", s); }\n", None, None),
+        // (g3 p09)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Option<T> { fn get(&self) -> i32 { 1 } }\nfn use_it() { let o = Some(N); println!(\"{}\", o.get()); }\n", Some((4, "the method `get` exists for enum `Option<N>`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for enum `Option<N>`, but its trait bounds were not satisfied"))),
+        // (g3 p11)
+        ("trait Tr { fn get(&self) -> i32; }\nstruct N;\nimpl<T: Clone, U> Tr for (T, U) { fn get(&self) -> i32 { 1 } }\nfn use_it() { let o = (N, 1i32); println!(\"{}\", o.get()); }\n", Some((4, "the method `get` exists for tuple `(N, i32)`, but its trait bounds were not satisfied")), Some((4, "the method `get` exists for tuple `(N, i32)`, but its trait bounds were not satisfied"))),
+        // (g3 p12)
+        ("trait Tr { fn get(self) -> i32; }\nstruct N;\nimpl<T: Clone> Tr for Box<T> { fn get(self) -> i32 { 1 } }\nimpl Tr for N { fn get(self) -> i32 { 2 } }\nfn use_it() { let b = Box::new(N); println!(\"{}\", b.get()); }\n", None, None),
+        // (g3 p13)
+        ("use std::fmt::Display;\ntrait Tr { fn show(&self) -> String; }\nimpl<T: Display> Tr for Box<T> { fn show(&self) -> String { format!(\"[{}]\", self) } }\nstruct N;\nimpl Tr for N { fn show(&self) -> String { \"n\".into() } }\nfn use_it() { println!(\"{} {}\", Box::new(N).show(), Box::new(7).show()); }\n", None, None),
+    ]);
+}

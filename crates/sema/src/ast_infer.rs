@@ -8310,6 +8310,17 @@ impl Inf<'_> {
                 }).or(Some(id))
             })
         });
+        // (not a method of an impl whose bounds surely fail of the receiver's instance, `impl<T: Clone> W<T>`'s `get`
+        // of a `W<N>`: the instance's own lookup, which passes over it to another impl or to none, and then to what the
+        // type derefs to, as the lowering's (Program::impl_bounds_surely_fail))
+        if let Some(id) = callee && self.named_trait.is_none()
+            && let Some(Shape::Adt(..)) = self.shape[root as usize]
+            && self.prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty())
+            && let Some(t @ Ty::Struct(inst)) = self.resolve(rv)
+            && self.prog.impl_bounds_surely_fail(id, t)
+        {
+            callee = self.prog.self_method_at(inst, n, wrap);
+        }
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
         // literal in the receiver before the literal defaults to i32.

@@ -1137,6 +1137,12 @@ pub(crate) enum TupleArgument {
     IntegerArray(u32),
 }
 
+/// Kinds of a bound the method probe asks of an impl's parameter (Program::probe_bounds): a trait of the program's,
+/// one of std's derivable ones, Display
+const PROBE_USER: u8 = 1;
+const PROBE_DERIVABLE: u8 = 2;
+const PROBE_DISPLAY: u8 = 4;
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -1263,6 +1269,17 @@ pub struct Program {
     /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
     /// generics: a call's expected result may bind only those to an unsized type
     pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
+    /// Of each method of the program's impls with bounds the method probe asks of the impl's parameters (a trait of
+    /// the program's, one of std's derivable ones, Display: impl_bounds_surely_fail): each one's parameter, its index
+    /// among the parameter's bounds in the sig and its kind (PROBE_USER ..). Only those the impl's header gives: a
+    /// method's own where clause adds to them, which the probe does not ask
+    probe_bounds: FxMap<u32, Vec<(u16, u16, u8)>>,
+    /// A bit per method that has probe_bounds
+    probe_mask: Vec<u64>,
+    /// A bit per method of an overload group another of which has probe_bounds
+    probe_siblings: std::sync::OnceLock<Vec<u64>>,
+    /// impl_bounds_surely_fail's answers by the method and the type (one call site asks them again at each pass)
+    probe_memo: CloneMutex<FxMap<(u32, Ty), bool>>,
     /// A struct's parameter names and its last field's type as written (base ids, the structs with `?Sized`
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
@@ -4316,6 +4333,10 @@ impl Program {
             fn_unsized_gens: FxMap::default(),
             impl_sized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
+            probe_bounds: FxMap::default(),
+            probe_mask: Vec::new(),
+            probe_siblings: Default::default(),
+            probe_memo: Default::default(),
             tail_syn: FxMap::default(),
             nongeneric_struct_ids: Vec::new(),
             has_mods: false,
@@ -6143,6 +6164,45 @@ impl Program {
                     un.extend(ss.own_unsized.iter().filter_map(|n| ss.generics.iter().rposition(|g| &g.0 == n)));
                     if !un.is_empty() {
                         p.fn_maybe_unsized.insert(p.sigs.len() as u32, un);
+                    }
+                }
+                // (the bounds the probe asks of the impl's parameters, as the header gives them: not those the method's
+                // where clause adds)
+                if ii < user
+                    && let crate::lexer::ItemKind::ImplMember(h) = it.kind
+                    && ss.generics.iter().any(|g| !g.1.is_empty())
+                    && let Some(hs) = sums.get(h as usize)
+                {
+                    let added = hs.impl_generics.iter().zip(&ss.generics).any(|(a, b)| a.1.len() != b.1.len());
+                    let mut kept: Vec<(u16, u16, u8)> = Vec::new();
+                    for (k, g) in ss.generics.iter().enumerate() {
+                        for (j, b) in g.1.iter().enumerate() {
+                            let b = b.trim();
+                            if added && !hs.impl_generics.get(k).is_some_and(|h| h.1.iter().any(|x| x.trim() == b)) {
+                                continue;
+                            }
+                            let mut kind = 0;
+                            if p.user_traits.contains(b) {
+                                kind |= PROBE_USER;
+                            }
+                            if matches!(b, "Copy" | "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+                                kind |= PROBE_DERIVABLE;
+                            }
+                            if b == "Display" || b.ends_with("::Display") {
+                                kind |= PROBE_DISPLAY;
+                            }
+                            if kind != 0 && k <= u16::MAX as usize && j <= u16::MAX as usize {
+                                kept.push((k as u16, j as u16, kind));
+                            }
+                        }
+                    }
+                    if !kept.is_empty() {
+                        let i = p.sigs.len();
+                        if p.probe_mask.len() <= i / 64 {
+                            p.probe_mask.resize(i / 64 + 1, 0);
+                        }
+                        p.probe_mask[i / 64] |= 1 << (i % 64);
+                        p.probe_bounds.insert(i as u32, kept);
                     }
                 }
                 if ss.track_caller {
@@ -18957,6 +19017,86 @@ impl Program {
         self.impl_bounds_hold_for_result(i, t, None)
     }
 
+    /// The impl of method i is surely not for t: a bound of one of its parameters, a trait of the program's or one of
+    /// std's derivable ones, fails of the type the parameter matches in t, one with no parameters or placeholders
+    /// (`impl<T: Clone> W<T>` of a `W<N>` whose N has no Clone). rustc's probe passes over the impl's methods, to the
+    /// impl at the next step or what t derefs to (methods/probe-skips-impls-whose-bounds-fail)
+    /// Only the bounds the impl's header gives (probe_bounds): a method's own where clause on them (`fn copied(self)
+    /// where T: Copy` in `impl<T> Option<&mut T>`) is asked after the probe picks the method (E0277). Nor of a type with
+    /// a number in it for a trait of the program's: an integer literal's type is i32 until its uses say otherwise
+    /// (`Some(Some(3)).m()` with `impl Tr for i64`). Only of the program's impls: the prelude's put some of std's
+    /// method where clauses in the header (`impl<T: Copy> Option<&mut T>`)
+    #[inline]
+    pub fn impl_bounds_surely_fail(&self, i: u32, t: Ty) -> bool {
+        self.probe_mask.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0) && self.impl_bounds_fail_memo(i, t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn impl_bounds_fail_memo(&self, i: u32, t: Ty) -> bool {
+        if let Some(&known) = self.probe_memo.lock().unwrap().get(&(i, t)) {
+            return known;
+        }
+        let fails = self.impl_bounds_fail_of(i, t);
+        self.probe_memo.lock().unwrap().insert((i, t), fails);
+        fails
+    }
+
+    fn impl_bounds_fail_of(&self, i: u32, t: Ty) -> bool {
+        let Some(bounds) = self.probe_bounds.get(&i) else { return false };
+        let sg = &self.sigs[i as usize];
+        let Some(st) = sg.self_ty else { return false };
+        let mut sol = vec![None; sg.generics.len().max(1)];
+        if !self.match_ty(st, t, &mut sol) {
+            return false;
+        }
+        let mut done = usize::MAX;
+        bounds.iter().any(|&(k, j, kind)| {
+            let k = k as usize;
+            let Some(a) = sol.get(k).copied().flatten() else { return false };
+            // (each parameter's type once: whether it is one the probe can judge)
+            if done != k && (a == Ty::Never || self.has_param(a) || self.names_placeholder(a, 0)) {
+                return false;
+            }
+            done = k;
+            let Some(b) = sg.generics[k].1.get(j as usize).map(|b| b.trim()) else { return false };
+            // (Display only of a type of the program's, which has it by an impl the program writes)
+            let own_display = kind & PROBE_DISPLAY != 0 && matches!(a, Ty::Struct(sid)
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&ii| ii < self.prelude_from));
+            let user = kind & PROBE_USER != 0;
+            (user || own_display || kind & PROBE_DERIVABLE != 0)
+                && !(user && self.mentions_number(a))
+                && !self.implements(a, if own_display { "Display" } else { b })
+        })
+    }
+
+    /// Whether another method of i's overload group has bounds the probe asks (impl_bounds_surely_fail)
+    pub fn probe_sibling(&self, i: u32) -> bool {
+        !self.probe_bounds.is_empty() && self.probe_siblings.get_or_init(|| {
+            let mut out = vec![0u64; self.sigs.len().div_ceil(64)];
+            for &m in self.probe_bounds.keys() {
+                if let Some(group) = self.overloads.get(self.names[m as usize].split('#').next().unwrap_or("")) {
+                    for &o in group.iter().filter(|&&o| o != m) {
+                        if let Some(w) = out.get_mut(o as usize / 64) {
+                            *w |= 1 << (o % 64);
+                        }
+                    }
+                }
+            }
+            out
+        }).get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
+    }
+
+    /// t names an integer or float type (in its arguments, behind references, in arrays, tuples' structs ..)
+    fn mentions_number(&self, t: Ty) -> bool {
+        match t {
+            _ if t.is_int() || t.is_float() => true,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.mentions_number(*i),
+            Ty::Struct(sid) => self.structs[sid as usize].args.iter().any(|&a| self.mentions_number(a)),
+            _ => false,
+        }
+    }
+
     pub fn impl_bounds_hold_for_result(&self, i: u32, t: Ty, expected: Option<Ty>) -> bool {
         let sg = &self.sigs[i as usize];
         let Some(st) = sg.self_ty else { return true };
@@ -23820,8 +23960,24 @@ impl Program {
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let base = self.base_of(sid);
         let owner = &self.structs[base as usize].name;
-        let key = format!("{owner}::{name}");
-        let Some(&id) = self.index.get(&key) else {
+        // (the key `Owner::name` on the stack: this lookup runs at each method call, where formatting the key was most
+        // of its cost)
+        let mut kb = [0u8; 120];
+        let heap: String;
+        let key: &str = match kb.get_mut(..owner.len() + 2 + name.len()) {
+            Some(b) => {
+                let (o, rest) = b.split_at_mut(owner.len());
+                o.copy_from_slice(owner.as_bytes());
+                rest[..2].copy_from_slice(b"::");
+                rest[2..].copy_from_slice(name.as_bytes());
+                std::str::from_utf8(b).unwrap_or_default()
+            }
+            None => {
+                heap = format!("{owner}::{name}");
+                &heap
+            }
+        };
+        let Some(&id) = self.index.get(key) else {
             return if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None };
         };
         // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
@@ -23839,8 +23995,10 @@ impl Program {
             let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
             with_self.clone().any(|c| c != id) && with_self.all(plain)
         };
-        if accessible(id) && self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
-            return Some(id);
+        // (not a method of an impl whose bounds surely fail of this instance, `impl<T: Clone> W<T>`'s of a `W<N>`:
+        // rustc's probe passes over it, to another impl at its step or what the type derefs to)
+        if accessible(id) && self.sigs[id as usize].has_self && self.overloads.get(key).is_none_or(|g| !others(g)) {
+            return (!self.impl_bounds_surely_fail(id, Ty::Struct(sid))).then_some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
         // steps in order, the type as the receiver reaches it, then `&` and `&mut` of it (by value: `self`, `&self`,
@@ -23848,7 +24006,7 @@ impl Program {
         // at one step an inherent method before the traits'. So `S(0).f()` with `impl Take for S { fn f(self) }` beside
         // `impl S { fn f(&self) }` is Take's and `(&s).f()` the inherent one; with `impl Other for S { unsafe fn
         // f(&self) }` instead, `S(0).f()` is the inherent one. One for sid's instance first)
-        let group = self.overloads.get(&key)?;
+        let group = self.overloads.get(key)?;
         // (a std operator trait's method (`impl ops::Add for AsciiSet { fn add(self, Self) }`) is no candidate
         // before an inherent one where the program does not import the trait: std's prelude has none of those traits,
         // so a method call reaches it only where it is imported, which a crate calling the inherent `set.add(b' ')`
@@ -23897,7 +24055,7 @@ impl Program {
             sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut vec![None; sig.generics.len()]) && self.arg_refs_agree(st, t))
         };
         let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
-            && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
+            && (!hidden_inherent || !out_of_scope(c) && !std_op(c)) && !self.impl_bounds_surely_fail(c, t));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
     }
 
