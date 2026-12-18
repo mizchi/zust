@@ -79,6 +79,14 @@ pub enum Src {
     Local(u32),
 }
 
+/// Sources of shared reference fields whose lifetime comes from one call argument.
+#[derive(Clone)]
+struct CallFields {
+    owner: u32,
+    option: bool,
+    fields: Vec<(usize, Src)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BorrowedContents {
     Dereference,
@@ -217,6 +225,8 @@ pub struct Bk {
     pub loans: Vec<Loan>,
     /// Sources flowing into the value being computed (one frame per `let` initializer / assigned value)
     pub frames: Vec<Vec<Src>>,
+    call_fields: HashMap<usize, CallFields>,
+    local_fields: HashMap<u32, CallFields>,
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
     /// Returned pinned calls use the sources produced by call lowering, including an empty result.
@@ -3734,6 +3744,173 @@ impl Cx<'_> {
         id
     }
 
+    /// Separate the loans of shared reference fields when the signature gives each a known input region.
+    pub(crate) fn bk_record_call_fields(&mut self, e: &Expr, ret: Ty) {
+        let (Ty::Struct(ret_sid), Some((id, false))) = (ret, self.bk.last_call) else { return };
+        let sig = &self.prog.sigs[id as usize];
+        let Some(regions) = sig.regions.as_deref() else { return };
+        if !self.bk_on() || self.bk.level < 2 || sig.ret != ret || sig.is_generic()
+            || sig.impl_trait.is_some() || !regions.outlives.is_empty() || !regions.ty_outlives.is_empty()
+            || regions.outer != 0 || !regions.ret_proj.is_empty()
+            || regions.slots.len() != sig.params.len() + 1 || sig.params.len() < 2
+        {
+            return;
+        }
+        let (args, skip) = match e {
+            Expr::Call(f, args) if self.fn_item(f) == Some(id) => (args, 0),
+            Expr::MethodCall(recv, name, _, args, _) if sig.has_self
+                && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.method(sid, name) == Some(id)) => (args, 1),
+            _ => return,
+        };
+        if args.len() + skip != sig.params.len() || sig.params.iter().enumerate().any(|(i, &ty)| {
+            let codes = &regions.slots[i];
+            !matches!(ty, Ty::Ref(..)) || super::regionck::count(self.prog, ty, 0) != Some(1)
+                || codes.iter().filter(|&&c| c != crate::types::R_ELIDED_ADT).count() != 1
+        }) {
+            return;
+        }
+        let option = self.std_struct_name(ret_sid) == "Option";
+        let owner = if option {
+            let [Ty::Struct(owner)] = self.prog.structs[ret_sid as usize].args.as_slice() else { return };
+            *owner
+        } else {
+            ret_sid
+        };
+        let code_slots = |codes: &[u8]| codes.iter().copied().filter(|&c| c != crate::types::R_ELIDED_ADT).collect::<Vec<_>>();
+        let codes = code_slots(regions.slots.last().unwrap());
+        if codes.len() < 2 || super::regionck::count(self.prog, ret, 0) != Some(codes.len())
+            || codes.iter().any(|&c| c > crate::types::R_ELIDED)
+        {
+            return;
+        }
+        let def = &self.prog.structs[owner as usize];
+        let tuple = self.prog.is_tuple(owner);
+        let declared = self.prog.adt_regions.get(&self.prog.base_of(owner));
+        if def.is_enum || self.prog.unions.contains(&def.name) || !tuple && (!def.args.is_empty() || !declared.is_some_and(|r| {
+            // A field mentioning two lifetimes can imply that one outlives the other.
+            r.lts.len() == codes.len() && r.outlives.is_empty() && r.ty_outlives.is_empty()
+                && r.fields.iter().all(|codes| {
+                    let mut named = codes.iter().filter(|&&c| (c as usize) < r.lts.len());
+                    named.next().is_none_or(|first| named.all(|c| c == first))
+                })
+        })) {
+            return;
+        }
+        let mut mapped = Vec::new();
+        let mut start = 0;
+        for (i, &(_, ty, _)) in def.fields.iter().enumerate() {
+            let code = if tuple {
+                let Some(count) = super::regionck::count(self.prog, ty, 0) else { return };
+                if count > 1 { return; }
+                let code = codes.get(start).copied();
+                start += count;
+                code
+            } else {
+                declared.and_then(|r| match r.fields.get(i)?.as_slice() {
+                    [lt] if (*lt as usize) < r.lts.len() => codes.get(*lt as usize).copied(),
+                    _ => None,
+                })
+            };
+            let Some(code) = code.filter(|&c| (c as usize) < regions.lts.len()) else { continue };
+            if !matches!(ty, Ty::Ref(false, _)) || super::regionck::count(self.prog, ty, 0) != Some(1) {
+                continue;
+            }
+            let mut inputs = regions.slots[..sig.params.len()].iter().enumerate().filter(|(_, cs)| cs.contains(&code));
+            let Some((param, _)) = inputs.next() else { continue };
+            if inputs.next().is_some() || param < skip || sig.params[param] != ty {
+                continue;
+            }
+            let arg = strip_paren(&args[param - skip]);
+            let simple = match arg {
+                // A later argument could overwrite a mutable binding before we capture its loans.
+                Expr::Path(None, path) => ident_of(path).and_then(|name| self.bk_local_of(name)).is_some_and(|local| {
+                    let l = &self.bk.locals[local as usize];
+                    l.ty == ty && !l.via_ref && (l.mutable == Some(false) || param + 1 == sig.params.len())
+                }),
+                Expr::Ref(false, referent) => matches!(strip_paren(referent), Expr::Path(None, _)),
+                _ => false,
+            };
+            if !simple || self.peek(arg) != Some(ty) {
+                continue;
+            }
+            mapped.push((i, ty, arg));
+        }
+        if mapped.is_empty() {
+            return;
+        }
+        let mut fields = Vec::new();
+        for (i, ty, arg) in mapped {
+            let mut sources = Vec::new();
+            self.bk_direct(arg, &mut sources);
+            let source = match sources.as_slice() {
+                [] => continue,
+                [loan @ Src::Loan(_)] => *loan,
+                _ => Src::Local(self.bk_scope_sources(ty, sources)),
+            };
+            fields.push((i, source));
+        }
+        if !fields.is_empty() {
+            self.bk.call_fields.insert(e as *const Expr as usize, CallFields { owner, option, fields });
+        }
+    }
+
+    fn bk_value_fields(&self, e: &Expr) -> Option<&CallFields> {
+        match strip_paren(e) {
+            Expr::Path(None, path) => self.bk.local_fields.get(&self.bk_local_of(ident_of(path)?)?),
+            call @ (Expr::Call(..) | Expr::MethodCall(..)) => self.bk.call_fields.get(&(call as *const Expr as usize)),
+            _ => None,
+        }
+    }
+
+    fn bk_bind_call_fields(&mut self, local: u32, fields: CallFields) {
+        let l = &self.bk.locals[local as usize];
+        if l.mutable == Some(false) && !l.via_ref && (fields.option || l.ty == Ty::Struct(fields.owner)) {
+            self.bk.local_fields.insert(local, fields);
+        }
+    }
+
+    pub(crate) fn bk_bind_option_call_fields(&mut self, pat: &Pat, scrut: &Expr) {
+        let Pat::TupleStruct(path, sub) = pat else { return };
+        let [sub] = sub.as_slice() else { return };
+        if path.segs.last().is_none_or(|seg| seg.name != "Some") {
+            return;
+        }
+        let Some(mut fields) = self.bk_value_fields(scrut).filter(|fields| fields.option).cloned() else { return };
+        match sub {
+            Pat::Ident(false, false, name, None) => {
+                if let Some(local) = self.bk_local_of(name) {
+                    fields.option = false;
+                    self.bk_bind_call_fields(local, fields);
+                }
+            }
+            Pat::Struct(_, bindings, _) => {
+                for (i, source) in fields.fields {
+                    let (name, ty, _) = &self.prog.structs[fields.owner as usize].fields[i];
+                    if let Some((_, Pat::Ident(false, _, binding, None))) = bindings.iter().find(|(field, _)| field == name)
+                        && let Some(local) = self.bk_local_of(binding)
+                        && self.bk.locals[local as usize].ty == *ty
+                    {
+                        self.bk_ev(Ev::Def(local, vec![source]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn bk_project_call_field(&self, e: &Expr) -> Option<Src> {
+        let Expr::Field(base, name, sp) = strip_paren(e) else { return None };
+        if self.bk.call_fields.is_empty() && self.bk.local_fields.is_empty() {
+            return None;
+        }
+        let fields = self.bk_value_fields(base)?;
+        if fields.option || sp.start != sp.at && self.private_tuple_field_at(fields.owner, name, sp.at).is_some() {
+            return None;
+        }
+        let def = &self.prog.structs[fields.owner as usize];
+        fields.fields.iter().find_map(|&(i, src)| (def.fields[i].0 == *name).then_some(src))
+    }
+
     pub(crate) fn bk_local_of(&self, name: &str) -> Option<u32> {
         let (loc, _) = self.lookup(name)?;
         self.bk.by_loc.get(&loc).copied()
@@ -6808,6 +6985,11 @@ impl Cx<'_> {
             return;
         }
         if let Some(l) = self.bk_local_of(n) {
+            if !(self.bk.call_fields.is_empty() && self.bk.local_fields.is_empty())
+                && let Some(fields) = self.bk_value_fields(init).cloned()
+            {
+                self.bk_bind_call_fields(l, fields);
+            }
             // (a call's result `impl Trait` that captures its arguments' borrows (`let a = display_len(&x);`, edition
             //  2024) holds them whatever its hidden type is (`usize`))
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
@@ -7371,6 +7553,10 @@ impl Cx<'_> {
     }
 
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+        if let Some(source) = self.bk_project_call_field(e) {
+            out.push(source);
+            return;
+        }
         // (a derived `Clone`'s `clone()` of a place (`h.clone()`, `H::clone(&h)`): what the place's local holds, the
         // copy's (as Cx::expr's frames have it); not through a reference local, whose loan the copy does not hold)
         let clone_call = match e {
