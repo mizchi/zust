@@ -2936,7 +2936,7 @@ impl Cx<'_> {
             }
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
-                let cast_lints = self.prog.cast_lints_of_fn(self.root);
+                let (tc, tn) = self.cast_lints;
                 let to = self.parse_ty(ty)?;
                 // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
                 if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()
@@ -2977,7 +2977,7 @@ impl Cx<'_> {
                 if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
                     // (`#![deny(trivial_casts)]`: `&a as &[u8]` with a: [u8; N], or a cast to the type it has, is a
                     // coercion)
-                    if self.user_code && cast_lints.0 {
+                    if tc {
                         if let Some(ft) = self.peek(x) {
                             // (`&mut [u8] as &[u8]` too: the same pointee, a mutable reference to a shared one)
                             let trivial = ft == to
@@ -3171,7 +3171,7 @@ impl Cx<'_> {
                 // (a cast to the same type: `f as fn()` with f: fn(); under `#![deny(trivial_casts)]` a reference's is
                 // one, as `r as &u8` with r: &u8)
                 if from == to && !from.is_int() && !from.is_float() {
-                    if self.user_code && cast_lints.0 && matches!(from, Ty::Ref(..)) {
+                    if tc && matches!(from, Ty::Ref(..)) {
                         let n = self.prog.tn(from);
                         return err(SP, format!("trivial cast: `{n}` as `{n}`"));
                     }
@@ -3182,19 +3182,14 @@ impl Cx<'_> {
                 }
                 // (`#![deny(trivial_casts)]`: `&T as *const T`, `&mut T as *mut T`, `&[T; N] as *const [T]` are
                 // coercions; `#![deny(trivial_numeric_casts)]`: a number cast to its own type)
-                if self.user_code {
-                    let (tc, tn) = cast_lints;
-                    if tn && from == to && (from.is_int() || from.is_float()) {
-                        let n = self.prog.tn(from);
-                        return err(SP, format!("trivial numeric cast: `{n}` as `{n}`"));
-                    }
-                    let trivial = match (from, to) {
-                        (Ty::Ref(m, a), Ty::Ptr(pm, b)) => (m || !pm) && (a == b || matches!((*a, *b), (Ty::Array(e, _), Ty::Slice(e2)) if e == e2)),
-                        _ => false,
-                    };
-                    if tc && trivial {
-                        return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(from), self.prog.tn(to)));
-                    }
+                if tn && from == to && (from.is_int() || from.is_float()) {
+                    let n = self.prog.tn(from);
+                    return err(SP, format!("trivial numeric cast: `{n}` as `{n}`"));
+                }
+                if tc && let (Ty::Ref(m, a), Ty::Ptr(pm, b)) = (from, to)
+                    && (m || !pm) && (a == b || matches!((*a, *b), (Ty::Array(e, _), Ty::Slice(e2)) if e == e2))
+                {
+                    return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(from), self.prog.tn(to)));
                 }
                 if self.user_code && (self.const_fn || self.const_initializer) && to.is_int()
                     && matches!(from, Ty::Ptr(_, _) | Ty::Fn(_)) && !from.is_fat()

@@ -7664,13 +7664,17 @@ impl Program {
 
     #[inline]
     pub fn cast_lints_of_fn(&self, id: u32) -> (bool, bool) {
-        if !self.cast_lint_dependency_items.is_empty()
-            && let Some(Some(item)) = self.item_of.get(id as usize)
-            && self.cast_lint_dependency_items.get(*item as usize) == Some(&true)
-        {
-            return (false, false);
+        self.item_of.get(id as usize).copied().flatten()
+            .map_or((false, false), |item| self.cast_lints_of_item(item))
+    }
+
+    #[inline]
+    pub fn cast_lints_of_item(&self, item: u32) -> (bool, bool) {
+        if item >= self.prelude_from || self.cast_lint_dependency_items.get(item as usize) == Some(&true) {
+            (false, false)
+        } else {
+            self.deny_trivial_casts
         }
-        self.deny_trivial_casts
     }
 
     fn edition_of_item(&self, item: usize, default: u16) -> u16 {

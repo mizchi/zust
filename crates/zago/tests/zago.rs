@@ -227,6 +227,8 @@ version = "0.1.0"
 edition = "2024"
 "#),
         ("cast-lib/src/lib.rs", r#"
+pub const POINTER: *const u8 = &7u8 as *const u8;
+
 pub fn pointer<T>(value: &mut T) -> *mut T {
     value as *mut T
 }
@@ -234,12 +236,21 @@ pub fn pointer<T>(value: &mut T) -> *mut T {
 pub fn number<T>(_: T, value: u32) -> u32 {
     value as u32
 }
+
+pub trait AssociatedPointer {
+    const POINTER: *const u8;
+}
+
+pub fn associated_pointer<T: AssociatedPointer>() -> *const u8 {
+    T::POINTER
+}
 "#),
         ("src/main.rs", r#"
 #![deny(trivial_casts, trivial_numeric_casts)]
 fn main() {
     let mut value = 7;
     let pointer = cast_lib::pointer(&mut value);
+    assert!(!cast_lib::POINTER.is_null());
     println!("{} {}", unsafe { *pointer }, cast_lib::number((), 9));
 }
 "#),
@@ -262,6 +273,33 @@ fn main() {
 "#)]);
     let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
     assert!(!ok && error.contains("trivial cast"), "{error}");
+
+    project.write(&[("src/main.rs", r#"
+#![deny(trivial_numeric_casts)]
+const UNUSED: u32 = 7u32 as u32;
+fn main() {}
+"#)]);
+    let (ok, _, error) = zago(&["check", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial numeric cast"), "check of unused app constant: {error}");
+
+    let app = r#"
+struct App;
+impl cast_lib::AssociatedPointer for App {
+    const POINTER: *const u8 = &7u8 as *const u8;
+}
+
+fn main() {
+    assert!(!cast_lib::associated_pointer::<App>().is_null());
+}
+"#;
+    project.write(&[("src/main.rs", app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(ok, "build before enabling the lint: {error}");
+
+    let denied_app = format!("#![deny(trivial_casts)]\n{app}");
+    project.write(&[("src/main.rs", &denied_app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial cast"), "app constant read through a dependency generic: {error}");
 }
 
 #[test]

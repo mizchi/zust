@@ -2325,11 +2325,11 @@ impl Session {
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         // (the fingerprints of the summaries read from the cache, by their bytes (iface_fp))
         let mut bytes_fp: Vec<Option<u64>> = vec![None; items.len()];
-        // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
-        // checks of an item's own code skip them, their own builds having checked them)
+        // Only original source items can belong to dependencies. The constant
+        // probes added after user_src contain initializers from this crate.
         let ext_items: Vec<bool> = {
             let ol = self.ctx.own_lines as usize;
-            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect()
+            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user_src && !own_line(&marks, ol, it.line)).collect()
         };
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
             items.iter().map(|it| {
@@ -20351,7 +20351,13 @@ impl Session {
         });
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
-        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32), a.prog.cast_lints_of_fn(id as u32));
+        let cast_lints = if closed.is_some() {
+            a.prog.cast_lints_of_fn(id as u32)
+        } else {
+            // An open instance can inline a function or constant defined in this crate.
+            a.prog.deny_trivial_casts
+        };
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32), cast_lints);
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
@@ -26128,6 +26134,8 @@ impl Session {
                                         .or_else(|| e.find("`?` is not allowed in a constant"))
                                         .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
                                         .or_else(|| e.find("pointers cannot be transmuted to integers during const eval"))
+                                        .or_else(|| e.find("trivial cast:"))
+                                        .or_else(|| e.find("trivial numeric cast:"))
                                         .or_else(|| e.find("casting `&").or_else(|| e.find("casting `*"))
                                             .filter(|&m| e[m..].ends_with("is invalid (E0606)")))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
