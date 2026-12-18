@@ -631,6 +631,23 @@ fn infer_failure(e: &str) -> bool {
         || (m.starts_with("type annotations needed for `") && m.ends_with("<..>`"))
 }
 
+/// Of a placeholder instance, the error after a type nothing decides is kept only where it is the fn's own: a mismatch
+/// whose expected type is of primitives (`()`, `u8`), the result or a `let`'s annotation that says it. Where the type
+/// is the placeholders' or another item's (either's `(B, B)` of `Iterator::partition` through a bound, rayon's
+/// `PhantomData<fn(&T)>`, a future's output), what zustc found with the `!`s is no surer than what it inferred
+fn placeholder_error_after_infer_failure(e: &str) -> bool {
+    let m = e.split_once(": ").filter(|(at, _)| at.bytes().all(|b| b.is_ascii_digit() || b == b':')).map_or(e, |(_, m)| m);
+    let Some((want, got)) = m.strip_prefix("mismatched types: expected `").and_then(|r| r.split_once("`, found `")) else {
+        return false;
+    };
+    let got = got.split('`').next().unwrap_or("");
+    let prim = |w: &str| {
+        w.is_empty()
+            || matches!(w, "bool" | "char" | "str" | "mut" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64")
+    };
+    !want.contains(['_', '#', '\'']) && !got.contains('#') && want.split(|c: char| !c.is_ascii_alphanumeric()).all(prim)
+}
+
 /// rustc reports a type it cannot infer only where the body has no other error (it is "tainted by errors"). The fn
 /// again, with `!` for what nothing decides: an error of the rest of it, which is the one to report. Not one about
 /// the `!` itself (a bound on it, a method of it): rustc's `_` there is no error either. In its types, `_`, as rustc
@@ -1656,6 +1673,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (nor a hidden type's region that is none of the lifetimes the `impl Trait` result captures (E0700, rustc's member
     // constraints): of the placeholders' own regions, which are none, whatever the parameters are)
     let member_capture = |e: &str| e.ends_with("captures lifetime that does not appear in bounds (E0700)");
+    // (a type that nothing decides in a placeholder instance (rustc's E0282) is no error of the fn's, but rustc reports
+    // the body's other error first: the fn again with `!` for what nothing decides, as for a concrete fn, and that
+    // error when the placeholder instance keeps it (`Ok(())` as the tail of a trait's default `fn e()`, E0308)
+    if placeholder && !crate::program::infer_fallback() && r.as_ref().is_err_and(|e| infer_failure(e))
+        && let Some(e) = error_after_infer_failure(prog, insts, id, f, origin, inl).filter(|e| placeholder_error_after_infer_failure(e))
+    {
+        return Err(e);
+    }
     if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
