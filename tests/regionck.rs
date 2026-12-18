@@ -21894,3 +21894,95 @@ fn part207_sized_supertraits_of_unsized_impls() {
         ("trait A: Sized {}\ntrait B {}\nimpl A for dyn B where Self: Sized {}", Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time")), Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time"))),
     ]);
 }
+
+#[test]
+fn part208_self_sized_items_of_unsized_impls() {
+    // A required method or associated type whose where clause asks Sized of Self (`where Self: Sized`, or a bound
+    // that implies it: Copy, Clone, Default, a trait of the program's with a Sized supertrait) may be left out of an
+    // impl for a type that is never Sized: str, a slice, a trait object, a tuple or struct whose last field is one
+    // (`W<str>` of `struct W<T: ?Sized>`). A type that may be Sized (`T: ?Sized`, `Box<T>`, `&str`, `[u8; 3]`) still
+    // must have it (E0046), and so must a bound that does not imply Sized (Eq, Iterator). An impl of a trait for the
+    // object type of a trait of the program's that has it among its supertraits is E0371. Each as rustc 1.97
+    part118_cases(&[
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl<T> Foo for [T] {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for dyn std::fmt::Debug {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\ntrait B {}\nimpl Foo for dyn B {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\ntrait B {}\nimpl Foo for dyn B + Send {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl<T: ?Sized> Foo for dyn AsRef<T> {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W { t: [u8] }\nimpl Foo for W {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W(u8, str);\nimpl Foo for W {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W(u8, str);\nstruct V(u8, W);\nimpl Foo for V {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W<T: ?Sized>(u8, T);\nimpl Foo for W<str> {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W<T: ?Sized>(u8, T);\nimpl Foo for W<[u8]> {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for (u8, [u8]) {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized + Copy; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Copy; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Clone; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Default; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo() where Self: From<u8>; }\nimpl Foo for str {}\n", None, None),
+        ("trait S2: Sized {}\ntrait Foo { fn foo() where Self: S2; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo() where Self: std::marker::Sized; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized, Self: Clone; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo<T>() where Self: Sized, T: Clone; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { fn foo() where u8: Clone, Self: Sized; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo(&self) where Self: Sized; fn bar(&self); }\nimpl Foo for str { fn bar(&self) {} }\n", None, None),
+        ("trait Foo { fn foo(self) where Self: Sized; }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { type X where Self: Sized; }\nimpl Foo for [u8] {}\n", None, None),
+        ("trait Foo { type X where Self: Sized; fn f(&self); }\nimpl Foo for str { fn f(&self) {} }\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for [u8] { fn foo() {} }\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for () { fn foo() {} }\nimpl Foo for str {}\n", None, None),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for i32 {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct S;\nimpl Foo for S {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for S`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for S`"))),
+        ("trait Tr { fn foo(self) where Self: Sized; }\nimpl<T: ?Sized> Tr for T {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Tr`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Tr`"))),
+        ("trait Tr { fn foo(self) where Self: Sized; }\nimpl<T> Tr for T {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Tr`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Tr`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl<T> Foo for Vec<T> {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo for Vec`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo for Vec`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for &str {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for Box<str> {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for [u8; 3] {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl<T: ?Sized> Foo for Box<T> {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W<T: ?Sized>(u8, T);\nimpl<T: ?Sized> Foo for W<T> {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W<T: ?Sized>(u8, T);\nimpl Foo for W<u8> {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nstruct W(str, u8);\nimpl Foo for W {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for W`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for W`"))),
+        ("trait Foo { fn foo() where Self: Copy; }\nimpl Foo for String {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo for String`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo for String`"))),
+        ("trait Foo { fn foo() where Self: Clone; }\nstruct S;\nimpl Foo for S {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for S`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo for S`"))),
+        ("trait Foo { fn foo() where Self: Eq; }\nimpl Foo for str {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Iterator; }\nimpl Foo for str {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Bar {}\ntrait Foo { fn foo() where Self: Bar; }\nimpl Foo for u8 {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo(&self) where Self: Sized; fn bar(&self); }\nimpl Foo for str {}\n", Some((2, "not all trait items implemented, missing: `bar` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `bar` in `impl Foo`"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for str {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo(); }\nimpl Foo for dyn std::fmt::Debug {}\n", Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { type X; }\nimpl Foo for [u8] {}\n", Some((2, "not all trait items implemented, missing: `X` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `X` in `impl Foo`"))),
+        ("trait Foo { type X where Self: Sized; }\nimpl Foo for u8 {}\n", Some((2, "not all trait items implemented, missing: `X` in `impl Foo`")), Some((2, "not all trait items implemented, missing: `X` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\nimpl Foo for str {}\nimpl Foo for i32 {}\n", Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`")), Some((3, "not all trait items implemented, missing: `foo` in `impl Foo`"))),
+        ("trait Foo { fn foo() where Self: Sized; }\ntrait Bar: Foo {}\nimpl Foo for dyn Bar {}\n", Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for dyn Bar {}\n", Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Mid: Foo {}\ntrait Bar: Mid {}\nimpl Foo for dyn Bar {}\n", Some((4, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`")), Some((4, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo + Send {}\nimpl Foo for dyn Bar + Send {}\n", Some((3, "the object type `(dyn Bar + Send + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Send + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar {}\nimpl Foo for dyn Bar {}\n", None, None),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for Box<dyn Bar> {}\n", None, None),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for &dyn Bar {}\n", None, None),
+        ("trait Foo<T> {}\ntrait Bar: Foo<u8> {}\nimpl Foo<u16> for dyn Bar {}\n", Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Foo`"))),
+    ]);
+}
+
+#[test]
+fn part208_object_types_shown_as_rustc() {
+    // E0371's object type as rustc 1.97 shows it: its auto traits in rustc's order whatever the written one, and its
+    // lifetime, `'static` by default (`dyn Bar + Sync + Send` is `(dyn Bar + Send + Sync + 'static)`)
+    part118_cases(&[
+        ("trait Foo {}\nimpl Foo for dyn Foo {}\n", Some((2, "the object type `(dyn Foo + 'static)` automatically implements the trait `Foo`")), Some((2, "the object type `(dyn Foo + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\nimpl<'a> Foo for dyn Foo + 'a {}\n", Some((2, "the object type `(dyn Foo + 'a)` automatically implements the trait `Foo`")), Some((2, "the object type `(dyn Foo + 'a)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\nimpl Foo for dyn Foo + Send {}\n", Some((2, "the object type `(dyn Foo + Send + 'static)` automatically implements the trait `Foo`")), Some((2, "the object type `(dyn Foo + Send + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Bar for dyn Bar {}\n", Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Bar`")), Some((3, "the object type `(dyn Bar + 'static)` automatically implements the trait `Bar`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl<'a> Foo for dyn Bar + Send + 'a {}\n", Some((3, "the object type `(dyn Bar + Send + 'a)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Send + 'a)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for dyn Bar + Sync + Send {}\n", Some((3, "the object type `(dyn Bar + Send + Sync + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Send + Sync + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for dyn Bar + Unpin + Sync + Send {}\n", Some((3, "the object type `(dyn Bar + Send + Sync + Unpin + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Send + Sync + Unpin + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo {}\nimpl Foo for dyn Send + Bar {}\n", Some((3, "the object type `(dyn Bar + Send + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Send + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo {}\ntrait Bar: Foo + Sync {}\nimpl Foo for dyn Bar + Sync {}\n", Some((3, "the object type `(dyn Bar + Sync + 'static)` automatically implements the trait `Foo`")), Some((3, "the object type `(dyn Bar + Sync + 'static)` automatically implements the trait `Foo`"))),
+        ("trait Foo { fn f(&self); }\ntrait Bar: Foo {}\nimpl dyn Bar { fn g(&self) {} }\n", None, None),
+        ("trait Foo {}\ntrait Bar: Foo {}\nstruct S;\nimpl Foo for S {}\nimpl Bar for S {}\n", None, None),
+        ("trait Foo {}\ntrait Bar {}\nimpl Foo for dyn Bar + Send {}\n", None, None),
+    ]);
+}
