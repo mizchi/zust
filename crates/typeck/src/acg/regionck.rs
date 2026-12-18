@@ -3076,6 +3076,15 @@ impl Cx<'_> {
                         {
                             known.push(STATIC);
                         }
+                        // (and by what the function's where clauses bound it by, the placeholder's bounds:
+                        // `G::NodeId: IndexType` with petgraph's `trait IndexType: Copy + ... + 'static`)
+                        if !known.contains(&STATIC) && !prog.trait_self_outlives.is_empty()
+                            && prog.structs[asid as usize].placeholder.as_ref().is_some_and(|bs| {
+                                bs.iter().filter(|bound| !bound.starts_with('\'')).any(|bound| bound_self_static(prog, &mut rg.self_static, bound))
+                            })
+                        {
+                            known.push(STATIC);
+                        }
                         let key = format!("{pname}::{name}");
                         for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
                             if *tp == key {
