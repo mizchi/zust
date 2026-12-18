@@ -125,6 +125,15 @@ struct OverlapProjection {
     args: Vec<Ty>,
 }
 
+pub(crate) struct ResultProjection<'a> {
+    pub(crate) parameters: usize,
+    pub(crate) receiver: u8,
+    pub(crate) pattern: Ty,
+    pub(crate) component: u8,
+    pub(crate) source_trait: &'a str,
+    pub(crate) source_member: &'a str,
+}
+
 /// The program's impls of its own traits, by trait name
 #[derive(Default, Debug, Clone)]
 pub struct TraitDb {
@@ -1310,23 +1319,38 @@ impl TraitDb {
         clause.assocs.iter().any(|(member, _)| self.future_projection_pattern(tr, member).is_some())
     }
 
-    pub(crate) fn future_projection_pattern(&self, tr: &str, member: &str) -> Option<(usize, u8, Ty, u8)> {
+    fn future_projection_pattern(&self, tr: &str, member: &str) -> Option<ResultProjection<'_>> {
+        self.result_projection_pattern(tr, member).filter(|pattern| pattern.source_trait == "Future")
+    }
+
+    /// A unique blanket impl selects a component of the Result in one associated type equality.
+    pub(crate) fn result_projection_pattern(&self, tr: &str, member: &str) -> Option<ResultProjection<'_>> {
         let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
-        if !(clause.exact || clause.loose) || !clause.where_ok || clause.args.as_deref() != Some(&[]) || self.user.contains("Future") {
+        if !(clause.exact || clause.loose) || !clause.where_ok || clause.args.as_deref() != Some(&[]) {
             return None;
         }
         let Some(Ty::Param(receiver)) = clause.self_ty else { return None };
         let Ty::Param(component) = clause.assocs.iter().find(|(name, _)| name == member)?.1 else { return None };
-        // This path applies only when a single Future output equality is the
-        // impl's whole predicate. Leave general loose clauses to trait solving.
         let [pred] = clause.body.as_slice() else { return None };
-        if pred.ty != Ty::Param(receiver) || pred.tr != "Future" || pred.hr.is_some()
+        if pred.ty != Ty::Param(receiver) || pred.hr.is_some()
             || !pred.eqs_read || pred.args.as_deref() != Some(&[]) || pred.raw.contains('\'')
         {
             return None;
         }
-        let [(name, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
-        (name == "Output").then_some((clause.n, receiver, *pattern, component))
+        let [(source_member, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
+        let future = pred.tr == "Future" && source_member == "Output" && !self.user.contains("Future");
+        let item = source_member == "Item" && clause.exact && self.user.contains(&pred.tr);
+        (future || item).then_some(ResultProjection {
+            parameters: clause.n, receiver, pattern: *pattern, component,
+            source_trait: &pred.tr, source_member,
+        })
+    }
+
+    pub(crate) fn infer_result_projection(&self, p: &Program, subject: Ty, tr: &str, member: &str) -> Option<Ty> {
+        let pattern = self.result_projection_pattern(tr, member)?;
+        let search = Search { region_free: true, ..Search::default() };
+        let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        cx.result_projection_value(subject, pattern)
     }
 
     fn nominal_impl_indexes(&self, p: &Program) -> &FxMap<String, NominalImpls> {
@@ -4807,7 +4831,11 @@ impl Cx<'_> {
     /// A blanket impl whose whole predicate equates Future::Output with a
     /// concrete shape projects a component of that output.
     fn future_projection_value(&self, subject: Ty, tr: &str, member: &str) -> Option<Ty> {
-        let (count, receiver, pattern, component) = self.db.future_projection_pattern(tr, member)?;
+        self.result_projection_value(subject, self.db.future_projection_pattern(tr, member)?)
+    }
+
+    fn result_projection_value(&self, subject: Ty, projection: ResultProjection<'_>) -> Option<Ty> {
+        let ResultProjection { parameters, receiver, pattern, component, source_trait, source_member } = projection;
         let sub = Cx {
             db: self.db, p: self.p, search: Search {
                 region_free: true,
@@ -4816,8 +4844,14 @@ impl Cx<'_> {
             }, steps: 0,
             strict: true, rigid_env: false, norm_depth: self.norm_depth + 1,
         };
-        let output = sub.normalize(subject, "Output", Some("Future"), Some(&[]))?;
-        let mut solution = vec![None; count];
+        let output = sub.normalize(subject, source_member, Some(source_trait), Some(&[])).or_else(|| {
+            if source_trait == "Future" {
+                return None;
+            }
+            let value = self.p.unique_assoc_of_targs(subject, source_trait, &[], source_member)?;
+            (self.p.evaluate(subject, source_trait) == crate::program::Certainty::Yes).then_some(value)
+        })?;
+        let mut solution = vec![None; parameters];
         solution[receiver as usize] = Some(subject);
         if !self.p.match_ty_exact(pattern, output, &mut solution) || sub.isubst(pattern, &solution, 0) != Some(output) {
             return None;
@@ -4885,7 +4919,8 @@ impl Cx<'_> {
         }
         if self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
             && let Some(tr) = tr.filter(|&tr| tr != "Future")
-            && let Some(value) = self.future_projection_value(t, tr, name)
+            && let Some(pattern) = self.db.result_projection_pattern(tr, name)
+            && let Some(value) = self.result_projection_value(t, pattern)
         {
             return Some(value);
         }
