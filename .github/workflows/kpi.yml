@@ -62,11 +62,13 @@ jobs:
       env: ${{ steps.keys.outputs.env }}
       installer: ${{ steps.keys.outputs.installer }}
     steps:
-      # (a pull request: its merge commit, github.sha; a push: main's commit)
+      # (a pull request: its merge commit, github.sha; a push: main's commit. With its parents (depth 2), what the keys
+      # below read: not the history of every branch, which `fetch-depth: 0` fetched (1517 branches, 1.35 GiB; 137-599 s,
+      # past the job's 10 minutes once))
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       # The planner and measuring jobs install from refreshed indices, then compare their toolchain fingerprints.
       - name: Install valgrind
@@ -159,11 +161,15 @@ jobs:
     name: measure ${{ matrix.side }} (${{ matrix.part }})
     steps:
       # The PR merge ref can move or disappear while a measuring job waits for a runner.
+      # (the planned commit alone: a part reads no other commit, but for the LSP session's below)
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.sha }}
-          # (the LSP session reads a snapshot of an older commit: git archive)
-          fetch-depth: 0
+      # (the LSP session reads a snapshot of an older commit of main, bench/kpi_track.py's REF_COMMIT: git archive. main's
+      # history has it (55 MiB, ~15 s), without the other branches' that `fetch-depth: 0` fetched with it (1.35 GiB))
+      - name: Fetch main's history for the LSP session
+        if: contains(matrix.part, 'lsp') || matrix.part == 'all'
+        run: git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
       - name: Check out the planned commit
         env:
           SHA: ${{ matrix.sha }}
