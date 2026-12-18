@@ -10093,7 +10093,10 @@ fn param_lack(prog: &Program, owner: u32, env: &[(Ty, Vec<String>)], t: Ty, tr: 
                     "Debug" | "Send" | "Sync" => each(args, tr, None),
                     _ => None,
                 },
+                // (std's iterator adapters: none is Copy (`-> impl Copy` of `i.take(2)` is "the trait bound
+                // `std::iter::Take<I>: Copy` is not satisfied"))
                 "Skip" | "Take" | "Rev" | "Enumerate" | "Peekable" | "Chain" | "Zip" => match tr {
+                    "Copy" => lacks(t),
                     "Clone" | "Debug" => each(args, tr, None),
                     "Send" | "Sync" if !args.iter().any(|a| matches!(a, Ty::Ref(..))) => each(args, tr, None),
                     _ => None,
@@ -10101,9 +10104,31 @@ fn param_lack(prog: &Program, owner: u32, env: &[(Ty, Vec<String>)], t: Ty, tr: 
                 // (`Map<I, F, B>`'s B is the item, the prelude's: std's Debug asks nothing of the closure. rustc's error
                 // of the others is a type parameter F's before the iterator's)
                 "Map" | "Filter" if args.len() >= 2 => match tr {
+                    "Copy" => lacks(t),
                     "Clone" | "Send" | "Sync" if matches!(args[1], Ty::Struct(f) if prog.is_placeholder(f)) => each(&[args[1], args[0]], tr, None),
                     "Clone" | "Send" | "Sync" => each(&args[..2], tr, None),
                     "Debug" => each(&args[..1], tr, None),
+                    _ => None,
+                },
+                // (the others, of the prelude's names; a `Fuse<I>`, `StepBy<I>`, `Copied<I>`, `Cloned<I>` or `Cycle<I>` is
+                // Clone and Debug where I is. One with a closure is Clone where I and the closure are (rustc's error is
+                // I's first), Debug where I is (and a `Scan`'s state); a `FlatMap` asks more of its inner iterator, not
+                // judged here)
+                "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "Scan" | "FlatMap" | "Flatten" | "Cycle"
+                | "Fuse" | "StepBy" | "Copied" | "Cloned" if !args.is_empty() => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Debug" if matches!(name, "Fuse" | "StepBy" | "Copied" | "Cloned" | "Cycle") => each(&args[..1], tr, None),
+                    "Clone" if matches!(name, "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect") && args.len() >= 2 => each(&args[..2], tr, None),
+                    "Clone" if matches!(name, "Scan" | "FlatMap") && args.len() >= 3 => match each(&args[..1], tr, None)? {
+                        Some(l) => Some(Some(l)),
+                        None => None,
+                    },
+                    "Debug" if name == "Scan" && args.len() >= 2 => each(&args[..2], tr, None),
+                    "Debug" if matches!(name, "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap") => match each(&args[..1], tr, None)? {
+                        Some(l) => Some(Some(l)),
+                        None if name == "FlatMap" => None,
+                        None => Some(None),
+                    },
                     _ => None,
                 },
                 _ => None,
