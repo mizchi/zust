@@ -1242,6 +1242,42 @@ fn main() {
 }
 
 #[test]
+fn futures_stream_map_returns_a_buffered_async_value() {
+    let project = Scratch::new("futures-stream-map");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-map-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::stream::{self, StreamExt};
+
+fn main() {
+    let total = futures::executor::block_on(async {
+        stream::iter(1..=8u32)
+            .map(|i| async move { i * i })
+            .buffered(3)
+            .fold(0u32, |sum, square| async move { sum + square })
+            .await
+    });
+    println!("{total}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "204\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_futures_join() {
     let sc = Scratch::new("proc-macro-worker-futures-join");
     sc.write(&[

@@ -13254,15 +13254,19 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
                     method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
                 });
-            // A concrete result that cannot store the callable keeps any loans
-            // from its output, but does not keep a borrow made only to capture a local.
-            let callback_output = self.bk_on() && !top_ref && !ref_result
+            let takes_callback = self.bk_on() && !top_ref && !ref_result
                 && fb.is_some() && matches!(strip_paren(a), Expr::Closure(..))
                 && !store_args.contains(&(i + skip))
                 && !self.bk_ret_from(id, i + skip)
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
-                && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0))
-                && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
+                && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0));
+            let callback_output = takes_callback && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
+            // Keep the result's loans, including any closure it holds. End only the
+            // borrow needed to invoke a captureless receiver inside the callback.
+            let eager_map = takes_callback
+                && matches!(self.prog.names[id as usize].as_str(),
+                    "Option::map" | "Result::map" | "__p_Option::map" | "__p_Result::map")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from);
             // A callback result that consists only of its output cannot carry
             // the context a standard future borrow uses while polling.
             let poll_context = if self.bk_on() && !top_ref && !ref_result && !store_args.contains(&(i + skip))
@@ -13285,7 +13289,7 @@ impl Cx<'_> {
             } else {
                 None
             };
-            if top_ref || hold || ref_result || apart || fallback || callback_output || poll_context.is_some() || referent.is_some() {
+            if top_ref || hold || ref_result || apart || fallback || callback_output || eager_map || poll_context.is_some() || referent.is_some() {
                 self.bk_frame();
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
@@ -13324,7 +13328,8 @@ impl Cx<'_> {
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
-            if apart || fallback || callback_output || poll_context.is_some() {
+            let filter_callback_captures = apart || fallback || callback_output || poll_context.is_some();
+            if filter_callback_captures || eager_map {
                 let srcs = self.bk_frame_end_quiet();
                 // (a consumed callable whose output holds no reference: nothing it borrows reaches the result, not
                 // even what a captured Copy reference holds (Bk::confined_as): `Some(*e).ok_or_else(|| e.to_string())?`
@@ -13344,10 +13349,12 @@ impl Cx<'_> {
                                 local == context || local == pin
                             }
                         });
-                        if excluded {
+                        let eager_only = eager_map && matches!(source, borrowck::Src::Loan(loan) if self.bk.eager_callback_loans.contains(&loan));
+                        if excluded || eager_only {
                             continue;
                         }
-                        if let Some(source) = self.bk_unconfined(source) {
+                        let source = if filter_callback_captures { self.bk_unconfined(source) } else { Some(source) };
+                        if let Some(source) = source {
                             self.bk.src(source);
                         }
                     }
