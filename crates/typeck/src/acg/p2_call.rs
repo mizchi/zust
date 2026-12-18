@@ -3389,11 +3389,14 @@ impl Cx<'_> {
                             true => self.prog.structs[sid as usize].fields.iter().map(|f| f.0.clone()).collect(),
                             false => (0..self.prog.structs[sid as usize].fields.len()).map(|i| i.to_string()).collect(),
                         };
-                        let mut stmts = vec![let_stmt("__hs", st.clone()), let_stmt("__hv", rv)];
+                        // (the receiver first, as rustc evaluates it, so that it cannot name the state's binding;
+                        // each field through Hash, not through a method of its type's own that is named `hash`)
+                        let mut stmts = vec![let_stmt("__hv", rv), let_stmt("__hs", st.clone())];
+                        let hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
                         for n in names {
-                            let f = paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()));
+                            let f = Expr::Ref(false, Box::new(paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()))));
                             let hs = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), crate::parse::Span::default())));
-                            stmts.push(Stmt::Expr(mcall(f, "hash", vec![hs]), true));
+                            stmts.push(Stmt::Expr(Expr::Call(Box::new(hash.clone()), vec![f, hs]), true));
                         }
                         let e = Expr::Block(None, false, PBlock { stmts, spos: Default::default() });
                         return self.expr(&e, expected);

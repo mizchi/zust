@@ -5230,11 +5230,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
-        // hash_at call for them)
+        // hash_at call for them. A VecDeque, or a LinkedList, which holds one, always takes the comparison glue:
+        // without it, a `<` expands cmp_at in place, and that compares a VecDeque's fields, its buffer's address
+        // first)
         if need.contains("VecDeque") {
-            if need.contains("__exr_cmp") {
-                changed |= need.insert("__vecdeque_cmp");
-            }
+            changed |= need.insert("__exr_cmp");
+            changed |= need.insert("__vecdeque_cmp");
             if need.contains("__exr_hash") {
                 changed |= need.insert("__vecdeque_hash");
             }
