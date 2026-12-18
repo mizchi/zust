@@ -10668,6 +10668,10 @@ impl Cx<'_> {
                 return err(span, format!("{} (E0277)", crate::traits::not_held(&recv, &goal)));
             }
         }
+        // (a method of std's maps and sets that asks its key's traits, of a key surely without them: unmet_key_bound)
+        if self.user_code && matches!(sig.self_ty, Some(Ty::Struct(_))) && let Some(e) = self.unmet_key_bound(id, &sig, &args) {
+            return err(span, e);
+        }
         let mut g = self.insts.lock().unwrap();
         // The placeholder check can prove a mutable reference lacks Copy or
         // Clone only when the caller has no where predicate that could supply it.
