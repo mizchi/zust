@@ -10134,9 +10134,18 @@ impl Cx<'_> {
         }
         // Resolve a standard Borrow impl before a trait path turns into an autoderef method call.
         if let (Expr::Path(None, path), [receiver]) = (&**func, cargs.as_slice())
-            && let [owner, method] = path.segs.as_slice()
+            && let [prefix @ .., owner, method] = path.segs.as_slice()
             && owner.name == "Borrow" && method.name == "borrow" && method.args.is_empty()
-            && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
+            && match prefix {
+                [] => !path.global && self.prog.borrow_imported
+                    && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")),
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && root.args.is_empty()
+                    && module.name == "borrow" && module.args.is_empty(),
+                _ => false,
+            }
+            && self.callee(func).is_none_or(|(id, _)| {
+                self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
+            })
         {
             let lowered = match owner.args.as_slice() {
                 [] => self.borrow_rewrite(receiver, expected, true),

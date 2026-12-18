@@ -26,6 +26,20 @@ fn main() {
     let payload = Payload(7u8);
     let mut d = Box::pin(WithPayload(&payload, std::marker::PhantomData::<u8>));
     println!("{}", d.as_mut().wait(()));
+
+    assert_eq!(*std::borrow::Borrow::<u32>::borrow(&11u32), 11);
+    assert_eq!(*::core::borrow::Borrow::<u32>::borrow(&12u32), 12);
+    assert_eq!(*local::Borrow::<u32>::borrow(&7u32), 99);
+}
+
+mod local {
+    pub struct Borrow<T>(T);
+
+    impl<T> Borrow<T> {
+        pub fn borrow(_: &u32) -> &'static u32 {
+            &99
+        }
+    }
 }
 
 struct Payload<T>(T);

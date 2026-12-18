@@ -8167,6 +8167,22 @@ pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i
 }
 
 #[test]
+fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
+    let unimported = r#"fn main() { let _ = Borrow::<u32>::borrow(&7u32); }"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(unimported);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{diagnostics:?}");
+
+    let imported = format!("use std::borrow::Borrow;\n{unimported}");
+    let diagnostics = check(&imported);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let qualified = unimported.replace("Borrow", "std::borrow::Borrow");
+    let diagnostics = check(&qualified);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
