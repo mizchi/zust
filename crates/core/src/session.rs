@@ -32757,6 +32757,34 @@ fn trait_self_implies_sized(
     false
 }
 
+/// Whether the program's trait `name` bounds Self by Sized and by no other trait (`trait A: Sized`, `trait A where
+/// Self: Sized + 'static`): an impl of it for an unsized type fails on Sized alone
+fn trait_only_sized(src: &str, items: &[SrcItem], declarations: &FxMap<&str, usize>, name: &str) -> bool {
+    use crate::parse::{Bound, ItemKind as ParsedItem, Ty as ParsedType};
+    let Some(&index) = declarations.get(name) else { return false };
+    let item = &items[index];
+    let text = &src[item.start..item.end];
+    // (most traits do not write Sized: no parse for them)
+    if !text.contains("Sized") {
+        return false;
+    }
+    let text = if item.kind == ItemKind::TraitHeader { format!("{text}}}") } else { text.to_string() };
+    let Ok(parsed) = crate::parse::parse_file(&text) else { return false };
+    let Some(ParsedItem::Trait(_, generics, supers, _)) = parsed.items.first().map(|item| &item.kind) else { return false };
+    let self_bounds = generics.preds.iter().filter(|(ty, _)| {
+        matches!(ty, ParsedType::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self")
+    }).flat_map(|(_, bounds)| bounds);
+    let mut sized = false;
+    for bound in supers.iter().chain(self_bounds) {
+        match bound {
+            Bound::Lifetime(_) => {}
+            Bound::Trait(false, path) if path.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) => sized = true,
+            _ => return false,
+        }
+    }
+    sized
+}
+
 /// Compare a GAT's type and const parameter kinds with the corresponding declaration.
 fn incompatible_gat_generics(prog: &Program, decl: &str, implemented: &str) -> bool {
     use crate::parse::{GParam, ItemKind as ParsedItem};
@@ -33022,6 +33050,58 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                     let tr = tr.rsplit("::").next().unwrap_or(tr);
                     if let Some(bad) = trait_arguments.first_unsized(tr, self_ty, args, &may) {
                         return Some(at(&items[ii], None, size_msg(bad, &gn)));
+                    }
+                    // (an impl of a trait whose supertrait is Sized (`trait A: Sized`, `where Self: Sized`; std's Clone,
+                    // Default, From ..) for an unsized type (`impl A for str`, `impl Default for dyn X`, `impl<T: ?Sized>
+                    // A for T`): at the self type, as rustc's well-formedness check of the impl's header. rustc reports
+                    // the other supertraits' failures first: only of a trait of the program's that bounds Self by Sized
+                    // alone. Of std's, only for a type of the program's (a trait object of its trait, its struct), as
+                    // another is E0117)
+                    let std_sized = || {
+                        matches!(tr, "Clone" | "Default" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
+                            && !prog.tdb.user.contains(tr)
+                            && match self_ty {
+                                Some(Ty::Dyn(d)) => {
+                                    let principal = d.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+                                    prog.tdb.user.contains(principal.rsplit("::").next().unwrap_or(principal))
+                                }
+                                Some(Ty::Struct(sid)) => prog.struct_item.get(sid as usize).is_some_and(|&si| user_sm(si as usize)),
+                                _ => false,
+                            }
+                    };
+                    if let Some(st) = self_ty
+                        && may(st)
+                        && (std_sized() || trait_only_sized(src, items, trait_arguments.declarations(), tr))
+                    {
+                        let it = &items[ii];
+                        let text = blank_comments(raw);
+                        let full = header_text(&text);
+                        let head = full.find(" where").or_else(|| full.find("\nwhere")).map_or(full, |w| &full[..w]);
+                        // (an impl whose where clause asks Sized of a type with its parameters (`impl<T> Default for dyn
+                        // E<T> where Self: Sized`) assumes it: rustc takes the impl, which no type can use
+                        // (ice-trait-with-default-method-but-no-impl-broken-mir-109869). Of a type without them, the
+                        // clause is a global one that does not hold, E0277 all the same)
+                        if prog.has_param(st) && full[head.len()..].contains("Sized") {
+                            continue;
+                        }
+                        // (a trait object as rustc shows it, with its default lifetime: `(dyn B + 'static)`)
+                        let msg = match st {
+                            Ty::Dyn(_) => {
+                                let d = crate::traits::display_ty(prog, st);
+                                let d = if d.contains('\'') { format!("({d})") } else { format!("({d} + 'static)") };
+                                format!("the size for values of type `{d}` cannot be known at compilation time (E0277)")
+                            }
+                            _ => size_msg(st, &gn),
+                        };
+                        return Some(match head.rfind(" for ") {
+                            Some(i) => {
+                                let rest = &head[i + 5..];
+                                let off = i + 5 + rest.len() - rest.trim_start().len();
+                                let abs = it.start + off;
+                                format!("{}:{}: {msg}", it.line + head[..off].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
+                            }
+                            None => at(it, None, msg),
+                        });
                     }
                 }
             }
