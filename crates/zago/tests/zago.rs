@@ -3187,3 +3187,127 @@ fn an_edit_of_a_reference_impls_header_in_a_library_reaches_its_callers() {
         assert!(!ok && err.contains(&want), "{err}");
     }
 }
+
+#[test]
+fn futures_join_all_and_stream_collect_use_their_selected_item_types() {
+    let project = Scratch::new("futures-join-all-collect");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-join-all-collect"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::future::join_all;
+use futures::stream::{self, StreamExt};
+use std::task::Poll;
+
+async fn request(id: u32) -> Result<String, String> {
+    if id % 5 == 0 {
+        Err(format!("request {id} failed"))
+    } else {
+        Ok(format!("response {id}"))
+    }
+}
+
+fn tally(count: u32) -> (usize, usize) {
+    let results = block_on(join_all((1..=count).map(request)));
+    let ok = results.iter().filter(|result| result.is_ok()).count();
+    (ok, results.len() - ok)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Wrapped<T>(T);
+
+fn main() {
+    println!("{:?} {:?}", tally(10), tally(40));
+    let values: Vec<String> = block_on(stream::iter(vec!["a".to_string(), "b".to_string()]).collect());
+    println!("{values:?}");
+    let mut items = 1u32..=3;
+    let values: Vec<_> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{values:?}");
+    block_on(async {
+        let mut items = 4u32..=6;
+        let values: Vec<_> = stream::poll_fn(|_| Poll::Ready(items.next())).collect().await;
+        println!("{values:?}");
+    });
+    let source = [Wrapped(7u32), Wrapped(8)];
+    let mut items = source.iter();
+    let copied: Vec<Wrapped<_>> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{copied:?}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "(8, 2) (32, 8)\n[\"a\", \"b\"]\n[1, 2, 3]\n[4, 5, 6]\n[Wrapped(7), Wrapped(8)]\n");
+
+    project.write(&[("src/bin/ambiguous.rs", r#"
+use futures::{executor::block_on, stream::{self, StreamExt}};
+use std::task::Poll;
+
+fn main() {
+    let input = [1u32, 2, 3];
+    let mut items = input.iter();
+    let values: Vec<_> = block_on(stream::poll_fn(|_| Poll::Ready(items.next())).collect());
+    println!("{values:?}");
+}
+"#)]);
+    let (ok, _, err) = zago(&["check", "--bin", "ambiguous", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(!ok && err.contains("cannot infer type parameter `C`"), "{err}");
+}
+
+#[test]
+fn futures_try_collect_infers_item_and_error_types() {
+    let project = Scratch::new("futures-try-collect");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-try-collect"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::stream::{self, StreamExt, TryStreamExt};
+
+async fn request(id: u32) -> Result<String, String> {
+    Ok(format!("r{id}"))
+}
+
+fn main() {
+    let collected: Result<Vec<String>, String> = block_on(
+        stream::iter(vec![Ok::<_, String>("x".to_string()), Ok("y".to_string())]).try_collect::<Vec<_>>()
+    );
+    println!("{collected:?}");
+
+    let failed = block_on(
+        stream::iter(vec![Ok("x".to_string()), Err("broken".to_string())]).try_collect::<Vec<_>>()
+    );
+    println!("{failed:?}");
+
+    block_on(async {
+        let partial: Result<Vec<_>, _> = stream::iter(1..=2u32).then(request).try_collect().await;
+        println!("{partial:?}");
+    });
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "Ok([\"x\", \"y\"])\nErr(\"broken\")\nOk([\"r1\", \"r2\"])\n");
+}

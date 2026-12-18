@@ -4659,6 +4659,25 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend(["__pin_from_box", "from"]);
         }
     }
+    // (the Hash impls of std's collections and wrappers (their gates, prelude_impl_gate): only for a program that names
+    // the type, as a derive of a struct that holds one does. A map or set hashes its keys by its own glue (hash_at),
+    // which needs no impl, and implements says no Hash without the impl. A LinkedList's hashes its VecDeque. Here, not
+    // in the loop, which asks every prelude item)
+    for (ty, gate) in [
+        ("VecDeque", "__vecdeque_hash_impl"),
+        ("LinkedList", "__linkedlist_hash_impl"),
+        ("BTreeMap", "__btreemap_hash_impl"),
+        ("BTreeSet", "__btreeset_hash_impl"),
+        ("Pin", "__pin_hash_impl"),
+        ("ManuallyDrop", "__manuallydrop_hash_impl"),
+    ] {
+        if sc.has(ty) {
+            need.insert(gate);
+            if ty == "LinkedList" {
+                need.insert("__vecdeque_hash_impl");
+            }
+        }
+    }
     // (the one-thread mpsc channel is a shared queue; one scan: a program using the channel imports or names
     // `mpsc`)
     if sc.has("mpsc") {
@@ -4943,9 +4962,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if refcell_default {
         need.extend(["__refcell_default", "Default", "default"]);
     }
-    // (Rc / Arc's `impl<T: Default> Default`: a default Rc is a new box, not a zero-filled pointer (#1338))
+    // (Rc / Arc's `impl<T: Default> Default`: a default Rc is a new box, not a zero-filled pointer (#1338). A map
+    // entry's `or_default` makes one too)
     let rc_default = (need.contains("Rc") || need.contains("Arc"))
-        && ["Default", "default", "get_or_default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
+        && ["Default", "default", "get_or_default", "unwrap_or_default", "or_default", "take"].iter().any(|name| need.contains(name));
     if rc_default {
         need.extend(["Default", "default"]);
     }
@@ -5227,6 +5247,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     loop {
         let mut changed = false;
+        // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
+        // hash_at call for them. A VecDeque, or a LinkedList, which holds one, always takes the comparison glue:
+        // without it, a `<` expands cmp_at in place, and that compares a VecDeque's fields, its buffer's address
+        // first)
+        if need.contains("VecDeque") {
+            changed |= need.insert("__exr_cmp");
+            changed |= need.insert("__vecdeque_cmp");
+            if need.contains("__exr_hash") {
+                changed |= need.insert("__vecdeque_hash");
+            }
+        }
+        if need.contains("BTreeMap") && need.contains("__exr_cmp") {
+            changed |= need.insert("__btreemap_cmp");
+        }
         if !vec_deref && need.contains("Vec")
             && (need.contains("Deref") || need.contains("DerefMut") || sc.has("Deref") || sc.has("DerefMut"))
         {
