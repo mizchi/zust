@@ -21792,3 +21792,105 @@ fn part206_trait_default_body_errors() {
         ("pub enum Either<L, R> { Left(L), Right(R) }\nmacro_rules! for_both {\n    ($value:expr, $pattern:pat => $result:expr) => {\n        match $value { Either::Left($pattern) => $result, Either::Right($pattern) => $result }\n    };\n}\nimpl<L: Extend<A>, R: Extend<A>, A> Extend<A> for Either<L, R> {\n    fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T) {\n        for_both!(self, inner => inner.extend(iter))\n    }\n}\nimpl<L: Iterator, R: Iterator<Item = L::Item>> Iterator for Either<L, R> {\n    type Item = L::Item;\n    fn next(&mut self) -> Option<Self::Item> {\n        for_both!(self, inner => inner.next())\n    }\n    fn partition<B: Default + Extend<Self::Item>, F: FnMut(&Self::Item) -> bool>(self, f: F) -> (B, B) {\n        for_both!(self, inner => inner.partition(f))\n    }\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part207_closures_against_written_types() {
+    // A closure in an uncalled generic fn or a trait's default method where a type parameter or a written type is
+    // expected (`|| 1` as the tail of a body without a result, `let _: Box<F> = Box::new(|| ())`): every closure is a
+    // type of its own, so the placeholder instance's mismatch is kept, as for a concrete fn. Not against a trait
+    // object, an opaque type, a fn pointer or a path, which a closure may be or coerce to. Each as rustc 1.97
+    part118_cases(&[
+        ("fn f<T>(x: &T) { || 1 }", Some((1, "mismatched types: expected `()`, found `f::{closure#0}<T, i32>`")), Some((1, "mismatched types: expected `()`, found `f::{closure#0}<T, i32>`"))),
+        ("fn f<T>(x: &T) { || 1; }", None, None),
+        ("fn f<T>() -> T { || 1 }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`"))),
+        ("fn f<F: Fn()>() -> F { || () }", Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`")), Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`"))),
+        ("fn f<F: FnMut()>() { let _: Box<F> = Box::new(|| ()); }", Some((1, "mismatched types: expected `Box<F>`, found `Box<f::{closure#0}<F, ()>>`")), Some((1, "mismatched types: expected `Box<F>`, found `Box<f::{closure#0}<F, ()>>`"))),
+        ("fn f<F: FnMut()>() { let _: F = || (); }", Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`")), Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`"))),
+        ("fn f<F: FnMut()>(mut g: F) { g = || (); }", Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`")), Some((1, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`"))),
+        ("fn f<T>() { let x: u8 = || 1; }", Some((1, "mismatched types: expected `u8`, found `f::{closure#0}<T, i32>`")), Some((1, "mismatched types: expected `u8`, found `f::{closure#0}<T, i32>`"))),
+        ("fn f<T>() { let x: Vec<T> = vec![|| 1]; }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`"))),
+        ("fn f<T: Default>() -> T { let c = || T::default(); c }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T>`"))),
+        ("fn f<T>(t: T) -> Option<T> { Some(|| t) }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T, T>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T, T>`"))),
+        ("trait A { fn a(&self) { || 1 } }", Some((1, "mismatched types: expected `()`, found `A::a::{closure#0}<Self, i32>`")), Some((1, "mismatched types: expected `()`, found `A::a::{closure#0}<Self, i32>`"))),
+        ("trait A { fn a(&self) { let x: u8 = || 1; } }", Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`")), Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`"))),
+        ("trait A { fn a() -> Self where Self: Sized { || 1 } }", Some((1, "mismatched types: expected `Self`, found `A::a::{closure#0}<Self, i32>`")), Some((1, "mismatched types: expected `Self`, found `A::a::{closure#0}<Self, i32>`"))),
+        ("trait A { fn a(&self) -> u8 { || 1 } }", Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`")), Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`"))),
+        ("trait A { fn a(&self) -> Option<u8> { Some(|| 1) } }", Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`")), Some((1, "mismatched types: expected `u8`, found `A::a::{closure#0}<Self, i32>`"))),
+        ("struct W<F: Fn()>(F);\nfn f<F: Fn()>() { let w: W<F> = W(|| ()); }", Some((2, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`")), Some((2, "mismatched types: expected `F`, found `f::{closure#0}<F, ()>`"))),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn a(&self) -> T { || 1 } }", Some((2, "mismatched types: expected `T`, found `S::a::{closure#0}<T, i32>`")), Some((2, "mismatched types: expected `T`, found `S::a::{closure#0}<T, i32>`"))),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn a(&self) { || 1 } }", Some((2, "mismatched types: expected `()`, found `S::a::{closure#0}<T, i32>`")), Some((2, "mismatched types: expected `()`, found `S::a::{closure#0}<T, i32>`"))),
+        ("fn f<T>(v: Vec<T>) { let x: T = || v.len(); }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, *mut Vec<T>, usize>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, *mut Vec<T>, usize>`"))),
+        ("fn f<T: Clone>(t: T) -> T { let g = move || t.clone(); g }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T, T>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, T, T>`"))),
+        ("fn f<T>() -> Box<T> { Box::new(|| 1) }", Some((1, "mismatched types: expected `Box<T>`, found `Box<f::{closure#0}<T, i32>>`")), Some((1, "mismatched types: expected `Box<T>`, found `Box<f::{closure#0}<T, i32>>`"))),
+        ("fn f<T>() -> Result<u8, T> { Err(|| 1) }", Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`")), Some((1, "mismatched types: expected `T`, found `f::{closure#0}<T, i32>`"))),
+        ("fn f<T>() { let mut g = || 1; g = 3u8; }", Some((1, "mismatched types: expected `f::{closure#0}<T, i32>`, found `u8`")), Some((1, "mismatched types: expected `f::{closure#0}<T, i32>`, found `u8`"))),
+        ("fn f<T>(x: &T) { let g = || 1; g(); }", None, None),
+        ("fn f<F: Fn()>(g: Option<F>) { let h = g.map(|x| x); }", None, None),
+        ("fn f<T>() -> Box<dyn Fn() -> u8> { Box::new(|| 1) }", None, None),
+        ("fn f<T>() -> fn() -> u8 { || 1 }", None, None),
+        ("fn f<T>() -> impl Fn() -> u8 { || 1 }", None, None),
+        ("fn f<T: 'static>(t: T) -> Box<dyn FnOnce() -> T> { Box::new(move || t) }", None, None),
+        ("fn f<T>() { let g: &dyn Fn() -> u8 = &|| 1; }", None, None),
+        ("fn f<T>() { let g: fn() -> u8 = || 1; }", None, None),
+        ("fn f<F: Fn() -> u8>(g: F) -> u8 { let h = || g(); h() }", None, None),
+        ("fn call<F: FnOnce() -> R, R>(f: F) -> R { f() }\nfn f<T: Default>() -> T { call(|| T::default()) }", None, None),
+        ("fn f<T: Clone>(v: Vec<T>) -> Vec<T> { v.iter().map(|x| x.clone()).collect() }", None, None),
+        ("fn f<T>(v: Option<T>) -> Option<T> { v.or_else(|| None) }", None, None),
+        ("fn f<T: Default>(v: Option<T>) -> T { v.unwrap_or_else(|| T::default()) }", None, None),
+        ("trait A { fn a(&self) -> Box<dyn Fn() -> u8> { Box::new(|| 1) } }", None, None),
+        ("trait A { fn a(&self) -> u8 { let g = || 1; g() } }", None, None),
+        ("trait A { fn a(&self) -> impl Fn() -> u8 { || 1 } }", None, None),
+        ("fn f<T>() { let g = || 1; let h = g; h(); }", None, None),
+        ("fn f<T>() { let v: Vec<Box<dyn Fn() -> u8>> = vec![Box::new(|| 1)]; }", None, None),
+        ("fn f<T>(t: T) -> T { let g = || (); g(); t }", None, None),
+        ("struct W<F: Fn()>(F);\nfn f<T>() { let w = W(|| ()); }", None, None),
+        ("fn f<T, F: Fn(T) -> T>(g: F, t: T) -> T { g(t) }\nfn h<T>(t: T) -> T { f(|x| x, t) }", None, None),
+        ("fn f<T: Copy>(t: T) -> T { let g = move || t; g() }", None, None),
+    ]);
+}
+
+#[test]
+fn part207_sized_supertraits_of_unsized_impls() {
+    // An impl for an unsized type (`str`, `[T]`, `dyn B`, a `T: ?Sized`) of a trait of the program's that bounds Self
+    // by Sized alone (`trait A: Sized`, `where Self: Sized`), or of std's Clone, Default, From, Into .. for a trait
+    // object of the program's: E0277 "the size for values of type `str` cannot be known at compilation time" at the
+    // self type. A trait with other supertraits reports theirs first; an impl's own `where Self: Sized` of a type
+    // without the impl's parameters is a global bound that does not hold, the same error. Each as rustc 1.97
+    part118_cases(&[
+        ("trait A: Sized {}\nimpl A for str {}", Some((2, "the size for values of type `str` cannot be known at compilation time")), Some((2, "the size for values of type `str` cannot be known at compilation time"))),
+        ("trait A: Sized {}\nimpl A for [u8] {}", Some((2, "the size for values of type `[u8]` cannot be known at compilation time")), Some((2, "the size for values of type `[u8]` cannot be known at compilation time"))),
+        ("trait A: Sized {}\nimpl<T> A for [T] {}", Some((2, "the size for values of type `[T]` cannot be known at compilation time")), Some((2, "the size for values of type `[T]` cannot be known at compilation time"))),
+        ("trait A: Sized {}\ntrait B {}\nimpl A for dyn B {}", Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time")), Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time"))),
+        ("trait A where Self: Sized {}\nimpl A for str {}", Some((2, "the size for values of type `str` cannot be known at compilation time")), Some((2, "the size for values of type `str` cannot be known at compilation time"))),
+        ("trait A: Sized {}\ntrait C: A {}\nimpl A for u8 {}\nimpl C for str {}", Some((4, "the trait bound `str: A` is not satisfied")), Some((4, "the trait bound `str: A` is not satisfied"))),
+        ("trait A: Clone {}\nimpl A for str {}", Some((2, "the trait bound `str: Clone` is not satisfied")), Some((2, "the trait bound `str: Clone` is not satisfied"))),
+        ("trait A: Sized {}\nimpl<T: ?Sized> A for T {}", Some((2, "the size for values of type `T` cannot be known at compilation time")), Some((2, "the size for values of type `T` cannot be known at compilation time"))),
+        ("trait A: Sized {}\nstruct W<T: ?Sized>(T);\nimpl<T: ?Sized> A for W<T> {}", Some((3, "the size for values of type `T` cannot be known at compilation time")), Some((3, "the size for values of type `T` cannot be known at compilation time"))),
+        ("trait A: Sized { fn a(&self) {} }\nimpl A for str { fn a(&self) {} }", Some((2, "the size for values of type `str` cannot be known at compilation time")), Some((2, "the size for values of type `str` cannot be known at compilation time"))),
+        ("trait X {}\nimpl Default for dyn X { fn default() -> Self { todo!() } }", Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time"))),
+        ("trait X {}\nimpl Clone for dyn X { fn clone(&self) -> Self { todo!() } }", Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time"))),
+        ("trait Span<T> {}\nimpl<T> From<T> for dyn Span<T> {\n    fn from(x: T) -> Self { todo!() }\n}", Some((2, "the size for values of type `(dyn Span<T> + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn Span<T> + 'static)` cannot be known at compilation time"))),
+        ("trait X {}\nimpl std::str::FromStr for dyn X { type Err = (); fn from_str(s: &str) -> Result<Self, ()> { todo!() } }", Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time"))),
+        ("trait A<T>: Sized {}\nimpl A<u8> for str {}", Some((2, "the size for values of type `str` cannot be known at compilation time")), Some((2, "the size for values of type `str` cannot be known at compilation time"))),
+        ("trait X {}\nimpl<T> Into<T> for dyn X { fn into(self) -> T { todo!() } }", Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time"))),
+        ("trait A: Sized {}\nimpl A for &str {}", None, None),
+        ("trait A: Sized {}\nimpl A for Box<str> {}", None, None),
+        ("trait A: Sized {}\nimpl A for [u8; 3] {}", None, None),
+        ("trait A: Sized {}\nimpl<T> A for T {}", None, None),
+        ("trait A: Sized {}\nimpl A for &dyn std::fmt::Debug {}", None, None),
+        ("trait A { fn a(&self) where Self: Sized {} }\nimpl A for str {}", None, None),
+        ("trait A {}\nimpl A for str {}", None, None),
+        ("trait A: Send {}\nimpl A for str {}", None, None),
+        ("trait X {}\nimpl PartialEq for dyn X { fn eq(&self, o: &Self) -> bool { true } }", None, None),
+        ("trait X {}\nimpl std::fmt::Debug for dyn X { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }", None, None),
+        ("trait X {}\nimpl Clone for Box<dyn X> { fn clone(&self) -> Self { todo!() } }", None, None),
+        ("trait X {}\nimpl Default for Box<dyn X> { fn default() -> Self { todo!() } }", None, None),
+        ("trait A: Sized {}\nstruct W<T: ?Sized>(Box<T>);\nimpl<T: ?Sized> A for W<T> {}", None, None),
+        ("trait A: ?Sized {}\nimpl A for str {}", Some((1, "relaxed bounds are not permitted in supertrait bounds")), Some((1, "relaxed bounds are not permitted in supertrait bounds"))),
+        ("trait A: std::fmt::Debug {}\nimpl A for str {}", None, None),
+        ("trait A: Sized {}\nimpl A for String {}", None, None),
+        ("trait X {}\nimpl Default for dyn X where Self: Sized { fn default() -> Self { todo!() } }", Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time")), Some((2, "the size for values of type `(dyn X + 'static)` cannot be known at compilation time"))),
+        ("trait A: Sized {}\nimpl A for str where str: Sized {}", Some((2, "the size for values of type `str` cannot be known at compilation time")), Some((2, "the size for values of type `str` cannot be known at compilation time"))),
+        ("trait A: Sized {}\ntrait B {}\nimpl A for dyn B where Self: Sized {}", Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time")), Some((3, "the size for values of type `(dyn B + 'static)` cannot be known at compilation time"))),
+    ]);
+}

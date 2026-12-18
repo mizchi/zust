@@ -213,6 +213,22 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     if tys.len() == 2 && tys.iter().any(|t| t.contains(crate::types::RPITIT_PREFIX)) && tys.iter().all(|t| !t.contains("dyn ") && !hole(t)) {
         return true;
     }
+    // (a closure of the body opposite a type that is no closure (`Box<F#>` for `Box::new(|| ())`,
+    // box-generic-closure; `()` for a body's tail `|| 1`; `u8` for `let x: u8 = || 1`): every closure is a type of its
+    // own, which no type parameter or written type is, whatever the parameters are. Not opposite a hole, a path, an
+    // opaque type, a trait object or a fn pointer, which a closure may be or coerce to)
+    let closure = |t: &str| t.contains("::{closure#");
+    if tys.len() == 2 && closure(tys[0]) != closure(tys[1]) {
+        let other = if closure(tys[0]) { tys[1] } else { tys[0] };
+        let unknown = |t: &str| {
+            t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
+                w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()) && !letters.contains(&w))
+            })
+        };
+        if !["::", " as ", "impl ", "dyn ", "'", "fn(", "fn (", "{"].iter().any(|k| other.contains(k)) && !unknown(other) {
+            return true;
+        }
+    }
     // (the placeholders named: `T#`)
     let names = |t: &str| -> Vec<String> {
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).filter_map(|w| w.strip_suffix('#')).map(str::to_string).collect()
