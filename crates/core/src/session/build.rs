@@ -5042,7 +5042,12 @@ impl Session {
                 }
                 if !builtin_reexports.is_empty() || include_lines {
                     kh.add(&map.segs);
-                    rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
+                    // An include's call can move the physical lines without changing the text after loading.
+                    if include_lines {
+                        rk.add(&map.segs);
+                    } else {
+                        rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
+                    }
                 }
                 kh.add(&crates[i].deps);
                 rk.add(&crates[i].deps);

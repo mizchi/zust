@@ -8492,3 +8492,6 @@ fn main() {
         }
     }
 }
+
+#[path = "macros_penc.rs"]
+mod penc_impl;

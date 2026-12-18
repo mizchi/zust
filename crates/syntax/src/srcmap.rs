@@ -114,10 +114,10 @@ impl SrcMap {
     /// None for a map that holds what is not kept: macro spans (not made by loading), an editor's texts, a path that
     /// is not UTF-8
     pub fn encode(&self, text: &str) -> Option<Vec<u8>> {
-        if self.macro_spans.is_some() || !self.overlay.is_empty() {
+        if self.macro_spans.is_some() || !self.overlay.is_empty() || !self.pending_includes.is_empty() {
             return None;
         }
-        let paths = self.inputs.iter().chain(&self.probes).chain(&self.included);
+        let paths = self.inputs.iter().chain(&self.probes).chain(&self.included).chain(&self.included_code);
         if paths.clone().any(|p| p.to_str().is_none()) {
             return None;
         }
@@ -136,7 +136,7 @@ impl SrcMap {
                 e.s(s);
             }
         }
-        for list in [&self.inputs, &self.probes, &self.included] {
+        for list in [&self.inputs, &self.probes, &self.included, &self.included_code] {
             e.n(list.len());
             for p in list {
                 e.p(p);
@@ -200,6 +200,7 @@ impl SrcMap {
         let inputs = d.list(path)?;
         let probes = d.list(path)?;
         let included = d.list(path)?;
+        let included_code = d.list(path)?;
         let colfix = d.list(|d| Some((d.n()? as u32, d.n()? as u32, d.n()? as u32 as i32)))?;
         let externs = d.list(|d| Some((d.n()?, d.s()?.to_string())))?;
         let crate_aliases = d.list(|d| Some((d.s()?.to_string(), d.s()?.to_string())))?;
@@ -220,7 +221,7 @@ impl SrcMap {
             return None;
         }
         let map = SrcMap {
-            segs, files, inputs, probes, volatile: flags & 1 != 0, included, colfix, macro_spans: None, externs, crate_aliases,
+            segs, files, inputs, probes, volatile: flags & 1 != 0, included, included_code, pending_includes: vec![], colfix, macro_spans: None, externs, crate_aliases,
             keep_externs: flags & 2 != 0, cfg_err, overlay: vec![], defer_disabled_syntax: flags & 4 != 0, disabled_items,
         };
         Some((text, map))
