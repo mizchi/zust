@@ -5348,6 +5348,10 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
+                        if self.bk_captureless_callable_receiver(c, &name, &fs) {
+                            self.bk.eager_callback_loans.push(ln);
+                            continue;
+                        }
                         // (a pinned future the body only polls, `future.as_mut().poll(cx)` in `poll_fn(|cx| ..)`: what
                         // the result holds of it is what a poll result holds, what the future holds, not the pin's
                         // loan of it)
