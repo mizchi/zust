@@ -4065,7 +4065,7 @@ impl Session {
         // (one look at the program's own text for `dyn`, for this and E0038's check)
         let has_dyn = items[..user].last().is_some_and(|l| src[..l.end.min(src.len())].contains("dyn"));
         prog.has_dyn = has_dyn;
-        if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user])).flatten() {
+        if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user]).or_else(|| dyncompat::async_fn_object(&src, src0, &items[..user]))).flatten() {
             return Err(e);
         }
         // (in a check (zustc check, the LSP): a build stays as fast as it was, and reports it when it makes the vtable)
@@ -9765,7 +9765,7 @@ fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &Ty
     let sig = &prog.sigs[id as usize];
     let head = text.split('{').next().unwrap_or("");
     let at = head.find("-> impl ")?;
-    if head[..at].contains('=') || head[at..].contains(" where") {
+    if head[..at].contains('=') || (head[at..].contains(" where") && (head[at..].contains('=') || prog.fn_preds.get(&id).is_some_and(|ps| !ps.is_empty()))) {
         return None;
     }
     let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
@@ -9804,7 +9804,7 @@ fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &Ty
         let rigid = match want {
             Ty::Struct(s) if prog.is_placeholder(s) => true,
             _ if prog.mentions_assoc(want) => prog.names_placeholder(want, 0),
-            _ => !prog.has_param(want) && !prog.names_placeholder(want, 0),
+            _ => !prog.has_param(want),
         };
         if rigid && !prog.has_param(got) && !prog.names_placeholder(got, 0) && !prog.mentions_assoc(got) {
             let show = |t: Ty| crate::traits::display_name(&prog.tn(t));
@@ -9818,7 +9818,8 @@ fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &Ty
 /// `No` (`solve_no_sound`), for each bound written (`impl Tr + Send`, `impl Tr<Assoc = X>`). A generic fn's type is
 /// each instance's, and a nested `impl` (`Option<impl Tr>`) is not followed
 /// The values of an `if` / `match`'s arms as the paths they name (`S`, `S { .. }`, `S(..)`), into out; false when an
-/// arm's value is another expression (its type is not read here)
+/// arm's value is another expression (its type is not read here). An arm that diverges (`panic!()`, `todo!()`,
+/// `unreachable!()`, `unimplemented!()`, `return`) names none: its type is any other arm's
 fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool {
     use crate::parse::{Expr, Stmt};
     if depth > 16 {
@@ -9851,8 +9852,487 @@ fn arm_heads(e: &crate::parse::Expr, out: &mut Vec<String>, depth: u32) -> bool 
             }
             _ => false,
         },
+        Expr::Macro(p, _, _) => {
+            let n = p.segs.last().map_or("", |s| s.name.as_str());
+            matches!(n, "panic" | "todo" | "unreachable" | "unimplemented") && (p.segs.len() == 1 || path(p).starts_with("std::") || path(p).starts_with("core::"))
+        }
+        Expr::Return(..) => true,
         _ => false,
     }
+}
+
+/// The part of a type that makes it surely no `Copy` by std's impls: the type itself for `&mut T`, a box, a collection,
+/// a smart pointer, a cell, `String`, a `Range` / `RangeFrom` / `RangeInclusive` or another iterator of std's (none is
+/// `Copy`); the first such element of an `Option`, a `Result`, a tuple or an array, which are `Copy` where all of theirs
+/// are; a type of the program's that the solver says is none. None where it is `Copy`, or where that is not known
+fn std_not_copy(prog: &Program, t: Ty, depth: u32) -> Option<Ty> {
+    if depth > 8 {
+        return None;
+    }
+    let args = |sid: u32| prog.structs[sid as usize].args.iter().find_map(|&a| std_not_copy(prog, a, depth + 1));
+    match t {
+        Ty::Ref(true, _) | Ty::Box(_) => Some(t),
+        Ty::Array(e, _) => std_not_copy(prog, *e, depth + 1),
+        Ty::Struct(sid) if prog.is_tuple(sid) => args(sid),
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                return (prog.tdb.holds(prog, t, "Copy") == crate::traits::Ans::No).then_some(t);
+            }
+            match prog.structs[base as usize].name.as_str() {
+                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "BinaryHeap" | "LinkedList" | "Box" | "Rc"
+                | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Range" | "RangeFrom" | "RangeInclusive" => Some(t),
+                "Option" | "Result" => args(sid),
+                _ if prog.method(base, "next").is_some() => Some(t),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The part of a type that names no type parameter that makes it no Copy (std_not_copy), with the tuple rustc's "in"
+/// names: the outermost of tuples nested in each other directly that the part is an element of. None where the first
+/// element that is not surely Copy is not known
+fn ground_not_copy(prog: &Program, t: Ty, tuple: Option<Ty>, depth: u32) -> Option<(Ty, Option<Ty>)> {
+    if depth > 8 {
+        return None;
+    }
+    match t {
+        Ty::Struct(sid) if prog.is_tuple(sid) => {
+            let outer = tuple.or(Some(t));
+            let a = *prog.structs[sid as usize].args.iter().find(|&&a| prog.tdb.holds(prog, a, "Copy") != crate::traits::Ans::Yes)?;
+            ground_not_copy(prog, a, outer, depth + 1)
+        }
+        _ => {
+            let part = std_not_copy(prog, t, 0)?;
+            Some((part, if part == t { tuple } else { None }))
+        }
+    }
+}
+
+/// std's traits whose impls for std's types param_lack follows, with rustc's "in" (Clone and Copy of a tuple are
+/// built in) for the first two
+const PARAM_LACK_TRAITS: [&str; 10] = ["Clone", "Copy", "Debug", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Send", "Sync"];
+
+/// The length placeholder_hidden gives an array whose length is one of the fn's const parameters (`[T; N]`): a length
+/// of no array of the program's, which has_param does not take for a parameter's
+const PARAM_CONST_LEN: u32 = crate::types::CONST_LEN_BASE - 1;
+
+/// Whether t names an array of PARAM_CONST_LEN (its text would show that number for the parameter's name)
+fn names_param_const(prog: &Program, t: Ty, depth: u32) -> bool {
+    depth < 16
+        && match t {
+            Ty::Array(_, PARAM_CONST_LEN) => true,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => names_param_const(prog, *i, depth + 1),
+            Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&a| names_param_const(prog, a, depth + 1)),
+            _ => false,
+        }
+}
+
+/// Whether a written bound `b` gives `tr` (one of PARAM_LACK_TRAITS): itself, through its supertraits, or by std's
+/// (`Copy: Clone`, `Eq: PartialEq`, `Ord: Eq + PartialOrd`)
+fn bound_gives_std(prog: &Program, b: &str, tr: &str) -> bool {
+    let n = b.split('<').next().unwrap_or(b).trim();
+    let n = n.rsplit("::").next().unwrap_or(n);
+    let std = |n: &str| {
+        n == tr
+            || (n == "Copy" && tr == "Clone")
+            || (n == "Eq" && tr == "PartialEq")
+            || (n == "PartialOrd" && tr == "PartialEq")
+            || (n == "Ord" && matches!(tr, "Eq" | "PartialOrd" | "PartialEq"))
+    };
+    std(n) || prog.bound_implies(b, &[tr], true, 0)
+}
+
+/// What std's impls say of `t: tr` (one of PARAM_LACK_TRAITS) for a hidden type whose parts are a generic fn's type
+/// parameters as their placeholders: Some(None) when it holds, Some(Some((part, tuple, trait))) when it surely does
+/// not, by `part`: a placeholder whose bounds give no `trait` (`T: Clone` of `Vec<T>: Clone`, `T: Copy` of
+/// `Cell<T>: Clone`), or a type of std's that never has it (`Vec<T>: Copy`, `&mut T: Clone`, `&T: Send` where `T`
+/// is no Sync). `tuple`: the tuple it is an element of, for rustc's "in `(T, u8)`" of Clone and Copy (built in for
+/// tuples: the outermost of tuples nested in each other directly; `Vec<(T, u8)>` is "in `(T, u8)`", `(Vec<T>, u8)` has
+/// none). None: not known (the program's types but for their derived impls, closures, projections), or an earlier
+/// part not known. env: the fn's where clauses on other types than a parameter, with the placeholders (`where
+/// Vec<T>: Clone` holds of the part `Vec<T>`, and of no other)
+fn param_lack(prog: &Program, owner: u32, env: &[(Ty, Vec<String>)], t: Ty, tr: &'static str, tuple: Option<Ty>, depth: u32) -> Option<Option<(Ty, Option<Ty>, &'static str)>> {
+    use crate::traits::Ans;
+    if depth > 8 {
+        return None;
+    }
+    if env.iter().any(|(s, bs)| *s == t && bs.iter().any(|b| bound_gives_std(prog, b, tr))) {
+        return Some(None);
+    }
+    // (a part naming none of them: the solver's yes; its no is not followed here)
+    if !prog.names_placeholder(t, 0) && !names_param_const(prog, t, 0) {
+        return (prog.tdb.holds(prog, t, tr) == Ans::Yes).then_some(None);
+    }
+    let lacks = |part: Ty| Some(Some((part, tuple, tr)));
+    let each = |ts: &[Ty], tr: &'static str, tuple: Option<Ty>| -> Option<Option<(Ty, Option<Ty>, &'static str)>> {
+        for &a in ts {
+            if let Some(l) = param_lack(prog, owner, env, a, tr, tuple, depth + 1)? {
+                return Some(Some(l));
+            }
+        }
+        Some(None)
+    };
+    let copy_like = matches!(tr, "Clone" | "Copy");
+    let auto = matches!(tr, "Send" | "Sync");
+    match t {
+        // (one of the fn's parameters, or an associated type of one whose bounds are all that may give it a trait
+        // (assoc_placeholder_closed: the trait's on it and the fn's where clauses on it), `<T as Iterator>::Item`:
+        // another placeholder is not known here; nor one of a generic associated type, `<T as Tr>::A<'a>`, which an
+        // error shows with arguments its placeholder does not keep)
+        Ty::Struct(sid) if prog.is_placeholder(sid) => {
+            let owned = |s: u32| prog.placeholder_of(s).is_some_and(|(o, _)| o == owner);
+            if !owned(sid) && !prog.assoc_placeholder_of(sid).is_some_and(|(base, b, name)| owned(base) && prog.assoc_placeholder_closed(sid)
+                && !prog.gat_declared_of(&b, &name))
+            {
+                return None;
+            }
+            let no = if auto { prog.tdb.holds_rigid(prog, t, tr) == Ans::No } else { prog.tdb.placeholder_lacks(prog, t, tr) };
+            Some(no.then_some((t, tuple, tr)))
+        }
+        Ty::Ref(false, inner) => match tr {
+            "Clone" | "Copy" => Some(None),
+            // (`&T: Send` needs `T: Sync`: rustc's error is of `&T` where it is the whole type asked, of `T: Sync` where
+            // it is a part (`Vec<&T>: Send`, `(&T, u8): Send`))
+            "Send" => match *inner {
+                Ty::Struct(s) if prog.is_placeholder(s) => match param_lack(prog, owner, env, *inner, "Sync", None, depth + 1)? {
+                    Some(l) if depth > 0 => Some(Some(l)),
+                    Some(_) => lacks(t),
+                    None => Some(None),
+                },
+                _ => None,
+            },
+            _ => param_lack(prog, owner, env, *inner, tr, None, depth + 1),
+        },
+        Ty::Ref(true, inner) => if copy_like { lacks(t) } else { param_lack(prog, owner, env, *inner, tr, None, depth + 1) },
+        Ty::Box(inner) => if tr == "Copy" { lacks(t) } else { param_lack(prog, owner, env, *inner, tr, None, depth + 1) },
+        // (`[String; N]: Copy` of a const parameter N, whose element names no type parameter: the part of the element
+        // that is no Copy, as rustc names it: `String`, "in `(u8, String)`" of a tuple's)
+        Ty::Array(e, PARAM_CONST_LEN) if tr == "Copy" && !prog.names_placeholder(*e, 0) && !names_param_const(prog, *e, 0) => {
+            if prog.tdb.holds(prog, *e, tr) == Ans::Yes {
+                return Some(None);
+            }
+            ground_not_copy(prog, *e, None, 0).map(|(part, tuple)| Some((part, tuple, tr)))
+        }
+        Ty::Array(e, _) => param_lack(prog, owner, env, *e, tr, None, depth + 1),
+        Ty::Struct(sid) if prog.is_tuple(sid) => {
+            let args = &prog.structs[sid as usize].args;
+            // (std's impls of the comparison, hashing and formatting traits are for tuples of up to 12)
+            if !copy_like && !auto && args.len() > 12 {
+                return None;
+            }
+            each(args, tr, if copy_like { tuple.or(Some(t)) } else { None })
+        }
+        Ty::Struct(sid) => {
+            let base = prog.base_of(sid);
+            let args = &prog.structs[sid as usize].args;
+            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
+                // (the program's type: a derived impl bounds each type argument by the trait)
+                return (!auto && prog.derived.get(&base).is_some_and(|d| d.iter().any(|d| d == tr))).then(|| each(args, tr, None)).flatten();
+            }
+            let name = prog.structs[base as usize].name.as_str();
+            match name {
+                "Vec" | "VecDeque" | "LinkedList" | "BTreeMap" | "BTreeSet" => if tr == "Copy" { lacks(t) } else { each(args, tr, None) },
+                "Option" | "Result" => each(args, tr, None),
+                "BinaryHeap" | "HashMap" | "HashSet" => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Debug" | "Send" | "Sync" => each(args, tr, None),
+                    _ => None,
+                },
+                // (`Rc<T>` is neither Send nor Sync; `Arc<T>` is either when `T` is Sync and then Send)
+                "Rc" | "Arc" => match tr {
+                    "Clone" => Some(None),
+                    "Copy" => lacks(t),
+                    "Send" | "Sync" if name == "Rc" => lacks(t),
+                    "Send" | "Sync" => match each(args, "Sync", None)? {
+                        Some(l) => Some(Some(l)),
+                        None => each(args, "Send", None),
+                    },
+                    _ => each(args, tr, None),
+                },
+                "RefCell" => match tr {
+                    "Copy" => lacks(t),
+                    "Hash" | "Sync" => None,
+                    _ => each(args, tr, None),
+                },
+                // (`Cell<T>: Clone` needs `T: Copy`, its Debug `T: Copy` and then `T: Debug`)
+                "Cell" => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" => each(args, "Copy", None),
+                    "Debug" => match each(args, "Copy", None)? {
+                        Some(l) => Some(Some(l)),
+                        None => each(args, tr, None),
+                    },
+                    "Send" => each(args, tr, None),
+                    _ => None,
+                },
+                "PhantomData" => if auto { each(args, tr, None) } else { Some(None) },
+                // (std's iterators as the prelude names them: their impls bound the element types (`vec::IntoIter<T>:
+                // Clone` needs `T: Clone`, `slice::Iter<'_, T>: Send` `T: Sync`); none is Copy, and a trait one has no
+                // impl of is not judged here, the iterator's name not being rustc's. An `Option<&T>`'s `iter()` and
+                // `&T` elements of auto traits are not either)
+                "IntoIter" | "DqIntoIter" | "__IterOnce" | "OptIter" | "__ArrayIntoIter" | "HmIntoIter" | "SetIntoIter" | "BtIntoIter" => {
+                    let args = if name == "__ArrayIntoIter" { &args[..args.len().min(1)] } else { &args[..] };
+                    match tr {
+                        "Clone" if matches!(name, "HmIntoIter" | "SetIntoIter" | "BtIntoIter") => None,
+                        "Send" | "Sync" if name == "BtIntoIter" || args.iter().any(|a| matches!(a, Ty::Ref(..))) => None,
+                        "Clone" | "Debug" | "Send" | "Sync" => each(args, tr, None),
+                        _ => None,
+                    }
+                }
+                "__IterEmpty" => matches!(tr, "Clone" | "Debug" | "Send" | "Sync").then_some(None),
+                "Iter" | "DqIter" | "Chunks" => match tr {
+                    "Clone" => Some(None),
+                    "Debug" => each(args, tr, None),
+                    "Send" | "Sync" => each(args, "Sync", None),
+                    _ => None,
+                },
+                "IterMut" => match tr {
+                    "Debug" | "Send" | "Sync" => each(args, tr, None),
+                    _ => None,
+                },
+                // (std's iterator adapters: none is Copy (`-> impl Copy` of `i.take(2)` is "the trait bound
+                // `std::iter::Take<I>: Copy` is not satisfied"))
+                "Skip" | "Take" | "Rev" | "Enumerate" | "Peekable" | "Chain" | "Zip" => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Debug" => each(args, tr, None),
+                    "Send" | "Sync" if !args.iter().any(|a| matches!(a, Ty::Ref(..))) => each(args, tr, None),
+                    _ => None,
+                },
+                // (`Map<I, F, B>`'s B is the item, the prelude's: std's Debug asks nothing of the closure. rustc's error
+                // of the others is a type parameter F's before the iterator's)
+                "Map" | "Filter" if args.len() >= 2 => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Send" | "Sync" if matches!(args[1], Ty::Struct(f) if prog.is_placeholder(f)) => each(&[args[1], args[0]], tr, None),
+                    "Clone" | "Send" | "Sync" => each(&args[..2], tr, None),
+                    "Debug" => each(&args[..1], tr, None),
+                    _ => None,
+                },
+                // (the others, of the prelude's names; a `Fuse<I>`, `StepBy<I>`, `Copied<I>`, `Cloned<I>` or `Cycle<I>` is
+                // Clone and Debug where I is. One with a closure is Clone where I and the closure are (rustc's error is
+                // I's first), Debug where I is (and a `Scan`'s state); a `FlatMap` asks more of its inner iterator, not
+                // judged here)
+                "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "Scan" | "FlatMap" | "Flatten" | "Cycle"
+                | "Fuse" | "StepBy" | "Copied" | "Cloned" if !args.is_empty() => match tr {
+                    "Copy" => lacks(t),
+                    "Clone" | "Debug" if matches!(name, "Fuse" | "StepBy" | "Copied" | "Cloned" | "Cycle") => each(&args[..1], tr, None),
+                    "Clone" if matches!(name, "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect") && args.len() >= 2 => each(&args[..2], tr, None),
+                    "Clone" if matches!(name, "Scan" | "FlatMap") && args.len() >= 3 => match each(&args[..1], tr, None)? {
+                        Some(l) => Some(Some(l)),
+                        None => None,
+                    },
+                    "Debug" if name == "Scan" && args.len() >= 2 => each(&args[..2], tr, None),
+                    "Debug" if matches!(name, "FilterMap" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap") => match each(&args[..1], tr, None)? {
+                        Some(l) => Some(Some(l)),
+                        None if name == "FlatMap" => None,
+                        None => Some(None),
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The first bound of a generic fn's `-> impl Tr` whose hidden type t, naming the fn's type parameters as their
+/// placeholders, surely lacks it by std's impls (param_lack): rustc's E0277 at the signature (`at`, or the nested
+/// `impl`'s), for every instance
+fn param_bound_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty, names: &[String], at: &str) -> Option<String> {
+    for b in names {
+        if b.contains(['<', '(', '=']) {
+            continue;
+        }
+        let n = b.rsplit("::").next().unwrap_or(b).trim();
+        let Some(&tr) = PARAM_LACK_TRAITS.iter().find(|&&x| x == n) else { continue };
+        if prog.tdb.user.contains(n) {
+            continue;
+        }
+        if let Some(Some((part, tuple, leaf))) = param_lack(prog, id, env, t, tr, None, 0) {
+            // (a part whose text shows a const parameter's length as PARAM_CONST_LEN: the parameter's name where the fn
+            // has one, else not judged)
+            let consts: Vec<&str> = prog.sigs[id as usize].generics.iter()
+                .filter(|(_, bs)| bs.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))).map(|(n, _)| n.as_str()).collect();
+            if consts.len() != 1 && (names_param_const(prog, part, 0) || tuple.is_some_and(|tu| names_param_const(prog, tu, 0))) {
+                continue;
+            }
+            let len = format!("; {PARAM_CONST_LEN}]");
+            let show = |t: Ty| {
+                let s = crate::traits::display_ty(prog, t);
+                if names_param_const(prog, t, 0) { s.replace(&len, &format!("; {}]", consts[0])) } else { s }
+            };
+            let inside = match tuple {
+                Some(tu) if matches!(leaf, "Clone" | "Copy") => format!(" in `{}`", show(tu)),
+                _ => String::new(),
+            };
+            return Some(format!("{at}{}{inside} (E0277)", crate::traits::not_held(&show(part), leaf)));
+        }
+    }
+    None
+}
+
+/// The first binding of the program's traits in a generic fn's `-> impl Tr<Assoc = X>` that its hidden type t, naming
+/// the fn's type parameters as their placeholders, gives another value by an impl of the program's: `(a, a)` for
+/// `impl Pair<Left = A, Right = B>` is E0271 "type mismatch resolving `<(A, A) as Pair>::Right == B`" for every
+/// instance. The impl's value and the binding's are each made of the parameters, projections of them and types of
+/// their own, and two such types that differ are never one type, but for a projection of a member that the head binds
+/// on a parameter (`<T as Pair>::Left` of `T: Pair<Left = u8>`, which is u8): a value or binding that names one is not
+/// asked. A fn with where clauses, or whose parameters' traits bind a member through their supertraits, is left out
+fn param_binding_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty, names: &[String], text: &str, at: &str) -> Option<String> {
+    let user = |b: &str| {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        prog.tdb.user.contains(n.rsplit("::").next().unwrap_or(n))
+    };
+    if !env.is_empty() || !names.iter().any(|b| b.contains('=') && user(b)) {
+        return None;
+    }
+    let head = text.split('{').next().unwrap_or("");
+    let at_ret = head.find("-> impl ")?;
+    // (where clauses on the parameters alone, which bind nothing (`where T: Clone`): their bounds are the
+    // parameters', as the head's)
+    if whole_word(head, "where").is_some_and(|w| head[w..].contains('=') || prog.fn_preds.get(&id).is_some_and(|ps| !ps.is_empty())) {
+        return None;
+    }
+    // (the members the head binds on the parameters: `Left` of `T: Pair<Left = u8>` or `impl Pair<Left = A>`)
+    let before = &head[..at_ret];
+    let head_bound: Vec<&str> = before.match_indices('=').filter_map(|(k, _)| {
+        let name = before[..k].trim_end();
+        let start = name.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |j| j + 1);
+        (start < name.len()).then(|| &name[start..])
+    }).collect();
+    let sig = &prog.sigs[id as usize];
+    // (a parameter's trait that binds a member through its supertraits (`trait Sub: Trait<Assoc = ()>`))
+    let mut seen: Vec<String> = vec![];
+    let mut todo: Vec<(String, bool)> = sig.generics.iter().flat_map(|g| g.1.iter().map(|b| (b.clone(), true))).collect();
+    while let Some((b, own)) = todo.pop() {
+        if b.contains('=') && !own {
+            return None;
+        }
+        let n = b.split('<').next().unwrap_or(&b).trim();
+        let n = n.rsplit("::").next().unwrap_or(n).to_string();
+        if seen.contains(&n) || seen.len() > 64 {
+            continue;
+        }
+        todo.extend(prog.trait_supers.get(&n).into_iter().flatten().map(|b| (b.clone(), false)));
+        seen.push(n);
+    }
+    let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+    let inst: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(id, k as u32, n, bs))).collect();
+    let head_projection = |t: Ty| prog.mentions_assoc(t) && {
+        let s = prog.tn(t);
+        head_bound.iter().any(|m| s.contains(&format!(">::{m}")))
+    };
+    // (as rustc writes them: a projection's trait without the bound's bindings (`<T as Pair>::Right`, not `<T as
+    // Pair<Left = u8>>::Right`), an `impl Trait` argument's parameter as its bounds (`impl Pair<Left = A>`))
+    let show = |s: String| {
+        let mut s = projection_traits_unbound(&s);
+        for (n, bs) in &sig.generics {
+            if n.starts_with("__impl") && !bs.is_empty() {
+                let shown: Vec<String> = bs.iter().map(|b| crate::traits::bound_text(b)).collect();
+                s = replace_word(&s, n, &format!("impl {}", shown.join(" + ")));
+            }
+        }
+        crate::traits::display_name(&s)
+    };
+    for b in names.iter().filter(|b| b.contains('=') && user(b)) {
+        let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &gn, &inst) else { continue };
+        if prog.has_param(got) || prog.has_param(want) || has_hole_ty(got) || has_hole_ty(want) || head_projection(got) || head_projection(want) {
+            continue;
+        }
+        return Some(format!("{at}type mismatch resolving `{} == {}`: it is `{}` (E0271)", show(proj), show(prog.tn(want)), show(prog.tn(got))));
+    }
+    None
+}
+
+/// A type's text with each projection's trait written without its bindings: `<T as Pair<Left = u8>>::Right` is
+/// `<T as Pair>::Right` (a trait's arguments other than bindings kept: `<T as Tr<u8, A = u16>>::B` is `<T as Tr<u8>>::B`)
+fn projection_traits_unbound(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if s[i..].starts_with(" as ") {
+            // (the trait's path, then its arguments to the matching `>`)
+            let mut j = i + 4;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b':') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'<' {
+                let (mut depth, mut k, mut start) = (1, j + 1, j + 1);
+                let mut kept: Vec<&str> = vec![];
+                while k < b.len() && depth > 0 {
+                    match b[k] {
+                        b'<' | b'(' | b'[' => depth += 1,
+                        b'>' | b')' | b']' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 || (depth == 1 && b[k] == b',') {
+                        let arg = s[start..k].trim();
+                        let binding = arg.find('=').is_some_and(|e| {
+                            let name = arg[..e].trim();
+                            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        });
+                        if !binding && !arg.is_empty() {
+                            kept.push(arg);
+                        }
+                        start = k + 1;
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    out.push_str(&s[i..j]);
+                    if !kept.is_empty() {
+                        out.push('<');
+                        out.push_str(&kept.join(", "));
+                        out.push('>');
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// s with each whole-word occurrence of the identifier `word` replaced by `with`
+fn replace_word(s: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let id = |c: char| c.is_alphanumeric() || c == '_';
+    while let Some(k) = rest.find(word) {
+        let before = rest[..k].chars().next_back();
+        let after = rest[k + word.len()..].chars().next();
+        out.push_str(&rest[..k]);
+        if before.is_some_and(id) || after.is_some_and(id) {
+            out.push_str(word);
+        } else {
+            out.push_str(with);
+        }
+        rest = &rest[k + word.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A type std's own impls make `IntoIterator` (or say it is not): an array or slice, a reference to one of these,
+/// `str`, or a type of the prelude (a tuple too)
+fn std_iterable(prog: &Program, t: Ty, depth: u32) -> bool {
+    depth < 4
+        && match t {
+            Ty::Array(..) | Ty::Slice(_) | Ty::Str => true,
+            Ty::Ref(_, inner) => std_iterable(prog, *inner, depth + 1),
+            Ty::Struct(sid) => {
+                prog.is_tuple(sid) || prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from)
+            }
+            _ => false,
+        }
 }
 
 /// An iterator item type to compare with the one an `impl Iterator<Item = X>` result names: written of primitives,
@@ -10218,6 +10698,52 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 crate::traits::display_ty(prog, got)
             ));
         }
+        // (std's `IntoIterator<Item = X>` of a hidden type of std's whose items are another type, `-> impl
+        // IntoIterator<Item = u8>` of `vec!["a"]` or `Some(1u16)`: the collection's own iterator's item, an array's
+        // element, an iterator's Item; `String` and `&str` are no iterator. Not a type of the program's, whose
+        // `into_iter` may be no `IntoIterator` impl)
+        if !user
+            && n == "IntoIterator"
+            && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
+            && std_iterable(prog, t, 0)
+        {
+            let string = |t: Ty| matches!(t, Ty::Struct(sid) if prog.struct_index.get("String") == Some(&sid));
+            let no_iterator = match t {
+                Ty::Ref(false, Ty::Str) => true,
+                Ty::Ref(_, inner) => string(*inner),
+                Ty::Struct(sid) => string(t) || prog.is_tuple(sid),
+                _ => false,
+            };
+            if no_iterator {
+                return Some(format!("{at}`{tn}` is not an iterator (E0277)"));
+            }
+            if let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
+                && name == "Item"
+                && let Ok(want) = prog.resolve_g(want, &[])
+                && plain_item(prog, want, true, 0)
+                && let Some(got) = match t {
+                    // (an iterator's own, as the `Iterator` binding's above)
+                    Ty::Struct(sid) if prog.method(sid, "next").is_some() => {
+                        prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
+                    }
+                    _ => prog.std_into_iter_assoc(t, "Item"),
+                }
+                && plain_item(prog, got, false, 0)
+                && got != want
+            {
+                return Some(format!(
+                    "{at}type mismatch resolving `<{tn} as IntoIterator>::Item == {}` (E0271)",
+                    crate::traits::display_ty(prog, want)
+                ));
+            }
+        }
+        // (std's `Copy` of a hidden type of std's that is none, `-> impl Copy` of `Vec::<u8>::new()`, `Some(String::new())`,
+        // `(1u8, String::new())` or `Box::new(1u8)`: rustc's E0277 for the part that is no Copy, "in" a tuple. The solver
+        // leaves an instance of std's generic types open)
+        if !user && b.trim() == "Copy" && let Some(part) = std_not_copy(prog, t, 0) {
+            let inside = if part != t && matches!(t, Ty::Struct(sid) if prog.is_tuple(sid)) { format!(" in `{tn}`") } else { String::new() };
+            return Some(format!("{at}the trait bound `{}: Copy` is not satisfied{inside} (E0277)", crate::traits::display_ty(prog, part)));
+        }
         if (user || n == "Deref") && b.contains('=') {
             if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &[], &[]) {
                 return Some(format!("{at}type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
@@ -10268,7 +10794,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
     // names them is left to the instances)
     let generic_hidden = |id: u32| -> Option<Ty> {
         let body = prog.opaque_generic.get(&id)?;
-        let written @ crate::parse::Ty::Impl(_) = body.3.as_ref()? else { return None };
+        let written = body.3.as_ref()?;
         let sig = &prog.sigs[id as usize];
         let args: Vec<Ty> = (0..sig.generics.len()).map(|k| Ty::Param(k as u8)).collect();
         let env = TyEnv {
@@ -10278,26 +10804,142 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         };
         crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, sig, &env, None, id).filter(|&t| ground(t))
     };
+    // (one that names them: inferred again with each parameter as its placeholder, for what std's impls say of it
+    // (param_bound_error), with the where clauses on other types than a parameter (`where Option<T>: Clone`), each
+    // resolved with the placeholders. Not where one is not resolved or bounds `Self` (`where Self: Clone`), nor where
+    // the impl or the trait header has where clauses. A trait's default method's `Self` is its first parameter, bounded
+    // by the trait (and so its supertraits). A const parameter is an array length of its own (PARAM_CONST_LEN)
+    let placeholder_hidden = |id: u32, f: &ItemFn, ii: usize| -> Option<(Ty, Vec<(Ty, Vec<String>)>)> {
+        let body = prog.opaque_generic.get(&id)?;
+        let written = body.3.as_ref()?;
+        let sig = &prog.sigs[id as usize];
+        let bare = |ty: &crate::parse::Ty| {
+            matches!(ty, crate::parse::Ty::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none()
+                && (sig.generics.iter().any(|g| g.0 == p.segs[0].name) || p.segs[0].name.starts_with('\'')))
+        };
+        let is_self = |ty: &crate::parse::Ty| matches!(ty, crate::parse::Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self");
+        if sig.trait_of.is_some() && (!matches!(items[ii].kind, ItemKind::TraitMember(_)) || f.sig.generics.preds.iter().any(|(ty, _)| is_self(ty))) {
+            return None;
+        }
+        // (an impl's or a trait's method: its header's where clauses)
+        if let ItemKind::ImplMember(h) | ItemKind::TraitMember(h) = items[ii].kind
+            && items.get(h as usize).and_then(|h| src.get(h.start..h.end)).is_none_or(|head| whole_word(&blank_comments(head), "where").is_some())
+        {
+            return None;
+        }
+        let inst: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| {
+            if bs.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)) {
+                Ty::const_argument(u128::from(PARAM_CONST_LEN))
+            } else {
+                Ty::Struct(prog.placeholder(id, k as u32, n, bs))
+            }
+        }).collect();
+        // (the where clauses on other types: as many as the signature writes with a trait (SigSyn::preds drops one it
+        // cannot read, and `Self`'s), each resolved)
+        let preds = prog.fn_preds.get(&id).map_or(&[][..], |ps| ps.as_slice());
+        let mut written_preds = 0;
+        for (ty, bs) in &f.sig.generics.preds {
+            if bare(ty) {
+                continue;
+            }
+            match crate::ast_summary::bound_names(bs) {
+                Ok(ns) if ns.is_empty() => {}
+                Ok(_) => written_preds += 1,
+                Err(_) => return None,
+            }
+        }
+        if written_preds != preds.len() {
+            return None;
+        }
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let mut env = vec![];
+        for (subject, qualifier, bounds) in preds {
+            match prog.pred_subject(subject, qualifier, sig, &names, &inst) {
+                Some(t) => env.push((t, bounds.clone())),
+                // (one on a parameter's associated type that is not normalized, `where T::Item: Clone`: its
+                // placeholder's, whose bounds the fn's where clauses on it are (param_lack, assoc_placeholder_closed))
+                None if matches!(subject, crate::types::TySyn::Assoc(b, n) if matches!(b.as_ref(), crate::types::TySyn::Named(g) if names.contains(&g.as_str()))
+                    && !n.starts_with(crate::ast_types::TARGS_PREFIX) && !crate::ast_types::split_trait_assoc(n).0.starts_with(crate::ast_types::GAT_PREFIX)) => {}
+                None => return None,
+            }
+        }
+        let decl = crate::program::FnSig { params: sig.params.iter().map(|&t| prog.subst(t, &inst)).collect(), ..sig.clone() };
+        let tenv = TyEnv {
+            self_sid: sig.impl_of,
+            params: sig.generics.iter().map(|g| g.0.clone()).zip(inst.iter().copied()).collect(),
+            self_ty: if sig.trait_of.is_some() { inst.first().copied() } else { sig.self_ty.map(|t| prog.subst(t, &inst)) },
+        };
+        let t = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, Some(written)), &body.1, &decl, &tenv, None, id)
+            .filter(|&t| !prog.has_param(t) && !has_hole_ty(t))?;
+        Some((t, env))
+    };
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
-        let t = if sig.is_generic() {
+        let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
+        // (the fn's syntax, once parsed for placeholder_hidden)
+        let mut parsed = None;
+        let mut env = vec![];
+        let (t, params) = if sig.is_generic() {
+            // (one the written bindings of the program's traits settled over a parameter's value, `Vec<u8>` of `vec![t]`
+            // for `-> impl Tr<A = u8>` with `impl<T> Tr for Vec<T> { type A = T; }`: the parameters' placeholders
+            // name it, as rustc's `Vec<T>`)
+            let user_binds = || prog.opaque_binds.get(&id).is_some_and(|bs| bs.iter().any(|(tr, ns)| !ns.is_empty() && prog.tdb.user.contains(tr.as_str())));
             match generic_hidden(id) {
-                Some(t) => t,
-                None => continue,
+                Some(t) => {
+                    let mut named = None;
+                    if user_binds() && let Some(f) = parse_fn(src, &items[ii])?
+                        && let Some((pt, e)) = placeholder_hidden(id, &f, ii).filter(|(pt, _)| prog.names_placeholder(*pt, 0))
+                    {
+                        named = Some((f, pt, e));
+                    }
+                    match named {
+                        Some((f, pt, e)) => {
+                            parsed = Some(f);
+                            env = e;
+                            (pt, true)
+                        }
+                        None => (t, false),
+                    }
+                }
+                None => {
+                    let Some(f) = parse_fn(src, &items[ii])? else { continue };
+                    let Some((t, e)) = placeholder_hidden(id, &f, ii) else { continue };
+                    parsed = Some(f);
+                    env = e;
+                    // (one that names none, a projection normalized by a binding (`T: Iterator<Item = u8>`), is a
+                    // non-generic fn's)
+                    (t, prog.names_placeholder(t, 0) || names_param_const(prog, t, 0))
+                }
             }
         } else {
-            sig.ret
+            (sig.ret, false)
         };
-        if !ground(t) {
+        if !params && !ground(t) {
             continue;
         }
-        let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
-        let Some(f) = parse_fn(src, &items[ii])? else { continue };
+        // (a hidden type inferred with the placeholders that names none of them, `(u8, u16)` of `p.split()` for `T:
+        // Pair<L = u8, R = u16>`: its bindings naming the parameters are asked after the bounds (param_binding_error))
+        let of_placeholders = parsed.is_some();
+        let f = match parsed {
+            Some(f) => f,
+            None => {
+                let Some(f) = parse_fn(src, &items[ii])? else { continue };
+                f
+            }
+        };
         // (an `impl Trait` inside the result, `-> Option<impl Copy>` or `-> impl IntoIterator<Item = impl Iterator>`:
         // its bounds asked of the part of the hidden type it stands for, at its own place (E0277,
         // impl-trait/nested-rpit-not-iterator-ice-159559.rs))
+        // (of a hidden type with placeholders, a part that names one is asked of std's impls (param_bound_error), and
+        // one that names none as of a non-generic fn's)
+        let param_check = |part: Ty, b: &str, at: &str| -> Option<String> {
+            if !prog.names_placeholder(part, 0) && !names_param_const(prog, part, 0) {
+                return check(part, b, at);
+            }
+            param_bound_error(prog, id, &env, part, std::slice::from_ref(&b.to_string()), at)
+        };
         if let Some(ret) = &f.sig.ret
-            && let Some(e) = nested_opaque_bound_error(prog, src, &items[ii], ret, t, &check)
+            && let Some(e) = nested_opaque_bound_error(prog, src, &items[ii], ret, t, params, if params { &param_check } else { &check })
         {
             return Ok(Some(e));
         }
@@ -10309,12 +10951,17 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         if let Some(crate::parse::Stmt::Expr(tail @ (crate::parse::Expr::If(..) | crate::parse::Expr::Match(..)), false)) = f.block.stmts.last() {
             let mut heads = vec![];
             // (a call to a non-generic fn names its return type: `if b { S } else { make_s() }` is one type)
+            // (std's variants of one enum name it: `Some(x)` and `None` are one `Option`)
             let heads: Vec<String> = if arm_heads(tail, &mut heads, 0) {
                 heads
                     .into_iter()
                     .map(|h| match prog.index.get(h.as_str()).map(|&g| &prog.sigs[g as usize]) {
                         Some(s) if !s.is_generic() && ground(s.ret) && !prog.struct_index.contains_key(h.as_str()) => prog.tn(s.ret),
-                        _ => h,
+                        _ => match h.as_str() {
+                            "Some" | "None" | "Option::Some" | "Option::None" => "Option".to_string(),
+                            "Ok" | "Err" | "Result::Ok" | "Result::Err" => "Result".to_string(),
+                            _ => h,
+                        },
                     })
                     .collect()
             } else {
@@ -10324,6 +10971,16 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 continue;
             }
         }
+        if params {
+            if let Some(e) = param_bound_error(prog, id, &env, t, &names, &format!("{}:1: ", items[ii].line)) {
+                return Ok(Some(e));
+            }
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(e) = param_binding_error(prog, id, &env, t, &names, &text, &format!("{}:1: ", items[ii].line)) {
+                return Ok(Some(e));
+            }
+            continue;
+        }
         // (a body whose value is an untyped literal and that has no `return` of another)
         lit.set(if whole_word(src.get(items[ii].start..items[ii].end).unwrap_or(""), "return").is_none() { tail_number(&f.block) } else { TailNumber::Other });
         if matches!(lit.get(), TailNumber::Untyped(_)) {
@@ -10332,6 +10989,12 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         }
         for b in &names {
             if let Some(e) = check(t, b, &format!("{}:1: ", items[ii].line)) {
+                return Ok(Some(e));
+            }
+        }
+        if of_placeholders {
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(e) = param_binding_error(prog, id, &env, t, &names, &text, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
@@ -10453,10 +11116,11 @@ fn blank_bound_heads(t: &str) -> String {
 }
 
 /// The first bound of an `impl Trait` nested in a fn's result (not the result itself) that the part of the hidden type
-/// `hidden` it stands for does not meet, at that `impl`. The written type is walked beside the hidden one: a path's
-/// type arguments beside a struct's of that name, a reference's, an array's or a slice's, and an
+/// `hidden` it stands for does not meet, at that `impl` (params: the hidden type names the fn's type parameters as
+/// their placeholders, and check asks std's impls of a part that names them). The written type is walked beside the
+/// hidden one: a path's type arguments beside a struct's of that name, a reference's, an array's or a slice's, and an
 /// `Iterator` / `IntoIterator` bound's `Item` beside std's item of the hidden type. Elsewhere nothing is asked
-fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &crate::parse::Ty, hidden: Ty, check: &dyn Fn(Ty, &str, &str) -> Option<String>) -> Option<String> {
+fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &crate::parse::Ty, hidden: Ty, params: bool, check: &dyn Fn(Ty, &str, &str) -> Option<String>) -> Option<String> {
     use crate::parse::{Bound, GArg, Ty as P};
     /// Each `impl` of the written type in the order of the source, with the type it stands for where the walk knows it
     fn walk<'a>(prog: &Program, pt: &'a P, t: Option<Ty>, out: &mut Vec<(&'a [Bound], Option<Ty>)>, depth: u32) {
@@ -10491,9 +11155,14 @@ fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &cr
             P::Slice(inner) => go(inner, t.and_then(|t| match t { Ty::Slice(i) => Some(*i), _ => None }), out),
             P::Array(inner, _) => go(inner, t.and_then(|t| match t { Ty::Array(i, _) => Some(*i), _ => None }), out),
             P::Ptr(_, inner) => go(inner, None, out),
+            // (a tuple's elements, `-> (impl Copy, u8)` of `(vec![1], 2)`: each one's part of the hidden tuple)
             P::Tuple(ps) => {
-                for p in ps {
-                    go(p, None, out);
+                let parts = t.and_then(|t| match t {
+                    Ty::Struct(sid) if prog.is_tuple(sid) && prog.structs[sid as usize].args.len() == ps.len() => Some(prog.structs[sid as usize].args.clone()),
+                    _ => None,
+                });
+                for (k, p) in ps.iter().enumerate() {
+                    go(p, parts.as_ref().map(|a| a[k]), out);
                 }
             }
             P::Fn(ps, r, _) => {
@@ -10550,7 +11219,8 @@ fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &cr
     walk(prog, ret, Some(hidden), &mut impls, 0);
     // (the first is the result itself when it is one: its bounds are asked by the caller)
     let skip = usize::from(matches!(ret, P::Impl(_)));
-    let ground = |t: Ty| !prog.has_param(t) && !prog.names_placeholder(t, 0) && !has_hole_ty(t);
+    // (params: the hidden type's placeholders are the fn's parameters, which check asks std's impls of)
+    let ground = |t: Ty| !prog.has_param(t) && (params || !prog.names_placeholder(t, 0)) && !has_hole_ty(t);
     if !impls.iter().skip(skip).any(|(_, t)| t.is_some_and(ground)) {
         return None;
     }
@@ -32087,6 +32757,34 @@ fn trait_self_implies_sized(
     false
 }
 
+/// Whether the program's trait `name` bounds Self by Sized and by no other trait (`trait A: Sized`, `trait A where
+/// Self: Sized + 'static`): an impl of it for an unsized type fails on Sized alone
+fn trait_only_sized(src: &str, items: &[SrcItem], declarations: &FxMap<&str, usize>, name: &str) -> bool {
+    use crate::parse::{Bound, ItemKind as ParsedItem, Ty as ParsedType};
+    let Some(&index) = declarations.get(name) else { return false };
+    let item = &items[index];
+    let text = &src[item.start..item.end];
+    // (most traits do not write Sized: no parse for them)
+    if !text.contains("Sized") {
+        return false;
+    }
+    let text = if item.kind == ItemKind::TraitHeader { format!("{text}}}") } else { text.to_string() };
+    let Ok(parsed) = crate::parse::parse_file(&text) else { return false };
+    let Some(ParsedItem::Trait(_, generics, supers, _)) = parsed.items.first().map(|item| &item.kind) else { return false };
+    let self_bounds = generics.preds.iter().filter(|(ty, _)| {
+        matches!(ty, ParsedType::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self")
+    }).flat_map(|(_, bounds)| bounds);
+    let mut sized = false;
+    for bound in supers.iter().chain(self_bounds) {
+        match bound {
+            Bound::Lifetime(_) => {}
+            Bound::Trait(false, path) if path.segs.last().is_some_and(|s| s.name == "Sized" && s.args.is_empty()) => sized = true,
+            _ => return false,
+        }
+    }
+    sized
+}
+
 /// Compare a GAT's type and const parameter kinds with the corresponding declaration.
 fn incompatible_gat_generics(prog: &Program, decl: &str, implemented: &str) -> bool {
     use crate::parse::{GParam, ItemKind as ParsedItem};
@@ -32352,6 +33050,58 @@ fn sized_wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem]
                     let tr = tr.rsplit("::").next().unwrap_or(tr);
                     if let Some(bad) = trait_arguments.first_unsized(tr, self_ty, args, &may) {
                         return Some(at(&items[ii], None, size_msg(bad, &gn)));
+                    }
+                    // (an impl of a trait whose supertrait is Sized (`trait A: Sized`, `where Self: Sized`; std's Clone,
+                    // Default, From ..) for an unsized type (`impl A for str`, `impl Default for dyn X`, `impl<T: ?Sized>
+                    // A for T`): at the self type, as rustc's well-formedness check of the impl's header. rustc reports
+                    // the other supertraits' failures first: only of a trait of the program's that bounds Self by Sized
+                    // alone. Of std's, only for a type of the program's (a trait object of its trait, its struct), as
+                    // another is E0117)
+                    let std_sized = || {
+                        matches!(tr, "Clone" | "Default" | "From" | "Into" | "TryFrom" | "TryInto" | "FromStr" | "FromIterator")
+                            && !prog.tdb.user.contains(tr)
+                            && match self_ty {
+                                Some(Ty::Dyn(d)) => {
+                                    let principal = d.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+                                    prog.tdb.user.contains(principal.rsplit("::").next().unwrap_or(principal))
+                                }
+                                Some(Ty::Struct(sid)) => prog.struct_item.get(sid as usize).is_some_and(|&si| user_sm(si as usize)),
+                                _ => false,
+                            }
+                    };
+                    if let Some(st) = self_ty
+                        && may(st)
+                        && (std_sized() || trait_only_sized(src, items, trait_arguments.declarations(), tr))
+                    {
+                        let it = &items[ii];
+                        let text = blank_comments(raw);
+                        let full = header_text(&text);
+                        let head = full.find(" where").or_else(|| full.find("\nwhere")).map_or(full, |w| &full[..w]);
+                        // (an impl whose where clause asks Sized of a type with its parameters (`impl<T> Default for dyn
+                        // E<T> where Self: Sized`) assumes it: rustc takes the impl, which no type can use
+                        // (ice-trait-with-default-method-but-no-impl-broken-mir-109869). Of a type without them, the
+                        // clause is a global one that does not hold, E0277 all the same)
+                        if prog.has_param(st) && full[head.len()..].contains("Sized") {
+                            continue;
+                        }
+                        // (a trait object as rustc shows it, with its default lifetime: `(dyn B + 'static)`)
+                        let msg = match st {
+                            Ty::Dyn(_) => {
+                                let d = crate::traits::display_ty(prog, st);
+                                let d = if d.contains('\'') { format!("({d})") } else { format!("({d} + 'static)") };
+                                format!("the size for values of type `{d}` cannot be known at compilation time (E0277)")
+                            }
+                            _ => size_msg(st, &gn),
+                        };
+                        return Some(match head.rfind(" for ") {
+                            Some(i) => {
+                                let rest = &head[i + 5..];
+                                let off = i + 5 + rest.len() - rest.trim_start().len();
+                                let abs = it.start + off;
+                                format!("{}:{}: {msg}", it.line + head[..off].matches('\n').count(), abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1)
+                            }
+                            None => at(it, None, msg),
+                        });
                     }
                 }
             }

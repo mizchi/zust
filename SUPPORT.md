@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-17, e5f747f<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-18, f4d7ba0<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -37,7 +37,7 @@ same run.
 | statics: ints, floats, raw pointers, fn pointers, `const fn` calls | <!-- ui:statics -->100.0% (20 / 20) | <!-- cf:statics -->83.3% (15 / 18) | |
 | structs, `..base` (field by field) | <!-- ui:structs,structs-enums -->93.3% (83 / 89) | <!-- cf:structs,structs-enums -->96.9% (63 / 65) | |
 | parser | <!-- ui:parser -->97.0% (96 / 99) | <!-- cf:parser -->93.1% (702 / 754) | |
-| closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->92.2% (177 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->90.7% (127 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
+| closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->92.2% (177 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->91.4% (128 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->97.7% (43 / 44) | <!-- cf:derives,deriving -->88.9% (40 / 45) | |
 | associated types | <!-- ui:associated-types -->94.4% (135 / 143) | <!-- cf:associated-types -->92.1% (105 / 114) | |
 | generics | <!-- ui:generics -->95.2% (40 / 42) | <!-- cf:generics -->94.4% (51 / 54) | a type parameter known only from the expected type is not inferred. An integer literal for `T: Foo` takes the one integer type that implements Foo |
@@ -224,20 +224,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>async-await</code>: 30 failing (pass tests 97 / 103 · compile-fail 136 / 160)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 23 | [async-closures/cast-as-infer-self-borrows.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/cast-as-infer-self-borrows.rs), [async-closures/kind-due-to-rpit.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/kind-due-to-rpit.rs), [async-closures/lint-closure-returning-async-block.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/lint-closure-returning-async-block.rs) |
-| run | run: panicked: assertion `…` failed | 2 | [async-fn-size-moved-locals.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-fn-size-moved-locals.rs), [async-fn-size-uninit-locals.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-fn-size-uninit-locals.rs) |
-| check | cannot infer the return type of this closure; annotate it (`…`) | 1 | [issue-105501.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/issue-105501.rs) |
-| check | use of moved value: `…` (moved at N:N) | 1 | [async-closures/no-borrow-from-env.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/no-borrow-from-env.rs) |
-| fail, wrong line | unsupported item | 1 | [await-keyword/post_expansion_error.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/await-keyword/post_expansion_error.rs) |
-| run | cannot find value `…` | 1 | [async-closures/type-name.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/type-name.rs) |
-| | 1 other reasons | 1 | |
-
-</details>
-
 <details><summary><code>rfcs</code>: 30 failing (pass tests 72 / 85 · compile-fail 70 / 87)</summary>
 
 | kind | reason | tests | examples |
@@ -266,6 +252,20 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>async-await</code>: 26 failing (pass tests 97 / 103 · compile-fail 140 / 160)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 19 | [async-closures/cast-as-infer-self-borrows.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/cast-as-infer-self-borrows.rs), [async-closures/lint-closure-returning-async-block.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/lint-closure-returning-async-block.rs), [async-closures/wrong-suggestion-result.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/wrong-suggestion-result.rs) |
+| run | run: panicked: assertion `…` failed | 2 | [async-fn-size-moved-locals.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-fn-size-moved-locals.rs), [async-fn-size-uninit-locals.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-fn-size-uninit-locals.rs) |
+| check | cannot infer the return type of this closure; annotate it (`…`) | 1 | [issue-105501.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/issue-105501.rs) |
+| check | use of moved value: `…` (moved at N:N) | 1 | [async-closures/no-borrow-from-env.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/no-borrow-from-env.rs) |
+| fail, wrong line | unsupported item | 1 | [await-keyword/post_expansion_error.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/await-keyword/post_expansion_error.rs) |
+| run | cannot find value `…` | 1 | [async-closures/type-name.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/async-await/async-closures/type-name.rs) |
+| | 1 other reasons | 1 | |
+
+</details>
+
 <details><summary><code>borrowck</code>: 23 failing (pass tests 86 / 88 · compile-fail 334 / 355)</summary>
 
 | kind | reason | tests | examples |
@@ -280,11 +280,11 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>closures</code>: 22 failing (pass tests 110 / 120 · compile-fail 103 / 115)</summary>
+<details><summary><code>closures</code>: 21 failing (pass tests 110 / 120 · compile-fail 104 / 115)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 7 | [2229_closure_analysis/issue-90465.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/issue-90465.rs), [2229_closure_analysis/migrations/auto_traits.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/migrations/auto_traits.rs), [box-generic-closure.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/box-generic-closure.rs) |
+| fail | accepted: no error reported | 6 | [2229_closure_analysis/issue-90465.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/issue-90465.rs), [2229_closure_analysis/migrations/auto_traits.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/migrations/auto_traits.rs), [closure-return-block-note-issue-155670.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/closure-return-block-note-issue-155670.rs) |
 | fail, wrong line | moving a captured value out of a closure is not supported | 3 | [2229_closure_analysis/diagnostics/repr_packed.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/diagnostics/repr_packed.rs), [2229_closure_analysis/migrations/multi_diagnostics.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/migrations/multi_diagnostics.rs), [2229_closure_analysis/migrations/precise.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/migrations/precise.rs) |
 | check | cannot infer the type of this closure parameter; add a type annotation | 2 | [deduce-from-object-supertrait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/deduce-from-object-supertrait.rs), [ref-binding-lifetime-in-closure-pattern.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/ref-binding-lifetime-in-closure-pattern.rs) |
 | run | moving a captured value out of a closure is not supported | 2 | [2229_closure_analysis/migrations/precise_no_migrations.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/migrations/precise_no_migrations.rs), [2229_closure_analysis/run_pass/fru_syntax.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/closures/2229_closure_analysis/run_pass/fru_syntax.rs) |
@@ -336,11 +336,11 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>suggestions</code>: 17 failing (pass tests 4 / 4 · compile-fail 368 / 385)</summary>
+<details><summary><code>suggestions</code>: 16 failing (pass tests 4 / 4 · compile-fail 369 / 385)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
-| fail | accepted: no error reported | 12 | [deref-path-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/deref-path-method.rs), [issue-112590-suggest-import.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/issue-112590-suggest-import.rs), [issue-61226.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/issue-61226.rs) |
+| fail | accepted: no error reported | 11 | [deref-path-method.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/deref-path-method.rs), [issue-112590-suggest-import.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/issue-112590-suggest-import.rs), [issue-61226.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/issue-61226.rs) |
 | fail, wrong line | `…` is not an iterator (E0277) | 1 | [suggest-remove-refs-3.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/suggest-remove-refs-3.rs) |
 | fail, wrong line | cannot find trait `…` | 1 | [issue-68049-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/issue-68049-1.rs) |
 | fail, wrong line | cannot infer the return type of this closure; annotate it (`…`) | 1 | [cow-into-owned-suggestion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/suggestions/cow-into-owned-suggestion.rs) |

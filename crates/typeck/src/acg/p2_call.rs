@@ -10468,21 +10468,31 @@ impl Cx<'_> {
                 }
                 // (an impl of the trait for a reference type (`impl<'a> Foo for &'a isize`): its method, as for a
                 // `dyn Foo` made of a `&isize`)
-                // (named `__ref_m` of the referent's type: the impl of the trait the call names among them, for this
-                // reference (`impl A for &S` and `impl B for &S` share the name))
+                // The referent's `__ref_m` group can contain several impls of the same trait.
+                // Match Self and the trait arguments before choosing an overload.
                 t @ Ty::Ref(_, inner) => {
-                    let owner = match *inner {
-                        Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].name.clone(),
+                    let mut referent = *inner;
+                    let mut refs = 1;
+                    while let Ty::Ref(_, inner) = referent {
+                        refs += 1;
+                        referent = *inner;
+                    }
+                    let owner = match referent {
                         Ty::Slice(_) => "__slice".into(),
                         Ty::Array(..) => "__array".into(),
-                        it => self.prog.tn(it),
+                        ty => self.ty_key(ty),
                     };
-                    let f = format!("{owner}::__ref_{m}");
-                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, t))
-                        .filter(|&i| {
-                            let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-                            it == tr0
-                        })
+                    let prefix = "__ref_";
+                    let mut f = String::with_capacity(owner.len() + 2 + refs * prefix.len() + m.len());
+                    f.push_str(&owner);
+                    f.push_str("::");
+                    for _ in 0..refs {
+                        f.push_str(prefix);
+                    }
+                    f.push_str(&m);
+                    self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| {
+                        self.self_fits(i, t) && !self.impl_targs_differ(i, &args)
+                    })
                         // (or an impl for references to a type parameter, `impl<T: Tr> Tr for &T`'s `T::__ref_m` (#144):
                         // a `dyn Tr` made of a `&S`, `Tr::m(&&s)`)
                         .or_else(|| tr0.filter(|tr| self.prog.ref_impls_of.contains_key(*tr)).and_then(|tr| self.ref_blanket_fn(t, &m, Some(tr))))
@@ -10837,12 +10847,25 @@ impl Cx<'_> {
                 bounds.extend(bs.iter().map(String::as_str));
             }
         }
-        let wanted: Vec<Vec<Ty>> = bounds
+        let standard_borrow = matches!(tr, "Borrow" | "BorrowMut")
+            && !self.prog.tdb.user.contains("Borrow") && !self.prog.tdb.user.contains("BorrowMut");
+        let mut wanted: Vec<Vec<Ty>> = bounds
             .iter()
             .filter_map(|b| crate::ast_summary::bound_args(b))
-            .filter(|(n, xs)| n == tr && !xs.is_empty())
+            .filter(|(n, xs)| (n == tr || standard_borrow && tr == "Borrow" && n == "BorrowMut") && !xs.is_empty())
             .filter_map(|(_, xs)| xs.iter().map(|x| self.prog.resolve_g(x, &names).ok().map(|x| self.prog.subst(x, &types))).collect())
             .collect();
+        if standard_borrow {
+            wanted.dedup();
+        }
+        let by_method = |wanted: &[Ty]| {
+            let mut selected = fit.iter().copied().filter(|id| {
+                self.prog.impl_fn_targs.get(id).is_some_and(|args| args == wanted)
+                    || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, wanted))
+            });
+            let id = selected.next()?;
+            selected.next().is_none().then_some(id)
+        };
         if wanted.is_empty() && !self.prog.trait_super_args.is_empty() {
             // A concrete instantiation uses the trait arguments inherited from
             // its parameter bound, even when the type has several impls.
@@ -10856,14 +10879,13 @@ impl Cx<'_> {
             let mut inherited = bounds.iter().filter_map(|bound| resolve(bound));
             let wanted = inherited.next()?;
             if inherited.any(|args| args != wanted) { return None; }
-            let mut selected = fit.iter().copied().filter(|id| {
-                self.prog.impl_fn_targs.get(id).is_some_and(|args| *args == wanted)
-                    || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, &wanted))
-            });
-            let id = selected.next()?;
-            return selected.next().is_none().then_some(id);
+            return by_method(&wanted);
         }
         let [wanted] = &wanted[..] else { return None };
+        // The standard methods have no other arguments to disambiguate the borrowed type.
+        if standard_borrow && let Some(method) = by_method(wanted) {
+            return Some(method);
+        }
         let heads = self.prog.impl_targs.get(tr)?;
         let by_args = |c: u32| {
             let cs = &self.prog.sigs[c as usize];
@@ -13178,12 +13200,12 @@ impl Cx<'_> {
                 let ca = c as *const Expr as usize;
                 if let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(c) {
                     if let Some((_, n)) = self.bk.async_once.iter().find(|x| x.0 == ca) {
-                        return Err(self.at(super::borrowck::pos(c), format!("cannot move out of `{n}`, a captured variable in an `{want}` closure (E0507)")));
+                        return Err(self.at(super::closure_at(c), format!("cannot move out of `{n}`, a captured variable in an `{want}` closure (E0507)")));
                     }
                     if want == "AsyncFn" && self.bk.fnmut_exprs.contains(&ca) {
                         let caps = crate::ast_closure::free_vars(c);
                         if let Some((_, n, _)) = self.fn_mutation(body, &caps) {
-                            return Err(self.at(super::borrowck::pos(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
+                            return Err(self.at(super::closure_at(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
                         }
                     }
                 } else if let Some(t @ Ty::Struct(_)) = r.as_ref().ok().map(|x| x.1)
@@ -16678,19 +16700,22 @@ impl Cx<'_> {
                 }
             }
         }
-        if p.segs.len() != 2 {
-            return None;
-        }
-        let ty = p.segs[0].name.as_str();
         // `HashMap::from([(1, 2), ..])`: 配列を vec![..] にして `from(Vec)` を呼ぶ
-        if p.segs[1].name == "from"
-            && matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
+        if let [prefix @ .., owner, m] = p.segs.as_slice()
+            && m.name == "from"
+            && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+            && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
             && cargs.len() == 1
         {
             if let Expr::Array(es) = &cargs[0] {
                 return Some(Expr::Call(func.clone(), vec![vec_of(es)]));
             }
         }
+        if p.segs.len() != 2 {
+            return None;
+        }
+        let ty = p.segs[0].name.as_str();
         // `Ord::cmp(&a, &b)` / `PartialOrd::partial_cmp(..)` / `PartialEq::eq(..)`: メソッド呼び出しの形に
         if matches!(ty, "Ord" | "PartialOrd" | "PartialEq" | "Eq") && cargs.len() == 2 {
             let m = &p.segs[1].name;

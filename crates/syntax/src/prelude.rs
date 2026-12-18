@@ -4461,9 +4461,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has(".entries(") {
         need.extend(["Iterator", "iter", "next", "into_iter"]);
     }
-    // `HashMap::from([..])` becomes vec![..]
+    // `HashMap::from([..])` becomes vec![..] (`Vec::with_capacity` + push, as the `vec!` rule above: `BinaryHeap::from`
+    // names neither)
     if sc.has("::from([") {
-        need.extend(["from", "vec", "reverse", "pop", "insert"]);
+        need.extend(["from", "vec", "reverse", "pop", "insert", "Vec", "with_capacity", "push", "__exr_memset"]);
     }
     if need.contains("extend") && need.contains("String") {
         need.extend(["push_str", "as_str", "push"]);

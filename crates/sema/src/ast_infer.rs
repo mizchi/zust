@@ -1654,7 +1654,13 @@ impl Inf<'_> {
                         {
                             self.s.future_output_var(var)
                         } else {
-                            self.projection_var(var, &seg.name, &trait_args, name)
+                            match self.projection_var(var, &seg.name, &trait_args, name) {
+                                // (std's `IntoIterator` of a collection whose element is not known yet, `-> impl
+                                // IntoIterator<Item = u8> { None }`: its element, which the binding gives)
+                                None if seg.name == "IntoIterator" && name == "Item" && trait_args.is_empty()
+                                    && !self.prog.user_traits.contains("IntoIterator") => self.std_into_iter_item(var),
+                                assoc => assoc,
+                            }
                         };
                         if let Some(assoc) = assoc {
                             let expected = self.ty_var(ty);
@@ -1679,6 +1685,42 @@ impl Inf<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The variable of the Item of std's `IntoIterator` for a value whose type has variables (`None`, `Vec::new()`,
+    /// `HashSet::new()`, `Some(Vec::new())`, `std::iter::empty()`): an array's element, an iterator's own Item (std's
+    /// `impl<I: Iterator> IntoIterator for I`, for an iterator of the program's too), else the Item of what a prelude
+    /// collection's own `into_iter(self)` returns, its impl's parameters the collection's variables. Not another type
+    /// of the program's, whose `into_iter` is no `IntoIterator` impl
+    fn std_into_iter_item(&mut self, var: u32) -> Option<u32> {
+        let root = self.find(var);
+        let base = match self.shape[root as usize]? {
+            Shape::Arr(element, _) => return Some(element),
+            Shape::Adt(base, _, _) => base,
+            _ => return None,
+        };
+        if !self.prog.user_traits.contains("Iterator")
+            && let Some(item) = self.projection_var(var, "Iterator", &[], "Item")
+        {
+            return Some(item);
+        }
+        let prog = self.prog;
+        if prog.struct_item.get(base as usize).is_some_and(|&item| item < prog.prelude_from) {
+            return None;
+        }
+        if prog.method(base, "next").is_some() {
+            return self.assoc_var(var, "Item");
+        }
+        let id = prog.method(base, "into_iter")?;
+        let sig = &prog.sigs[id as usize];
+        if sig.params.len() != 1 || matches!(sig.params[0], Ty::Ref(..)) {
+            return None;
+        }
+        let ret = sig.ret;
+        let mut pv = vec![None; sig.generics.len()];
+        self.receiver_args(id, var, &mut pv);
+        let iter = self.known_g(ret, &mut pv);
+        self.assoc_var(iter, "Item")
     }
 
     fn apply(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize) -> u32 {
@@ -5622,6 +5664,13 @@ impl Inf<'_> {
                 if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
                 selected = Some(candidate);
             }
+            // (std's `Default`, whose declaration the prelude may not load: `T::A::default()` of `type A: Default` is
+            // the associated type's value)
+            if tr == "Default" && member.name == "default" && args.is_empty() && !self.prog.traits.contains_key("Default") {
+                let candidate = (vec![], ty);
+                if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
+                selected = Some(candidate);
+            }
         }
         selected
     }
@@ -5802,10 +5851,12 @@ impl Inf<'_> {
             }
         }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
+        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
-            if p.segs.len() == 2
-                && p.segs[1].name == "from"
-                && matches!(p.segs[0].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+            if let [prefix @ .., owner, m] = p.segs.as_slice()
+                && m.name == "from"
+                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+                && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
                 && self.prog.struct_index.contains_key("Vec")
             {
                 let el = self.var();
@@ -6338,7 +6389,16 @@ impl Inf<'_> {
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 let arg = avs[0];
                 match p.segs[n - 1].name.as_str() {
-                    "new" => return self.with(Shape::Bx(arg)),
+                    "new" => {
+                        // (`Box::<u8>::new(1)`: the turbofish's type is the value's, its literal's too)
+                        if let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() {
+                            let written = self.ty_var(t);
+                            if !matches!(self.resolve(written), Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) {
+                                self.unify(arg, written);
+                            }
+                        }
+                        return self.with(Shape::Bx(arg));
+                    }
                     operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
                         let pointee = self.var();
                         let boxed = self.with(Shape::Bx(pointee));
@@ -6851,6 +6911,37 @@ impl Inf<'_> {
                 }
             }
             return Some((d, sol));
+        }
+        // (a supertrait's, where no bound's own trait declares it: `i.rev()` of `I: DoubleEndedIterator`, Iterator's
+        // `rev`, a `Rev<I>`; the supertrait's parameters are variables. The iterator traits' by their declarations, which
+        // the prelude may not load)
+        let supers = |tr: &str| -> Vec<String> {
+            match self.prog.trait_supers.get(tr) {
+                Some(s) => s.clone(),
+                None => crate::traits::iterator_supertraits(tr).unwrap_or_default().iter().map(|s| s.to_string()).collect(),
+            }
+        };
+        for b in &bs {
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            let mut pending: Vec<String> = supers(tr);
+            let mut steps = 0;
+            while let Some(sup) = pending.pop() {
+                steps += 1;
+                if steps > 16 {
+                    break;
+                }
+                let sup = sup.split('<').next().unwrap_or(&sup).trim();
+                if let Some(d) = self.prog.traits.get(sup).and_then(|ds| ds.iter().copied()
+                    .find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n) && self.prog.sigs[d as usize].has_self))
+                {
+                    let mut sol: Vec<Option<Ty>> = vec![None; self.prog.sigs[d as usize].generics.len()];
+                    if let Some(s0) = sol.first_mut() {
+                        *s0 = Some(Ty::Struct(ps));
+                    }
+                    return Some((d, sol));
+                }
+                pending.extend(supers(sup));
+            }
         }
         None
     }
@@ -8464,15 +8555,33 @@ impl Inf<'_> {
                     // names them (`fn deserialize_struct<V: Visitor<'de>>(self, .., v: V) -> Result<V::Value, Self::Error>`
                     // with `v` a `RangeVisitor<Idx>`: `(Idx, Idx)`, by the impl of Visitor for it))
                     let mut pv: Vec<Option<u32>> = sol.iter().map(|s| s.map(|t| self.known(t))).collect();
+                    // (and the turbofish's: `i.collect::<Vec<String>>()`, whose B is the written Vec)
+                    if let Some(written) = self.written_call_args(d, tf, true) {
+                        for (i, v) in written {
+                            match pv[i] {
+                                Some(old) => self.unify(old, v),
+                                None => pv[i] = Some(v),
+                            }
+                        }
+                    }
                     for (a, p) in avs.into_iter().zip(ps) {
                         let p = self.prog.partial_subst(p, &sol);
                         let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
                         self.unify_argument(a, k);
                     }
+                    // (a closure argument's parameters and result from the method's Fn bounds, as a call of an
+                    // impl's method (apply_with): `i.map(|x| x + 1)` of `I: Iterator<Item = u8>`, whose `x` is the
+                    // bound's u8, and so is the literal, not an i32)
+                    self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
                     self.unify_assoc_bounds(&sig.generics, &mut pv);
                     let ret = self.prog.partial_subst(ret, &sol);
                     let result = self.known_g(ret, &mut pv);
                     self.late_bounds(d, pv);
+                    // (the collection's elements from the item, as at the other `collect`s: `i.collect::<Vec<_>>()`
+                    // of `I: Iterator`, a `Vec<I::Item>`)
+                    if n == "collect" {
+                        self.collects.push((rv, result));
+                    }
                     return result;
                 }
             }

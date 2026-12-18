@@ -785,13 +785,18 @@ pub fn bound_text(b: &str) -> String {
 
 /// std's traits that `implements` judges exactly for scalars and plain structs, and that a type parameter has only by
 /// its bounds
-const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
+pub(crate) const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 
 /// std's traits, written without arguments, none of whose supertraits (all the way up) is one of STD_EXACT nor a
 /// formatting trait: `T: ToString` gives no Display (std's blanket impl is the other way), `T: Iterator` no Debug
-const NO_EXACT_SUPERS: &[&str] = &[
+pub(crate) const NO_EXACT_SUPERS: &[&str] = &[
     "ToString", "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "FromStr", "Any", "LowerHex", "UpperHex", "Binary", "Octal",
     "LowerExp", "UpperExp", "Pointer",
+    // (and none of placeholder_lacks_op's: no `DerefMut` nor `IndexMut`)
+    "IntoIterator", "Extend", "FromIterator", "AsRef", "AsMut", "Borrow", "BorrowMut", "Into", "From", "TryFrom", "TryInto", "Fn", "FnMut",
+    "FnOnce", "ToOwned", "Sum", "Product", "Future", "IntoFuture", "Hasher", "BuildHasher", "RangeBounds", "Add", "Sub", "Mul", "Div", "Rem",
+    "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign",
+    "BitXorAssign", "ShlAssign", "ShrAssign", "Read", "Write", "Seek", "BufRead",
 ];
 
 /// The iterator traits' declared supertraits. This describes bounds on a
@@ -850,7 +855,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "TryFrom" | "Future" | "Unpin")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -904,7 +909,7 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "TryFrom" | "Unpin")
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
@@ -1511,7 +1516,15 @@ impl TraitDb {
             });
             if let Some((u, owner)) = value {
                 if u != x && !p.has_param(x) {
-                    return Some((owner.projection(p, t, n), u, x));
+                    // (the trait's arguments as written: `<Vec<T> as Tr<u8>>::A` of `Tr<u8, A = u16>`)
+                    let proj = match (&owner, args.as_deref()) {
+                        (BindingOwner::Written(tr), Some(a)) if !a.is_empty() => {
+                            let a: Vec<String> = a.iter().map(|&ty| p.tn(ty)).collect();
+                            format!("<{} as {tr}<{}>>::{n}", p.tn(t), a.join(", "))
+                        }
+                        _ => owner.projection(p, t, n),
+                    };
+                    return Some((proj, u, x));
                 }
             }
         }
@@ -1726,13 +1739,21 @@ impl TraitDb {
     /// so this holds whatever the parameter is
     /// An associated type's placeholder of a trait of the program's: the trait's where clauses on it, `for<'a>
     /// Self::Gat<'a>: Debug`, are not read into its bounds (associated-types/imply-relevant-nested-item-bounds-for-gat.rs),
-    /// so what they lack is not known (placeholder_lacks_own's rule)
+    /// so what they lack is not known (placeholder_lacks_own's rule). Not a closed one (assoc_placeholder_closed): one
+    /// that no such where clause names (Program::assoc_where_unread), whose trait's where clauses on it are its bounds,
+    /// with the owning fn's, and nothing else gives it a trait
     pub fn user_assoc_placeholder(&self, p: &Program, t: Ty) -> bool {
-        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))))
+        matches!(t, Ty::Struct(sid) if p.assoc_placeholder_of(sid).is_some_and(|(_, b, _)| self.user.contains(trait_name(&b))) && !p.assoc_placeholder_closed(sid))
     }
 
     pub fn placeholder_lacks(&self, p: &Program, t: Ty, tr: &str) -> bool {
         STD_EXACT.contains(&tr) && self.placeholder_lacks_std(p, t, tr)
+    }
+
+    /// placeholder_lacks of one of std's operator traits, `Neg`, `Not`, `Index` and `Deref`: no trait placeholder_lacks
+    /// knows has one among its supertraits, and a bound that is one is a std trait it does not judge
+    pub fn placeholder_lacks_op(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        matches!(tr, "Neg" | "Not" | "Index" | "Deref") && self.placeholder_lacks_std(p, t, tr)
     }
 
     /// placeholder_lacks of a formatting trait too (`LowerHex` for `{:x}`, `Pointer` for `{:p}`): no std trait has one
@@ -1760,6 +1781,13 @@ impl TraitDb {
             }
             seen.push(b.clone());
             if b.contains('<') || b.contains('(') || b.contains('=') {
+                // (one of std's with arguments, or a binding or the sugar of Fn, `IntoIterator<Item = u8>`, `AsRef<str>`,
+                // `Fn(u8) -> u8`, whose supertraits are those of the trait alone: none of STD_EXACT)
+                let head = b.split(['<', '(']).next().unwrap_or("").trim();
+                let head = head.path_tail().unwrap_or(head);
+                if !b.starts_with("for") && NO_EXACT_SUPERS.contains(&head) && !self.user.contains(head) {
+                    continue;
+                }
                 return false;
             }
             let n = b.path_tail().unwrap_or(&b).to_string();

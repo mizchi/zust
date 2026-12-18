@@ -5664,7 +5664,7 @@ impl Cx<'_> {
                         Some(id) => by_value(id),
                         None if m == "into" => prog.method_takes_self(pt, m),
                         None => prog.pinned_method_takes_self(pt, m)
-                            || prog.self_default_method(sid, m).is_some_and(by_value),
+                            || prog.self_default_method(sid, m).map_or_else(|| prog.placeholder_method_takes_self(sid, m), by_value),
                     };
                     if !moves_receiver { return false; }
                 }

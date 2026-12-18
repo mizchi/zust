@@ -117,6 +117,18 @@ pub(crate) fn no_polonius() -> bool {
     env_once(&C, "ZUSTC_NO_POLONIUS")
 }
 
+/// Where an error at the closure c is: an async closure's `async` (the lowered `__exr_async(..)` call's path), as
+/// rustc's, else the closure's own position
+pub(crate) fn closure_at(c: &Expr) -> Sp {
+    if let Some(Expr::Closure(_, _, _, body, _)) = Some(c).filter(|c| crate::ast_closure::async_closure_inner(c).is_some())
+        && let Expr::Call(f, _) = &**body
+        && let Expr::Path(None, p) = &**f
+    {
+        return p.pos;
+    }
+    borrowck::pos(c)
+}
+
 /// ACG_PANIC_ERR=1: an error panics (to find where it is made from the backtrace)
 /// An error of the borrow or region check's kind (lowering itself returns some: `m[k] = v` of a HashMap is E0594)
 pub fn borrow_error(e: &str) -> bool {
@@ -135,6 +147,9 @@ const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
 /// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
 /// its bounds alone (fmt_placeholder_lacking): rustc's E0277 at the generic body, whatever the parameter is
 pub(crate) const RIGID_FMT_BOUND: &str = "(E0277, format bound)";
+/// (after an error's code: what a placeholder's bounds surely do not give it, a unary operator, an index, a deref or a
+/// field (TraitDb::placeholder_lacks_op), or a coercion to `dyn Debug` / `dyn Display`: whatever the parameter is)
+pub(crate) const RIGID_NO_BOUND: &str = " [no bound gives it]";
 const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, solved)";
 
 /// borrow_error, and the borrow check's other errors: a use of what is not initialized (E0381), a temporary freed while
@@ -197,6 +212,22 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     };
     if tys.len() == 2 && tys.iter().any(|t| t.contains(crate::types::RPITIT_PREFIX)) && tys.iter().all(|t| !t.contains("dyn ") && !hole(t)) {
         return true;
+    }
+    // (a closure of the body opposite a type that is no closure (`Box<F#>` for `Box::new(|| ())`,
+    // box-generic-closure; `()` for a body's tail `|| 1`; `u8` for `let x: u8 = || 1`): every closure is a type of its
+    // own, which no type parameter or written type is, whatever the parameters are. Not opposite a hole, a path, an
+    // opaque type, a trait object or a fn pointer, which a closure may be or coerce to)
+    let closure = |t: &str| t.contains("::{closure#");
+    if tys.len() == 2 && closure(tys[0]) != closure(tys[1]) {
+        let other = if closure(tys[0]) { tys[1] } else { tys[0] };
+        let unknown = |t: &str| {
+            t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#')).any(|w| {
+                w == "_" || (w.starts_with(|c: char| c.is_ascii_uppercase()) && w[1..].chars().all(|c| c.is_ascii_digit()) && !letters.contains(&w))
+            })
+        };
+        if !["::", " as ", "impl ", "dyn ", "'", "fn(", "fn (", "{"].iter().any(|k| other.contains(k)) && !unknown(other) {
+            return true;
+        }
     }
     // (the placeholders named: `T#`)
     let names = |t: &str| -> Vec<String> {
@@ -614,6 +645,23 @@ fn infer_failure(e: &str) -> bool {
     let m = e.split_once(": ").filter(|(at, _)| at.bytes().all(|b| b.is_ascii_digit() || b == b':')).map_or(e, |(_, m)| m);
     (m.starts_with("cannot infer type parameter `") && (!m.contains(';') || m.contains("; use turbofish")))
         || (m.starts_with("type annotations needed for `") && m.ends_with("<..>`"))
+}
+
+/// Of a placeholder instance, the error after a type nothing decides is kept only where it is the fn's own: a mismatch
+/// whose expected type is of primitives (`()`, `u8`), the result or a `let`'s annotation that says it. Where the type
+/// is the placeholders' or another item's (either's `(B, B)` of `Iterator::partition` through a bound, rayon's
+/// `PhantomData<fn(&T)>`, a future's output), what zustc found with the `!`s is no surer than what it inferred
+fn placeholder_error_after_infer_failure(e: &str) -> bool {
+    let m = e.split_once(": ").filter(|(at, _)| at.bytes().all(|b| b.is_ascii_digit() || b == b':')).map_or(e, |(_, m)| m);
+    let Some((want, got)) = m.strip_prefix("mismatched types: expected `").and_then(|r| r.split_once("`, found `")) else {
+        return false;
+    };
+    let got = got.split('`').next().unwrap_or("");
+    let prim = |w: &str| {
+        w.is_empty()
+            || matches!(w, "bool" | "char" | "str" | "mut" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64")
+    };
+    !want.contains(['_', '#', '\'']) && !got.contains('#') && want.split(|c: char| !c.is_ascii_alphanumeric()).all(prim)
 }
 
 /// rustc reports a type it cannot infer only where the body has no other error (it is "tainted by errors"). The fn
@@ -1364,6 +1412,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
                 || e.ends_with(RIGID_FMT_BOUND)
+                || e.ends_with(RIGID_NO_BOUND)
                 || e.ends_with("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
@@ -1394,7 +1443,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             if e.ends_with("(E0320)") {
                 return Err(e.replace('#', ""));
             }
-            return Err(e.replace("#`", "`").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
+            return Err(e.replace("#`", "`").replace(RIGID_NO_BOUND, "").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
         }
         let b = cx.b;
@@ -1487,7 +1536,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let t = rest.strip_prefix('`')?.split('`').next()?;
         let n = t.strip_suffix('#')?;
         let marker = |b: &String| b.starts_with('\'') || matches!(b.as_str(), "Sized" | "?Sized" | "Send" | "Sync" | "Unpin");
-        let receiver = cx.rg.inst_args.iter().copied().find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)))?;
+        let parameter = cx.rg.inst_args.iter().copied().find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)));
+        // (or a projection's that no bound or where clause gives a value or a trait, `T::Z` of `T: X`: its bounds are
+        // the trait's on Z)
+        let receiver = parameter.or_else(|| prog.closed_assoc_placeholder_named(t, root).map(Ty::Struct))?;
+        let kind = if parameter.is_some() { "type parameter" } else { "associated type" };
         let Ty::Struct(sid) = receiver else { return None };
         let unbounded = prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().all(marker));
         let blanket = prog.blanket.contains_key(m) || matches!(m, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id");
@@ -1503,7 +1556,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             declared = true;
             !prog.targ_traits.contains(tr) && prog.tdb.excludes_rigid(prog, receiver, tr)
         });
-        (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
+        (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for {kind} `{n}` in the current scope (E0599)", &e[..i]))
     };
     // (and `T::m`, which zustc's reading of paths leaves as "cannot find value (unsupported path)": an item no bound
     // gives, param_lacks_item. `T::try_from()` of a `T: Copy` in edition 2015, methods/missing-method-on-type-parameter)
@@ -1534,11 +1587,57 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         param_lacks_item(prog, bs, m, false, cx.edition)
             .then(|| format!("{}no associated function or constant named `{m}` found for type parameter `{n}` in the current scope (E0599)", &e[..i]))
     };
+    // (E0600, E0608, E0614 and E0609: a unary operator, an index, a deref or a field of a placeholder whose bounds
+    // surely give it neither the operator's trait nor `Deref` (placeholder_lacks_op), a type parameter's or a closed
+    // projection's, in a fn with no where clause; and E0277, its coercion to a `dyn Debug` or `dyn Display` its bounds
+    // do not give (placeholder_lacks). Whatever the parameter is. Not a cast of one (E0605): the raw error of `a as u8`
+    // is that of the cast `a.into()` and `u8::from(a)` are lowered to, which rustc reports as E0277)
+    let unbounded_op = |e: &str| -> Option<String> {
+        if !f.sig.generics.preds.is_empty() || where_bound || !cx.env_rigid {
+            return None;
+        }
+        let (at, rest) = match e.find(": ") {
+            Some(i) if e[..i].chars().all(|c| c.is_ascii_digit() || c == ':') => (&e[..i + 2], &e[i + 2..]),
+            _ => ("", e),
+        };
+        let placeholder = |t: &str| {
+            cx.rg.inst_args.iter().copied()
+                .find(|&a| matches!(a, Ty::Struct(s) if prog.structs[s as usize].name == t && prog.is_placeholder(s)))
+                .or_else(|| prog.closed_assoc_placeholder_named(t, root).map(Ty::Struct))
+        };
+        let lacks = |t: &str, traits: &[&str]| placeholder(t).is_some_and(|p| traits.iter().all(|tr| prog.tdb.placeholder_lacks_op(prog, p, tr)));
+        // (a placeholder's name between backquotes, `U#`)
+        fn named(s: &str) -> Option<&str> {
+            s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).filter(|t| t.ends_with('#') && !t[..t.len() - 1].contains('`'))
+        }
+        let found = if let Some(r) = rest.strip_prefix("cannot apply unary operator `") {
+            let (op, t) = r.split_once("` to type ")?;
+            let t = named(t)?;
+            lacks(t, &[if op == "-" { "Neg" } else { "Not" }]).then(|| format!("cannot apply unary operator `{op}` to type `{t}` (E0600)"))
+        } else if let Some(t) = rest.strip_prefix("cannot index into a value of type ").and_then(named) {
+            lacks(t, &["Index", "Deref"]).then(|| format!("cannot index into a value of type `{t}` (E0608)"))
+        } else if let Some(t) = rest.strip_prefix("type ").and_then(|r| r.strip_suffix(" cannot be dereferenced")).and_then(named) {
+            lacks(t, &["Deref"]).then(|| format!("type `{t}` cannot be dereferenced (E0614)"))
+        } else if let Some(r) = rest.strip_prefix("no field `") {
+            let (field, t) = r.split_once("` on type ")?;
+            let t = named(t)?;
+            lacks(t, &["Deref"]).then(|| format!("no field `{field}` on type `{t}` (E0609)"))
+        } else if let Some(r) = rest.strip_prefix("the trait `") {
+            // (a coercion to a trait object, `Box<dyn Debug>`, of a placeholder its bounds give no `Debug`)
+            let (tr, t) = r.split_once("` is not implemented for ")?;
+            let t = named(t)?;
+            (matches!(tr, "Debug" | "Display") && placeholder(t).is_some_and(|p| prog.tdb.placeholder_lacks(prog, p, tr)))
+                .then(|| format!("`{t}` doesn't implement `{tr}` (E0277)"))
+        } else {
+            None
+        };
+        found.map(|m| format!("{at}{m}{RIGID_NO_BOUND}"))
+    };
     let r = match r {
-        Err(e) if placeholder => Err(unbounded_method(&e).or_else(|| unbounded_path(&e)).unwrap_or(e)),
+        Err(e) if placeholder => Err(unbounded_method(&e).or_else(|| unbounded_path(&e)).or_else(|| unbounded_op(&e)).unwrap_or(e)),
         r => r,
     };
-    let held = |e: &str| e.ends_with("in the current scope (E0599)") && e.contains("found for type parameter `");
+    let held = |e: &str| e.ends_with("in the current scope (E0599)") && (e.contains("found for type parameter `") || e.contains("found for associated type `"));
     // (`x.copied()` / `x.cloned()` of an `Option<T>`: std's are of `Option<&T>` and `Option<&mut T>`, which a type
     // parameter is not, unless a method of the program's has the name)
     let option_ref_method = |e: &str| {
@@ -1560,6 +1659,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
         || e.ends_with(RIGID_FMT_BOUND)
+        || e.ends_with(RIGID_NO_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
@@ -1583,7 +1683,21 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         vec![]
     };
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    // (nor a closure's kind less than the bound or `impl Fn..` result it is for (E0525): what its body does with what
+    // it captures, by the borrow check's moves, which hold whatever the parameters are)
+    let closure_kind = |e: &str| e.ends_with("(E0525)") && e.contains("but this closure only implements `");
+    // (nor a hidden type's region that is none of the lifetimes the `impl Trait` result captures (E0700, rustc's member
+    // constraints): of the placeholders' own regions, which are none, whatever the parameters are)
+    let member_capture = |e: &str| e.ends_with("captures lifetime that does not appear in bounds (E0700)");
+    // (a type that nothing decides in a placeholder instance (rustc's E0282) is no error of the fn's, but rustc reports
+    // the body's other error first: the fn again with `!` for what nothing decides, as for a concrete fn, and that
+    // error when the placeholder instance keeps it (`Ok(())` as the tail of a trait's default `fn e()`, E0308)
+    if placeholder && !crate::program::infer_fallback() && r.as_ref().is_err_and(|e| infer_failure(e))
+        && let Some(e) = error_after_infer_failure(prog, insts, id, f, origin, inl).filter(|e| placeholder_error_after_infer_failure(e))
+    {
+        return Err(e);
+    }
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -1605,6 +1719,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
             .replace(RIGID_FMT_BOUND, "(E0277)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")
+            .replace(RIGID_NO_BOUND, "")
     } else {
         e
     });
@@ -3518,6 +3633,9 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
+            return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
+        }
         self.prog.resolve_env_edition(t, &self.env, self.edition())
     }
 
@@ -4241,8 +4359,10 @@ impl Cx<'_> {
             _ => None,
         };
         let listed = use_list.clone().unwrap_or_default();
-        // (a trait's method or its impl's: its `impl Trait` captures every lifetime in scope in every edition)
-        let rpitit = sig.impl_trait.is_some() || sig.trait_of.is_some();
+        // (a trait's method or its impl's: its `impl Trait` captures every lifetime in scope in every edition. A generic
+        // impl's instance's signature does not say whose; its base's does)
+        let rpitit = sig.impl_trait.is_some() || sig.trait_of.is_some()
+            || self.prog.sigs.get(self.rg.base as usize).is_some_and(|b| b.impl_trait.is_some() || b.trait_of.is_some());
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
@@ -4532,7 +4652,12 @@ impl Cx<'_> {
         // impl's, every lifetime in scope ("*": the fn's universal regions), so that the hidden type's region is one of
         // them: `pick(a, b)` of `&'a u8` and `&'b u8` is of neither (E0700). Not where a binding of the bounds is an
         // `impl Trait` of its own, whose hidden type's regions have choices of their own)
-        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+        // (also a generic fn's instance with placeholders for its type parameters (zustc check of what nothing calls):
+        // a placeholder's own region is a universal one, which the member check leaves; with no lifetime captured
+        // (`use<T>`, or none named before edition 2024), each region of the hidden type must be 'static. A concrete
+        // instance's are the generic fn's, checked there)
+        let placeholders = !self.rg.inst_args.is_empty() && self.rg.inst_args.iter().all(|&a| self.prog.is_placeholder_ty(a));
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && (!sig.is_generic() && self.rg.inst_args.is_empty() || placeholders) && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 let use_lts: Option<Vec<String>> = bs.iter().find(|b| is_use(b)).and_then(|b| match b {
                     crate::parse::Bound::Trait(_, p) => Some(p.segs[0].args.iter().filter_map(|a| match a {
@@ -4542,9 +4667,9 @@ impl Cx<'_> {
                     _ => None,
                 });
                 self.rg.member_lts = if let Some(ls) = use_lts {
-                    Some(ls).filter(|ls| !ls.is_empty() && !ls.iter().any(|l| l == "'_"))
+                    Some(ls).filter(|ls| (!ls.is_empty() || placeholders) && !ls.iter().any(|l| l == "'_"))
                 } else if self.edition() < 2024 && !rpitit {
-                    crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty())
+                    crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty() || placeholders)
                 } else if !f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
                     Some(vec!["*".to_string()])
                 } else {
@@ -4802,21 +4927,43 @@ impl Cx<'_> {
         }
         // (`-> impl AsyncFn()` / `impl AsyncFnMut()` of a closure the tail names (`let c = async move || ..; c`): its
         // kind, E0525 at the closure)
-        if self.bk_on()
-            && !self.bk.async_kinds.is_empty()
-            && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret
-            && let Some(want) = bs.iter().find_map(|b| match b {
+        let async_want = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) if self.bk_on() => bs.iter().find_map(|b| match b {
                 crate::parse::Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_some()).and_then(|s| match s.name.as_str() {
                     "AsyncFn" => Some("AsyncFn"),
                     "AsyncFnMut" => Some("AsyncFnMut"),
                     _ => None,
                 }),
                 _ => None,
-            })
+            }),
+            _ => None,
+        };
+        if let Some(want) = async_want
+            && !self.bk.async_kinds.is_empty()
             && matches!(f.block.stmts.last(), Some(Stmt::Expr(e, false)) if matches!(strip_paren(e), Expr::Path(None, _)))
             && let Some(e) = self.async_kind_error(t, want)
         {
             return Err(e);
+        }
+        // (one the tail writes: it is that kind, rustc deducing it from the bound, so its future's body moving out a
+        // capture is E0507, behind the reference the call takes the closure by, and mutating one for `AsyncFn` E0596,
+        // at the closure)
+        if let Some(want) = async_want
+            && let Some(Stmt::Expr(e, false)) = f.block.stmts.last()
+            && let c @ Expr::Closure(..) = strip_paren(e)
+            && let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(c)
+        {
+            let ca = c as *const Expr as usize;
+            if let Some((_, n)) = self.bk.async_once.iter().find(|x| x.0 == ca) {
+                let by = if want == "AsyncFn" { "shared" } else { "mutable" };
+                return Err(self.at(closure_at(c), format!("cannot move out of `{n}` which is behind a {by} reference (E0507)")));
+            }
+            if want == "AsyncFn" && self.bk.fnmut_exprs.contains(&ca) {
+                let caps = crate::ast_closure::free_vars(c);
+                if let Some((_, n, _)) = self.fn_mutation(body, &caps) {
+                    return Err(self.at(closure_at(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
+                }
+            }
         }
         self.bk_cap_escape();
         // (the temporaries of the body's tail go away after its locals (edition 2021))

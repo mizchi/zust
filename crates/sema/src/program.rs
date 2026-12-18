@@ -1744,6 +1744,15 @@ pub struct Program {
     pub assocs: Vec<AssocDef>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
+    /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
+    /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
+    /// their placeholders implement (assoc_placeholder_closed). (the trait whose where clause it is, the associated type)
+    pub assoc_where_unread: FxSet<(String, String)>,
+    /// The associated types the program's traits declare with parameters of their own (`type A<'a>;`), by the trait's
+    /// name (its last segment) and theirs: an error shows their projections with the arguments (`<T as Tr>::A<'a>`),
+    /// which their placeholders do not keep (opaque_bound_error's param_lack does not judge them). Another trait's
+    /// associated type of the same name is not one (gat_declared_of)
+    pub gat_declared: FxSet<(String, String)>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
@@ -1973,11 +1982,11 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
-fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, names: &FxSet<String>, found: &mut Vec<&'a String>) {
-    let mut collect = |ty| collect_self_projections(ty, self_ty, names, found);
+fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<&'a String>) {
+    let mut collect = |ty| collect_self_projections(ty, self_ty, include, found);
     match ty {
         TySyn::Assoc(base, name) if &**base == self_ty => {
-            if names.contains(name) && !found.contains(&name) {
+            if include(name) && !found.contains(&name) {
                 found.push(name);
             }
         }
@@ -2055,6 +2064,16 @@ fn bound_projection_owner(
         }
     }
     owner
+}
+
+/// Keep a positional supertrait's arguments on an inherited projection.
+fn inherited_trait_projection(p: &Program, trait_name: &str, bound: &str, self_ty: &TySyn, name: &str) -> Option<TySyn> {
+    let (owner, arguments) = bound_projection_owner(p, self_ty, bound, name)?;
+    if owner == trait_name || arguments.is_empty() {
+        return None;
+    }
+    let parts = std::iter::once(self_ty.clone()).chain(arguments).collect();
+    Some(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX)))
 }
 
 /// A conversion's error is selected by its other type, even when the
@@ -2742,7 +2761,12 @@ impl Insts {
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
                 // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
                 // where_clause_meets_impl)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param) {
+                // (but not the `T: Clone` of the prelude's Cow of a sized type (`__CowSized<T>`), which stands for std's
+                // `B: ToOwned` (std's `impl<T: Clone> ToOwned for T`): a placeholder bounded by ToOwned meets it, `u.clone()`
+                // of `u: &Cow<'a, S>` with `S: ToOwned + ?Sized`)
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                    && !(tr.trim() == "Clone" && prog.cow_sized_clone_by_to_owned(b.self_ty, t))
+                {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
                 // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
@@ -4287,6 +4311,8 @@ impl Program {
             track_caller: Default::default(),
             assocs: vec![],
             assoc_bounds: Default::default(),
+            assoc_where_unread: Default::default(),
+            gat_declared: Default::default(),
             opaque_generic: Default::default(),
             opaque_binds: Default::default(),
             opaque_return_bounds: Default::default(),
@@ -4435,6 +4461,14 @@ impl Program {
                 }
                 // (a header's where clause on its parameter's associated type: its members' (Owner::preds))
                 if bs.first().is_some_and(|b| b == "#hdr") {
+                    continue;
+                }
+                if bs.first().is_some_and(|b| b == "#gatwhere") {
+                    p.assoc_where_unread.insert((tr.clone(), n.clone()));
+                    continue;
+                }
+                if bs.first().is_some_and(|b| b == "#gatdecl") {
+                    p.gat_declared.insert((tr.path_tail().unwrap_or(tr).to_string(), n.clone()));
                     continue;
                 }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());
@@ -5839,11 +5873,24 @@ impl Program {
                     let self_ty = ss.self_ty.as_ref().unwrap_or(&trait_self);
                     let mut names = vec![];
                     for ty in ss.params.iter().chain([&ss.ret]) {
-                        collect_self_projections(ty, self_ty, &bound_projection_names, &mut names);
+                        collect_self_projections(ty, self_ty, &|name| bound_projection_names.contains(name), &mut names);
                     }
                     let mut args = None;
+                    let mut inherited_bound = None;
                     for name in names {
                         if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
+                            if !p.trait_super_args.is_empty()
+                                && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
+                            {
+                                let bound = inherited_bound.get_or_insert_with(|| {
+                                    let params: Vec<_> = sums[header as usize].trait_generics.iter()
+                                        .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
+                                    if params.is_empty() { trait_name.clone() } else { format!("{trait_name}<{}>", params.join(", ")) }
+                                });
+                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, name) {
+                                    own.push((name.clone(), vec![], projection));
+                                }
+                            }
                             continue;
                         }
                         let args: &[TySyn] = args.get_or_insert_with(|| sums[header as usize].trait_generics.iter()
@@ -17370,7 +17417,15 @@ impl Program {
     /// supertrait of their traits bind one (`trait Sub: Tr<Out = u8>`, bound_supers_bind).
     pub fn assoc_placeholder_closed(&self, s: u32) -> bool {
         let Some((base, bound, name)) = self.assoc_placeholder_of(s) else { return false };
-        self.projection_closed(base, &name, Some(&bound))
+        // (nor where a where clause of the trait that declares it is not read, `for<'a> Self::Gat<'a>: Debug` of `type
+        // Gat<'a>`. Not another trait's of the same name, `Plain::Item` with `trait Foo where for<'a> Self::Item<'a>:
+        // Debug`, nor a subtrait's, which gives the supertrait's projection nothing (`trait Sub: Base where for<'a>
+        // Self::Gat<'a>: Copy`): the trait is the bound's, which declares it (assoc_placeholder))
+        let unread = || {
+            let tr = bound.split('<').next().unwrap_or(&bound).trim();
+            self.assoc_where_unread.contains(&(tr.path_tail().unwrap_or(tr).to_string(), name.clone()))
+        };
+        !(!self.assoc_where_unread.is_empty() && unread()) && self.projection_closed(base, &name, Some(&bound))
     }
 
     /// assoc_placeholder_closed, where the owning fn may be any method too: of an impl, for a type parameter of its own
@@ -17596,8 +17651,13 @@ impl Program {
         if bounds.iter().any(|b| word(b) || self.bound_supers_bind(b, name, &mut Vec::new())) {
             return false;
         }
+        // (a where clause on it, which its placeholder's bounds hold (assoc_placeholder): `T::Item: Clone`, or
+        // `<T as Iterator>::Item: Clone` qualified by the bound's trait)
+        let short = |tr: &str| { let tr = tr.split('<').next().unwrap_or(tr).trim(); tr.path_tail().unwrap_or(tr).to_string() };
+        let of_bound = |tr: &str| tr.is_empty() || bound.is_some_and(|bd| short(bd) == short(tr));
         self.fn_preds.get(&id).is_none_or(|ps| {
-            ps.iter().all(|(t, q, _)| !names(t, name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+            ps.iter().all(|(t, q, _)| !names(t, name, 0) || of_bound(q) && matches!(t, TySyn::Assoc(b, a)
+                if { let (an, atr) = crate::ast_types::split_trait_assoc(a); an == name && of_bound(atr.unwrap_or("")) } && matches!(&**b, TySyn::Named(x) if x == gname)))
         })
     }
 
@@ -17635,6 +17695,46 @@ impl Program {
     /// What a placeholder's associated type is of: (the placeholder, the bound whose trait declares it, its name)
     pub fn assoc_placeholder_of(&self, s: u32) -> Option<(u32, String, String)> {
         self.structs.assoc_placeholders.lock().unwrap().1.get(&s).cloned()
+    }
+
+    /// Whether self_ty, the self type of an impl a bound of whose is asked, is the prelude's Cow of a sized type
+    /// (`__CowSized<T>`) and t a placeholder bounded by ToOwned: the impl's `T: Clone` stands for std's `B: ToOwned`
+    #[cold]
+    pub fn cow_sized_clone_by_to_owned(&self, self_ty: Option<Ty>, t: Ty) -> bool {
+        let (Some(Ty::Struct(s)), Ty::Struct(sid)) = (self_ty, t) else { return false };
+        self.cow_sized_base == Some(self.base_of(s))
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| {
+                let head = b.split('<').next().unwrap_or(b).trim();
+                head.path_tail().unwrap_or(head) == "ToOwned"
+            }))
+    }
+
+    /// Whether the associated type `name` of the trait a bound names as written (`b`, `Tr<'a>`, assoc_placeholder_of's)
+    /// is one its trait declares with parameters of its own (gat_declared)
+    pub fn gat_declared_of(&self, b: &str, name: &str) -> bool {
+        if self.gat_declared.is_empty() {
+            return false;
+        }
+        let tr = b.split('<').next().unwrap_or(b).trim();
+        let tr = tr.path_tail().unwrap_or(tr);
+        self.gat_declared.contains(&(tr.to_string(), crate::ast_types::split_trait_assoc(name).0.to_string()))
+    }
+
+    /// The closed placeholder (assoc_placeholder_closed) of a projection by the name an error shows it with,
+    /// `<T# as X>::Z#`, of fn owner's type parameters: not another fn's of the same name, whose bounds and where clauses
+    /// are its own (`<T# as Tr>::A#` of both `fn a<T: Tr>() where T::A: Debug` and `fn b<T: Tr>()`)
+    #[cold]
+    pub fn closed_assoc_placeholder_named(&self, name: &str, owner: u32) -> Option<u32> {
+        let found: Vec<u32> = self.structs.assoc_placeholders.lock().unwrap().1.keys().copied()
+            .filter(|&s| self.structs[s as usize].name == name).collect();
+        // (the type parameter it is of, through projections of projections, `<<T# as X>::Y# as Z>::W#`)
+        let root = |mut s: u32| {
+            while let Some((base, _, _)) = self.assoc_placeholder_of(s) {
+                s = base;
+            }
+            s
+        };
+        found.into_iter().find(|&s| self.placeholder_owner(root(s)).is_some_and(|(id, _)| id == owner) && self.assoc_placeholder_closed(s))
     }
 
     /// Whether the program has placeholders for type parameters (zustc check's last round) at all
@@ -17947,9 +18047,12 @@ impl Program {
             if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|bounds| bounds.iter().any(|bound| self.standard_sized_bound(bound))) {
                 return true;
             }
+            // (std's traits whose supertraits give none of STD_EXACT, `AsRef<str>`, `From<u8>`, whether its prelude
+            // declaration is loaded or not: `v.clone()` of `v: &T` with `T: AsRef<str>` is the reference's)
+            let known_std = || crate::traits::NO_EXACT_SUPERS.contains(&tr) && want.iter().all(|w| crate::traits::STD_EXACT.contains(w));
             match self.trait_supers.get(tr) {
                 Some(ss) => stack.extend(ss.iter().map(|s| s.as_str())),
-                None if unknown && !self.traits.contains_key(tr) => return true,
+                None if unknown && !self.traits.contains_key(tr) && !known_std() => return true,
                 None => {}
             }
         }
@@ -18218,9 +18321,42 @@ impl Program {
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).map_or_else(
             // The standard From-to-Into conversion is lowered directly and has no method instance to find.
-            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t),
+            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t) || self.placeholder_method_takes_self(sid, name),
             |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
         )
+    }
+
+    /// Whether the method named m of a type parameter's placeholder takes `self` by value: the one its bounds' traits,
+    /// or their supertraits, declare (`t.eat()` of `T: Eat` with `fn eat(self)`, `t.into_iter()` of `T: IntoIterator`)
+    pub fn placeholder_method_takes_self(&self, sid: u32, m: &str) -> bool {
+        let Some(bounds) = self.structs[sid as usize].placeholder.as_ref().filter(|_| self.is_placeholder(sid)) else { return false };
+        let mut seen: Vec<String> = vec![];
+        for b in bounds {
+            let b = b.trim().trim_start_matches("::");
+            if b.starts_with(['?', '\'']) || b.starts_with("for<") {
+                continue;
+            }
+            let head = b.split(['<', '(']).next().unwrap_or(b).trim();
+            let head = head.path_tail().unwrap_or(head).to_string();
+            if !seen.contains(&head) {
+                seen.push(head);
+            }
+        }
+        let mut i = 0;
+        while i < seen.len() && seen.len() < 32 {
+            if let Some(d) = self.traits.get(&seen[i]).and_then(|ds| ds.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(m))) {
+                return self.sigs[d as usize].has_self && self.recv_code(d) == 0;
+            }
+            for s in self.trait_supers.get(&seen[i]).cloned().unwrap_or_default() {
+                let s = s.split('<').next().unwrap_or(&s).trim();
+                let s = s.path_tail().unwrap_or(s).to_string();
+                if !seen.contains(&s) {
+                    seen.push(s);
+                }
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.
@@ -22127,6 +22263,36 @@ impl Program {
         self.resolve_env_edition(t, env, self.edition)
     }
 
+    /// Resolve a type written in a default method with its supertrait's arguments.
+    pub fn resolve_trait_body_type(&self, ty: &TySyn, trait_name: &str, env: &TyEnv, edition: u16) -> R<Ty> {
+        if !self.trait_super_args.is_empty() && syn_has_assoc(ty)
+            && (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
+            && let Some(projection) = self.qualify_inherited_body_projections(ty, trait_name)
+        {
+            return self.resolve_env_edition(&projection, env, edition);
+        }
+        self.resolve_env_edition(ty, env, edition)
+    }
+
+    #[cold]
+    fn qualify_inherited_body_projections(&self, ty: &TySyn, trait_name: &str) -> Option<TySyn> {
+        let self_ty = TySyn::Named("Self".into());
+        let mut names = Vec::new();
+        collect_self_projections(ty, &self_ty, &|name| !name.contains([':', '#']), &mut names);
+        if names.is_empty() {
+            return None;
+        }
+        let bound = match self.trait_params.get(trait_name) {
+            Some(params) => format!("{trait_name}<{}>", params.join(", ")),
+            None => trait_name.to_owned(),
+        };
+        let own: Vec<_> = names.into_iter().filter_map(|name| {
+            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, name)?;
+            Some((name.clone(), vec![], projection))
+        }).collect();
+        (!own.is_empty()).then(|| own_assoc_syn(ty, &self_ty, &own, 0))
+    }
+
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {
         self.resolve_with_edition(t, &|n| {
             if n == "Self" {
@@ -22402,11 +22568,13 @@ impl Program {
     }
 
     /// The self type a path to an associated item names by its segment before the last (`W::<u16>::new`, `Alias::C`
-    /// of `type Alias = W<u16>`, `Self::C`, `T::C` of a type parameter), modules before it stripped; None when that is
-    /// no type (or a type parameter still)
+    /// of `type Alias = W<u16>`, `Self::C`, `T::C` of a type parameter), modules before it stripped (std's too,
+    /// `std::collections::VecDeque::<u8>::new`); None when that is no type (or a type parameter still)
     pub fn path_self(&self, p: &crate::parse::Path, env: &TyEnv) -> Option<Ty> {
         let n = p.segs.len();
-        if n < 2 || (n > 2 && self.strip_mods_p(&PPath::of(p)).is_none_or(|q| q.segs.len() != 2)) {
+        if n < 2 || (n > 2 && self.strip_mods_p(&PPath::of(p)).is_none_or(|q| q.segs.len() != 2)
+            && !(!p.global && std_module_prefix(p.segs[..n - 2].iter().map(|s| (s.name.as_str(), s.args.is_empty())))))
+        {
             return None;
         }
         let ty = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone()], pos: Default::default() });
@@ -23859,6 +24027,14 @@ fn float_literal(mut expr: &crate::parse::Expr) -> Option<(String, Option<Ty>)> 
     }
     result.extend(digits.chars().filter(|&ch| ch != '_'));
     Some((result, suffix))
+}
+
+/// The segments before a type in a std path to one of its items, `std::collections` of
+/// `std::collections::HashMap::from`: `std`, `core` or `alloc`, then modules, none with type arguments (each segment is
+/// its name and whether it has none)
+pub fn std_module_prefix<'a>(mut segs: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    segs.next().is_some_and(|(s, plain)| plain && matches!(s, "std" | "core" | "alloc"))
+        && segs.all(|(s, plain)| plain && s.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
 /// Integer, bool, char and byte literals (`0x1F_u8` / `true` / `'a'` / `b'a'`)
@@ -26397,6 +26573,15 @@ impl Program {
         if n == 2 && p.segs[0].args && !p.global {
             let mut q = p.clone();
             q.segs[0].args = false;
+            return self.fn_by_p_inner(&q, self_sid);
+        }
+        // (`std::collections::VecDeque::<u8>::new`: a std type's path with the type's arguments, as `VecDeque::<u8>::new`
+        // under a `use`, which the std path below names. The caller reads them, as the path's segment before the last)
+        if n >= 3 && !p.global && matches!(p.segs[0].name.as_str(), "std" | "core" | "alloc") && p.segs[n - 2].args
+            && p.segs[..n - 2].iter().all(|s| !s.args)
+        {
+            let mut q = p.clone();
+            q.segs[n - 2].args = false;
             return self.fn_by_p_inner(&q, self_sid);
         }
         // (`::std::mem::swap` is `std::mem::swap`)
