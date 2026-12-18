@@ -1689,6 +1689,10 @@ impl Session {
         if self.ctx.standalone_path && crate::macros::may_use_file_macro(src0) {
             cfg.source_files = Some(self.ctx.map.source_files(true).into_boxed_slice());
         }
+        // (`line!()` is the line in the call's file: one the code `include!` put in moved the later lines of)
+        if self.ctx.standalone_path && !self.ctx.map.included_code.is_empty() && crate::macros::may_use_line_macro(src0) {
+            cfg.source_lines = self.ctx.map.source_lines();
+        }
         if src0.contains("module_path") && self.ctx.own_lines == 0 {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
             cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
@@ -4009,8 +4013,10 @@ impl Session {
                 ..Default::default()
             };
             if self.ctx.standalone_path {
-                for (file, input) in map.files.iter_mut().zip(&self.ctx.map.inputs) {
-                    *file = input.to_string_lossy().into_owned();
+                for (k, file) in map.files.iter_mut().enumerate() {
+                    if let Some(input) = self.ctx.map.path_of(k) {
+                        *file = input.to_string_lossy().into_owned();
+                    }
                 }
             }
             let own_lines = if self.ctx.own_lines == 0 {

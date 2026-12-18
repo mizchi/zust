@@ -313,8 +313,6 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
   script would give (zago does both).
 - `x.as_ref()` on text takes the `AsRef` targets of all the bounds in scope, not those of `x`'s own parameter: in
   `fn f<A: AsRef<str>, B: AsRef<[u8]>>(a: A, b: B)` with a text `B`, `b.as_ref()` is inferred as `&str`.
-- `include!("x.rs")` as an item shifts the line numbers after it (`line!()`, panic locations) by the lines of the
-  included file: its code goes in as it is, not on one line.
 - async ([#8](https://github.com/mizchi/zust/issues/8), docs/language.md): a future's body runs on a stack of its own
   ([#1362](https://github.com/mizchi/zust/pull/1362)), so `.await` of a pending future suspends it and `select!` /
   `join!` interleave; on wasm, which has no `swapcontext`, the first poll still runs the body to its end. An

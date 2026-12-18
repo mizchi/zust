@@ -21,6 +21,12 @@ pub struct SrcMap {
     /// The files `include!` / `include_str!` / `include_bytes!` read while loading (a workspace's no-op stamp
     /// covers them, with `inputs` and `probes`)
     pub included: Vec<PathBuf>,
+    /// The files whose code `include!` put in the source, as rustc names them (the including file's directory joined
+    /// with the include's path): `files[inputs.len()..]`, after the modules' files, are their display names
+    pub included_code: Vec<PathBuf>,
+    /// While loading: each file's `include!`s (its index in `files`, where the code they pasted is in its text), put
+    /// into `segs` once every file is read (finish_includes). Empty once loaded
+    pub pending_includes: Vec<(u32, crate::macros::IncludeLines)>,
     /// Where renaming a module shifted columns: (line, column, shift) (lexer::rename_module_collisions_fix)
     pub colfix: Vec<(u32, u32, i32)>,
     /// Edition provenance relative to the workspace's expanded source text.
@@ -108,10 +114,10 @@ impl SrcMap {
     /// None for a map that holds what is not kept: macro spans (not made by loading), an editor's texts, a path that
     /// is not UTF-8
     pub fn encode(&self, text: &str) -> Option<Vec<u8>> {
-        if self.macro_spans.is_some() || !self.overlay.is_empty() {
+        if self.macro_spans.is_some() || !self.overlay.is_empty() || !self.pending_includes.is_empty() {
             return None;
         }
-        let paths = self.inputs.iter().chain(&self.probes).chain(&self.included);
+        let paths = self.inputs.iter().chain(&self.probes).chain(&self.included).chain(&self.included_code);
         if paths.clone().any(|p| p.to_str().is_none()) {
             return None;
         }
@@ -130,7 +136,7 @@ impl SrcMap {
                 e.s(s);
             }
         }
-        for list in [&self.inputs, &self.probes, &self.included] {
+        for list in [&self.inputs, &self.probes, &self.included, &self.included_code] {
             e.n(list.len());
             for p in list {
                 e.p(p);
@@ -194,6 +200,7 @@ impl SrcMap {
         let inputs = d.list(path)?;
         let probes = d.list(path)?;
         let included = d.list(path)?;
+        let included_code = d.list(path)?;
         let colfix = d.list(|d| Some((d.n()? as u32, d.n()? as u32, d.n()? as u32 as i32)))?;
         let externs = d.list(|d| Some((d.n()?, d.s()?.to_string())))?;
         let crate_aliases = d.list(|d| Some((d.s()?.to_string(), d.s()?.to_string())))?;
@@ -214,7 +221,7 @@ impl SrcMap {
             return None;
         }
         let map = SrcMap {
-            segs, files, inputs, probes, volatile: flags & 1 != 0, included, colfix, macro_spans: None, externs, crate_aliases,
+            segs, files, inputs, probes, volatile: flags & 1 != 0, included, included_code, pending_includes: vec![], colfix, macro_spans: None, externs, crate_aliases,
             keep_externs: flags & 2 != 0, cfg_err, overlay: vec![], defer_disabled_syntax: flags & 4 != 0, disabled_items,
         };
         Some((text, map))
@@ -229,12 +236,84 @@ impl SrcMap {
         self.segs.iter().filter_map(|&(line, file, _)| {
             let file = file as usize;
             let path = if standalone {
-                self.inputs.get(file).map(|path| path.to_string_lossy().into_owned())
+                self.path_of(file).map(|path| path.to_string_lossy().into_owned())
             } else {
                 None
             };
             Some((line, match path { Some(path) => path, None => self.files.get(file)?.clone() }))
         }).collect()
+    }
+
+    /// The path of `files[file]`: a module's file, or one whose code `include!` put in
+    pub fn path_of(&self, file: usize) -> Option<&Path> {
+        match file.checked_sub(self.inputs.len()) {
+            None => self.inputs.get(file),
+            Some(k) => self.included_code.get(k),
+        }
+        .map(PathBuf::as_path)
+    }
+
+    /// Each range of `segs` as (first line of the combined source, its first line in its file) (cfg::source_lines)
+    pub fn source_lines(&self) -> Vec<(u32, u32)> {
+        self.segs.iter().map(|&(line, _, original)| (line, original)).collect()
+    }
+
+    /// The ranges of the files that `include!`d code split where the code is, which names its file (appended to
+    /// `files`, after the modules' files). Only with includes
+    fn finish_includes(&mut self) {
+        let pending = std::mem::take(&mut self.pending_includes);
+        if pending.is_empty() {
+            return;
+        }
+        // (each one's files: 0 the including file, k its lines.files[k - 1], by their index in `files`)
+        let mut index: Vec<Vec<u32>> = Vec::with_capacity(pending.len());
+        for (file, lines) in &pending {
+            let dir = self.inputs[*file as usize].parent().unwrap_or(Path::new(".")).to_path_buf();
+            let mut ix = vec![*file];
+            for rel in &lines.files {
+                ix.push(self.files.len() as u32);
+                self.files.push(included_display(&self.files[*file as usize], rel));
+                self.included_code.push(dir.join(rel));
+            }
+            index.push(ix);
+        }
+        let mut segs = Vec::with_capacity(self.segs.len() + pending.iter().map(|p| p.1.segs.len()).sum::<usize>());
+        for (k, &(start, file, first)) in self.segs.iter().enumerate() {
+            let Some(p) = pending.iter().position(|p| p.0 == file) else {
+                segs.push((start, file, first));
+                continue;
+            };
+            let (lines, ix) = (&pending[p].1, &index[p]);
+            // (the range: from line `first` of the file's text, up to where the next range starts)
+            let len = self.segs.get(k + 1).map(|next| next.0.saturating_sub(start));
+            let (f, l) = lines.locate(first);
+            segs.push((start, ix[f as usize], l));
+            for &(at, f, l) in &lines.segs[lines.segs.partition_point(|s| s.0 <= first)..] {
+                if len.is_some_and(|len| at >= first + len) {
+                    break;
+                }
+                segs.push((start + (at - first), ix[f as usize], l));
+            }
+        }
+        self.segs = segs;
+    }
+
+    /// A loading error at `file:line:` of a file's text with the code `include!` put in it (`mod x;` with no file):
+    /// at the file and line there
+    fn include_error(&self, e: String) -> String {
+        for (file, lines) in &self.pending_includes {
+            let display = &self.files[*file as usize];
+            let Some(rest) = e.strip_prefix(display.as_str()).and_then(|rest| rest.strip_prefix(':')) else { continue };
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let Ok(line) = rest[..digits].parse() else { continue };
+            let (k, line) = lines.locate(line);
+            let name = match k {
+                0 => display.clone(),
+                k => included_display(display, &lines.files[k as usize - 1]),
+            };
+            return format!("{name}:{line}{}", &rest[digits..]);
+        }
+        e
     }
 
     /// A line of the combined source → (file name, line in the file)
@@ -247,6 +326,20 @@ impl SrcMap {
         }
         let name = self.files.get(best.0 as usize).map(|s| s.as_str()).unwrap_or("src/main.rs");
         (name, line - best.1 + best.2)
+    }
+
+    /// A line of the combined source in code an `include!` of the root file put in, nested ones too → (the line of
+    /// that call in the root file, the included file, the line there). The root's range after the code starts at the
+    /// call's line (what follows the call: expand_include_code). None in other code, and in code a module's file includes
+    pub fn include_call(&self, line: u32) -> Option<(u32, &str, u32)> {
+        let included = self.files.len().checked_sub(self.included_code.len())? as u32;
+        let k = self.segs.iter().rposition(|s| s.0 <= line)?;
+        let (start, file, first) = self.segs[k];
+        if file < included {
+            return None;
+        }
+        let after = self.segs[k + 1..].iter().find(|s| s.1 < included)?;
+        (after.1 == 0).then(|| (after.2, self.files[file as usize].as_str(), first + (line - start)))
     }
 
     /// A line of the root file → the line of the combined source (locate's inverse for the root file)
@@ -347,6 +440,17 @@ impl SrcMap {
     }
 }
 
+/// The name to display of a file the code of `include!(rel)` in the file named `including` is from: beside it, as a
+/// module's file is named
+fn included_display(including: &str, rel: &Path) -> String {
+    let rel = rel.to_string_lossy();
+    match including.rsplit_once('/') {
+        _ if Path::new(rel.as_ref()).is_absolute() => rel.into_owned(),
+        Some((dir, _)) => join_disp(dir, &rel),
+        None => rel.into_owned(),
+    }
+}
+
 fn line_count(s: &str) -> u32 {
     crate::lexer::count_newlines(s.as_bytes()) as u32
 }
@@ -416,7 +520,8 @@ fn load_crate_in(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, mut map: 
         None => String::new(),
     };
     let mut open = vec![];
-    let text = load_file(root, display, dir.as_path(), &disp_dir, 1, &mut map, cfg, &mut open)?;
+    let text = load_file(root, display, dir.as_path(), &disp_dir, 1, &mut map, cfg, &mut open).map_err(|e| map.include_error(e))?;
+    map.finish_includes();
     Ok((text, map))
 }
 
@@ -575,8 +680,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         }
         std::fs::read(p)
     };
+    let mut include_lines = crate::macros::IncludeLines::default();
     let inc = if directives {
-        crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read)
+        crate::macros::expand_includes_with(changed.as_deref().unwrap_or(&raw), path.parent().unwrap_or(Path::new(".")), &read, &mut include_lines)
     } else { Ok(None) };
     map.included.extend(included.into_inner());
     match inc {
@@ -600,6 +706,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let fi = map.files.len() as u32;
     map.files.push(display.to_string());
     map.segs.push((start, fi, 1));
+    // (the lines of this file below are those of its text with the code `include!` put in it: finish_includes
+    // takes them to the files')
+    if !include_lines.segs.is_empty() {
+        map.pending_includes.push((fi, include_lines));
+    }
     let (blanked, kids) = blank_mod_decls(src, cfg).map_err(|e| {
         if e.split_once(':').is_some_and(|(line, _)| line.parse::<u32>().is_ok()) {
             format!("{display}:{e}")
@@ -1799,6 +1910,54 @@ mod missing_mod_tests {
         let (text, _) = super::load_crate_overlay(&dir.join("main.rs"), "src/main.rs", &cfg, &ov).unwrap();
         assert!(text.contains("inc_unsaved") && !text.contains("inc_on_disk"), "{text}");
         assert!(text.contains("unsaved text") && !text.contains("disk text"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The code `include!` puts in a file (the root's, a module's, and one the included code includes) is at its
+    /// files' lines, named as a module's file is, after the modules' files; the lines after it are the including file's
+    #[test]
+    fn included_code_at_its_files_lines() {
+        let dir = std::env::temp_dir().join(format!("srcmap_include_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+        std::fs::write(dir.join("main.rs"), "// one\ninclude!(\"consts.rs\");\nmod sub;\nfn main() {}\n").unwrap();
+        std::fs::write(dir.join("consts.rs"), "pub const A: u32 = 1;\n// two\n// three\n").unwrap();
+        std::fs::write(dir.join("sub.rs"), "include!(\"inc/x.rs\");\npub fn s() {}\n").unwrap();
+        std::fs::write(dir.join("inc/x.rs"), "// x\ninclude!(\"y.rs\");\npub fn x() {}\n").unwrap();
+        std::fs::write(dir.join("inc/y.rs"), "pub fn y() {}\n").unwrap();
+        let cfg = crate::cfg::CfgSet::default();
+        let (text, map) = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
+        let line_of = |needle: &str| 1 + text[..text.find(needle).unwrap()].matches('\n').count() as u32;
+        assert_eq!(map.files, ["src/main.rs", "src/sub.rs", "src/consts.rs", "src/inc/x.rs", "src/inc/y.rs"]);
+        assert_eq!(map.included_code, [dir.join("consts.rs"), dir.join("inc/x.rs"), dir.join("inc/y.rs")]);
+        assert!(map.pending_includes.is_empty());
+        for (needle, want) in [
+            ("// one", ("src/main.rs", 1)),
+            ("pub const A", ("src/consts.rs", 1)),
+            ("// three", ("src/consts.rs", 3)),
+            ("fn main", ("src/main.rs", 4)),
+            ("pub fn s", ("src/sub.rs", 2)),
+            ("// x", ("src/inc/x.rs", 1)),
+            ("pub fn y", ("src/inc/y.rs", 1)),
+            ("pub fn x", ("src/inc/x.rs", 3)),
+        ] {
+            assert_eq!(map.locate(line_of(needle)), want, "{needle}\n{text}");
+        }
+        assert_eq!(map.root_to_combined(4), line_of("fn main"));
+        assert_eq!(map.path_of(1), Some(dir.join("sub.rs").as_path()));
+        assert_eq!(map.path_of(4), Some(dir.join("inc/y.rs").as_path()));
+        let names = map.source_files(true);
+        assert!(names.iter().any(|(line, name)| *line == line_of("pub const A") && *name == dir.join("consts.rs").display().to_string()), "{names:?}");
+        // (an error past the include: at the root's line)
+        assert_eq!(map.relocate_err(&format!("{}:1: e", line_of("fn main"))), "src/main.rs:4:1: e");
+        // (and one the loading finds: a `mod x;` with no file, after an include and in the included code)
+        std::fs::write(dir.join("main.rs"), "include!(\"consts.rs\");\nmod nowhere;\nfn main() {}\n").unwrap();
+        let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
+        assert_eq!(e, "src/main.rs:2:1: file not found for module `nowhere` (E0583)");
+        std::fs::write(dir.join("consts.rs"), "// one\nmod nowhere;\n").unwrap();
+        std::fs::write(dir.join("main.rs"), "// main\ninclude!(\"consts.rs\");\nfn main() {}\n").unwrap();
+        let e = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
+        assert_eq!(e, "src/consts.rs:2:1: file not found for module `nowhere` (E0583)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

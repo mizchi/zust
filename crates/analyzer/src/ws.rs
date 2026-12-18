@@ -106,7 +106,8 @@ impl Ws {
             }
             let cfg = opts.cfg_of(&c.features, &cfgs, &c.env);
             let mut fs = match zust_core::srcmap::load_crate_overlay(&c.root, &c.display, &cfg, overlay) {
-                Ok((_, map)) => map.inputs.iter().map(|p| norm(p)).collect::<Vec<_>>(),
+                // (and the files whose code `include!` put in: the check names them in its errors and types)
+                Ok((_, map)) => map.inputs.iter().chain(&map.included_code).map(|p| norm(p)).collect::<Vec<_>>(),
                 // (a file it cannot read now, such as a `mod b;` whose file is not written yet: what it read before)
                 Err(_) => match self.files_of.get(&c.name) {
                     Some(v) => v.to_vec(),
