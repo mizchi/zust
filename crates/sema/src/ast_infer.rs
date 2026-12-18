@@ -88,6 +88,51 @@ pub fn signed_of(t: Ty) -> Ty {
     }
 }
 
+/// The methods the integer types have only as inherent ones (no std trait's of the name is implemented for them):
+/// rustc's probe finds none of them for an `{integer}` receiver (E0689)
+pub fn int_inherent_only(n: &str) -> bool {
+    matches!(
+        n,
+        "pow" | "abs" | "signum" | "is_positive" | "is_negative" | "count_ones" | "count_zeros" | "leading_zeros"
+            | "trailing_zeros" | "leading_ones" | "trailing_ones" | "rotate_left" | "rotate_right" | "swap_bytes"
+            | "reverse_bits" | "to_be" | "to_le" | "to_be_bytes" | "to_le_bytes" | "to_ne_bytes" | "is_power_of_two"
+            | "next_power_of_two" | "checked_next_power_of_two" | "abs_diff" | "isqrt" | "ilog" | "ilog2" | "ilog10"
+            | "checked_ilog2" | "checked_ilog10" | "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+            | "checked_rem" | "checked_neg" | "checked_shl" | "checked_shr" | "checked_abs" | "checked_pow"
+            | "checked_div_euclid" | "checked_rem_euclid" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            | "wrapping_div" | "wrapping_rem" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "wrapping_abs"
+            | "wrapping_pow" | "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_div"
+            | "saturating_pow" | "saturating_abs" | "saturating_neg" | "overflowing_add" | "overflowing_sub"
+            | "overflowing_mul" | "overflowing_neg" | "overflowing_abs" | "overflowing_pow" | "overflowing_shl"
+            | "overflowing_shr" | "rem_euclid" | "div_euclid" | "unsigned_abs" | "cast_signed" | "cast_unsigned"
+            | "div_ceil" | "next_multiple_of" | "is_multiple_of"
+    )
+}
+
+/// The methods the float types have only as inherent ones (their `max` / `min` / `clamp` too: they are not Ord):
+/// rustc's probe finds none of them for a `{float}` receiver (E0689)
+pub fn float_inherent_only(n: &str) -> bool {
+    matches!(
+        n,
+        "sqrt" | "cbrt" | "powi" | "powf" | "floor" | "ceil" | "round" | "round_ties_even" | "trunc" | "fract"
+            | "recip" | "abs" | "signum" | "copysign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+            | "sin_cos" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "exp" | "exp2" | "exp_m1" | "ln"
+            | "ln_1p" | "log" | "log10" | "log2" | "mul_add" | "hypot" | "to_degrees" | "to_radians" | "is_nan"
+            | "is_finite" | "is_infinite" | "is_normal" | "is_subnormal" | "is_sign_positive" | "is_sign_negative"
+            | "classify" | "to_bits" | "total_cmp" | "max" | "min" | "clamp" | "rem_euclid" | "div_euclid"
+    )
+}
+
+/// The names of std's f64 constants acg reads as such where a `use` brings them in and nothing of the program's has the
+/// name (`PI` of `use std::f64::consts::PI;`, acg's float_const_name)
+pub fn std_float_const(n: &str) -> bool {
+    matches!(
+        n,
+        "PI" | "E" | "TAU" | "SQRT_2" | "LN_2" | "LN_10" | "FRAC_PI_2" | "FRAC_PI_3" | "FRAC_PI_4" | "FRAC_PI_6" | "FRAC_1_SQRT_2"
+            | "LOG2_E" | "LOG10_E"
+    )
+}
+
 /// 整数 / &str / 生ポインタの組み込みメソッド名 (infer.rs と同じ)
 pub fn is_builtin_scalar_method(n: &str) -> bool {
     matches!(
@@ -1365,6 +1410,9 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
+            // (`PI` of `use std::f64::consts::PI;` (or of a glob of the module), a name nothing of the program's is: std's
+            // f64, as acg reads it (float_const_name), so `(PI / 6.0).sin()` is an f64's method, not a `{float}`'s (E0689))
+            None if p.segs.len() == 1 && !p.global && p.segs[0].args.is_empty() && std_float_const(&p.segs[0].name) => self.known(Ty::F64),
             None => self.var(),
         }
     }
@@ -3245,6 +3293,15 @@ impl Inf<'_> {
         }
     }
 
+    /// A trait impl on a float or its autoref, as integer_trait_method's
+    #[cold]
+    fn float_trait_method(&self, method: &str) -> bool {
+        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
+            tr.is_empty() || [Ty::F32, Ty::F64].into_iter()
+                .any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
+        })
+    }
+
     /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
     fn integer_trait_method(&self, method: &str) -> bool {
         self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
@@ -4932,14 +4989,19 @@ impl Inf<'_> {
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // These integer inherent methods need the receiver's type before their arguments
                 // or result can be used. A trait method may instead select a concrete integer impl.
+                // (and the other methods integers or floats have only as inherent ones, `5.abs()`, `x.pow(2)` of `let x =
+                // 5;`, `2.0.sqrt()`, a float's `max`: rustc's probe finds none for `{integer}` / `{float}`, E0689. Not
+                // `1.max(2)`, Ord's)
                 if self.user && sp.at.line != 0 && self.ambiguous_numeric.is_none() && self.named_trait.is_none()
-                    && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg")
+                    && (int_inherent_only(name) || float_inherent_only(name))
                 {
                     let r = self.expr(recv);
                     let rv = self.deref_expr(r);
                     let v = self.find(rv) as usize;
-                    if self.shape[v].is_none() && self.int_lit[v] && !self.integer_trait_method(name) {
+                    if self.shape[v].is_none() && self.int_lit[v] && int_inherent_only(name) && !self.integer_trait_method(name) {
                         self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
+                    } else if self.shape[v].is_none() && self.float_lit[v] && float_inherent_only(name) && !self.float_trait_method(name) {
+                        self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{float}}` (E0689)")));
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
@@ -9548,9 +9610,30 @@ impl Inf<'_> {
                 } else {
                     id
                 };
+                // (impls of a trait of the program's for slices of two number types the literal element may yet be,
+                // `[1, 2].m()` with `impl M for [u8]` and `impl M for [u16]`: not the first's, which would make the
+                // literal a u8. rustc's probe leaves `{integer}` open: a later `let _c: u16 = a[0];` takes the
+                // `[u16]` impl, else no impl is for the `[i32]` (E0277))
+                let receiver = if self.seq_literal_impls_open(id, el, receiver) { self.var() } else { receiver };
                 self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
                 self.apply_recv(Some(id), avs, receiver)
             }
+        }
+    }
+
+    /// Whether the receiver rv of a sequence method id is a slice or array of number literals not settled yet that two
+    /// or more of id's overloads (the program's impls of a trait for instances of slices or arrays) may take
+    #[inline]
+    fn seq_literal_impls_open(&mut self, id: u32, el: u32, rv: u32) -> bool {
+        let er = self.find(el) as usize;
+        if self.shape[er].is_some() || !(self.int_lit[er] || self.float_lit[er]) {
+            return false;
+        }
+        let p = self.prog;
+        let name = p.names[id as usize].as_str();
+        match p.overloads.get(name.split('#').next().unwrap_or(name)) {
+            Some(group) if group.len() > 1 => self.user_impls_open(group, rv),
+            _ => false,
         }
     }
 

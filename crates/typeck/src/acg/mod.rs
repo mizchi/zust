@@ -1305,10 +1305,12 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         add_inferred_closure_params(&mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
     }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
-    if let Some((pos, message)) = ambiguous {
+    // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
+    // finds before the call comes first, `W(3)` of a `struct W<A: Tr>` that no impl of Tr for an integer meets (E0277))
+    let ambiguous = ambiguous.map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
-        return Err(format!("{line}:{col}: {message}"));
-    }
+        ((line, col), format!("{line}:{col}: {message}"))
+    });
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
         format!("{line}:{col}: {message}")
@@ -1331,6 +1333,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a generic function's instance: the generic signature, its type parameters' regions not followed)
     // (a closure's: with the region signature the bound it is passed to (or its annotations) gives it)
     cx.rg.on = bk_level >= 2 && !fnptr && ((caps.is_empty() && prog.closures.get(&body_id).is_none()) || clo_rg.is_some()) && regionck::enabled();
+    // (with an E0689 to report: no borrow or region check, which rustc runs only on a body its type check passes)
+    if ambiguous.is_some() {
+        cx.bk.on = false;
+        cx.rg.on = false;
+    }
     cx.rg.base = body_id;
     // (an `async fn`'s body, `{ __exr_async(move || { .. }) }` (async_body): its closure's result is the fn's output)
     if cx.rg.on && clo_rg.is_none() && f.sig.quals.iter().any(|q| q == "async") {
@@ -1422,6 +1429,15 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         cx.fmt_glue_body(&sig, true)
     } else {
         cx.body(f, &sig)
+    };
+    let before = |e: &str, at: (u32, u32)| {
+        let mut parts = e.splitn(3, ':');
+        matches!((parts.next().map(str::parse::<u32>), parts.next().map(str::parse::<u32>)), (Some(Ok(l)), Some(Ok(c))) if (l, c) < at)
+    };
+    let r = match (r, ambiguous) {
+        (Err(e), Some((at, _))) if has_loc(&e) && before(&e, at) => Err(e),
+        (_, Some((_, e0689))) => Err(e0689),
+        (r, None) => r,
     };
     // (rustc's ambiguity errors come at the end of the type check, before the match and unsafety checks run)
     let ambiguity = ambiguity.or_else(|| cx.pending_ambiguity.take());

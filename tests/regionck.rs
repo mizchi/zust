@@ -23938,3 +23938,275 @@ fn part227_literal_receivers_take_the_one_impl_that_fits() {
         ("trait M { fn m(&self) -> usize; }\nimpl M for [f32] { fn m(&self) -> usize { self.len() } }\nfn run() { let a = [1.0, 2.0]; println!(\"{}\", a.m()); let s: f32 = a[0]; println!(\"{}\", s); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part228_method_calls_that_no_impl_or_inherent_method_fits() {
+    // A method call that no impl of the program's and no inherent method fits is an error, where it was accepted: a
+    // signed integer's method of an unsigned type and the other way (`5u8.abs()`, `x.is_power_of_two()` of an i32,
+    // E0599), a number literal's inherent method (`5.abs()`, `x.pow(2)` of `let x = 5;`, `2.0.sqrt()`, a float's
+    // `max`: rustc's probe finds no inherent method of `{integer}` / `{float}`, E0689; not `1.max(2)`, Ord's), and a
+    // slice or array of literals with impls for slices of two number types (`[1, 2].m()` with `impl M for [u8]` and
+    // `impl M for [u16]`): the literal stays open for a later use (`let _c: u16 = a[0];` takes the `[u16]` impl), else
+    // it is an i32, which neither impl is for (rustc's E0277; zust's text is "mismatched types"). The programs that
+    // rustc accepts are accepted. Each as rustc 1.97
+    part118_cases(&[
+        // (g1 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x: i32 = 3; println!(\"{}\", x.m()); }\n", Some((3, "no method `m` on type `i32`")), Some((3, "no method `m` on type `i32`"))),
+        // (g1 p02)
+        ("trait M { fn m(&self) -> u32; }\nfn run() { println!(\"{}\", 5u8.abs()); }\n", Some((2, "no method `abs` on type `u8`")), Some((2, "no method `abs` on type `u8`"))),
+        // (g1 p03)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nimpl M for u16 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", Some((4, "no method `m` on type `i32`")), Some((4, "no method `m` on type `i32`"))),
+        // (g1 p04)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Vec<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for Vec<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1]; println!(\"{}\", v.m()); }\n", Some((4, "mismatched types: expected `&Vec<u8>`, found `&Vec<i32>`")), Some((4, "mismatched types: expected `&Vec<u8>`, found `&Vec<i32>`"))),
+        // (g1 p05)
+        ("trait M { fn m(&self) -> u32; }\nstruct W<T>(T);\nimpl M for W<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for W<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = W(1); println!(\"{}\", v.m()); }\n", Some((5, "mismatched types: expected `&W<u8>`, found `&W<i32>`")), Some((5, "mismatched types: expected `&W<u8>`, found `&W<i32>`"))),
+        // (g1 p06)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nimpl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); }\n", Some((4, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((4, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (g1 p07)
+        ("trait M { fn m(&self) -> u32; }\nstruct S;\nfn run() { println!(\"{}\", S.m()); }\n", Some((3, "no method named `m` found for `S`")), Some((3, "no method named `m` found for `S`"))),
+        // (g1 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn take(_: f64) {}\nfn run() { let x = 1.0; take(x); println!(\"{}\", x.m()); }\n", Some((4, "no method `m` on type `f64`")), Some((4, "no method `m` on type `f64`"))),
+        // (g1 p09)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u32] { fn m(&self) -> u32 { 1 } }\nfn f() -> Vec<i32> { vec![1] }\nfn run() { let v = f(); println!(\"{}\", v.m()); }\n", Some((4, "mismatched types: expected `&[u32]`, found `&[i32]`")), Some((4, "mismatched types: expected `&[u32]`, found `&[i32]`"))),
+        // (g1 p10)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for (u8, u16) { fn m(&self) -> u32 { 1 } }\nfn run() { let t = (1u32, 2); println!(\"{}\", t.m()); }\n", Some((3, "mismatched types: expected `&(u8, u16)`, found `&(u32, i32)`")), Some((3, "mismatched types: expected `&(u8, u16)`, found `&(u32, i32)`"))),
+        // (g1 p11)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for String { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", \"a\".m()); }\n", Some((3, "no method `m` on `&str`")), Some((3, "no method `m` on `&str`"))),
+        // (g1 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", true.m()); }\n", Some((3, "no method `m` on type `bool`")), Some((3, "no method `m` on type `bool`"))),
+        // (g1 p13)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nfn run() { let a = [1u32, 2]; println!(\"{}\", a.m()); }\n", Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`")), Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`"))),
+        // (g1 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`")), Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`"))),
+        // (g1 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 3i64.m()); }\n", Some((3, "no method `m` on type `i64`")), Some((3, "no method `m` on type `i64`"))),
+        // (g1 p16)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 'c'.m()); }\n", Some((3, "no method `m` on type `char`")), Some((3, "no method `m` on type `char`"))),
+        // (g1 p17)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 3u32; let r = &x; println!(\"{}\", r.m()); }\n", Some((3, "no method `m` on type `u32`")), Some((3, "no method `m` on type `u32`"))),
+        // (g1 p18)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 3u32; println!(\"{}\", x.m() + 1); }\n", Some((3, "no method `m` on type `u32`")), Some((3, "no method `m` on type `u32`"))),
+        // (g1 p19)
+        ("trait M { fn m(&self) -> u32; }\nfn run() { let v = vec![1u8]; println!(\"{}\", v.m()); }\n", Some((2, "no method named `m` found for `Vec<u8>`")), Some((2, "no method named `m` found for `Vec<u8>`"))),
+        // (g1 p20)
+        ("trait M { fn m(&self) -> u32; }\nenum E { A }\nfn run() { println!(\"{}\", E::A.m()); }\n", Some((3, "no method named `m` found for `E`")), Some((3, "no method named `m` found for `E`"))),
+        // (a p01)
+        ("fn run() { let x: u8 = 5; println!(\"{}\", x.abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p02)
+        ("fn run() { println!(\"{}\", 5u16.signum()); }\n", Some((1, "no method `signum` on type `u16`")), Some((1, "no method `signum` on type `u16`"))),
+        // (a p03)
+        ("fn run() { println!(\"{}\", (-5i32).is_power_of_two()); }\n", Some((1, "no method `is_power_of_two` on type `i32`")), Some((1, "no method `is_power_of_two` on type `i32`"))),
+        // (a p04)
+        ("fn run() { println!(\"{}\", 3u8.wrapping_abs()); }\n", Some((1, "no method `wrapping_abs` on type `u8`")), Some((1, "no method `wrapping_abs` on type `u8`"))),
+        // (a p05)
+        ("fn run() { println!(\"{}\", u8::abs(5)); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p06)
+        ("fn run() { println!(\"{}\", 5.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (a p07)
+        ("fn run() { let x = 5; println!(\"{}\", x.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (a p08)
+        ("fn run() { let x = 5; let _y: u8 = x; println!(\"{}\", x.abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p09)
+        ("fn run() { println!(\"{}\", 3usize.is_negative()); }\n", Some((1, "no method `is_negative` on type `usize`")), Some((1, "no method `is_negative` on type `usize`"))),
+        // (a p10)
+        ("fn run() { println!(\"{}\", 7i64.next_power_of_two()); }\n", Some((1, "no method `next_power_of_two` on type `i64`")), Some((1, "no method `next_power_of_two` on type `i64`"))),
+        // (a p11)
+        ("fn run() { println!(\"{}\", 3u32.checked_abs().is_some()); }\n", Some((1, "no method `checked_abs` on type `u32`")), Some((1, "no method `checked_abs` on type `u32`"))),
+        // (a p12)
+        ("fn run() { println!(\"{}\", 3u32.unsigned_abs()); }\n", Some((1, "no method `unsigned_abs` on type `u32`")), Some((1, "no method `unsigned_abs` on type `u32`"))),
+        // (a p13)
+        ("fn run() { let v: Vec<u8> = vec![1]; println!(\"{}\", v[0].abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p14)
+        ("fn run() { println!(\"{}\", 3i32.overflowing_abs().0); }\n", None, None),
+        // (a p15)
+        ("fn run() { println!(\"{}\", 3i8.is_power_of_two()); }\n", Some((1, "no method `is_power_of_two` on type `i8`")), Some((1, "no method `is_power_of_two` on type `i8`"))),
+        // (a p16)
+        ("fn run() { println!(\"{}\", (-3i128).abs()); }\n", None, None),
+        // (a p17)
+        ("fn run() { println!(\"{}\", 3u128.signum()); }\n", Some((1, "no method `signum` on type `u128`")), Some((1, "no method `signum` on type `u128`"))),
+        // (a p18)
+        ("fn run() { println!(\"{}\", i32::is_positive(4)); }\n", None, None),
+        // (a p19)
+        ("fn run() { println!(\"{}\", 2u8.pow(3).abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p20)
+        ("fn run() { let f = |x: u8| x.abs(); println!(\"{}\", f(1)); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (b p01)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1i32, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p02)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a: [i32; 2] = [1, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p03)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p04)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a[..].m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p05)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", (&a[..]).m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p06)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1, 2]; println!(\"{}\", v.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p07)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1, 2]; println!(\"{}\", v.as_slice().m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p08)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _b: [u16; 2] = a; }\n", None, None),
+        // (b p09)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1u16, 2]; println!(\"{}\", a.m()); }\n", None, None),
+        // (b p10)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1u8, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (b p11)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; let s: &[i64] = &a; println!(\"{}\", s.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i64]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i64]`"))),
+        // (b p12)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", M::m(&a[..])); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b q1)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: i32 = a[0]; }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b q2)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: u16 = a[0]; }\n", None, None),
+        // (b q3)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: u8 = a[0]; }\n", None, None),
+        // (b q4)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [300, 2]; println!(\"{} {}\", a.m(), a[0]); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (n p01)
+        ("fn run() { println!(\"{}\", 5.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p02)
+        ("fn run() { let x = 5; println!(\"{}\", x.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p03)
+        ("fn run() { let x = 5; let y: u32 = x; println!(\"{} {}\", x.pow(2), y); }\n", None, None),
+        // (n p04)
+        ("fn run() { let x = 5; println!(\"{}\", x.pow(2)); let _y: u32 = x; }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p05)
+        ("fn run() { println!(\"{}\", 2.0.sqrt()); }\n", Some((1, "can't call method `sqrt` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `sqrt` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p06)
+        ("fn run() { let x = 2.0; println!(\"{}\", x.max(1.0)); }\n", Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p07)
+        ("fn run() { println!(\"{}\", 1.max(2)); }\n", None, None),
+        // (n p08)
+        ("fn run() { println!(\"{}\", 5.clone()); }\n", None, None),
+        // (n p09)
+        ("fn run() { println!(\"{}\", 5.to_string()); }\n", None, None),
+        // (n p10)
+        ("fn run() { let v: Vec<u32> = vec![1]; println!(\"{}\", v.iter().map(|x| x.pow(2)).sum::<u32>()); }\n", None, None),
+        // (n p11)
+        ("fn run() { let _ = (0..10).filter(|&v| v.pow(2) > 0).count(); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p12)
+        ("fn run() { let _ = (0..10u32).filter(|&v| v.pow(2) > 0).count(); }\n", None, None),
+        // (n p13)
+        ("fn f(x: u8) -> u8 { x } fn run() { let x = 5; f(x); println!(\"{}\", x.count_ones()); }\n", None, None),
+        // (n p14)
+        ("fn run() { let x = 5; println!(\"{}\", x.count_ones()); f(x); } fn f(_: u8) {}\n", Some((1, "can't call method `count_ones` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `count_ones` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p15)
+        ("fn run() { println!(\"{}\", (3.).recip()); }\n", Some((1, "can't call method `recip` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `recip` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p16)
+        ("fn run() { println!(\"{}\", 2.0f32.sqrt()); }\n", None, None),
+        // (n p17)
+        ("fn run() { let a = [1, 2, 3]; println!(\"{}\", a[0].pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p18)
+        ("fn run() { let a: [u8; 3] = [1, 2, 3]; println!(\"{}\", a[0].pow(2)); }\n", None, None),
+        // (n p19)
+        ("fn run() { let x = 1.5; println!(\"{}\", x.floor()); let _y: f32 = x; }\n", Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p20)
+        ("fn run() { println!(\"{}\", 1.0.min(2.0)); }\n", Some((1, "can't call method `min` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `min` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p21)
+        ("fn run() { println!(\"{}\", 3.partial_cmp(&4).is_some()); }\n", None, None),
+        // (n p22)
+        ("fn run() { let t = (1, 2); println!(\"{}\", t.0.leading_zeros()); }\n", Some((1, "can't call method `leading_zeros` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `leading_zeros` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p23)
+        ("fn run() { println!(\"{}\", 2.0.clamp(0.0, 1.0)); }\n", Some((1, "can't call method `clamp` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `clamp` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p24)
+        ("fn run() { println!(\"{}\", 7.rem_euclid(3)); }\n", Some((1, "can't call method `rem_euclid` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `rem_euclid` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p25)
+        ("fn run() { println!(\"{}\", 7.checked_add(3).is_some()); }\n", Some((1, "can't call method `checked_add` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `checked_add` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p26)
+        ("fn run() { let mut s = 0; for i in 0..3 { s += i; } println!(\"{}\", s.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p27)
+        ("fn run() { let s: i64 = (1..4).sum(); println!(\"{}\", s.pow(2)); }\n", None, None),
+        // (n p28)
+        ("fn run() { let v = vec![1, 2]; println!(\"{}\", v[0].pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p29)
+        ("fn run() { let x = if true { 1 } else { 2 }; println!(\"{}\", x.is_power_of_two()); }\n", Some((1, "can't call method `is_power_of_two` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `is_power_of_two` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p30)
+        ("fn run() { println!(\"{}\", 5.min(3).abs_diff(1)); }\n", Some((1, "can't call method `abs_diff` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs_diff` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p01)
+        ("fn f(v: &[u32]) -> u32 { let mut s = 0; for x in v { s += x.pow(2); } s } fn run() { println!(\"{}\", f(&[1, 2])); }\n", None, None),
+        // (m p02)
+        ("fn run() { let x = 5; let y = x + 1u32; println!(\"{} {}\", x.pow(2), y); }\n", None, None),
+        // (m p03)
+        ("fn run() { let mut x = 0; x += 1u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p04)
+        ("fn run() { let x = 5; let v: Vec<u16> = vec![x]; println!(\"{} {}\", x.pow(2), v.len()); }\n", None, None),
+        // (m p05)
+        ("struct S { a: u8 } fn run() { let s = S { a: 5 }; println!(\"{}\", s.a.pow(2)); }\n", None, None),
+        // (m p06)
+        ("fn run() { let x = 5 as u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p07)
+        ("fn run() { let x = 5; let b = x == 3u64; println!(\"{} {}\", x.pow(2), b); }\n", None, None),
+        // (m p08)
+        ("fn run() { let f = |x: u32| x; let y = 5; f(y); println!(\"{}\", y.pow(2)); }\n", None, None),
+        // (m p09)
+        ("fn run() { let x = 5; match x { _ => {} }; println!(\"{}\", x.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p10)
+        ("fn g<T>(t: T) -> T { t } fn run() { let x = g(5u8); println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p11)
+        ("fn run() { let x = [1u8, 2]; println!(\"{:?}\", x.iter().map(|v| v.pow(2)).collect::<Vec<_>>()); }\n", None, None),
+        // (m p12)
+        ("fn run() { let x = Some(5); if let Some(v) = x { println!(\"{}\", v.pow(2)); } }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p13)
+        ("fn run() { let x: Option<u8> = Some(5); println!(\"{:?}\", x.map(|v| v.pow(2))); }\n", None, None),
+        // (m p14)
+        ("fn run() { let n = \"5\".parse().unwrap(); let _: u32 = n; println!(\"{}\", n.pow(2)); }\n", None, None),
+        // (m p15)
+        ("fn run() { let x = 5; let y = x.pow(2) as u32; println!(\"{}\", y); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p16)
+        ("fn run() { println!(\"{}\", 5u8.pow(2).pow(2)); }\n", None, None),
+        // (m p17)
+        ("fn h() -> u32 { 5.pow(2) } fn run() { println!(\"{}\", h()); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p18)
+        ("fn run() { let x: u32 = 5.pow(2); println!(\"{}\", x); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p19)
+        ("fn run() { println!(\"{}\", (1..10).map(|x| x.pow(2)).sum::<u32>()); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p20)
+        ("fn run() { println!(\"{}\", (1..10u32).map(|x| x.pow(2)).sum::<u32>()); }\n", None, None),
+        // (m p21)
+        ("fn run() { let v = vec![1u8]; let x = v[0]; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p22)
+        ("fn run() { let s: u32 = [1, 2].iter().sum(); println!(\"{}\", s.pow(2)); }\n", None, None),
+        // (m p23)
+        ("fn run() { let mut x = 0; for i in 0..10u8 { x = i; } println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p24)
+        ("fn run() { let (a, b) = (1, 2u8); println!(\"{} {}\", a.pow(2), b); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p25)
+        ("fn run() { let x = -5; println!(\"{}\", x.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p26)
+        ("fn run() { let x = 2.0_f64; println!(\"{}\", x.sqrt()); }\n", None, None),
+        // (m p27)
+        ("fn run() { let x = 2.0; let y: f64 = x * 2.0; println!(\"{} {}\", x.sqrt(), y); }\n", None, None),
+        // (m p28)
+        ("struct W<T>(T); fn run() { let w = W(5); println!(\"{}\", w.0.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p29)
+        ("fn run() { let x = 3; let a = [0u8; 4]; println!(\"{} {}\", a[x], x.pow(2)); }\n", None, None),
+        // (m p30)
+        ("fn run() { let x = 3; let v = vec![0u8; x]; println!(\"{} {}\", v.len(), x.pow(2)); }\n", None, None),
+        // (m p31)
+        ("fn take(x: &u64) {} fn run() { let x = 3; take(&x); println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p32)
+        ("fn run() { let x = 3; let r: &i16 = &x; println!(\"{} {}\", r, x.pow(2)); }\n", None, None),
+        // (m p33)
+        ("fn run() { let x; x = 4u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p34)
+        ("fn run() { let x = 1.5; let p = (x, 2.0f32); println!(\"{} {:?}\", x.floor(), p); }\n", Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)"))),
+        // (m p35)
+        ("fn run() { let v: Vec<f64> = vec![1.0]; let m = v.iter().fold(0.0, |a, &b| b.max(a)); println!(\"{}\", m); }\n", None, None),
+        // (m p36)
+        ("fn run() { let v: Vec<f64> = vec![1.0]; let m = v.iter().fold(0.0, |a, &b| a.max(b)); println!(\"{}\", m); }\n", Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)"))),
+        // (m p37)
+        ("fn run() { let mut m = 0.0; for &b in &[1.0f64] { m = b; } println!(\"{}\", m.sqrt()); }\n", None, None),
+        // (m p38)
+        ("fn run() { let x = 3; let y: usize = x; println!(\"{}\", x.count_ones() as usize + y); }\n", None, None),
+        // (m p39)
+        ("fn run() { const N: u32 = 3; let x = N; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p40)
+        ("fn run() { let x = i32::MAX; println!(\"{}\", x.wrapping_add(1)); }\n", None, None),
+        // (an error before the E0689's call comes first: `W(3)`'s E0277, a line before `w.0.pow(2)`)
+        ("trait Tr { fn m(&self) -> u32; }\nimpl Tr for String { fn m(&self) -> u32 { 1 } }\nstruct W<A: Tr>(A);\nfn run() {\n    let w = W(3);\n    let r = w.0.pow(2) as u64;\n    println!(\"{}\", r);\n}\n", Some((5, "the trait bound `i32: Tr` is not satisfied (E0277)")), Some((5, "the trait bound `i32: Tr` is not satisfied (E0277)"))),
+        // (std's f64 constants a `use` brings in, by name, a list or a glob: f64s, whose methods are found)
+        ("use std::f64::consts::PI;\nfn run() {\n    println!(\"{:.3} {:.3}\", (PI / 6.0).sin(), (6.0 / PI).cos());\n    let y = PI * 2.0;\n    println!(\"{:.3}\", y.sqrt());\n}\n", None, None),
+        ("use std::f64::consts::{FRAC_PI_2, SQRT_2};\nfn run() { let y = SQRT_2 * 1.0; println!(\"{:.3} {:.3}\", y.powi(2), (FRAC_PI_2 - 0.0).sin()); }\n", None, None),
+        ("use std::f64::consts::*;\nfn run() { println!(\"{:.3} {:.3}\", (TAU / 4.0).sin(), (E * 1.0).ln()); }\n", None, None),
+    ]);
+}
