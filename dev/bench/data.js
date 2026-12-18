@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797603877638,
+  "lastUpdate": 1797603886063,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -449317,6 +449317,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/eb16126ad806c00bd47e9daedc9f53445c7d154b"
         },
         "date": 1797601512747,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.914,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 70,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.174,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3c3622a8f71837e1dc52173c9f633ad8552b7c48",
+          "message": "Preserve Arc, Rc, and Box places for borrowed self receivers (#2159)\n\n* Keep Arc and Rc places for borrowed self receivers\n\n* Record expected output for the regression example\n\n* Preserve borrowed Box receiver places",
+          "timestamp": "2026-12-18T23:12:56+09:00",
+          "tree_id": "13e9260d0e3297265c28591bbe45f6567003a2b3",
+          "url": "https://github.com/mizchi/zust/commit/3c3622a8f71837e1dc52173c9f633ad8552b7c48"
+        },
+        "date": 1797603884758,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
