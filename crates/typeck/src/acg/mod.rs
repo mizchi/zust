@@ -117,6 +117,18 @@ pub(crate) fn no_polonius() -> bool {
     env_once(&C, "ZUSTC_NO_POLONIUS")
 }
 
+/// Where an error at the closure c is: an async closure's `async` (the lowered `__exr_async(..)` call's path), as
+/// rustc's, else the closure's own position
+pub(crate) fn closure_at(c: &Expr) -> Sp {
+    if let Some(Expr::Closure(_, _, _, body, _)) = Some(c).filter(|c| crate::ast_closure::async_closure_inner(c).is_some())
+        && let Expr::Call(f, _) = &**body
+        && let Expr::Path(None, p) = &**f
+    {
+        return p.pos;
+    }
+    borrowck::pos(c)
+}
+
 /// ACG_PANIC_ERR=1: an error panics (to find where it is made from the backtrace)
 /// An error of the borrow or region check's kind (lowering itself returns some: `m[k] = v` of a HashMap is E0594)
 pub fn borrow_error(e: &str) -> bool {
@@ -1638,7 +1650,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     } else {
         vec![]
     };
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    // (nor a closure's kind less than the bound or `impl Fn..` result it is for (E0525): what its body does with what
+    // it captures, by the borrow check's moves, which hold whatever the parameters are)
+    let closure_kind = |e: &str| e.ends_with("(E0525)") && e.contains("but this closure only implements `");
+    // (nor a hidden type's region that is none of the lifetimes the `impl Trait` result captures (E0700, rustc's member
+    // constraints): of the placeholders' own regions, which are none, whatever the parameters are)
+    let member_capture = |e: &str| e.ends_with("captures lifetime that does not appear in bounds (E0700)");
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -4300,8 +4318,10 @@ impl Cx<'_> {
             _ => None,
         };
         let listed = use_list.clone().unwrap_or_default();
-        // (a trait's method or its impl's: its `impl Trait` captures every lifetime in scope in every edition)
-        let rpitit = sig.impl_trait.is_some() || sig.trait_of.is_some();
+        // (a trait's method or its impl's: its `impl Trait` captures every lifetime in scope in every edition. A generic
+        // impl's instance's signature does not say whose; its base's does)
+        let rpitit = sig.impl_trait.is_some() || sig.trait_of.is_some()
+            || self.prog.sigs.get(self.rg.base as usize).is_some_and(|b| b.impl_trait.is_some() || b.trait_of.is_some());
         self.bk.ret_no_capture = self.bk_on()
             && self.user_code
             && (self.prog.opaque.contains(&self.rg.base) || callable_opaque || opaque_future)
@@ -4591,7 +4611,12 @@ impl Cx<'_> {
         // impl's, every lifetime in scope ("*": the fn's universal regions), so that the hidden type's region is one of
         // them: `pick(a, b)` of `&'a u8` and `&'b u8` is of neither (E0700). Not where a binding of the bounds is an
         // `impl Trait` of its own, whose hidden type's regions have choices of their own)
-        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && !sig.is_generic() && self.rg.inst_args.is_empty() && self.prog.opaque.contains(&self.rg.base) {
+        // (also a generic fn's instance with placeholders for its type parameters (zustc check of what nothing calls):
+        // a placeholder's own region is a universal one, which the member check leaves; with no lifetime captured
+        // (`use<T>`, or none named before edition 2024), each region of the hidden type must be 'static. A concrete
+        // instance's are the generic fn's, checked there)
+        let placeholders = !self.rg.inst_args.is_empty() && self.rg.inst_args.iter().all(|&a| self.prog.is_placeholder_ty(a));
+        if self.rg.on && self.rg.closure.is_none() && !self.rg.static_opaque && self.rg.async_body == 0 && self.user_code && (!sig.is_generic() && self.rg.inst_args.is_empty() || placeholders) && self.prog.opaque.contains(&self.rg.base) {
             if let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret {
                 let use_lts: Option<Vec<String>> = bs.iter().find(|b| is_use(b)).and_then(|b| match b {
                     crate::parse::Bound::Trait(_, p) => Some(p.segs[0].args.iter().filter_map(|a| match a {
@@ -4601,9 +4626,9 @@ impl Cx<'_> {
                     _ => None,
                 });
                 self.rg.member_lts = if let Some(ls) = use_lts {
-                    Some(ls).filter(|ls| !ls.is_empty() && !ls.iter().any(|l| l == "'_"))
+                    Some(ls).filter(|ls| (!ls.is_empty() || placeholders) && !ls.iter().any(|l| l == "'_"))
                 } else if self.edition() < 2024 && !rpitit {
-                    crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty())
+                    crate::regions::opaque_captures(bs, &elides).filter(|v| !v.is_empty() || placeholders)
                 } else if !f.sig.quals.iter().any(|q| q.starts_with(crate::parse::RET_BINDING_IMPL)) {
                     Some(vec!["*".to_string()])
                 } else {
@@ -4861,21 +4886,43 @@ impl Cx<'_> {
         }
         // (`-> impl AsyncFn()` / `impl AsyncFnMut()` of a closure the tail names (`let c = async move || ..; c`): its
         // kind, E0525 at the closure)
-        if self.bk_on()
-            && !self.bk.async_kinds.is_empty()
-            && let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret
-            && let Some(want) = bs.iter().find_map(|b| match b {
+        let async_want = match &f.sig.ret {
+            Some(crate::parse::Ty::Impl(bs)) if self.bk_on() => bs.iter().find_map(|b| match b {
                 crate::parse::Bound::Trait(false, p) => p.segs.last().filter(|s| s.fn_args.is_some()).and_then(|s| match s.name.as_str() {
                     "AsyncFn" => Some("AsyncFn"),
                     "AsyncFnMut" => Some("AsyncFnMut"),
                     _ => None,
                 }),
                 _ => None,
-            })
+            }),
+            _ => None,
+        };
+        if let Some(want) = async_want
+            && !self.bk.async_kinds.is_empty()
             && matches!(f.block.stmts.last(), Some(Stmt::Expr(e, false)) if matches!(strip_paren(e), Expr::Path(None, _)))
             && let Some(e) = self.async_kind_error(t, want)
         {
             return Err(e);
+        }
+        // (one the tail writes: it is that kind, rustc deducing it from the bound, so its future's body moving out a
+        // capture is E0507, behind the reference the call takes the closure by, and mutating one for `AsyncFn` E0596,
+        // at the closure)
+        if let Some(want) = async_want
+            && let Some(Stmt::Expr(e, false)) = f.block.stmts.last()
+            && let c @ Expr::Closure(..) = strip_paren(e)
+            && let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(c)
+        {
+            let ca = c as *const Expr as usize;
+            if let Some((_, n)) = self.bk.async_once.iter().find(|x| x.0 == ca) {
+                let by = if want == "AsyncFn" { "shared" } else { "mutable" };
+                return Err(self.at(closure_at(c), format!("cannot move out of `{n}` which is behind a {by} reference (E0507)")));
+            }
+            if want == "AsyncFn" && self.bk.fnmut_exprs.contains(&ca) {
+                let caps = crate::ast_closure::free_vars(c);
+                if let Some((_, n, _)) = self.fn_mutation(body, &caps) {
+                    return Err(self.at(closure_at(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
+                }
+            }
         }
         self.bk_cap_escape();
         // (the temporaries of the body's tail go away after its locals (edition 2021))

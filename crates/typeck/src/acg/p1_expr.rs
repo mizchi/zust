@@ -5541,9 +5541,14 @@ impl Cx<'_> {
             self.requested.push(iid);
         }
         let st = Ty::Struct(sid);
-        if let Expr::Closure(.., csp) = c {
+        if let Expr::Closure(_, _, _, cbody, csp) = c {
+            // (an async closure's at its `async`, as rustc's: where the lowered `__exr_async(..)` call's path is)
+            let at = match (crate::ast_closure::async_closure_inner(c), &**cbody) {
+                (Some(_), Expr::Call(f, _)) if let Expr::Path(None, p) = &**f => p.pos,
+                _ => *csp,
+            };
             if !self.bk.clo_at.iter().any(|x| x.0 == st) {
-                self.bk.clo_at.push((st, *csp));
+                self.bk.clo_at.push((st, at));
             }
         }
         // (a closure that moves what it captures out of itself is `FnOnce`)
