@@ -2915,11 +2915,12 @@ impl RgSt {
                 }
                 let upper = first_univ(r, &adj);
                 let fits = |c: usize| lower.iter().all(|&(l, _)| k[l][c]) && upper.iter().all(|&(u, _)| k[c][u]);
-                // (the one is the least of those that fit, which all the others outlive: with two unrelated ones (`s:
-                // &'a u8` as `impl Cap<'b> + Cap<'c>` with 'a: 'b and 'a: 'c), there is none, as in rustc
-                // (impl-trait/member-constraints/min-choice-reject-ambiguous.rs))
+                // (the one is the least of those that fit and that every other one that fits is comparable with, as
+                // rustc's min choice: with two unrelated ones alone (`s: &'a u8` as `impl Cap<'b> + Cap<'c>` with 'a:
+                // 'b and 'a: 'c), there is none (impl-trait/member-constraints/min-choice-reject-ambiguous.rs); beside
+                // one that outlives both ('a of `impl Cap<'a> + Cap<'b> + Cap<'c>`), it is that one (min-choice.rs))
                 let fit: Vec<usize> = choices.iter().copied().filter(|&c| fits(c)).collect();
-                if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c])) {
+                if !fit.iter().any(|&c| fit.iter().all(|&o| k[o][c] || k[c][o])) {
                     // (an `async fn`'s output: at its body, as rustc)
                     if let Some(sp) = self.member_at.or_else(|| lower.iter().map(|x| x.1).max_by_key(|sp| (sp.line, sp.col))) {
                         errs.push((sp, "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)".to_string()));

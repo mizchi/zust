@@ -18321,9 +18321,42 @@ impl Program {
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).map_or_else(
             // The standard From-to-Into conversion is lowered directly and has no method instance to find.
-            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t),
+            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t) || self.placeholder_method_takes_self(sid, name),
             |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
         )
+    }
+
+    /// Whether the method named m of a type parameter's placeholder takes `self` by value: the one its bounds' traits,
+    /// or their supertraits, declare (`t.eat()` of `T: Eat` with `fn eat(self)`, `t.into_iter()` of `T: IntoIterator`)
+    pub fn placeholder_method_takes_self(&self, sid: u32, m: &str) -> bool {
+        let Some(bounds) = self.structs[sid as usize].placeholder.as_ref().filter(|_| self.is_placeholder(sid)) else { return false };
+        let mut seen: Vec<String> = vec![];
+        for b in bounds {
+            let b = b.trim().trim_start_matches("::");
+            if b.starts_with(['?', '\'']) || b.starts_with("for<") {
+                continue;
+            }
+            let head = b.split(['<', '(']).next().unwrap_or(b).trim();
+            let head = head.path_tail().unwrap_or(head).to_string();
+            if !seen.contains(&head) {
+                seen.push(head);
+            }
+        }
+        let mut i = 0;
+        while i < seen.len() && seen.len() < 32 {
+            if let Some(d) = self.traits.get(&seen[i]).and_then(|ds| ds.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(m))) {
+                return self.sigs[d as usize].has_self && self.recv_code(d) == 0;
+            }
+            for s in self.trait_supers.get(&seen[i]).cloned().unwrap_or_default() {
+                let s = s.split('<').next().unwrap_or(&s).trim();
+                let s = s.path_tail().unwrap_or(s).to_string();
+                if !seen.contains(&s) {
+                    seen.push(s);
+                }
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.

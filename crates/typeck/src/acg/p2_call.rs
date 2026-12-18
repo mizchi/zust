@@ -13200,12 +13200,12 @@ impl Cx<'_> {
                 let ca = c as *const Expr as usize;
                 if let Some(Expr::Closure(_, _, _, body, _)) = crate::ast_closure::async_closure_inner(c) {
                     if let Some((_, n)) = self.bk.async_once.iter().find(|x| x.0 == ca) {
-                        return Err(self.at(super::borrowck::pos(c), format!("cannot move out of `{n}`, a captured variable in an `{want}` closure (E0507)")));
+                        return Err(self.at(super::closure_at(c), format!("cannot move out of `{n}`, a captured variable in an `{want}` closure (E0507)")));
                     }
                     if want == "AsyncFn" && self.bk.fnmut_exprs.contains(&ca) {
                         let caps = crate::ast_closure::free_vars(c);
                         if let Some((_, n, _)) = self.fn_mutation(body, &caps) {
-                            return Err(self.at(super::borrowck::pos(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
+                            return Err(self.at(super::closure_at(c), format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")));
                         }
                     }
                 } else if let Some(t @ Ty::Struct(_)) = r.as_ref().ok().map(|x| x.1)
