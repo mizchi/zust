@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797609048772,
+  "lastUpdate": 1797609058062,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -334180,6 +334180,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 408.887,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc711097037908245e3c41d6a274f0bb4879e472",
+          "message": "Design notes: registry crates' derived data in the store (#2215)\n\n* Design notes: registry crates' derived data in the store\n\nMeasure where a cold build's bytes go after #2193 (323 MiB on the service\napp, 162 of them from registry crates and 120 from proc-macro workers),\nsort each file a build keeps by who reads it, and propose: write no\nedit-loop state for shared crates, build the workers' crates with the\nstore, and keep what dependents and the link read in the store, read in\nplace, with a store inside the target when ZUST_STORE is unset. Tracking\nissue: #2200.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hDs6HS88Q9aMQsknS\n\n* Clarify check freshness and concurrent store eviction\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T00:21:24+09:00",
+          "tree_id": "c2c78c9511c3a2865eab99129fffdb3104d8368e",
+          "url": "https://github.com/mizchi/zust/commit/cc711097037908245e3c41d6a274f0bb4879e472"
+        },
+        "date": 1797609056482,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.486,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.851,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.676,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 39.695,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.144,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.737,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 24.818,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 554.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 406.852,
             "unit": "MiB"
           }
         ]
