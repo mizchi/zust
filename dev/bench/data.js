@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797609077744,
+  "lastUpdate": 1797611124764,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -233093,6 +233093,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 54.634,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fef183fa07d5b4bf9cf63a9d394e7d38ac559920",
+          "message": "Dashboard after #2193: a milestone and the KPI log (#2217)\n\n* dashboard: a milestone for #2193\n\nSpeculative preparation and kept programs: in instructions, rw-derive's\nedit-type build -78% and rw-errors' edit-app -46% (the KPI workflow on\n#2193); the service app's edit-app build from 4.1 s to 0.3 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hDs6HS88Q9aMQsknS\n\n* KPI log: main before and after #2193\n\nTwo rows of bench/kpi_log.tsv, the source of /dashboard/'s speed KPIs,\nwhose last row was 31c97a3 (2026-11-28): main 42a48a8 just before #2193,\nand #2193's commit f70ba54, measured with bench/kpi_track.py --lsp on\nrustc 1.100.1 and valgrind 3.22. #2193's step: edit one fn -11.2%,\ncheck -4.1%, crates edit -26.6%, patterns edit -18.1%, rw errors\nedit-app -46.4%, rw derive edit-type -78.5%; cache +5.9%.\n\nThe edit and check counts agree with the KPI workflow's on the same\ncommits to within 0.9%. The no-op counts are higher here (gen5000\n0.71 M against 0.37 M, crates 3.3 M against 3.0 M): small counts that\nmove with the environment; the log's earlier rows, measured in the same\nkind of container, have 0.70 M. The LSP session disagrees too (4.3 G\nhere, 10.1 G there; it moves with how often the client polls), so both\nrows leave it out. The header gains the realworld columns, as\nkpi_track.py writes them, and kpi_log.md is rewritten from the log.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hDs6HS88Q9aMQsknS\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T00:58:25+09:00",
+          "tree_id": "c49f2d9e2e1e4e6efede7455e6a03200d6b6848e",
+          "url": "https://github.com/mizchi/zust/commit/fef183fa07d5b4bf9cf63a9d394e7d38ac559920"
+        },
+        "date": 1797611122098,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 168.18,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.293,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 27.747,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 75.641,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.785,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1607.672,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 787.011,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 1879.434,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.349,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 97.25,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 351.672,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 192.27,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 596.259,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3879.404,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 72.011,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 161.902,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 42.825,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 74.855,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 85.962,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 205.865,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 64.926,
             "unit": "ms"
           }
         ]
