@@ -8771,6 +8771,56 @@ impl Program {
         }
     }
 
+    /// std's impls of comparison, hashing, Debug and Default for the prelude's collections and wrappers, as std bounds
+    /// them (the prelude's own impls of some ask nothing of the arguments): `BTreeMap<K, V>: Hash` when K and V are,
+    /// `HashMap<K, V>: Eq` when K is `Eq + Hash` and V is Eq, `Range<T>: Hash` when T is, `Cell<T>: Ord` when T is
+    /// `Ord + Copy`, `Rc<T>: Default` when T is. None for the program's types and the pairs this does not cover
+    fn std_holder_impl(&self, sid: u32, tr: &str) -> Option<bool> {
+        if !matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default") {
+            return None;
+        }
+        let base = self.base_of(sid);
+        if !self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+            return None;
+        }
+        let args = &self.structs[sid as usize].args;
+        let first = |tr: &str| args.first().is_some_and(|&a| self.implements(a, tr));
+        let cmp = matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord");
+        let holds = match self.structs[base as usize].name.as_str() {
+            "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList" if cmp || tr == "Hash" => args.iter().all(|&a| self.implements(a, tr)),
+            // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq +
+            // Hash)
+            "HashMap" if matches!(tr, "PartialEq" | "Eq") => {
+                first("Eq") && first("Hash") && args.get(1).is_some_and(|&v| self.implements(v, tr))
+            }
+            "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash"),
+            "Range" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug" | "Default") => first(tr),
+            "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
+            "Pin" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
+            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
+            "__FmtError" => true,
+            "RefCell" if cmp || tr == "Default" => first(tr),
+            // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
+            "Cell" if cmp => first(tr) && first("Copy"),
+            "Reverse" if tr == "Default" => first(tr),
+            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default)
+            "Rc" | "Arc" if tr == "Default" => first(tr),
+            "__CowStr" | "CString" if tr == "Default" => true,
+            _ => return None,
+        };
+        // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
+        // A range and fmt::Error have none: hashes_by_fields)
+        Some(holds && (tr != "Hash" || self.hashes_by_fields(sid) || self.impls.contains(&(base, tr.to_string()))))
+    }
+
+    /// Whether the struct is one of the prelude's std types whose Hash std derives and the prelude has no impl for:
+    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion) and fmt::Error (by nothing). acg
+    /// hashes one's fields in order at a `.hash()`, as a tuple's
+    pub fn hashes_by_fields(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "__FmtError")
+    }
+
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
@@ -9274,7 +9324,12 @@ impl Program {
             }
             // (an impl for the struct, whose self type t matches and whose bounds t's arguments meet: `impl<T: Bar> Foo
             // for W<T>` is not for W<u8> without `impl Bar for u8`, `impl Foo for W<i32>` is not for W<u8> (issue #2))
-            Ty::Struct(sid) => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
+            // (std's impls for the prelude's collections and wrappers first: the prelude's own Hash impls of them do not
+            // ask their bounds of the arguments, `BTreeMap<u8, f64>` is no Hash)
+            Ty::Struct(sid) => match self.std_holder_impl(sid, tr) {
+                Some(holds) => holds,
+                None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
+            },
             // (arrays / slices: comparison, Debug and Hash when the element implements them)
             Ty::Array(e, _) => {
                 tr == "Sized"
@@ -9326,7 +9381,8 @@ impl Program {
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
                 None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
-            Ty::Ref(_, Ty::Slice(_)) if tr == "Default" => true,
+            // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
+            Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
@@ -9338,6 +9394,8 @@ impl Program {
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
             }
+            // (raw pointers order and format by their address, and a thin one defaults to null)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
@@ -23035,6 +23093,11 @@ impl Program {
     fn prelude_adt_covariant(&self, base: u32, prelude_from: u32) -> Option<bool> {
         self.struct_item.get(base as usize).filter(|&&i| i >= prelude_from)?;
         Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
+    }
+
+    /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
+    pub fn is_prelude_struct(&self, sid: u32) -> bool {
+        self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)

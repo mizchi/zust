@@ -1727,6 +1727,11 @@ impl Cx<'_> {
                 if bname == "__CowStr" && self.prog.index.contains_key("__cow_str_hash") {
                     return Ok(self.call_named("__cow_str_hash", vec![], &[(x, Ty::Ref(false, intern(t)))], span)?.0.unwrap());
                 }
+                // A VecDeque by its elements in order, not by its ring buffer's address and head
+                if bname == "VecDeque" && self.prog.index.contains_key("__vecdeque_hash") && self.prog.is_prelude_struct(sid) {
+                    let element = self.prog.structs[sid as usize].args.first().copied().unwrap_or(Ty::Unit);
+                    return Ok(self.call_named("__vecdeque_hash", vec![element], &[(x, Ty::Ref(false, intern(t)))], span)?.0.unwrap());
+                }
                 // A Vec by its length and elements (not by the buffer's address)
                 if let Some((po, lo, et)) = self.vec_fields(sid) {
                     let p = self.load_pointer_word(x, po as i32);
@@ -1976,6 +1981,17 @@ impl Cx<'_> {
                 if self.prog.structs[self.prog.base_of(sid) as usize].name == "__CowStr" && self.prog.index.contains_key("__cow_str_cmp") {
                     let r = Ty::Ref(false, intern(t));
                     return Ok(self.call_named("__cow_str_cmp", vec![], &[(a, r), (b, r)], SP)?.0.unwrap());
+                }
+                // (a VecDeque by its elements in order, a BTreeMap by its entries, each key and then its value)
+                let helper = match self.prog.structs[self.prog.base_of(sid) as usize].name.as_str() {
+                    "VecDeque" => "__vecdeque_cmp",
+                    "BTreeMap" => "__btreemap_cmp",
+                    _ => "",
+                };
+                if !helper.is_empty() && self.prog.index.contains_key(helper) && self.prog.is_prelude_struct(sid) {
+                    let r = Ty::Ref(false, intern(t));
+                    let args = self.prog.structs[sid as usize].args.clone();
+                    return Ok(self.call_named(helper, args, &[(a, r), (b, r)], SP)?.0.unwrap());
                 }
                 // Vec / String by their sequence of contents
                 if let Some((fa, ft)) = self.deref_to_slice(a, sid, false) {

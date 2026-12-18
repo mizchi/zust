@@ -3382,11 +3382,16 @@ impl Cx<'_> {
                     return self.expr(&call, expected);
                 }
                 if self.prog.method(sid, "hash").is_none() {
-                    if self.prog.is_tuple(sid) {
-                        let n = self.prog.structs[sid as usize].fields.len();
+                    // (and a range's and fmt::Error's, which std derives: by their fields in order)
+                    let by_fields = self.prog.hashes_by_fields(sid);
+                    if self.prog.is_tuple(sid) || by_fields {
+                        let names: Vec<String> = match by_fields {
+                            true => self.prog.structs[sid as usize].fields.iter().map(|f| f.0.clone()).collect(),
+                            false => (0..self.prog.structs[sid as usize].fields.len()).map(|i| i.to_string()).collect(),
+                        };
                         let mut stmts = vec![let_stmt("__hs", st.clone()), let_stmt("__hv", rv)];
-                        for i in 0..n {
-                            let f = paren(Expr::Field(Box::new(path_expr("__hv")), i.to_string(), crate::parse::Span::default()));
+                        for n in names {
+                            let f = paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()));
                             let hs = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), crate::parse::Span::default())));
                             stmts.push(Stmt::Expr(mcall(f, "hash", vec![hs]), true));
                         }
