@@ -1748,10 +1748,11 @@ pub struct Program {
     /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
     /// their placeholders implement (assoc_placeholder_closed). (the trait whose where clause it is, the associated type)
     pub assoc_where_unread: FxSet<(String, String)>,
-    /// The associated types the program's traits declare with parameters of their own (`type A<'a>;`), by name:
-    /// an error shows their projections with the arguments (`<T as Tr>::A<'a>`), which their placeholders do not
-    /// keep (opaque_bound_error's param_lack does not judge them)
-    pub gat_declared: FxSet<String>,
+    /// The associated types the program's traits declare with parameters of their own (`type A<'a>;`), by the trait's
+    /// name (its last segment) and theirs: an error shows their projections with the arguments (`<T as Tr>::A<'a>`),
+    /// which their placeholders do not keep (opaque_bound_error's param_lack does not judge them). Another trait's
+    /// associated type of the same name is not one (gat_declared_of)
+    pub gat_declared: FxSet<(String, String)>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
@@ -2760,7 +2761,12 @@ impl Insts {
                 // g<T>`): it holds whatever the caller's parameters are, so it is reported from a placeholder instance)
                 // (unless a where clause of the fn the request comes from meets the goal that chose this impl:
                 // where_clause_meets_impl)
-                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param) {
+                // (but not the `T: Clone` of the prelude's Cow of a sized type (`__CowSized<T>`), which stands for std's
+                // `B: ToOwned` (std's `impl<T: Clone> ToOwned for T`): a placeholder bounded by ToOwned meets it, `u.clone()`
+                // of `u: &Cow<'a, S>` with `S: ToOwned + ?Sized`)
+                if prog.tdb.placeholder_lacks(prog, t, tr.trim()) && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                    && !(tr.trim() == "Clone" && prog.cow_sized_clone_by_to_owned(b.self_ty, t))
+                {
                     return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr.trim()), crate::traits::SOLVED_NO));
                 }
                 // (and the program's trait of one that no impl for a type parameter and none of its bounds (through
@@ -4462,7 +4468,7 @@ impl Program {
                     continue;
                 }
                 if bs.first().is_some_and(|b| b == "#gatdecl") {
-                    p.gat_declared.insert(n.clone());
+                    p.gat_declared.insert((tr.path_tail().unwrap_or(tr).to_string(), n.clone()));
                     continue;
                 }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());
@@ -17645,8 +17651,13 @@ impl Program {
         if bounds.iter().any(|b| word(b) || self.bound_supers_bind(b, name, &mut Vec::new())) {
             return false;
         }
+        // (a where clause on it, which its placeholder's bounds hold (assoc_placeholder): `T::Item: Clone`, or
+        // `<T as Iterator>::Item: Clone` qualified by the bound's trait)
+        let short = |tr: &str| { let tr = tr.split('<').next().unwrap_or(tr).trim(); tr.path_tail().unwrap_or(tr).to_string() };
+        let of_bound = |tr: &str| tr.is_empty() || bound.is_some_and(|bd| short(bd) == short(tr));
         self.fn_preds.get(&id).is_none_or(|ps| {
-            ps.iter().all(|(t, q, _)| !names(t, name, 0) || q.is_empty() && matches!(t, TySyn::Assoc(b, a) if *a == name && matches!(&**b, TySyn::Named(x) if x == gname)))
+            ps.iter().all(|(t, q, _)| !names(t, name, 0) || of_bound(q) && matches!(t, TySyn::Assoc(b, a)
+                if { let (an, atr) = crate::ast_types::split_trait_assoc(a); an == name && of_bound(atr.unwrap_or("")) } && matches!(&**b, TySyn::Named(x) if x == gname)))
         })
     }
 
@@ -17684,6 +17695,29 @@ impl Program {
     /// What a placeholder's associated type is of: (the placeholder, the bound whose trait declares it, its name)
     pub fn assoc_placeholder_of(&self, s: u32) -> Option<(u32, String, String)> {
         self.structs.assoc_placeholders.lock().unwrap().1.get(&s).cloned()
+    }
+
+    /// Whether self_ty, the self type of an impl a bound of whose is asked, is the prelude's Cow of a sized type
+    /// (`__CowSized<T>`) and t a placeholder bounded by ToOwned: the impl's `T: Clone` stands for std's `B: ToOwned`
+    #[cold]
+    pub fn cow_sized_clone_by_to_owned(&self, self_ty: Option<Ty>, t: Ty) -> bool {
+        let (Some(Ty::Struct(s)), Ty::Struct(sid)) = (self_ty, t) else { return false };
+        self.cow_sized_base == Some(self.base_of(s))
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| {
+                let head = b.split('<').next().unwrap_or(b).trim();
+                head.path_tail().unwrap_or(head) == "ToOwned"
+            }))
+    }
+
+    /// Whether the associated type `name` of the trait a bound names as written (`b`, `Tr<'a>`, assoc_placeholder_of's)
+    /// is one its trait declares with parameters of its own (gat_declared)
+    pub fn gat_declared_of(&self, b: &str, name: &str) -> bool {
+        if self.gat_declared.is_empty() {
+            return false;
+        }
+        let tr = b.split('<').next().unwrap_or(b).trim();
+        let tr = tr.path_tail().unwrap_or(tr);
+        self.gat_declared.contains(&(tr.to_string(), crate::ast_types::split_trait_assoc(name).0.to_string()))
     }
 
     /// The closed placeholder (assoc_placeholder_closed) of a projection by the name an error shows it with,
@@ -18013,9 +18047,12 @@ impl Program {
             if wants_sized && self.trait_sized_supers.get(tr).is_some_and(|bounds| bounds.iter().any(|bound| self.standard_sized_bound(bound))) {
                 return true;
             }
+            // (std's traits whose supertraits give none of STD_EXACT, `AsRef<str>`, `From<u8>`, whether its prelude
+            // declaration is loaded or not: `v.clone()` of `v: &T` with `T: AsRef<str>` is the reference's)
+            let known_std = || crate::traits::NO_EXACT_SUPERS.contains(&tr) && want.iter().all(|w| crate::traits::STD_EXACT.contains(w));
             match self.trait_supers.get(tr) {
                 Some(ss) => stack.extend(ss.iter().map(|s| s.as_str())),
-                None if unknown && !self.traits.contains_key(tr) => return true,
+                None if unknown && !self.traits.contains_key(tr) && !known_std() => return true,
                 None => {}
             }
         }
