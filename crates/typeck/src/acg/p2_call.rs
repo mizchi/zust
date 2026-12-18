@@ -318,6 +318,7 @@ impl Cx<'_> {
         {
             self.bk.opaque_mcalls.push((e as *const Expr as usize, id));
         }
+        if let Ok((_, ty)) = r { self.bk_record_call_fields(e, ty); }
         r
     }
 
@@ -3398,8 +3399,9 @@ impl Cx<'_> {
                             let hs = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), crate::parse::Span::default())));
                             stmts.push(Stmt::Expr(Expr::Call(Box::new(hash.clone()), vec![f, hs]), true));
                         }
-                        let e = Expr::Block(None, false, PBlock { stmts, spos: Default::default() });
-                        return self.expr(&e, expected);
+                        // Borrow tracking keys expressions by address across the whole function.
+                        let e = self.keep_expr(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }));
+                        return self.expr(e, expected);
                     }
                     if self.prog.structs[self.prog.base_of(sid) as usize].name == "Option" {
                         let mut e = crate::parse::parse_expr(
