@@ -2196,6 +2196,41 @@ fn wasm_bindgen_runs_with_node_glue() {
 }
 
 #[test]
+fn futures_filter_releases_the_borrow_of_each_item() {
+    let project = Scratch::new("futures-filter-item-borrow");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-filter-item-borrow"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::stream::{self, StreamExt};
+
+fn main() {
+    let total = futures::executor::block_on(async {
+        stream::iter(1..=6u32)
+            .filter(|item| futures::future::ready(item % 2 == 0))
+            .fold(0u32, |sum, item| async move { sum + item })
+            .await
+    });
+    println!("{total}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "12\n");
+}
+
+#[test]
 fn registry_crates_run_like_cargo() {
     // (the crates on every core: each is built by cargo and by zago)
     let crates = ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"];
