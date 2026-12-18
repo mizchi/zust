@@ -17,13 +17,15 @@ impl PEnc for DisabledItems {
 
 impl PEnc for SrcMap {
     fn penc(&self, w: &mut Vec<u8>) {
-        let SrcMap { segs, files, inputs, probes, volatile, included, colfix, macro_spans, externs, crate_aliases, keep_externs, cfg_err, overlay, defer_disabled_syntax, disabled_items } = self;
+        let SrcMap { segs, files, inputs, probes, volatile, included, included_code, pending_includes, colfix, macro_spans, externs, crate_aliases, keep_externs, cfg_err, overlay, defer_disabled_syntax, disabled_items } = self;
         PEnc::penc(segs, w);
         PEnc::penc(files, w);
         PEnc::penc(inputs, w);
         PEnc::penc(probes, w);
         PEnc::penc(volatile, w);
         PEnc::penc(included, w);
+        PEnc::penc(included_code, w);
+        PEnc::penc(pending_includes, w);
         PEnc::penc(colfix, w);
         PEnc::penc(macro_spans, w);
         PEnc::penc(externs, w);
@@ -35,6 +37,6 @@ impl PEnc for SrcMap {
         PEnc::penc(disabled_items, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(SrcMap { segs: PEnc::pdec(r)?, files: PEnc::pdec(r)?, inputs: PEnc::pdec(r)?, probes: PEnc::pdec(r)?, volatile: PEnc::pdec(r)?, included: PEnc::pdec(r)?, colfix: PEnc::pdec(r)?, macro_spans: PEnc::pdec(r)?, externs: PEnc::pdec(r)?, crate_aliases: PEnc::pdec(r)?, keep_externs: PEnc::pdec(r)?, cfg_err: PEnc::pdec(r)?, overlay: PEnc::pdec(r)?, defer_disabled_syntax: PEnc::pdec(r)?, disabled_items: PEnc::pdec(r)? })
+        Some(SrcMap { segs: PEnc::pdec(r)?, files: PEnc::pdec(r)?, inputs: PEnc::pdec(r)?, probes: PEnc::pdec(r)?, volatile: PEnc::pdec(r)?, included: PEnc::pdec(r)?, included_code: PEnc::pdec(r)?, pending_includes: PEnc::pdec(r)?, colfix: PEnc::pdec(r)?, macro_spans: PEnc::pdec(r)?, externs: PEnc::pdec(r)?, crate_aliases: PEnc::pdec(r)?, keep_externs: PEnc::pdec(r)?, cfg_err: PEnc::pdec(r)?, overlay: PEnc::pdec(r)?, defer_disabled_syntax: PEnc::pdec(r)?, disabled_items: PEnc::pdec(r)? })
     }
 }
