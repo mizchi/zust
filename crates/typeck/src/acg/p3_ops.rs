@@ -283,6 +283,87 @@ impl Cx<'_> {
         }
     }
 
+    /// std's maps and sets ask their key's traits of most of their methods: HashMap's and HashSet's are of an impl
+    /// `where K: Eq + Hash` (rustc's probe finds the method and reports the impl's bounds, E0599), BTreeMap's and
+    /// BTreeSet's ask `K: Ord` of the method (E0277). The prelude's impls ask nothing (its maps hash and compare any key
+    /// by builtins), so a call of one of those methods (id, with its instance's type arguments args) whose key surely
+    /// lacks a trait (key_lacks) is reported here. None for any other call
+    #[inline(never)]
+    pub(crate) fn unmet_key_bound(&self, id: u32, sig: &FnSig, args: &[Ty]) -> Option<String> {
+        let Some(owner @ Ty::Struct(sid)) = sig.self_ty else { return None };
+        let base = self.prog.base_of(sid);
+        let (key, traits, hashed): (&str, &[&str], bool) = match self.prog.structs[base as usize].name.as_str() {
+            "HashMap" => ("K", &["Eq", "Hash"], true),
+            "HashSet" => ("T", &["Eq", "Hash"], true),
+            "BTreeMap" => ("K", &["Ord"], false),
+            "BTreeSet" => ("T", &["Ord"], false),
+            _ => return None,
+        };
+        if self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
+            return None;
+        }
+        let name = self.prog.names[id as usize].as_str();
+        let name = name.rsplit(':').next().unwrap_or(name);
+        // (std's methods that ask the key's traits: the rest (`len`, `iter`, `clear`, a HashMap's `retain`, ..) ask
+        // nothing. The prelude's `__.._by_borrow` are its lookups by a borrowed key)
+        let asks = (name.starts_with("__") && name.ends_with("_by_borrow")) || match self.prog.structs[base as usize].name.as_str() {
+            "HashMap" => matches!(name, "reserve" | "try_reserve" | "shrink_to_fit" | "shrink_to" | "entry" | "get" | "get_key_value"
+                | "get_many_mut" | "contains_key" | "get_mut" | "insert" | "try_insert" | "remove" | "remove_entry" | "extend" | "__extend_pair_refs"),
+            "HashSet" => matches!(name, "reserve" | "try_reserve" | "shrink_to_fit" | "shrink_to" | "difference" | "symmetric_difference"
+                | "intersection" | "union" | "contains" | "get" | "get_or_insert" | "get_or_insert_with" | "is_disjoint" | "is_subset"
+                | "is_superset" | "insert" | "replace" | "remove" | "take" | "extend" | "__extend_ref"),
+            "BTreeMap" => matches!(name, "get" | "get_key_value" | "first_key_value" | "pop_first" | "last_key_value" | "pop_last"
+                | "contains_key" | "get_mut" | "insert" | "try_insert" | "remove" | "remove_entry" | "retain" | "append" | "range"
+                | "range_mut" | "entry" | "split_off" | "first_entry" | "last_entry" | "extend" | "__extend_pair_refs" | "__bt_find_borrowed"),
+            _ => matches!(name, "range" | "difference" | "symmetric_difference" | "intersection" | "union" | "contains" | "get"
+                | "is_disjoint" | "is_subset" | "is_superset" | "first" | "last" | "pop_first" | "pop_last" | "insert" | "replace"
+                | "remove" | "take" | "retain" | "append" | "split_off" | "extend" | "__extend_ref"),
+        };
+        if !asks {
+            return None;
+        }
+        let k = *args.get(sig.generics.iter().position(|(g, _)| g == key)?)?;
+        let tr = traits.iter().find(|tr| self.key_lacks(k, tr, 0))?;
+        let shown = crate::traits::display_ty(self.prog, k);
+        Some(if hashed {
+            let map = crate::traits::hide_default_hasher(&crate::traits::display_ty(self.prog, self.prog.subst(owner, args)));
+            format!("the method `{name}` exists for `{map}`, but its trait bounds were not satisfied: `{shown}: {tr}` {RIGID_METHOD_BOUND}")
+        } else {
+            format!("the trait bound `{shown}: {tr}` is not satisfied {}", crate::traits::SOLVED_NO)
+        })
+    }
+
+    /// A map's key type t surely lacks std's trait tr (Eq, Hash or Ord) whatever the instance is: a float; a type of the
+    /// program's, which `implements` judges by its impls and derives; a type parameter's placeholder whose bounds give
+    /// none (placeholder_lacks) in an instance whose environment is its bounds alone (env_rigid); a reference, Box,
+    /// array or tuple of one
+    fn key_lacks(&self, t: Ty, tr: &str, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match t {
+            Ty::F32 | Ty::F64 => true,
+            Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) => self.key_lacks(*i, tr, depth + 1),
+            Ty::Struct(s) => {
+                let b = self.prog.base_of(s);
+                if self.prog.is_tuple(b) {
+                    return self.prog.structs[s as usize].fields.iter().any(|f| self.key_lacks(f.1, tr, depth + 1));
+                }
+                if self.prog.structs[s as usize].placeholder.is_some() {
+                    // (a type parameter's, not an associated type's, whose trait's where clauses may give it more)
+                    return self.env_rigid && self.prog.is_placeholder(s) && self.prog.assoc_placeholder_of(s).is_none()
+                        && self.prog.tdb.placeholder_lacks(self.prog, t, tr);
+                }
+                self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                    && !self.prog.closure_of_struct.contains_key(&b)
+                    && !self.prog.has_param(t)
+                    && !self.prog.holds_placeholder(t, 0)
+                    && !self.prog.implements(t, tr)
+            }
+            _ => false,
+        }
+    }
+
     /// A struct of the program in t that does not implement tr (PartialEq / PartialOrd), the type of a comparison's
     /// operands: itself, the elements of an array / slice / tuple, behind references. A prelude type or a generic
     /// struct's instance is left to the impls it has

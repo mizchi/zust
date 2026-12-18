@@ -5629,7 +5629,13 @@ impl Session {
                         }
                         (crate::traits::Ans::No, None) => {
                             let tn = crate::traits::display_ty(&prog, v);
-                            let bound = declaration.as_ref().and_then(|_| crate::traits::instantiate_bound(&prog, b, names, args));
+                            // (Self too, with no parameters of the trait's: `type Assoc: Partial<Self>` of `impl<T>
+                            // Complete for T` asks `T: Partial<T>`)
+                            let bound = crate::traits::instantiate_bound(&prog, b, names, args).or_else(|| {
+                                // (the impl's parameters, placeholders here, by their names)
+                                let shown: Vec<(&str, String)> = names.iter().zip(args).map(|(&n, &t)| (n, crate::traits::display_ty(&prog, t))).collect();
+                                Some(subst_words(b, &shown))
+                            });
                             return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, bound.as_deref().unwrap_or(b))));
                         }
                         _ => {}
