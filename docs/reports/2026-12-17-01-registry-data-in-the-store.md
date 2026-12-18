@@ -102,8 +102,9 @@ path), so the crate is built again in the same target only when its `.fp` change
 - **A dependency's new interface.** This happens after a `cargo update` of the dependency alone. It is the one case
   where per-function codegen (`.cache`) could be reused, and it rebuilds the affected crates once.
 
-None of bench's edit scenarios touches a registry crate. Group 3 of registry crates (106 MiB here) and of the workers
-(71 MiB) is written in every cold build and read in none of them. The [2026-12-06 design](2026-12-06-02-shared-store-design.md)
+The edit scenarios measured here do not rebuild a registry crate. Cold builds write 106 MiB of group-3 data for
+registry crates and 71 MiB for workers. An unchanged `zago check` can still read `.chk` to skip those crates.
+The [2026-12-06 design](2026-12-06-02-shared-store-design.md)
 (Question 1 (c)) already left `.cache` out of the store, for the same reason.
 
 ## Proposal
@@ -144,11 +145,11 @@ The rustc host libraries (51 MiB) are counted only on the store's proc-macro pat
 ### 1. Group 3 of shared crates
 
 - (a) keep it as now.
-- (b) write none.
+- (b) omit the build caches and keep check freshness records.
 - (c) put it in the store too.
 
-Recommendation: (b). It is read only after a dependency's interface changes under an unchanged crate, and then a cold
-build of the affected crates is the cost. (c) shares state whose only reader is the next build of the same crate
+Recommendation (b) keeps routine checks fresh. A dependency interface change can still require a cold rebuild
+of its affected registry crates. (c) shares state whose only reader is the next build of the same crate
 under a new `.fp`. If (b) turns out to cost too much after `cargo update`, keep `.cache` alone, and measure it first
 (see "Measuring").
 
@@ -223,9 +224,9 @@ that are in use, so builds may temporarily keep the store above its budget.
   scenarios, by kind, and the store's bytes when it is on. Today the KPI job reports times only, and
   `budget::sizes_within_budget` covers the per-function cache of the gen apps, not a project with registry
   dependencies.
-- **A counter in `--time`** for group-3 reads of shared crates. The counter should read zero in every bench scenario
-  before step 1. One scenario should then bump a dependency's version and time the rebuild with and without `.cache`
-  (Question 1).
+- **A counter in `--time`** for reads of the group-3 build caches proposed for removal. Track reads of the retained
+  `.chk` records separately. One scenario should bump a dependency's version and time the rebuild with and
+  without `.cache` (Question 1).
 - **The edit-loop KPIs.** Measure repeated unchanged `zago check` with `.chk` retained and confirm that it skips the
   same registry crates. Measure the build and link times with in-place reads and shared locks.
 - **A test with two target directories and one store.** The second target holds no `.o`, `.prep` or `.load` of a
