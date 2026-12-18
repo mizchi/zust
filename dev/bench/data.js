@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797622501528,
+  "lastUpdate": 1797622510281,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -334864,6 +334864,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 409.91,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f644b95a87880180f5a2fd911e543d94f1c7d041",
+          "message": "include! keeps the including file's lines, and names its own (#2202)\n\n* include! keeps the including file's lines, and names its own (#2167)\n\nThe code `include!(\"x.rs\")` pasted into the source moved every later line\nof the including file by the included file's lines (`line!()`, panics and\nerrors after it), and the pasted code took the including file's lines.\n\n- expand_include_code lays the code out so that its lines and columns are\n  its file's: an item after only indentation takes the call's line, any\n  other starts the next one, and what follows the call goes on a line\n  after it, padded to its column. IncludeLines records where each part\n  is, nested includes too; a multi-line include_str! keeps its breaks.\n- srcmap: once every file is read, finish_includes splits each including\n  file's ranges in `segs` at the code, and appends the included files to\n  `files` after the modules' (paths in `included_code`, path_of). A\n  loading error (E0583) in or after included code is mapped the same way.\n  Included files are named as a `mod x;` file is: `src/bad_fn.rs:3:5`.\n- A standalone build keeps the root's errors as `line:col:` when its only\n  other files are included code. `line!()` is resolved at expansion\n  through source_lines when the crate includes code (standalone and\n  workspace builds), so the function cache sees the literal.\n- zust-analyzer counts included files as the crate's: their errors are\n  shown and cleared, and an edit to one checks the crate.\n\nA source with no include! only pays for empty-Vec checks (cachegrind on\nexamples/trait_solver.rs with -j1: 145.63M instructions against 145.32M on\nmain, +0.2%).\n\nTests: tests/panic_loc include_keeps_the_lines_after_it (the issue's\nrun_line.rs against rustc), tests/check include_positions_like_rustc (the\nissue's rows in builds and `zustc check`), unit tests in macros.rs and\nsrcmap.rs, and an LSP test of an included file's diagnostics.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9eh1u58yBgTGLEfoNN\n\n* include!: rebuild when only the included code's lines move, keep a local std::line!\n\nReview fixes for #2167:\n\n- The .fp and .fp2 fingerprints of a workspace crate hash the source map's\n  ranges when the crate includes code. `include!(\\n\"g.rs\"\\n)` in place of\n  `include!(\"g.rs\")` lays out the same text, but moves the lines after the\n  call: zago kept the object with the old panic location and `line!()`.\n- `std::line!()` that names a `macro_rules!` of a local `mod std` runs that\n  macro, as it does in a crate without `include!`.\n- The line of a location macro's call is a binary search over the source's\n  newlines, found once per expansion, not a count from the start of the file\n  for each call.\n\nTests: zago include_call_over_lines_rebuilds_a_crate_whose_text_is_the_same,\npanic_loc include_keeps_a_local_std_line_macro (against rustc).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9eh1u58yBgTGLEfoNN\n\n* panic_loc: write the local mod std source in the test, not in tests/\n\nmacros_expand compares macros::expand with expand_reference on every source\nunder tests/ with a `macro_rules!`. expand_reference leaves `std::line!()` of a\nlocal `mod std` as it is, where expand (and rustc) run that module's macro, so\nthe fixture failed fast_expand_matches_reference. The test now writes the\nsource next to a copy of consts.rs in its own directory.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9eh1u58yBgTGLEfoNN\n\n* zustc check: an error in included code is at the root's include! call\n\n`zustc check` reports the root file's lines; an error in another file stays\nat its line in the combined source. With the code `include!` puts in now on\nits own lines, a parse error in an expression's include (rustc's ui test\ninclude-macros/shebang-in-expr-ctxt.rs) moved from the call's line to the\nnext one. It is now reported at the call, where rustc's test harness places a\nspan a macro brought in from another file, with where it is in that file:\n\n    error: main.rs:2:13: expected an expression (found `#`) (in src/auxiliary/shebang-expr.rs:1:1)\n\nSrcMap::include_call finds the call: the root's range after the included code\nstarts at the call's line. Code a module's file includes, and errors in a\nmodule's file, are reported as before.\n\nTests: tests/check include_parse_error_is_at_the_call, and the check rows of\ninclude_positions_like_rustc for errors inside included code.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9eh1u58yBgTGLEfoNN\n\n* Preserve included lines in cached workspace expansion\n\n* Read the root source only for include diagnostics\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T03:30:39+09:00",
+          "tree_id": "b6191988a205c3647d153fbbbe5d0aa4e27df06a",
+          "url": "https://github.com/mizchi/zust/commit/f644b95a87880180f5a2fd911e543d94f1c7d041"
+        },
+        "date": 1797622509214,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.67,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.055,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.888,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 35.224,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.352,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.906,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 26.974,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 569.984,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 410.5,
             "unit": "MiB"
           }
         ]
