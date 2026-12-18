@@ -298,14 +298,15 @@ pub(super) fn async_fn_object(src: &str, orig: &str, items: &[crate::lexer::SrcI
     if memchr::memmem::find(&src.as_bytes()[..end], b"AsyncFn").is_none() {
         return None;
     }
-    // (a trait of the program's of one of the names: its `dyn` is the program's)
+    // (a trait of the program's of one of the names: its `dyn` is the program's. By the tokens, `trait` and the name:
+    // a string's `"trait AsyncFn"` declares none)
     let own = |n: &str| {
         items.iter().any(|it| {
             let text = &src[it.start..it.end.min(src.len())];
-            text.match_indices("trait").any(|(i, _)| {
-                let rest = text[i + 5..].trim_start();
-                rest.len() < text.len() - i - 5 && rest.starts_with(n) && !rest[n.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            })
+            memchr::memmem::find(text.as_bytes(), b"trait").is_some() && {
+                let t = crate::lexer::tokenize(text.as_bytes());
+                t.windows(2).any(|p| p[0].0 == 0 && p[1].0 == 0 && &text[p[0].1..p[0].2] == "trait" && &text[p[1].1..p[1].2] == n)
+            }
         })
     };
     for it in items {
@@ -436,15 +437,16 @@ fn shown_async_once(text: &str, t: &[(u8, usize, usize)], binder: Option<(usize,
     let taken: Vec<&str> = (open + 1..shut).filter(|&q| lifetime(q) && !bound.contains(&w(q)) && w(q) != "_").map(w).collect();
     let mut names: Vec<String> = vec![];
     let mut of_bound: Vec<(&str, String)> = vec![];
+    // (rustc's names: `'a` to `'z`, then `'z0`, `'z1`, ..)
     let fresh = |names: &mut Vec<String>| {
-        let mut c = b'a';
+        let mut k = 0usize;
         loop {
-            let n = format!("'{}", c as char);
+            let n = if k < 26 { format!("'{}", (b'a' + k as u8) as char) } else { format!("'z{}", k - 26) };
             if !taken.contains(&&n[1..]) && !names.contains(&n) {
                 names.push(n.clone());
                 return n;
             }
-            c += 1;
+            k += 1;
         }
     };
     let mut args: Vec<String> = vec![String::new()];

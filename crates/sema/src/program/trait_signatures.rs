@@ -201,7 +201,13 @@ impl Program {
             // (not where either writes an `impl Trait` (`async fn f() -> impl Sized`, `impl Future<Output = impl Sized>`):
             // the opaque type is a placeholder here)
             let written_opaque = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|sig| syn_has_opaque(&sig.ret));
-            if !written_opaque(declaration) && !written_opaque(implementation) {
+            // (nor where a trait with arguments writes an associated type there, `async fn f(&self) -> Self::X` of
+            // `trait T<A>`: the substitution can take X of another impl of the trait for the same Self type, `impl T<u16>
+            // for S`'s for `impl T<u8> for S`'s, as for the parameters above. A trait without arguments has one impl per
+            // Self type, whose X it is)
+            let written_assoc = |sig: Option<&crate::types::SigSyn>| sig.is_some_and(|sig| syn_has_assoc(&sig.ret));
+            let ambiguous = ntrait > 0 && (written_assoc(declaration) || written_assoc(implementation));
+            if !written_opaque(declaration) && !written_opaque(implementation) && !ambiguous {
                 match (future_output(decl.ret), future_output(method.ret)) {
                     (Some(expected), Some(found)) if differs(expected, found) => {
                         let (expected, found) = (self.tn(self.subst(expected, args)), self.tn(found));
