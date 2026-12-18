@@ -7081,7 +7081,7 @@ impl Cx<'_> {
             written
         };
         let Ty::Struct(sid) = target else { return None };
-        if prog.has_param(target) || self.own_collect(recv, m) {
+        if prog.has_param(target) {
             return None;
         }
         let first = prog.method(sid, via)?;
@@ -7098,7 +7098,7 @@ impl Cx<'_> {
             Some(g) => g.iter().copied().find(|&c| fits(c))?,
             None => Some(first).filter(|&c| fits(c))?,
         };
-        Some((id, target))
+        (!self.own_collect(recv, m)).then_some((id, target))
     }
 
     /// Fill a written collect target's holes using its FromIterator impls, e.g. `Punctuated<_, Comma>`.
@@ -7132,22 +7132,44 @@ impl Cx<'_> {
     /// The receiver of a `collect()` has a method `collect` of the program's: an inherent one of its type, or a trait's
     /// of the program's for it (or for any type), which the call takes before std's Iterator::collect
     fn own_collect(&self, recv: &Expr, m: &str) -> bool {
-        let Some(base) = self.peek(recv).map(|t| self.strip_refs(t)) else { return false };
+        let Some(mut base) = self.peek(recv).map(|t| self.strip_refs(t)) else { return false };
         let prog = self.prog;
-        prog.fns_named(m).is_some_and(|fs| {
-            fs.iter().any(|&c| {
+        let Some(methods) = prog.fns_named(m) else { return false };
+        // Check the same receiver chain as method probing before rewriting
+        // collect as a FromIterator call on the original receiver.
+        for _ in 0..=16 {
+            if methods.iter().any(|&c| {
                 let s = &prog.sigs[c as usize];
                 s.has_self
                     && prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     && match s.self_ty {
+                        // Consider extension methods only when their trait may hold for this receiver.
+                        Some(Ty::Param(_)) | None if m == "collect" => {
+                            s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_none_or(|tr| {
+                                !prog.tdb.excludes_rigid(prog, base, tr)
+                            })
+                        }
                         Some(Ty::Param(_)) | None => true,
                         Some(st) => {
                             let st = self.strip_refs(st);
                             st == base || matches!((st, base), (Ty::Struct(a), Ty::Struct(b)) if prog.base_of(a) == prog.base_of(b))
                         }
                     }
-            })
-        })
+            }) {
+                return true;
+            }
+            if m != "collect" {
+                break;
+            }
+            let target = match base {
+                Ty::Box(inner) => Some(*inner),
+                Ty::Struct(sid) => self.deref_target(sid),
+                _ => None,
+            };
+            let Some(next) = target.map(|t| self.strip_refs(t)).filter(|&t| t != base) else { break };
+            base = next;
+        }
+        false
     }
 
     /// recv (of type t, base what its references reach) as a `&q` by one of std's Borrow impls (borrow_rewrite)
@@ -10234,6 +10256,44 @@ impl Cx<'_> {
         self.resolve_call_with_exprs(id, arg_tys, sol, ret_hint, span, None)
     }
 
+    /// Complete the expected Vec type from Extend's item when only one standard impl can apply.
+    #[cold]
+    fn vec_type_from_extend_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
+        let Ty::Struct(collection) = hint else { return None };
+        if self.std_struct_name(collection) != "Vec" || self.prog.user_traits.contains("Extend") {
+            return None;
+        }
+        let mut inputs = sig.generics[index].1.iter().filter_map(|bound| {
+            let (name, inputs) = crate::ast_summary::bound_args(bound)?;
+            (name == "Extend").then_some(inputs)
+        });
+        let (Some(inputs), None) = (inputs.next(), inputs.next()) else { return None };
+        let [input] = inputs.as_slice() else { return None };
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let inst: Vec<_> = sol.iter().enumerate()
+            .map(|(i, ty)| ty.unwrap_or(Ty::Param(i as u8))).collect();
+        let item = self.prog.signature_projection(sig, input, &names, &inst)?;
+        if self.prog.has_param(item) || self.prog.names_placeholder(item, 0) {
+            return None;
+        }
+        let base = self.prog.base_of(collection);
+        let matching_vec = |element| {
+            let vec = Ty::Struct(self.prog.instantiate(base, vec![element]).ok()?);
+            hole_fits(self.prog, hint, vec).then_some(vec)
+        };
+        let direct = matching_vec(item);
+        // Vec<T> also extends from &T for Copy T. Compare both candidates
+        // against the annotation before selecting either one.
+        if let Ty::Ref(false, pointee) = item && let Some(copied) = matching_vec(*pointee) {
+            return match self.prog.evaluate(*pointee, "Copy") {
+                crate::program::Certainty::No => direct,
+                crate::program::Certainty::Yes if direct.is_none() => Some(copied),
+                _ => None,
+            };
+        }
+        direct
+    }
+
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
         expressions: Option<(&[&Expr], usize, u64)>,
@@ -10346,6 +10406,27 @@ impl Cx<'_> {
             let mut s2 = sol.clone();
             if self.prog.match_ty(sig.ret, rt, &mut s2) {
                 sol = s2;
+            } else if has_hole(self.prog, rt) {
+                // The inferred result can still contain an open receiver,
+                // for example Collect<PollFn<_>, Vec<u32>>. Preserve the
+                // receiver inferred from the call while filling missing arguments.
+                s2.fill(None);
+                if self.prog.match_ty(sig.ret, rt, &mut s2)
+                    && sol.iter().zip(&s2).all(|(known, hinted)| match (*known, *hinted) {
+                        (Some(known), Some(hinted)) => hole_fits(self.prog, hinted, known),
+                        _ => true,
+                    })
+                {
+                    for (index, hinted) in s2.into_iter().enumerate() {
+                        if sol[index].is_none() && let Some(ty) = hinted {
+                            sol[index] = if has_hole(self.prog, ty) {
+                                self.vec_type_from_extend_bound(ty, &sig, index, &sol)
+                            } else {
+                                Some(ty)
+                            };
+                        }
+                    }
+                }
             }
         }
         // (a written argument with a hole, `SmallVec::<[_; 8]>::new()` (parking_lot_core): the hole is what the
@@ -10409,8 +10490,12 @@ impl Cx<'_> {
                     sol[i] = Some(Ty::Unit);
                 }
             }
-            if let Some(i) = sol.iter().position(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
-                return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[i].0));
+            for index in 0..sol.len() {
+                let Some(hint) = sol[index].filter(|&ty| has_hole(self.prog, ty)) else { continue };
+                let Some(collection) = self.vec_type_from_extend_bound(hint, &sig, index, &sol) else {
+                    return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[index].0));
+                };
+                sol[index] = Some(collection);
             }
         }
         if let Some(e) = self.ref_item_mismatch(&sig, &sol) {
@@ -12147,8 +12232,19 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         let mut sol = initial_types.clone();
+        let box_pin = self.prog.names[id as usize] == "__exr_box_pin";
+        // A pinned slice provides the literal's element type. Box::pin
+        // still needs the sized array before its result can be unsized.
+        if box_pin && decided == 0
+            && let [arg] = args && let Expr::Array(elements) = borrowck::value_tail(arg)
+            && let Some(Ty::Struct(pin)) = expected && self.prog.is_prelude_pin(pin)
+            && let [Ty::Box(Ty::Slice(element))] = self.prog.structs[pin as usize].args.as_slice()
+            && let [slot] = sol.as_mut_slice()
+        {
+            *slot = Some(Ty::Array(element, elements.len() as u32));
+        }
         // `Box::pin(future::pending())` first pins the concrete pending future, then unsizes it to the expected object.
-        if self.prog.names[id as usize] == "__exr_box_pin" && sol == [None]
+        if box_pin && sol == [None]
             && let [arg] = args && let Expr::Call(function, arguments) = strip_paren(arg)
             && arguments.is_empty() && let Expr::Path(_, path) = &**function
             && path.segs.last().is_some_and(|segment| segment.args.is_empty())
@@ -13218,6 +13314,8 @@ impl Cx<'_> {
             if to_param {
                 self.bk.hint_ann_next = None;
             }
+            let exp = exp.or_else(|| self.texts.future_operand_hints.as_deref()
+                .and_then(|hints| hints.get(&(*a as *const Expr as usize)).copied()));
             let r = self.expr(a, exp);
             self.unsize_to = None;
             self.fn_value_bound = None;
