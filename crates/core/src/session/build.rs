@@ -3779,8 +3779,18 @@ impl Session {
         let (src, map) = crate::srcmap::load_crate(root, display, &self.opts.cfg_with(&self.opts.features))?;
         let src = if self.opts.test { with_harness(&src, display, &self.opts.cfg_with(&self.opts.features)) } else { src };
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
-        // (with one file, locations stay as `line:col:` (the caller adds the file name))
-        let r = self.build(&src, output).map_err(|e| if map.files.len() > 1 { self.ctx.map.relocate_err(&e) } else { e });
+        // (with one file, locations stay as `line:col:` (the caller adds the file name); so do the root file's in a
+        // crate of one module whose other files are what `include!` put in)
+        let r = self.build(&src, output).map_err(|e| {
+            if map.files.len() == 1 {
+                return e;
+            }
+            let e = self.ctx.map.relocate_err(&e);
+            match e.strip_prefix(map.files[0].as_str()).and_then(|rest| rest.strip_prefix(':')) {
+                Some(own) if map.inputs.len() == 1 && own.starts_with(|c: char| c.is_ascii_digit()) => own.to_string(),
+                _ => e,
+            }
+        });
         crate::session::drop_ctx_aside(std::mem::take(&mut self.ctx));
         self.finish_writes();
         self.last_map = Some(map);
@@ -4359,6 +4369,10 @@ impl Session {
         if !own_map.crate_aliases.is_empty() {
             h.add(&own_map.crate_aliases);
         }
+        // (as in the .fp: the locations after an `include!` follow the included code's lines)
+        if !own_map.included_code.is_empty() {
+            h.add(&own_map.segs);
+        }
         if let Some(spans) = expansion_contexts(own_map) {
             h.add(spans);
         }
@@ -4702,6 +4716,11 @@ impl Session {
             h.add(&cfg_keys[i]);
             let (_, map) = loaded[i].as_mut().unwrap();
             h.add(&text_keys[i]);
+            // (the lines of included code: `line!()` and the locations after an `include!` follow them, also where the
+            //  text does not change: `include!(\n"g.rs"\n)` in place of `include!("g.rs")`)
+            if !map.included_code.is_empty() {
+                h.add(&map.segs);
+            }
             // Configuration blanks root extern declarations. Their aliases still affect resolution.
             if !map.crate_aliases.is_empty() {
                 h.add(&map.crate_aliases);
@@ -4992,6 +5011,9 @@ impl Session {
                 } else {
                     None
                 };
+                // (`line!()` is the line in the call's file: one the code `include!` put in moved the later lines of)
+                let include_lines = !map.included_code.is_empty()
+                    && (crate::macros::may_use_line_macro(&text) || crate::macros::may_use_line_macro(&dd));
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 let mut rk = KeyHasher::new();
@@ -5017,8 +5039,15 @@ impl Session {
                 if !builtin_reexports.is_empty() {
                     kh.add(&builtin_reexports);
                     rk.add(&builtin_reexports);
+                }
+                if !builtin_reexports.is_empty() || include_lines {
                     kh.add(&map.segs);
-                    rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
+                    // An include's call can move the physical lines without changing the text after loading.
+                    if include_lines {
+                        rk.add(&map.segs);
+                    } else {
+                        rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
+                    }
                 }
                 kh.add(&crates[i].deps);
                 rk.add(&crates[i].deps);
@@ -5173,7 +5202,7 @@ impl Session {
                 // the last expansion's)
                 let splice_input = out_dir.join(format!("{}.prep-in", crates[i].name).as_str());
                 let can_splice = cache_expansion && !crates[i].shared;
-                let keep_lines = builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line)
+                let keep_lines = (include_lines || builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line))
                     .then_some(map.segs.as_slice());
                 let mut spliced = can_splice.then(|| old_prep.as_deref().and_then(|old| {
                     let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
@@ -5230,7 +5259,7 @@ impl Session {
                     spliced_spans = own_spans;
                     own
                 } else if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !text.contains("module_path")
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !include_lines && !text.contains("module_path")
                 {
                     text.to_string()
                 } else {
@@ -5240,8 +5269,10 @@ impl Session {
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
                     cfg.macro_reexports = macro_reexports;
+                    if !builtin_reexports.is_empty() || include_lines {
+                        cfg.source_lines = map.source_lines();
+                    }
                     if !builtin_reexports.is_empty() {
-                        cfg.source_lines = map.segs.iter().map(|&(line, _, original)| (line, original)).collect();
                         cfg.builtin_reexports = builtin_reexports;
                     }
                     if track_macro_spans {
