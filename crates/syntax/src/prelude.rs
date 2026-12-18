@@ -4659,6 +4659,25 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend(["__pin_from_box", "from"]);
         }
     }
+    // (the Hash impls of std's collections and wrappers (their gates, prelude_impl_gate): only for a program that names
+    // the type, as a derive of a struct that holds one does. A map or set hashes its keys by its own glue (hash_at),
+    // which needs no impl, and implements says no Hash without the impl. A LinkedList's hashes its VecDeque. Here, not
+    // in the loop, which asks every prelude item)
+    for (ty, gate) in [
+        ("VecDeque", "__vecdeque_hash_impl"),
+        ("LinkedList", "__linkedlist_hash_impl"),
+        ("BTreeMap", "__btreemap_hash_impl"),
+        ("BTreeSet", "__btreeset_hash_impl"),
+        ("Pin", "__pin_hash_impl"),
+        ("ManuallyDrop", "__manuallydrop_hash_impl"),
+    ] {
+        if sc.has(ty) {
+            need.insert(gate);
+            if ty == "LinkedList" {
+                need.insert("__vecdeque_hash_impl");
+            }
+        }
+    }
     // (the one-thread mpsc channel is a shared queue; one scan: a program using the channel imports or names
     // `mpsc`)
     if sc.has("mpsc") {
@@ -5226,7 +5245,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Whether a program names an entry kind or refers to its `key` method. These checks run once for a program
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
-    let mut hash_text: [Option<bool>; 6] = [None; 6];
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5605,25 +5623,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     }
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
                         continue;
-                    }
-                    // (the Hash impls of std's collections and wrappers only for a program that names the type, as a
-                    // derive of a struct that holds one does: a map or set hashes its keys by its own glue (hash_at),
-                    // which needs no impl, and implements says no Hash without the impl. LinkedList's hashes its
-                    // VecDeque)
-                    if name.as_deref() == Some("hash") {
-                        let k = match o {
-                            "VecDeque" => 0,
-                            "LinkedList" => 1,
-                            "BTreeMap" => 2,
-                            "BTreeSet" => 3,
-                            "Pin" => 4,
-                            "ManuallyDrop" => 5,
-                            _ => usize::MAX,
-                        };
-                        let mut has = |k: usize, n: &str| *hash_text[k].get_or_insert_with(|| sc.has(n));
-                        if k != usize::MAX && !has(k, o) && !(k == 0 && has(1, "LinkedList")) {
-                            continue;
-                        }
                     }
                     // (Rc / Arc's Default impl only with the trait's declaration (rc_default): a `default` other prelude
                     // items name, HashMap's `with_hasher(__exr_default())`, does not bring the trait)
