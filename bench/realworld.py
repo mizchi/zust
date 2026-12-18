@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build costs of application-shaped programs over popular crates: derives (serde, thiserror), async (tokio::sync,
-futures), and a service that puts them together with regex, chrono, tracing and indexmap.
+futures), a service that puts them together with regex, chrono, tracing and indexmap, and that service again as a
+workspace (its model and store in a library, a derive of its own in a proc-macro crate, the app at the root).
 
 usage: python3 bench/realworld.py [APP ...] [--reps N] [--no-valgrind] [--tools cargo,blaze,forge] [--no-cargo]
                                   [--json PATH] [--markdown PATH] [--rustc]
@@ -26,6 +27,23 @@ $ZUST_REALWORLD_WORK, so that paths, which go into the build, do not move the co
   check      `zago check` / `cargo check` after an edit-app edit (what an editor runs on save)
   test       `zago test` / `cargo test` after an edit-app edit, the app with a `#[test]` of its own (the test program's
              build and its run)
+  (the development loop's other edits, where an app has what they edit; zago and cargo only:)
+  edit-mod   a line added at the start of a fn outside src/main.rs (MOD_EDIT: another module, or another crate of the
+             workspace)
+  error-mod  a type error in that fn: the time until the build fails with it; fix-mod: the build after it is taken out
+  check-mod  check after an edit-mod edit; check-field: check after an edit-field edit
+  check-build  check after a build of the same sources (edit-app, built, then checked: the editor's check after a
+             build in a terminal)
+  rename     a public fn renamed, and its calls in another file (RENAME_EDIT)
+  derive-add `#[derive(Hash)]` added to a type (DERIVE_EDIT)
+  feature-on a feature of a dependency turned on in a manifest (FEATURE_EDIT); feature-off: turned off again. Both
+             manifests are built once first, so that each is a configuration built before
+  build-after-test / test-after-build  build and test one after the other, with a dev-dependency that turns on a
+             feature of a crate the app uses (DEV_FEATURE): the test build's crates are built with it, the build's
+             without
+  edit-pm    a line added to the body of a proc-macro of the app's own workspace (PM_EDIT)
+  build-lib  an edit-mod edit in the workspace's library, built alone (`--manifest-path <lib>/Cargo.toml`, as `-p`);
+             build-all: the build of the app after it
 
 Each scenario is timed (the median of --reps builds) and, with valgrind, its instructions are counted (cachegrind,
 -j 1, every process the build starts: zago with zustc's work in it, the toolchain's proc-macro server, the linker),
@@ -95,6 +113,7 @@ TYPE_EDIT = {
     "errors": ("src/main.rs", "pub enum ConfigError {"),
     "async": ("src/main.rs", "enum Job {"),
     "service": ("src/model.rs", "pub struct Task {"),
+    "workspace": ("core/src/model.rs", "pub struct Task {"),
 }
 SCENARIOS = ["no-op", "edit-app", "edit-type"]
 # app -> edit-field's edit: (file, the text after which the new member goes, the member ({n}: the repetition's
@@ -107,9 +126,46 @@ FIELD_EDIT = {
               [("src/main.rs", "Done { worker: id, job: name, value }", "Done { worker: id, job: name, value, zust_bench_{n}: 0 }")]),
     "service": ("src/model.rs", "pub struct Task {\n", "    #[serde(skip)]\n    pub zust_bench_{n}: u32,\n",
                 [("src/store.rs", "        let task = Task {\n", "        let task = Task {\n            zust_bench_{n}: 0,\n")]),
+    "workspace": ("core/src/model.rs", "pub struct Task {\n", "    #[serde(skip)]\n    pub zust_bench_{n}: u32,\n",
+                  [("core/src/store.rs", "        let task = Task {\n", "        let task = Task {\n            zust_bench_{n}: 0,\n")]),
 }
+# app -> a fn outside src/main.rs (in another module, or in another crate of the workspace) that edit-mod, error-mod and
+# check-mod edit the body of: (file, the text its header starts with). Apps of one file have none
+MOD_EDIT = {
+    "service": ("src/store.rs", "fn allowed("),
+    "workspace": ("core/src/store.rs", "fn allowed("),
+}
+# app -> rename's edit: a public fn renamed ({n}: the repetition's number) in its file and in the file that calls it:
+# [(file, text, what it becomes)]
+RENAME_EDIT = {
+    "service": [("src/router.rs", "pub fn parse(line: &str)", "pub fn parse_{n}(line: &str)"),
+                ("src/main.rs", "router::parse(line)", "router::parse_{n}(line)")],
+    "workspace": [("core/src/error.rs", "pub fn status(&self)", "pub fn status_{n}(&self)"),
+                  ("src/main.rs", "e.status()", "e.status_{n}()")],
+}
+# app -> derive-add's edit: `#[derive(Hash)]` added to a type that has none: (file, the text its line starts with)
+DERIVE_EDIT = {
+    "derive": ("src/main.rs", "pub enum Currency {"),
+    "service": ("src/model.rs", "pub enum Priority {"),
+    "workspace": ("core/src/model.rs", "pub enum Priority {"),
+}
+# app -> feature-on's edit: a feature of a dependency turned on in a manifest, one that brings no crate with it (and so
+# leaves Cargo.lock as it is): (file, text, what it becomes)
+SERDE_RC = ('serde = { version = "=1.0.229", features = ["derive"] }', 'serde = { version = "=1.0.229", features = ["derive", "rc"] }')
+FEATURE_EDIT = {"derive": ("Cargo.toml", *SERDE_RC), "service": ("Cargo.toml", *SERDE_RC), "workspace": ("core/Cargo.toml", *SERDE_RC)}
+# app -> what build-after-test and test-after-build add at the end of the app's manifest: a dev-dependency that turns on
+# a feature of a crate the app depends on already, in the test build only (resolver 2), as dev-dependencies often do:
+# then a build and a test build that follow each other build that crate (and the crates over it) differently
+DEV_FEATURE = '\n[dev-dependencies]\nserde_json = { version = "=1.0.154", features = ["raw_value"] }\n'
+DEV_FEATURE_APPS = ["derive", "service", "workspace"]
+# app -> edit-pm's edit: the body of a proc-macro of the app's own (a crate of its workspace): (file, the fn's header)
+PM_EDIT = {"workspace": ("derive/src/lib.rs", "pub fn describe(input: TokenStream) -> TokenStream {")}
+# app -> the library of its workspace that build-lib builds alone (`--manifest-path <it>/Cargo.toml`)
+LIB_MEMBER = {"workspace": "core"}
 # (zago's and cargo's only: the other tools' commands for them differ)
-DEV_SCENARIOS = ["edit-field", "error", "fix", "check", "test"]
+DEV_SCENARIOS = ["edit-field", "error", "fix", "check", "test", "edit-mod", "error-mod", "fix-mod", "check-mod",
+                 "check-field", "check-build", "rename", "derive-add", "feature-on", "feature-off", "build-after-test",
+                 "test-after-build", "edit-pm", "build-lib", "build-all"]
 APP_TEST = "\n#[cfg(test)]\nmod zust_bench_tests {\n    #[test]\n    fn adds() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n"
 
 
@@ -236,10 +292,47 @@ class Edits:
             # (read before the file is opened for writing, which empties it: the first edit keeps the text it reads)
             text = base(p)
             open(p, "w").write(text + APP_TEST)
+        elif scenario in ("edit-mod", "error-mod", "edit-pm"):
+            rel, head = PM_EDIT[self.app] if scenario == "edit-pm" else MOD_EDIT[self.app]
+            line = f"    let _: u32 = \"zust {n}\";\n" if scenario == "error-mod" else f"    let _ = std::hint::black_box({n}u32);\n"
+            p = os.path.join(self.d, rel)
+            text = base(p)
+            at = text.index("{\n", text.index(head)) + 2
+            open(p, "w").write(text[:at] + line + text[at:])
+        elif scenario == "rename":
+            texts = {}
+            for rel, old, new in RENAME_EDIT[self.app]:
+                p = os.path.join(self.d, rel)
+                texts[p] = texts.get(p) or base(p)
+                if old not in texts[p]:
+                    raise RuntimeError(f"rename: no {old!r} in {rel}")
+                texts[p] = texts[p].replace(old, new.replace("{n}", str(n)))
+            for p, t in texts.items():
+                open(p, "w").write(t)
+        elif scenario == "derive-add":
+            rel, anchor = DERIVE_EDIT[self.app]
+            p = os.path.join(self.d, rel)
+            text = base(p)
+            at = text.index("\n" + anchor) + 1
+            open(p, "w").write(text[:at] + f"#[derive(Hash)]\n/// (derive added by bench/realworld.py: {n})\n" + text[at:])
+        elif scenario == "feature-on":
+            rel, old, new = FEATURE_EDIT[self.app]
+            p = os.path.join(self.d, rel)
+            text = base(p)
+            if old not in text:
+                raise RuntimeError(f"feature-on: no {old!r} in {rel}")
+            open(p, "w").write(text.replace(old, new, 1))
+        elif scenario == "dev-feature":
+            p = os.path.join(self.d, "Cargo.toml")
+            text = base(p)
+            open(p, "w").write(text + DEV_FEATURE)
 
     def revert(self):
+        # (only the files that differ: rewriting one as it was would still move its mtime, which cargo takes for a
+        #  change of the crate's sources)
         for p, text in self.saved.items():
-            open(p, "w").write(text)
+            if open(p).read() != text:
+                open(p, "w").write(text)
 
 
 def prepare(app):
@@ -303,16 +396,21 @@ def phases(d, app, n):
 
 
 def lines_of(d):
-    return sum(open(os.path.join(r, f)).read().count("\n") for r, _, fs in os.walk(os.path.join(d, "src")) for f in fs if f.endswith(".rs"))
+    """the app's own lines of Rust: its src/, and its workspace's other crates' (target/ left out)"""
+    n = 0
+    for r, ds, fs in os.walk(d):
+        ds[:] = [x for x in ds if not (r == d and x == "target")]
+        n += sum(open(os.path.join(r, f)).read().count("\n") for f in fs if f.endswith(".rs"))
+    return n
 
 
 def dev_scenarios(d, app, reps, prog, args, env):
     """DEV_SCENARIOS with one tool: prog its program, args what follows the subcommand. A scenario that fails is left
     out of the times and named in "_failed" (with its error), so that the others still count"""
-    def run(sub, check=True):
+    def run(sub, check=True, extra=()):
         # (mtimes have a granularity: a change within it can look like no change)
         time.sleep(0.02)
-        return sh([prog, sub, *args], d, env, check=check)
+        return sh([prog, sub, *args, *extra], d, env, check=check)
     edits = Edits(d, app)
     out, failed = {}, {}
     n = [1000]
@@ -350,6 +448,10 @@ def dev_scenarios(d, app, reps, prog, args, env):
         edits.revert()
         return {"check": statistics.median(times)}
 
+    def ran_test(p):
+        if "1 passed" not in p.stdout + p.stderr and "zust_bench_tests::adds" not in p.stdout + p.stderr:
+            raise RuntimeError(f"{prog} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
+
     def test():
         edits.apply("app-test", 0)
         run("test")
@@ -359,15 +461,129 @@ def dev_scenarios(d, app, reps, prog, args, env):
             edits.apply("app-test", 0)
             edits.apply("edit-app", n[0], on_top=True)
             dt, p = run("test")
-            if "1 passed" not in p.stdout + p.stderr and "zust_bench_tests::adds" not in p.stdout + p.stderr:
-                raise RuntimeError(f"{prog} test: the app's test did not run:\n{(p.stdout + p.stderr)[-1500:]}")
+            ran_test(p)
             times.append(dt)
         edits.revert()
         run("build")
         return {"test": statistics.median(times)}
 
+    def edit_then(scenario, sub="build"):
+        """an edit, timed with sub, undone and built again (untimed) each time"""
+        times = []
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply(scenario, n[0])
+            times.append(run(sub)[0])
+            edits.revert()
+            run("build")
+        return times
+
+    def edit_mod():
+        return {"edit-mod": statistics.median(edit_then("edit-mod"))}
+
+    def error_fix_mod():
+        times = {"error-mod": [], "fix-mod": []}
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("error-mod", n[0])
+            dt, p = run("build", check=False)
+            if p.returncode == 0:
+                raise RuntimeError(f"{prog}: the build with a type error in {MOD_EDIT[app][0]} succeeded")
+            times["error-mod"].append(dt)
+            edits.revert()
+            times["fix-mod"].append(run("build")[0])
+        return {k: statistics.median(v) for k, v in times.items()}
+
+    def check_after(name, scenario):
+        def f():
+            run("check")
+            times = []
+            for _ in range(reps):
+                n[0] += 1
+                edits.apply(scenario, n[0])
+                times.append(run("check")[0])
+            edits.revert()
+            run("build")
+            return {name: statistics.median(times)}
+        return f
+
+    def check_build():
+        # (the check of the sources a build has just built, as an editor's check after a build in a terminal)
+        times = []
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("edit-app", n[0])
+            run("build")
+            times.append(run("check")[0])
+        edits.revert()
+        run("build")
+        return {"check-build": statistics.median(times)}
+
+    def simple(name):
+        return lambda: {name: statistics.median(edit_then(name))}
+
+    def feature():
+        # (each of the two manifests built once first: the times are those of going back to a configuration built
+        #  before, as a feature turned on and off again is)
+        times = {"feature-on": [], "feature-off": []}
+        edits.apply("feature-on", 0)
+        run("build")
+        edits.revert()
+        run("build")
+        for _ in range(reps):
+            edits.apply("feature-on", 0)
+            times["feature-on"].append(run("build")[0])
+            edits.revert()
+            times["feature-off"].append(run("build")[0])
+        return {k: statistics.median(v) for k, v in times.items()}
+
+    def dev_feature():
+        times = {"build-after-test": [], "test-after-build": []}
+        edits.apply("dev-feature", 0)
+        edits.apply("app-test", 0, on_top=True)
+        run("test")
+        run("build")
+        for _ in range(reps):
+            dt, p = run("test")
+            ran_test(p)
+            times["test-after-build"].append(dt)
+            times["build-after-test"].append(run("build")[0])
+        edits.revert()
+        run("build")
+        return {k: statistics.median(v) for k, v in times.items()}
+
+    def build_lib():
+        # (an edit of the library, built alone (`--manifest-path`, as `-p` would) and then with the app)
+        lib = ["--manifest-path", os.path.join(d, LIB_MEMBER[app], "Cargo.toml")]
+        times = {"build-lib": [], "build-all": []}
+        for _ in range(reps):
+            n[0] += 1
+            edits.apply("edit-mod", n[0])
+            times["build-lib"].append(run("build", extra=lib)[0])
+            times["build-all"].append(run("build")[0])
+            edits.revert()
+            run("build")
+        return {k: statistics.median(v) for k, v in times.items()}
+
     run("build")
-    for names, f in ((["edit-field"], edit_field), (["error", "fix"], error_fix), (["check"], check), (["test"], test)):
+    groups = [(["edit-field"], edit_field), (["error", "fix"], error_fix), (["check"], check), (["test"], test)]
+    if app in MOD_EDIT:
+        groups += [(["edit-mod"], edit_mod), (["error-mod", "fix-mod"], error_fix_mod),
+                   (["check-mod"], check_after("check-mod", "edit-mod"))]
+    groups += [(["check-field"], check_after("check-field", "edit-field")), (["check-build"], check_build)]
+    if app in RENAME_EDIT:
+        groups.append((["rename"], simple("rename")))
+    if app in DERIVE_EDIT:
+        groups.append((["derive-add"], simple("derive-add")))
+    if app in FEATURE_EDIT:
+        groups.append((["feature-on", "feature-off"], feature))
+    if app in DEV_FEATURE_APPS:
+        groups.append((["build-after-test", "test-after-build"], dev_feature))
+    if app in PM_EDIT:
+        groups.append((["edit-pm"], simple("edit-pm")))
+    if app in LIB_MEMBER:
+        groups.append((["build-lib", "build-all"], build_lib))
+    for names, f in groups:
         try:
             out.update(f())
         except Exception as e:
