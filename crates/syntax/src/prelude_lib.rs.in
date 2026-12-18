@@ -22898,6 +22898,25 @@ impl<K: PartialEq, V: PartialEq> BTreeMap<K, V> {
 }
 
 impl<K, V> BTreeMap<K, V> {
+    // (the pairs f keeps stay, in their order)
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        ks.append(&mut self.ks);
+        vs.append(&mut self.vs);
+        let mut it = BtIntoIter { k: ks.into_iter(), v: vs.into_iter() };
+        while let Some((k, mut v)) = it.next() {
+            if f(&k, &mut v) {
+                self.ks.push(k);
+                self.vs.push(v);
+            }
+        }
+    }
+    // (the pairs from the key k on move to the map returned)
+    pub fn split_off(&mut self, k: &K) -> BTreeMap<K, V> {
+        let (i, _) = self.bt_find(k);
+        BTreeMap { ks: self.ks.split_off(i), vs: self.vs.split_off(i) }
+    }
     // (every pair of `other` moves here and leaves it empty; a key both have keeps other's key and value, as std's
     // merge of the two does)
     pub fn append(&mut self, other: &mut BTreeMap<K, V>) {
@@ -23111,6 +23130,59 @@ impl<T> BTreeSet<T> {
     }
     pub fn pop_last(&mut self) -> Option<T> {
         self.v.pop()
+    }
+    // (std's methods of two sets, `where T: Ord`: the sorted elements walked side by side)
+    pub fn is_subset(&self, other: &BTreeSet<T>) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while i < self.v.len {
+            if j == other.v.len {
+                return false;
+            }
+            let c = __exr_cmp::<T>(unsafe { &*self.v.ptr.add(i) }, unsafe { &*other.v.ptr.add(j) });
+            if c == 0 {
+                i += 1;
+                j += 1;
+            } else if c > 0 {
+                j += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    pub fn is_superset(&self, other: &BTreeSet<T>) -> bool {
+        other.is_subset(self)
+    }
+    pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while i < self.v.len && j < other.v.len {
+            let c = __exr_cmp::<T>(unsafe { &*self.v.ptr.add(i) }, unsafe { &*other.v.ptr.add(j) });
+            if c == 0 {
+                return false;
+            } else if c < 0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        true
+    }
+    // (every element of `other` moves here and leaves it empty)
+    pub fn append(&mut self, other: &mut BTreeSet<T>) {
+        let mut v = Vec::new();
+        v.append(&mut other.v);
+        let mut it = v.into_iter();
+        while let Some(x) = it.next() {
+            self.insert(x);
+        }
+    }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        self.v.retain(f);
+    }
+    // (the elements from x on move to the set returned)
+    pub fn split_off(&mut self, x: &T) -> BTreeSet<T> {
+        let (i, _) = self.bs_find(x);
+        BTreeSet { v: self.v.split_off(i) }
     }
 }
 
