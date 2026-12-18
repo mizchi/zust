@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797609067732,
+  "lastUpdate": 1797609077744,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -543275,6 +543275,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/bab596fddda270b357cd32c65b1d2125d90426d6"
         },
         "date": 1797607584118,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2213,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6583,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc711097037908245e3c41d6a274f0bb4879e472",
+          "message": "Design notes: registry crates' derived data in the store (#2215)\n\n* Design notes: registry crates' derived data in the store\n\nMeasure where a cold build's bytes go after #2193 (323 MiB on the service\napp, 162 of them from registry crates and 120 from proc-macro workers),\nsort each file a build keeps by who reads it, and propose: write no\nedit-loop state for shared crates, build the workers' crates with the\nstore, and keep what dependents and the link read in the store, read in\nplace, with a store inside the target when ZUST_STORE is unset. Tracking\nissue: #2200.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hDs6HS88Q9aMQsknS\n\n* Clarify check freshness and concurrent store eviction\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T00:21:24+09:00",
+          "tree_id": "c2c78c9511c3a2865eab99129fffdb3104d8368e",
+          "url": "https://github.com/mizchi/zust/commit/cc711097037908245e3c41d6a274f0bb4879e472"
+        },
+        "date": 1797609076129,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
