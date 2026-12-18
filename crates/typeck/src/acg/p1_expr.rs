@@ -9465,6 +9465,14 @@ impl Cx<'_> {
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)
         if self.user_code {
+            // (std's `Default::default` called with arguments (E0061), however its path is written)
+            if !cargs.is_empty() && let Expr::Path(q, path) = strip_paren(func) && path.segs.last().is_some_and(|s| s.name == "default")
+                && let Some(at) = self.default_with_arguments(func, q.as_deref(), path)
+            {
+                let n = cargs.len();
+                let what = if n == 1 { "argument was" } else { "arguments were" };
+                return Err(self.at(at, format!("this function takes 0 arguments but {n} {what} supplied (E0061){RIGID_NO_BOUND}")));
+            }
             let parameterized = match strip_paren(func) {
                 Expr::Path(None, path) if !self.env.params.is_empty() => self.parameterized_fn_path(path, Some(cargs))
                     .map(|qualified| Expr::Call(Box::new(qualified), cargs.clone())),

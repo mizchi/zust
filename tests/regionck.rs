@@ -24375,3 +24375,204 @@ fn part229_const_paths_in_patterns_type_the_scrutinee() {
         ("trait T { const C: u8; fn f() -> u8 { let n: u8 = 3; match n { Self::C => 1, _ => 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() { println!(\"{}\", S::f()); }\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
     ]);
 }
+
+#[test]
+fn part230_paths_of_type_parameters_in_patterns() {
+    // A path pattern through a type parameter of a generic fn (or of its impl; `Self` in a trait's default method) is
+    // an error of the generic body, whether or not anything calls it, as rustc checks it before any instance: a const
+    // of the parameter's traits (`A::X` with `A: Foo`, through supertraits and where clauses, with or without a default,
+    // `<A as Foo>::X`, `<A>::X`, `<Self as Foo>::X`) is E0158 "constant pattern cannot depend on generic parameters"; a
+    // method of the traits is E0533 "expected unit struct, unit variant or constant, found associated function"; a
+    // name none of the program's traits declare as a fn or const (an associated type too) is E0599 "no associated
+    // function or constant named `Y` found for type parameter `A`". Paths of concrete types and uses outside patterns
+    // stay accepted. Each as rustc 1.97
+    part118_cases(&[
+        // (a p01)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p02)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p03)
+        ("trait Foo { const X: u8; }\nfn g<A>(n: u8) where A: Foo { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p04)
+        ("trait Foo { const X: u8; }\ntrait Sub: Foo {}\nfn g<A: Sub>(n: u8) {\n    match n {\n        A::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p05)
+        ("trait Foo { const X: u8 = 4; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p06)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo + Clone>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p07)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(o: Option<u8>) { if let Some(A::X) = o {} }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p08)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(t: (u8, u8)) { match t { (_, A::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p09)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { 0 | A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p10)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let A::X = n; }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p11)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(A::X: u8) {}\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p12)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { match n { A::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p13)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo, B: Foo>(n: u8) {\n    match n {\n        B::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p14)
+        ("#[derive(PartialEq, Eq)]\npub enum E { A, B }\npub trait Foo { const X: E; }\npub fn g<A: Foo>(arg: E) { match arg { A::X => {} _ => {} } }\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p15)
+        ("trait Foo { const X: &'static str; }\nfn g<A: Foo>(s: &str) { match s { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p16)
+        ("trait T { const C: u8; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p17)
+        ("trait T { const C: u8; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p18)
+        ("trait T { const C: u8 = 2; fn f(&self) -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p19)
+        ("trait Foo { const X: u8; }\nstruct W<A>(A);\nimpl<A: Foo> W<A> { fn f(n: u8) { match n { A::X => {} _ => {} } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p20)
+        ("trait Foo { const X: u8; }\ntrait Bar { fn h(); }\nimpl<A: Foo> Bar for (A,) { fn h() { match 3u8 { A::X => {} _ => {} } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p21)
+        ("trait Bar { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::f => {} _ => {} } }\nfn run() {}\n", Some((2, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((2, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p22)
+        ("trait Bar { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::Y => {} _ => {} } }\nfn run() {}\n", Some((2, "no associated function or constant named `Y` found for type parameter `A` in the current scope (E0599)")), Some((2, "no associated function or constant named `Y` found for type parameter `A` in the current scope (E0599)"))),
+        // (a p23)
+        ("fn g<A>(n: u8) { match n { A::Z => {} _ => {} } }\nfn run() {}\n", Some((1, "no associated function or constant named `Z` found for type parameter `A` in the current scope (E0599)")), Some((1, "no associated function or constant named `Z` found for type parameter `A` in the current scope (E0599)"))),
+        // (a p24)
+        ("trait Bar { fn f(&self); }\nfn g<A: Bar>(n: u8) {\n    match n {\n        A::f => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((4, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((4, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p25)
+        ("trait T { fn g() -> u8 { match 3 { Self::D => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "no associated function or constant named `D` found for type parameter `Self` in the current scope (E0599)")), Some((1, "no associated function or constant named `D` found for type parameter `Self` in the current scope (E0599)"))),
+        // (a p26)
+        ("trait Foo { const X: u8; }\ntrait Bar: Foo { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::f => {} _ => {} } }\nfn run() {}\n", Some((3, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((3, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p27)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> bool { n == A::X }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (a p28)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> bool { matches!(n, x if x == A::X) }\nfn run() { println!(\"{}\", g::<u16>(2)); }\n", None, None),
+        // (a p29)
+        ("struct G<T>(T);\nimpl<T> G<T> { const C: u8 = 1; fn f(&self) -> u8 { match 1 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", G(5u32).f()); }\n", None, None),
+        // (a p30)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn g<A>(n: u8) -> u8 { match n { D::C => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u32>(3)); }\n", None, None),
+        // (a p31)
+        ("fn g<A>(n: u8) -> u8 { match n { u8::MAX => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u32>(255)); }\n", None, None),
+        // (a p32)
+        ("enum E { P, Q }\nfn g<A>(e: E) -> u8 { match e { E::P => 1, E::Q => 2 } }\nfn run() { println!(\"{}\", g::<u8>(E::Q)); }\n", None, None),
+        // (a p33)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 7; }\nfn g<A: Foo>() -> u8 { const K: u8 = 7; match A::X { K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>()); }\n", None, None),
+        // (a p34)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 7; }\nfn g<A: Foo>() -> u8 { match A::X { 7 => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>()); }\n", None, None),
+        // (a p35)
+        ("trait T { const C: u8; fn f() -> u8 { if 3 == Self::C { 1 } else { 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (a p36)
+        ("#[derive(PartialEq, Eq, Clone, Copy)]\nenum E { P, Q }\nimpl E { const K: E = E::Q; }\nfn g<A>(e: E) -> u8 { match e { E::K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u8>(E::Q)); }\n", None, None),
+        // (a p37)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { S::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<S>(2)); }\n", None, None),
+        // (a p38)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <S as Foo>::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<S>(2)); }\n", None, None),
+        // (a p39)
+        ("mod m { pub const K: u8 = 4; }\nfn g<A>(n: u8) -> u8 { match n { m::K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u8>(4)); }\n", None, None),
+        // (a p40)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { let k = A::X; match n { x if x == k => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (b p03)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(v: Vec<u8>) { let _ = v.iter().filter(|&&x| matches!(x, A::X)).count(); }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p04)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let f = |m: u8| match m { A::X => 1, _ => 0 }; f(n); }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p05)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { fn inner(m: u8) -> u8 { m } match inner(n) { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p06)
+        ("fn g<const N: usize>(n: usize) -> u8 { match n { N => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<3>(3)); }\n", Some((1, "constant parameters cannot be referenced in patterns (E0158)")), Some((1, "constant parameters cannot be referenced in patterns (E0158)"))),
+        // (b p07)
+        ("trait Foo { const X: u8; }\nstruct D;\nimpl D { const X: u8 = 3; }\nfn g<D: Foo>(n: u8) { match n { D::X => {} _ => {} } }\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p08)
+        ("trait Foo { const X: u8; }\ntrait T: Foo { fn f() -> u8 { match 3 { Self::X => 1, _ => 0 } } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p09)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct S;\nimpl S { fn f<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S.f::<u16>(1)); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p10)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl S { fn f<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p11)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct W<A>(A);\nimpl<A: Foo> W<A> { fn f(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", W(1u16).f(1)); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p12)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct S;\ntrait Bar { fn h<A: Foo>(&self, n: u8) -> u8; }\nimpl Bar for S { fn h<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S.h::<u16>(1)); }\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p13)
+        ("trait Foo { const X: u8; }\ntrait Bar { fn h<A: Foo>(n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p14)
+        ("trait T { const C: u8; }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nimpl S { fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (b p15)
+        ("trait T { const C: u8; fn f() -> u8; }\nstruct S;\nimpl T for S { const C: u8 = 3; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (b p16)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <u16 as Foo>::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (b p17)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { <A as Foo>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p18)
+        ("trait Foo { type Item; }\nfn g<A: Foo>(n: u8) { match n { A::Item => {} _ => {} } }\nfn run() {}\n", Some((2, "no associated function or constant named `Item` found for type parameter `A` in the current scope (E0599)")), Some((2, "no associated function or constant named `Item` found for type parameter `A` in the current scope (E0599)"))),
+        // (b p19)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) {\n    match n {\n        1 => {}\n        A::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p20)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: &u8) { match n { &A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p21)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { x @ A::X => { let _ = x; } _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p22)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: [u8; 2]) { match n { [A::X, _] => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p23)
+        ("trait Foo { const X: u8; }\nstruct P { v: u8 }\nfn g<A: Foo>(p: P) { match p { P { v: A::X } => {} _ => {} } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p24)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) -> u8 { while let A::X = n { return 1; } 0 }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p25)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let Some(A::X) = Some(n) else { return }; }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p02)
+        ("trait Foo { const X: u8; fn d(n: u8) { match n { <Self as Foo>::X => {} _ => {} } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p04)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { <A>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p05)
+        ("trait Foo { const X: u8; }\nfn g<A>(n: u8) where A: Foo { if let <A as Foo>::X = n {} }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p07)
+        ("trait Foo<T> { const X: u8; }\nfn g<A: Foo<u8>>(n: u8) { match n { <A as Foo<u8>>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p08)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 3; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <S as Foo>::X => 1, _ => A::X } }\nfn run() { assert_eq!(g::<S>(3), 1); }\n", None, None),
+        // (c p09)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 7; }\nfn g<A: Foo>(n: u8) -> bool { n == <A as Foo>::X }\nfn run() { assert!(g::<S>(7)); println!(\"{}\", <S as Foo>::X); }\n", None, None),
+        // (c p10)
+        ("trait Foo { const X: u8; }\nimpl Foo for u8 { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <u8 as Foo>::X => 1, _ => <A>::X } }\nfn run() { println!(\"{}\", g::<u8>(2) + g::<u8>(5)); }\n", None, None),
+        // (c p11)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: Option<u8>) { match n { Some(<A as Foo>::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p12)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo, B: Foo>(n: (u8, u8)) { match n { (0, <B as Foo>::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p13)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 3; }\nfn g<A: Foo>(n: u8) { match n { 1 | <A as Foo>::X => {} _ => {} } }\nfn run() { g::<S>(3); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p14)
+        ("trait Foo { const X: u8; }\nstruct W<T>(T);\nimpl<T: Foo> W<T> { fn h(n: u8) -> bool { match n { <T as Foo>::X => true, _ => false } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p15)
+        ("trait Foo { const X: u8 = 4; }\nstruct S;\nimpl Foo for S {}\nfn g<A: Foo>(n: u8) -> bool { let k = <A as Foo>::X; n == k }\nfn run() { assert!(g::<S>(4)); }\n", None, None),
+        // (c p16)
+        ("trait Foo { const X: u8; fn d(n: u8) -> bool { matches!(n, <Self as Foo>::X) } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+    ]);
+}
+
+#[test]
+fn part230_default_called_with_arguments() {
+    // (std's `Default::default` takes no arguments: E0061 at the path, or at the `<` of a qualified one, however the
+    // path names it, in a generic body too (`T::A::default(1)` of `type A: Default`, #2224's review). A fn named
+    // `default` of the program's, with parameters, is called as it is. Each as rustc 1.97)
+    part118_cases(&[
+        // (d1)
+        ("trait Tr { type A: Default; }\nfn f<T: Tr>() -> T::A { T::A::default(1) }\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (d3)
+        ("trait Tr { type A: Default; }\nfn f<T: Tr>() { let _a = T::A::default(1, 2); }\n", Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)")), Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)"))),
+        // (a)
+        ("fn run() {\n    let _a: u8 = <u8 as Default>::default(1);\n}\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (b)
+        ("fn run() {\n    let _a: u8 = Default::default(1, 2);\n}\n", Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)")), Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)"))),
+        // (c)
+        ("fn run() {\n    let _a = u8::default(1);\n}\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (d)
+        ("fn f<T: Default>() -> T { T::default(1) }\n", Some((1, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((1, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (e)
+        ("trait Tr { type A: Default + Clone; }\nfn f<T: Tr>() -> T::A { <T::A as Default>::default(3) }\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (g)
+        ("#[derive(Default)]\nstruct S;\nfn run() {\n    let _a = S::default(1);\n}\n", Some((4, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((4, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (v1)
+        ("struct S(u8);\nimpl S { fn default(x: u8) -> S { S(x) } }\nfn run() { let s = S::default(3); println!(\"{}\", s.0); }\n", None, None),
+        // (v2)
+        ("trait Tr { fn default(x: u8) -> Self; }\n#[derive(Debug)]\nstruct S(u8);\nimpl Tr for S { fn default(x: u8) -> S { S(x + 1) } }\nfn f<T: Tr>() -> T { T::default(4) }\nfn run() { let s: S = f(); println!(\"{:?}\", s); }\n", None, None),
+        // (v3)
+        ("mod m { pub fn default(x: u8) -> u8 { x * 2 } }\nfn default(x: u8, y: u8) -> u8 { x + y }\nfn run() { println!(\"{} {}\", m::default(4), default(1, 2)); }\n", None, None),
+        // (v4)
+        ("trait Tr { type A: Default + std::fmt::Debug; fn mk(x: u8) -> Self::A; }\nstruct S;\nimpl Tr for S { type A = u8; fn mk(x: u8) -> u8 { x } }\nfn f<T: Tr>() -> (T::A, T::A) { (T::A::default(), <T::A as Default>::default()) }\nfn g<T: Default>() -> T { let d = Default::default; d() }\nfn run() { println!(\"{:?} {:?} {}\", f::<S>(), S::mk(7), g::<u16>()); }\n", None, None),
+        // (v5)
+        ("#[derive(Debug, Default)]\nstruct P { a: u8 }\nimpl P { fn with(a: u8) -> P { P { a } } }\ntrait Mk { fn default(a: u8) -> Self; }\nimpl Mk for u32 { fn default(a: u8) -> u32 { a as u32 * 10 } }\nfn h<T: Mk + Default + std::fmt::Debug>() -> (T, T) { (<T as Mk>::default(2), <T as Default>::default()) }\nfn run() { println!(\"{:?} {:?} {:?}\", P::default(), P::with(2), h::<u32>()); }\n", None, None),
+    ]);
+}

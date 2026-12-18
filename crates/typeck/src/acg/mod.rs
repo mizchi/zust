@@ -165,6 +165,11 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     // (a local where a constant goes (E0435), a binding of a variant's name (E0170): hold whatever the parameters are)
     if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
+        // (a pattern of a type parameter's const, `A::X` of `A: Foo`, or `Self::C` in a trait's default (E0158): rustc
+        // reports it at the generic body, whatever the parameters are)
+        || e.ends_with("constant pattern cannot depend on generic parameters (E0158)")
+        || (e.ends_with("(E0533)") && e.contains("expected unit struct, unit variant or constant, found associated function `"))
+        || (e.ends_with("in the current scope (E0599)") && e.contains("no associated function or constant named `") && e.contains("` found for type parameter `"))
         || e.ends_with("use of unstable library feature `fn_traits` (E0658)")
         || e.ends_with(" is not a future (E0277)")
         // (a call's generic arguments of the wrong kind or number: a constant for a type (E0747), lifetime arguments

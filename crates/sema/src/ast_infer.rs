@@ -5912,7 +5912,7 @@ impl Inf<'_> {
         let mut selected = None;
         for bound in bounds {
             let tr = split(bound);
-            let args = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+            let bound_args = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
                 .map(crate::program::written_type_args).unwrap_or_default();
             for id in self.prog.dyn_methods(&tr) {
                 let sig = &self.prog.sigs[id as usize];
@@ -5920,7 +5920,7 @@ impl Inf<'_> {
                     continue;
                 }
                 let declaring_trait = sig.trait_of.as_deref()?;
-                let written: Vec<String> = args.iter().map(|&a| a.to_string()).collect();
+                let written: Vec<String> = bound_args.iter().map(|&a| a.to_string()).collect();
                 let args = if declaring_trait == tr { written } else { self.prog.super_args(&tr, &written, declaring_trait, 0)? };
                 if args.len() + 1 != sig.generics.len() { return None; }
                 let mut sol = vec![Some(ty)];
@@ -5933,8 +5933,8 @@ impl Inf<'_> {
                 selected = Some(candidate);
             }
             // (std's `Default`, whose declaration the prelude may not load: `T::A::default()` of `type A: Default` is
-            // the associated type's value)
-            if tr == "Default" && member.name == "default" && args.is_empty() && !self.prog.traits.contains_key("Default") {
+            // the associated type's value; with arguments it is no such call, and the call's check reports them)
+            if tr == "Default" && member.name == "default" && bound_args.is_empty() && args.is_empty() && !self.prog.traits.contains_key("Default") {
                 let candidate = (vec![], ty);
                 if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
                 selected = Some(candidate);
@@ -9033,8 +9033,9 @@ impl Inf<'_> {
                     let result = self.known_g(ret, &mut pv);
                     self.late_bounds(d, pv);
                     // (the collection's elements from the item, as at the other `collect`s: `i.collect::<Vec<_>>()`
-                    // of `I: Iterator`, a `Vec<I::Item>`)
-                    if n == "collect" {
+                    // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
+                    // of the program's, whose result need not hold the receiver's items)
+                    if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
                         self.collects.push((rv, result));
                     }
                     return result;

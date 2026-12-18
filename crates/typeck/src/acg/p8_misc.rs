@@ -903,6 +903,71 @@ impl Cx<'_> {
 
 impl Cx<'_> {
     /// `Default::default()` / `T::default()` / `i32::default()` / `Vec::default()` (types without a hand-written default)
+    /// Where rustc's E0061 goes for std's `Default::default` called with arguments, which takes none: at the path of
+    /// `Default::default(1)`, of `X::default(1)` and of `T::A::default(1)` (`type A: Default`), at the `<` of
+    /// `<X as Default>::default(1)` and of `<X>::default(1)`. X is a type whose `default` is std's Default's: a
+    /// placeholder whose bounds give Default and no other `default`, whatever the parameter is (hence RIGID_NO_BOUND), or
+    /// a type that implements Default with no fn of the name of its own. None where the program has a `Default` of its
+    /// own, or the call is another's (a fn of the program's, whose call checks its arguments). Before bound_path
+    /// makes `T::default(1)` `<T as Default>::default(1)`, whose qualified self has no position of the call's
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn default_with_arguments(&mut self, func: &Expr, qself: Option<&crate::parse::Ty>, path: &crate::parse::Path) -> Option<crate::parse::Pos> {
+        if self.lookup("Default").is_some() || self.prog.user_traits.contains("Default") || self.prog.struct_index.contains_key("Default")
+            || self.prog.aliases.contains_key("Default") || path.global || path.segs.iter().any(|s| !s.args.is_empty())
+        {
+            return None;
+        }
+        let before = |p: crate::parse::Pos| (p.col > 1).then_some(crate::parse::Pos { col: p.col - 1, ..p });
+        let qself_at = |q: &crate::parse::Ty| match q {
+            crate::parse::Ty::Path(None, qp) => before(qp.pos),
+            _ => None,
+        };
+        let segs = path.segs.as_slice();
+        if let [d, _] = segs && d.name == "Default" {
+            return match qself {
+                None => Some(path.pos),
+                Some(q) => {
+                    let t = self.parse_ty(q).ok()?;
+                    self.default_is_std(t).then(|| qself_at(q)).flatten()
+                }
+            };
+        }
+        if self.callee(func).is_some_and(|(id, _)| self.prog.sigs[id as usize].has_body) {
+            return None;
+        }
+        match qself {
+            Some(q) if segs.len() == 1 => {
+                let t = self.parse_ty(q).ok()?;
+                self.default_is_std(t).then(|| qself_at(q)).flatten()
+            }
+            None if segs.len() >= 2 => {
+                if self.prog.fn_by_p(&PPath::of(path), self.self_sid).is_some_and(|id| self.prog.sigs[id as usize].has_body) {
+                    return None;
+                }
+                let mut prefix = path.clone();
+                prefix.segs.pop();
+                let t = self.parse_ty(&crate::parse::Ty::Path(None, prefix)).ok()?;
+                self.default_is_std(t).then_some(path.pos)
+            }
+            _ => None,
+        }
+    }
+
+    /// (default_with_arguments: t's `default` is std's Default's, as a placeholder's bounds give it (markers and std's
+    /// traits without a `default` besides; none of the program's traits, whose items may have the name), or as a
+    /// type that implements Default)
+    fn default_is_std(&self, t: Ty) -> bool {
+        if let Ty::Struct(sid) = t && self.prog.is_placeholder(sid) {
+            let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+            let head = |b: &String| b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or("").to_string();
+            let marker = |b: &String| b.starts_with('\'') || matches!(b.as_str(), "Sized" | "?Sized" | "Send" | "Sync" | "Unpin");
+            return bounds.iter().any(|b| head(b) == "Default")
+                && bounds.iter().all(|b| head(b) == "Default" || marker(b) || std_bound_items(self.prog, b).is_some_and(|items| !items.contains(&"default")));
+        }
+        !self.prog.has_param(t) && self.prog.implements(t, "Default")
+    }
+
     pub(crate) fn default_call(&mut self, c: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::Call(func, cargs) = c else { return Ok(None) };
         let Expr::Path(qself, path) = &**func else { return Ok(None) };
