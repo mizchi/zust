@@ -348,15 +348,19 @@ pub fn doc_code_blocks(root: &Path) -> usize {
 fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = vec![];
     let mut path = None;
-    let mut depth = 0i64;
+    let (mut depth, mut comment) = (0i64, 0usize);
     for line in text.lines() {
         let top = depth == 0;
-        depth += braces(line);
+        let line = code(line, &mut comment);
+        depth += braces(&line);
         if !top {
             path = None;
             continue;
         }
         let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
         if let Some(p) = l.strip_prefix("#[path").and_then(|r| r.split('"').nth(1)) {
             path = Some(p.to_string());
             continue;
@@ -378,6 +382,50 @@ fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
             }
         }
         path = None;
+    }
+    out
+}
+
+/// A line of Rust less its comments: a `//` comment, and `/* */` ones, which nest and can span lines (`comment` is
+/// the depth the lines before leave open). A `//` or `/*` in a string or a char literal is code
+fn code(line: &str, comment: &mut usize) -> String {
+    let b = line.as_bytes();
+    let (mut out, mut from, mut quoted, mut i) = (String::new(), 0, false, 0);
+    while i < b.len() {
+        if *comment > 0 {
+            match (b[i], b.get(i + 1)) {
+                (b'/', Some(b'*')) => *comment += 1,
+                (b'*', Some(b'/')) => *comment -= 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 2;
+            from = i;
+            continue;
+        }
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'\'' if !quoted && b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'/' if !quoted && b.get(i + 1) == Some(&b'/') => {
+                out.push_str(&line[from..i]);
+                return out;
+            }
+            b'/' if !quoted && b.get(i + 1) == Some(&b'*') => {
+                out.push_str(&line[from..i]);
+                out.push(' ');
+                *comment = 1;
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if *comment == 0 {
+        out.push_str(&line[from..]);
     }
     out
 }
@@ -639,9 +687,12 @@ mod tests {
             std::fs::write(p, s).unwrap();
         };
         let block = "/// ```\n/// x();\n/// ```\n";
-        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\nmod e {{\n    mod f;\n}}\n"));
-        // (not the library's: `mod f;` inside `mod e { }` is src/e/f.rs)
+        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\nmod e {{\n    mod f;\n}}\n/*\nmod g;\n*/\n/* /* */ mod h; */ mod i;\n"));
+        // (not the library's: `mod f;` inside `mod e { }` is src/e/f.rs, and `mod g;` and `mod h;` are in comments)
         put("src/f.rs", block);
+        put("src/g.rs", block);
+        put("src/h.rs", block);
+        put("src/i.rs", block);
         put("src/a.rs", &format!("{block}mod inner;\n"));
         put("src/a/inner.rs", block);
         put("src/b/mod.rs", block);
@@ -649,7 +700,7 @@ mod tests {
         put("src/d.rs", "fn d() {}\n");
         put("src/main.rs", block);
         put("src/bin/tool.rs", block);
-        assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 5);
+        assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
