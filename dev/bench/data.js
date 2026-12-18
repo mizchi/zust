@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797607567115,
+  "lastUpdate": 1797607576677,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -449679,6 +449679,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.174,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bab596fddda270b357cd32c65b1d2125d90426d6",
+          "message": "Resolve Futures stream collection and pinned slice arguments (#2143)\n\n* Resolve Futures stream collection and pinned slice arguments\n\n* Infer fallible stream collection types through await (#2155)\n\n* Infer fallible stream collection item and error types\n\n* Preserve partial call types for awaited futures\n\n* Use open return hints to infer stream collection outputs\n\n* Infer stream collection types through executor calls and open Vec results",
+          "timestamp": "2026-12-18T23:58:59+09:00",
+          "tree_id": "a9a8793772152e2d700936e71d6f83fd39bd8ba5",
+          "url": "https://github.com/mizchi/zust/commit/bab596fddda270b357cd32c65b1d2125d90426d6"
+        },
+        "date": 1797607574679,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.914,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.429,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 74.194,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 70,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.049,
             "unit": "%"
           }
         ]
