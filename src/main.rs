@@ -196,7 +196,7 @@ fn main() {
             s.file_segs = map.segs.clone();
         }
         let diags = s.check(&src);
-        let root_text = std::fs::read_to_string(&input).unwrap_or_default();
+        let root_text = std::cell::OnceCell::new();
         for d in &diags {
             // (a line of the root file: its line there (a `#[macro_use] mod` is inlined where it is declared); one of
             // another file stays the combined source's line)
@@ -206,7 +206,8 @@ fn main() {
             } else if let Some((call, file, l)) = map.include_call(d.line as u32) {
                 // (in code the root's `include!` put in: at the call, where rustc's test harness puts a span of another
                 // file a macro brought in, and where it is in its file)
-                let col = root_text.lines().nth(call as usize - 1).and_then(|text| text.find("include!")).map_or(1, |at| at + 1);
+                let col = root_text.get_or_init(|| std::fs::read_to_string(&input).unwrap_or_default())
+                    .lines().nth(call as usize - 1).and_then(|text| text.find("include!")).map_or(1, |at| at + 1);
                 eprintln!("error: {}:{}:{}: {} (in {}:{}:{})", input.display(), call, col, msg, file, l, d.col);
             } else {
                 eprintln!("error: {}:{}:{}: {}", input.display(), d.line, d.col, msg);
