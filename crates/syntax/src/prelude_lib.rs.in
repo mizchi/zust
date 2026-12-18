@@ -16930,7 +16930,7 @@ impl Drop for Thread {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadId(u64);
 
 impl Hash for ThreadId {
@@ -21691,6 +21691,27 @@ impl<K, V, S> HashMap<K, V, S> {
     }
 }
 
+// (std's `impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`: the same length, and
+// each entry's key found in the other map with an equal value, in whatever order the two were filled)
+impl<K: PartialEq, V: PartialEq, S> HashMap<K, V, S> {
+    pub fn eq(&self, other: &HashMap<K, V, S>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 {
+                let (j, found) = other.find(unsafe { &*self.__ks().add(i) });
+                if !found || unsafe { *self.__vs().add(i) != *other.__vs().add(j) } {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
 impl<K, V, S> Drop for HashMap<K, V, S> {
     fn drop(&mut self) {
         if self.cap == 0 {
@@ -22236,6 +22257,13 @@ impl<T> Iterator for SetIntoIter<T> {
             Some((k, _)) => Some(k),
             None => None,
         }
+    }
+}
+
+// (and a HashSet's: the same elements)
+impl<T: PartialEq, S> HashSet<T, S> {
+    pub fn eq(&self, other: &HashSet<T, S>) -> bool {
+        self.m.eq(&other.m)
     }
 }
 
@@ -22877,6 +22905,30 @@ impl<K, V> __FromIter for BTreeMap<K, V> {
 }
 
 // (`a.eq(&b)` / `a.ne(&b)`, PartialEq's as methods: the pairs in order, each key and then its value)
+// (a BTreeMap orders by its entries in order, each key and then its value, as std's, not by all its keys before its
+// values: cmp_at calls it for one)
+fn __btreemap_cmp<K, V>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> i32 {
+    let mut i = 0;
+    while i < a.ks.len && i < b.ks.len {
+        let c = __exr_cmp::<K>(unsafe { &*a.ks.ptr.add(i) }, unsafe { &*b.ks.ptr.add(i) });
+        if c != 0 {
+            return c;
+        }
+        let c = __exr_cmp::<V>(unsafe { &*a.vs.ptr.add(i) }, unsafe { &*b.vs.ptr.add(i) });
+        if c != 0 {
+            return c;
+        }
+        i += 1;
+    }
+    if a.ks.len < b.ks.len {
+        -1
+    } else if a.ks.len > b.ks.len {
+        1
+    } else {
+        0
+    }
+}
+
 impl<K: PartialEq, V: PartialEq> BTreeMap<K, V> {
     pub fn eq(&self, other: &BTreeMap<K, V>) -> bool {
         if self.ks.len != other.ks.len {
@@ -23551,6 +23603,35 @@ impl<T: Clone> VecDeque<T> {
         }
         d
     }
+}
+
+// (a VecDeque orders and hashes by its elements in order, as std's, not by its ring buffer's fields: cmp_at and
+// hash_at call these for one, and so for a LinkedList, which holds one)
+fn __vecdeque_cmp<T>(a: &VecDeque<T>, b: &VecDeque<T>) -> i32 {
+    let mut i = 0;
+    while i < a.len && i < b.len {
+        let c = __exr_cmp::<T>(unsafe { &*a.dq_at(i) }, unsafe { &*b.dq_at(i) });
+        if c != 0 {
+            return c;
+        }
+        i += 1;
+    }
+    if a.len < b.len {
+        -1
+    } else if a.len > b.len {
+        1
+    } else {
+        0
+    }
+}
+fn __vecdeque_hash<T>(d: &VecDeque<T>) -> u64 {
+    let mut h = __exr_hash::<usize>(&d.len);
+    let mut i = 0;
+    while i < d.len {
+        h = __exr_hash::<(u64, u64)>(&(h, __exr_hash::<T>(unsafe { &*d.dq_at(i) })));
+        i += 1;
+    }
+    h
 }
 
 impl<T: PartialEq> VecDeque<T> {
@@ -27279,6 +27360,58 @@ impl<T: Hash> Hash for [T] {
 impl<T: Hash> Hash for Vec<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
+    }
+}
+// (std's Hash of its other collections: the length, then the elements in order, a BTreeMap's entries as a key and
+// its value)
+impl<T: Hash> Hash for VecDeque<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_length_prefix(self.len);
+        let mut i = 0;
+        while i < self.len {
+            unsafe { (*self.dq_at(i)).hash(state) };
+            i += 1;
+        }
+    }
+}
+impl<T: Hash> Hash for LinkedList<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.d.hash(state);
+    }
+}
+impl<K: Hash, V: Hash> Hash for BTreeMap<K, V> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_length_prefix(self.ks.len);
+        let mut i = 0;
+        while i < self.ks.len {
+            unsafe {
+                (*self.ks.ptr.add(i)).hash(state);
+                (*self.vs.ptr.add(i)).hash(state);
+            }
+            i += 1;
+        }
+    }
+}
+impl<T: Hash> Hash for BTreeSet<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_length_prefix(self.v.len);
+        let mut i = 0;
+        while i < self.v.len {
+            unsafe { (*self.v.ptr.add(i)).hash(state) };
+            i += 1;
+        }
+    }
+}
+// (and of a wrapper's value. A range's and fmt::Error's, which std derives, have no impl here: their fields are
+// hashed in order, as a tuple's are)
+impl<P: Hash> Hash for Pin<P> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.pointer.hash(state);
+    }
+}
+impl<T: Hash> Hash for ManuallyDrop<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.__md_value.hash(state);
     }
 }
 

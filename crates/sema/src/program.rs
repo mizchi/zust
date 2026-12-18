@@ -2911,8 +2911,10 @@ impl Insts {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
-                        if n == "From" && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args) {
-                            return Some(format!("From<{}>", prog.tn(input)));
+                        if (n == "From" || n == "Extend" && tr.contains("::"))
+                            && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args)
+                        {
+                            return Some(format!("{n}<{}>", prog.tn(input)));
                         }
                         // Substitute array lengths as consts before displaying the bound's argument.
                         if n == "From" && tr.contains(';')
@@ -8774,6 +8776,56 @@ impl Program {
         }
     }
 
+    /// std's impls of comparison, hashing, Debug and Default for the prelude's collections and wrappers, as std bounds
+    /// them (the prelude's own impls of some ask nothing of the arguments): `BTreeMap<K, V>: Hash` when K and V are,
+    /// `HashMap<K, V>: Eq` when K is `Eq + Hash` and V is Eq, `Range<T>: Hash` when T is, `Cell<T>: Ord` when T is
+    /// `Ord + Copy`, `Rc<T>: Default` when T is. None for the program's types and the pairs this does not cover
+    fn std_holder_impl(&self, sid: u32, tr: &str) -> Option<bool> {
+        if !matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default") {
+            return None;
+        }
+        let base = self.base_of(sid);
+        if !self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+            return None;
+        }
+        let args = &self.structs[sid as usize].args;
+        let first = |tr: &str| args.first().is_some_and(|&a| self.implements(a, tr));
+        let cmp = matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord");
+        let holds = match self.structs[base as usize].name.as_str() {
+            "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList" if cmp || tr == "Hash" => args.iter().all(|&a| self.implements(a, tr)),
+            // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq +
+            // Hash)
+            "HashMap" if matches!(tr, "PartialEq" | "Eq") => {
+                first("Eq") && first("Hash") && args.get(1).is_some_and(|&v| self.implements(v, tr))
+            }
+            "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash"),
+            "Range" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug" | "Default") => first(tr),
+            "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
+            "Pin" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
+            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
+            "__FmtError" => true,
+            "RefCell" if cmp || tr == "Default" => first(tr),
+            // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
+            "Cell" if cmp => first(tr) && first("Copy"),
+            "Reverse" if tr == "Default" => first(tr),
+            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default)
+            "Rc" | "Arc" if tr == "Default" => first(tr),
+            "__CowStr" | "CString" if tr == "Default" => true,
+            _ => return None,
+        };
+        // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
+        // A range and fmt::Error have none: hashes_by_fields)
+        Some(holds && (tr != "Hash" || self.hashes_by_fields(sid) || self.impls.contains(&(base, tr.to_string()))))
+    }
+
+    /// Whether the struct is one of the prelude's std types whose Hash std derives and the prelude has no impl for:
+    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion) and fmt::Error (by nothing). acg
+    /// hashes one's fields in order at a `.hash()`, as a tuple's
+    pub fn hashes_by_fields(&self, sid: u32) -> bool {
+        let base = self.base_of(sid);
+        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "__FmtError")
+    }
+
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
@@ -9277,7 +9329,12 @@ impl Program {
             }
             // (an impl for the struct, whose self type t matches and whose bounds t's arguments meet: `impl<T: Bar> Foo
             // for W<T>` is not for W<u8> without `impl Bar for u8`, `impl Foo for W<i32>` is not for W<u8> (issue #2))
-            Ty::Struct(sid) => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
+            // (std's impls for the prelude's collections and wrappers first: the prelude's own Hash impls of them do not
+            // ask their bounds of the arguments, `BTreeMap<u8, f64>` is no Hash)
+            Ty::Struct(sid) => match self.std_holder_impl(sid, tr) {
+                Some(holds) => holds,
+                None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
+            },
             // (arrays / slices: comparison, Debug and Hash when the element implements them)
             Ty::Array(e, _) => {
                 tr == "Sized"
@@ -9329,7 +9386,8 @@ impl Program {
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
                 None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
             },
-            Ty::Ref(_, Ty::Slice(_)) if tr == "Default" => true,
+            // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
+            Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
             Ty::Ref(false, Ty::Slice(_)) if self.ref_slice_traits.contains(tr) => true,
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
@@ -9341,6 +9399,8 @@ impl Program {
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
             }
+            // (raw pointers order and format by their address, and a thin one defaults to null)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
@@ -11841,7 +11901,7 @@ impl Program {
             let mut owners = bounds.iter().filter_map(|bound| bound_projection_owner(self, base, bound, member));
             if let Some((owner, args)) = owners.next()
                 && args.is_empty() && owners.all(|other| other.0 == owner && other.1.is_empty())
-                && self.tdb.future_projection_pattern(&owner, member).is_some()
+                && self.tdb.result_projection_pattern(&owner, member).is_some()
             {
                 let name = format!("{}{owner}:{member}", crate::ast_types::TRAIT_ASSOC);
                 return Ok(Ty::Assoc(intern_assoc(AssocTy { base: Ty::Param(index as u8), name })));
@@ -12077,7 +12137,7 @@ impl Program {
                     // `Owned` too, which also has a built-in impl.
                     let name = match tr {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
-                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.future_projection_pattern(tr, n).is_some())
+                            || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.result_projection_pattern(tr, n).is_some())
                             || n == "Iter" && matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs")
                             || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
                                 && !self.user_traits.contains(tr)
@@ -18523,7 +18583,14 @@ impl Program {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
                 relaxed_bound(b)
                     || self.implements(*a, b)
-                    || inst().and_then(|(gn, args)| crate::traits::instantiate_bound(self, b, &gn, &args)).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
+                    || inst().and_then(|(gn, args)| {
+                        if b.strip_prefix("Extend").is_some_and(|tail| tail.trim_start().starts_with('<') && tail.contains("::"))
+                            && let Some(input) = self.projection_bound_input(sg, b, &gn, &args)
+                        {
+                            return Some(format!("Extend<{}>", self.tn(input)));
+                        }
+                        crate::traits::instantiate_bound(self, b, &gn, &args)
+                    }).is_some_and(|ib| ib != *b && self.implements(*a, &ib))
             }),
             _ => true,
         })
@@ -19820,7 +19887,16 @@ impl Program {
             let ty = self.subst(ty, arguments);
             (!self.has_param(ty) && !self.mentions_assoc(ty)).then_some(ty)
         }).collect::<Option<Vec<_>>>()?;
-        self.unique_assoc_of_targs(*arguments.get(index)?, &owner, &values, member)
+        let receiver = *arguments.get(index)?;
+        self.unique_assoc_of_targs(receiver, &owner, &values, member).or_else(|| {
+            if values.is_empty() && matches!(member.as_str(), "Ok" | "Error")
+                && !self.has_param(receiver) && !self.names_placeholder(receiver, 0)
+            {
+                self.tdb.infer_result_projection(self, receiver, &owner, member)
+            } else {
+                None
+            }
+        })
     }
 
     /// The associated type name of concrete type t (u32 for `impl Iterator for Counter { type Item = u32; }`)
@@ -20314,6 +20390,12 @@ impl Program {
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
         if self.tdb.user.contains(tr) {
+            if matches!(name, "Ok" | "Error") && args.is_none_or(<[Ty]>::is_empty)
+                && !self.has_param(t) && !self.names_placeholder(t, 0)
+                && let Some(value) = self.tdb.infer_result_projection(self, t, tr, name)
+            {
+                return Some(value);
+            }
             return self.tdb.normalize_open_projection(self, t, name, tr, args);
         }
         if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
@@ -20632,7 +20714,12 @@ impl Program {
                         return Some(v);
                     }
                     let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
-                        (a.trait_name == "Future" && name == "Output").then_some("Future")
+                        if a.trait_name == "Future" && name == "Output" {
+                            return Some("Future");
+                        }
+                        (matches!(name, "Ok" | "Error")
+                            && self.tdb.result_projection_pattern(&a.trait_name, name).is_some())
+                            .then_some(a.trait_name.as_str())
                     });
                     if let Some(tr) = owner.filter(|&tr| tr == a.trait_name)
                         && let Some(value) = self.infer_open_associated_type(t, name, tr, None)
@@ -23038,6 +23125,11 @@ impl Program {
     fn prelude_adt_covariant(&self, base: u32, prelude_from: u32) -> Option<bool> {
         self.struct_item.get(base as usize).filter(|&&i| i >= prelude_from)?;
         Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
+    }
+
+    /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
+    pub fn is_prelude_struct(&self, sid: u32) -> bool {
+        self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)

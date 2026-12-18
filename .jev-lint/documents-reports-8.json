@@ -249,12 +249,28 @@
       "path": "docs/ja/reports/2026-12-16-26-trait-check-209.md",
       "role": "historical"
     },
+    "docs_reports_2026-12-17-01-registry-data-in-the-store.en": {
+      "path": "docs/reports/2026-12-17-01-registry-data-in-the-store.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-01-registry-data-in-the-store.ja": {
+      "path": "docs/ja/reports/2026-12-17-01-registry-data-in-the-store.md",
+      "role": "historical"
+    },
     "docs_reports_2026-12-17-01-trait-check-210.en": {
       "path": "docs/reports/2026-12-17-01-trait-check-210.md",
       "role": "historical"
     },
     "docs_reports_2026-12-17-01-trait-check-210.ja": {
       "path": "docs/ja/reports/2026-12-17-01-trait-check-210.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-02-trait-check-211.en": {
+      "path": "docs/reports/2026-12-17-02-trait-check-211.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-02-trait-check-211.ja": {
+      "path": "docs/ja/reports/2026-12-17-02-trait-check-211.md",
       "role": "historical"
     }
   },
@@ -601,6 +617,17 @@
       }
     },
     {
+      "id": "docs_reports_2026-12-17-01-registry-data-in-the-store",
+      "topic": "The Japanese file docs/ja/reports/2026-12-17-01-registry-data-in-the-store.md is a faithful translation of docs/reports/2026-12-17-01-registry-data-in-the-store.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-17-01-registry-data-in-the-store.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-17-01-registry-data-in-the-store.ja"
+      }
+    },
+    {
       "id": "docs_reports_2026-12-17-01-trait-check-210",
       "topic": "The Japanese file docs/ja/reports/2026-12-17-01-trait-check-210.md is a faithful translation of docs/reports/2026-12-17-01-trait-check-210.md",
       "mode": "translation",
@@ -609,6 +636,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-17-01-trait-check-210.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-17-02-trait-check-211",
+      "topic": "The Japanese file docs/ja/reports/2026-12-17-02-trait-check-211.md is a faithful translation of docs/reports/2026-12-17-02-trait-check-211.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-17-02-trait-check-211.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-17-02-trait-check-211.ja"
       }
     }
   ]
