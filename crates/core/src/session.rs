@@ -2325,11 +2325,11 @@ impl Session {
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         // (the fingerprints of the summaries read from the cache, by their bytes (iface_fp))
         let mut bytes_fp: Vec<Option<u64>> = vec![None; items.len()];
-        // Only original source items can belong to dependencies. The constant
-        // probes added after user_src contain initializers from this crate.
+        // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
+        // checks of an item's own code skip them, their own builds having checked them)
         let ext_items: Vec<bool> = {
             let ol = self.ctx.own_lines as usize;
-            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user_src && !own_line(&marks, ol, it.line)).collect()
+            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect()
         };
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
             items.iter().map(|it| {
@@ -4420,6 +4420,8 @@ impl Session {
         prog.deny_trivial_casts = deny_trivial_casts;
         if deny_trivial_casts != (false, false) && own_lines != 0 {
             prog.cast_lint_dependency_items.clone_from(&ext_items);
+            // These probes contain this crate's initializers on synthetic lines.
+            prog.cast_lint_dependency_items[user_src..user].fill(false);
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
@@ -26013,8 +26015,14 @@ impl Session {
             Some(a.items[ii as usize].hash)
         };
         let n = a.prog.names.len();
+        let cast_probe_prefix = (a.prog.deny_trivial_casts != (false, false) && !self.const_lines.is_empty())
+            .then_some(self.const_fn.as_str());
         let mut wave: Vec<u32> = (0..n)
-            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from) && !a.is_ext(i as u32))
+            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from))
+            .filter(|&i| !a.is_ext(i as u32) || cast_probe_prefix.is_some_and(|prefix| {
+                a.prog.names[i].strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok())
+                    .is_some_and(|index| index < self.const_lines.len())
+            }))
             .map(|i| i as u32)
             .collect();
         // (then, once: the program's generic fns nothing instantiated, with a placeholder type for each type
@@ -26123,7 +26131,8 @@ impl Session {
                                     // that has no size, which rustc rejects another way)
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
-                                    let m = e.find("cycle detected when const-evaluating")
+                                    let cast_lint = e.find("trivial cast:").or_else(|| e.find("trivial numeric cast:"));
+                                    let other_diagnostic = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find(": ").filter(|_| e.ends_with("(E0133)")).map(|at| at + 2))
@@ -26134,8 +26143,6 @@ impl Session {
                                         .or_else(|| e.find("`?` is not allowed in a constant"))
                                         .or_else(|| e.find("pointers cannot be cast to integers during const eval"))
                                         .or_else(|| e.find("pointers cannot be transmuted to integers during const eval"))
-                                        .or_else(|| e.find("trivial cast:"))
-                                        .or_else(|| e.find("trivial numeric cast:"))
                                         .or_else(|| e.find("casting `&").or_else(|| e.find("casting `*"))
                                             .filter(|&m| e[m..].ends_with("is invalid (E0606)")))
                                         .or_else(|| e.find("mismatched types").filter(|&m| {
@@ -26153,6 +26160,8 @@ impl Session {
                                     .or_else(|| e.find("literal out of range for"))
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
+                                    // Workspace probes added for cast lints can report unrelated synthetic type errors.
+                                    let m = cast_lint.or(other_diagnostic.filter(|_| !a.is_ext(id)));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
