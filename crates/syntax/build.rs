@@ -288,6 +288,19 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
     })
 }
 
+/// The gate of the Hash impl of one of std's collections and wrappers (prelude_impl_gate)
+fn hash_impl_gate(ty: &str) -> Option<&'static str> {
+    Some(match ty {
+        "VecDeque" => "__vecdeque_hash_impl",
+        "LinkedList" => "__linkedlist_hash_impl",
+        "BTreeMap" => "__btreemap_hash_impl",
+        "BTreeSet" => "__btreeset_hash_impl",
+        "Pin" => "__pin_hash_impl",
+        "ManuallyDrop" => "__manuallydrop_hash_impl",
+        _ => return None,
+    })
+}
+
 fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'a str>) -> Option<&'a str> {
     words.clear();
     words.extend(idents.iter().map(|&(a, b)| &src[a as usize..b as usize]));
@@ -356,6 +369,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
+        // (the Hash impls of std's collections and wrappers: only for a program that names the type, select_with_in's
+        // gate)
+        ["impl", .., "Hash", "for", ty, _] | ["impl", .., "Hash", "for", ty, _, _] if hash_impl_gate(ty).is_some() => hash_impl_gate(ty),
         ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
         ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),

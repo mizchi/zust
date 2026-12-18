@@ -1,0 +1,14 @@
+keys 1 1 1 true
+uniq 1 2
+map 20 [20, 21, 22]
+derived true
+vd Less Some(Less) true true
+ll Less Some(Less) true true
+bm Greater false Some(Greater)
+set {[1], [2], [3]}
+nan None
+cells Less Less Some(Greater)
+hm true false true
+hs true false true
+rc 0
+default 0 true "" 0
