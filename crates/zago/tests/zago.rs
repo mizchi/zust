@@ -2439,6 +2439,35 @@ fn check_takes_a_crate_whose_used_interface_is_unchanged_as_fresh() {
 }
 
 #[test]
+fn include_call_over_lines_rebuilds_a_crate_whose_text_is_the_same() {
+    // (`include!(\n"g.rs"\n)` in place of `include!("g.rs")` (#2167): the code is laid out as before, but the lines after
+    // the call are later ones. A panic's location (the .fp and the .fp2) and `line!()` (the expansion) are then those
+    // a build from nothing finds, not those of the object built before)
+    let sc = Scratch::new("include-lines");
+    let d = sc.0.clone();
+    sc.write(&[
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n"),
+        ("app/src/g.rs", "const G: u32 = 7;\n"),
+        ("app/src/main.rs", "include!(\"g.rs\");\nfn main() {\n    if G == 7 {\n        panic!(\"boom\");\n    }\n}\n"),
+    ]);
+    let m = d.join("app/Cargo.toml");
+    let t = d.join("t");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &t);
+    assert!(ok, "{err}");
+    let (ok, _, err) = zago(&["run"], &m, &t);
+    assert!(!ok && err.contains("panicked at src/main.rs:4:9"), "{err}");
+    sc.write(&[("app/src/main.rs", "include!(\n    \"g.rs\"\n);\nfn main() {\n    if G == 7 {\n        panic!(\"boom\");\n    }\n}\n")]);
+    let (ok, _, err) = zago(&["run"], &m, &t);
+    assert!(!ok && err.contains("panicked at src/main.rs:6:9"), "{err}");
+    sc.write(&[("app/src/main.rs", "include!(\n    \"g.rs\"\n);\nfn main() {\n    println!(\"{} {}\", G, line!());\n}\n")]);
+    let (ok, out, err) = zago(&["run"], &m, &t);
+    assert!(ok && out == "7 5\n", "{out}{err}");
+    sc.write(&[("app/src/main.rs", "include!(\"g.rs\");\nfn main() {\n    println!(\"{} {}\", G, line!());\n}\n")]);
+    let (ok, out, err) = zago(&["run"], &m, &t);
+    assert!(ok && out == "7 3\n", "{out}{err}");
+}
+
+#[test]
 fn check_goes_on_past_a_crate_the_plan_cannot_take() {
     // (without the proc-macro server: a crate that uses a stub's attribute, or whose module tree the stubs' check
     // cannot read, is that crate's error, as one that cannot be expanded is; the crates that use it are not checked,

@@ -5009,7 +5009,8 @@ fn expand_with_alias_hint(
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src)
-        && cfg.is_none_or(|cfg| cfg.source_files.is_none() && (cfg.crate_name.is_none() || !src.contains("module_path")))
+        && cfg.is_none_or(|cfg| cfg.source_files.is_none() && cfg.source_lines.is_empty()
+            && (cfg.crate_name.is_none() || !src.contains("module_path")))
     {
         return Ok((None, true));
     }
@@ -5079,10 +5080,13 @@ fn expand_joined(
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
     let builtin_reexports = cfg.map_or(&[][..], |cfg| &cfg.builtin_reexports);
     let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
+    let src_lines = SourceLines { source: src, newlines: std::cell::OnceCell::new() };
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
     let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
         || builtin_reexports.iter().any(|(_, builtin)| *builtin == ReexportedBuiltinMacro::ModulePath));
-    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
+    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
+        && !track_module_path
+    {
         return Ok((None, true));
     }
     let edition = cfg.map(|c| c.edition).filter(|&e| e != 0).unwrap_or(2021);
@@ -5205,7 +5209,9 @@ fn expand_joined(
             }
         }
     }
-    if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() && !track_module_path {
+    if macros.is_empty() && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
+        && !track_module_path
+    {
         return Ok((Some(text), may_have_std_aliases));
     }
     // Item macros expanded above may have emitted env! before the first round.
@@ -5291,7 +5297,9 @@ fn expand_joined(
         if pm_done && !has_pin_module {
             has_pin_module = may_use_pin_module(&text);
         }
-        let std_aliases = if has_pin_module || track_module_path || may_have_std_aliases && (origins.track_file || may_import_as_stringify(&text)) {
+        let std_aliases = if has_pin_module || track_module_path
+            || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty())
+        {
             standard_aliases_for_definitions(&text, &toks, &close, crate_module)
         } else {
             MacroAliases::default()
@@ -5458,7 +5466,7 @@ fn expand_joined(
             }
             if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some((start, filename)) = file_macro_expansion(
-                    src, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
+                    &src_lines, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
                     builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::File).map(|(start, _)| start),
                 )
             {
@@ -5466,8 +5474,17 @@ fn expand_joined(
                 i += 4;
                 continue;
             }
-            if close[i + 2] == i + 3 && let Some((start, ReexportedBuiltinMacro::Line)) = builtin_reexport {
-                let line = location_source_line(src, &origins, toks[start].1);
+            // (`line!()`: the line in the call's file, where the source's lines are not its files' (cfg::source_lines))
+            let line_call = match builtin_reexport {
+                Some((start, ReexportedBuiltinMacro::Line)) => Some(start),
+                // (not a `macro_rules!` a path names: `std::line!()` of a local `mod std`)
+                None if !source_lines.is_empty() && pm_bang.is_none() && rules.is_none() => {
+                    location_macro_start("line", &std_aliases, b, &toks, i, rules.is_none())
+                }
+                _ => None,
+            };
+            if close[i + 2] == i + 3 && let Some(start) = line_call {
+                let line = src_lines.line(&origins, toks[start].1);
                 if let Some(index) = source_lines.partition_point(|&(first, _)| first <= line).checked_sub(1) {
                     let (first, original) = source_lines[index];
                     reps.push((toks[start].1, toks[i + 3].2, format!("{}u32", original + line - first), Vec::new(), None));
@@ -5763,6 +5780,7 @@ fn expand_joined(
                 || aliases.module_macros.as_deref().is_some_and(|modules| modules.may_emit_call(&r.2))
                 || resolve_columns && r.2.contains("column")
                 || !source_files.is_empty() && may_use_file_macro(&r.2)
+                || !source_lines.is_empty() && may_use_line_macro(&r.2)
                 || track_module_path && r.2.contains("module_path")
                 || builtin_reexports.iter().any(|(path, _)| path.last().is_some_and(|leaf| r.2.contains(leaf.as_str())))
                 || matches!(r.2.as_str(), "::core::concat" | "::core::stringify")
@@ -5979,7 +5997,7 @@ fn builtin_reexport_call<'a>(
 /// Resolve a built-in file macro and map its expansion to the original invocation's file.
 #[cold]
 fn file_macro_expansion<'a>(
-    source: &str,
+    source: &SourceLines,
     files: &[(u32, String)],
     origins: &ExpansionOrigins,
     aliases: &MacroAliases<'a>,
@@ -5991,14 +6009,26 @@ fn file_macro_expansion<'a>(
 ) -> Option<(usize, String)> {
     let start = reexport.or_else(|| location_macro_start("file", aliases, text, tokens, call, no_rules))?;
     let offset = tokens[start].1;
-    let line = location_source_line(source, origins, offset);
+    let line = source.line(origins, offset);
     let index = files.partition_point(|(first, _)| *first <= line).checked_sub(1)?;
     let (_, filename) = &files[index];
     Some((offset, format!("{filename:?}")))
 }
 
-fn location_source_line(source: &str, origins: &ExpansionOrigins, offset: usize) -> u32 {
-    source.as_bytes()[..origins.source_offset(offset).min(source.len())].iter().filter(|&&byte| byte == b'\n').count() as u32 + 1
+/// The source before the edits, for the line of a location macro's call: its newlines are found once, at the first call
+struct SourceLines<'a> {
+    source: &'a str,
+    newlines: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl SourceLines<'_> {
+    fn line(&self, origins: &ExpansionOrigins, offset: usize) -> u32 {
+        let at = origins.source_offset(offset).min(self.source.len());
+        let newlines = self.newlines.get_or_init(|| {
+            self.source.bytes().enumerate().filter(|&(_, byte)| byte == b'\n').map(|(i, _)| i).collect()
+        });
+        newlines.partition_point(|&newline| newline < at) as u32 + 1
+    }
 }
 
 /// The first token of a direct or imported standard location macro invocation.
@@ -6998,7 +7028,13 @@ pub fn lower_std_macro_aliases_with_spans(
 /// Check for a direct `file!` call or an import that gives it another name.
 #[inline]
 pub fn may_use_file_macro(src: &str) -> bool {
-    src.contains("file") && contains_file_macro_token(src)
+    src.contains("file") && contains_macro_token(src, "file")
+}
+
+/// Check for a direct `line!` call or an import that gives it another name.
+#[inline]
+pub fn may_use_line_macro(src: &str) -> bool {
+    src.contains("line") && contains_macro_token(src, "line")
 }
 
 /// An explicit crate name overrides the standalone source file's stem.
@@ -7017,12 +7053,12 @@ pub fn crate_name_attribute(src: &str) -> Option<&str> {
 }
 
 #[cold]
-fn contains_file_macro_token(src: &str) -> bool {
-    memchr::memmem::find_iter(src.as_bytes(), b"file").map(|at| (at, "file")).any(|(at, name)| {
+fn contains_macro_token(src: &str, macro_name: &str) -> bool {
+    memchr::memmem::find_iter(src.as_bytes(), macro_name.as_bytes()).any(|at| {
         if at > 0 && (src.as_bytes()[at - 1].is_ascii_alphanumeric() || src.as_bytes()[at - 1] == b'_') {
             return false;
         }
-        let tail = crate::cfg::trim_trivia(&src[at + name.len()..]);
+        let tail = crate::cfg::trim_trivia(&src[at + macro_name.len()..]);
         tail.starts_with('!') || tail.strip_prefix("as").is_some_and(|rest| {
             rest.as_bytes().first().is_some_and(|c| c.is_ascii_whitespace() || *c == b'/')
         })
@@ -7197,20 +7233,42 @@ fn str_literal(s: &str) -> String {
     out
 }
 
-/// `include_str!("path")` / `include_bytes!("path")` (path は文字列リテラル、`dir` からの相対) を、ファイルの中身の
-/// リテラル (改行などはエスケープして 1 行に収める: 後ろの行番号を変えない) に置き換える。無ければ None
+/// Where the code `include!` pasted is in the text it expanded: from line `segs[k].0` of that text on, the lines are
+/// those of file `segs[k].1` from its line `segs[k].2` (file 0: the file the text is of; k > 0: `files[k - 1]`, a
+/// path from that file's directory, as the include wrote it). Before the first, the file's own lines from 1
+#[derive(Clone, Debug, Default)]
+pub struct IncludeLines {
+    pub files: Vec<std::path::PathBuf>,
+    pub segs: Vec<(u32, u32, u32)>,
+}
+
+impl IncludeLines {
+    /// A line of the expanded text → (file, its line there)
+    pub fn locate(&self, line: u32) -> (u32, u32) {
+        match self.segs.partition_point(|s| s.0 <= line).checked_sub(1) {
+            Some(k) => (self.segs[k].1, self.segs[k].2 + (line - self.segs[k].0)),
+            None => (0, line),
+        }
+    }
+}
+
+/// `include!("path")` (the code, where the call is), `include_str!("path")` / `include_bytes!("path")` (path は文字列
+/// リテラル、`dir` からの相対) を、ファイルの中身のリテラル (改行などはエスケープして 1 行に収める: 後ろの行番号を変えない)
+/// に置き換える。無ければ None
 pub fn expand_includes(src: &str, dir: &std::path::Path) -> Result<Option<String>, String> {
-    expand_includes_with(src, dir, &|p| std::fs::read(p))
+    expand_includes_with(src, dir, &|p| std::fs::read(p), &mut IncludeLines::default())
 }
 
 /// [`expand_includes`], reading the included files with `read` (srcmap: an editor's unsaved documents in place of
-/// what is on disk)
-pub fn expand_includes_with(src: &str, dir: &std::path::Path, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>) -> Result<Option<String>, String> {
+/// what is on disk), and noting in `lines` where the code `include!` pasted is
+pub fn expand_includes_with(
+    src: &str, dir: &std::path::Path, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>, lines: &mut IncludeLines,
+) -> Result<Option<String>, String> {
     // (one look at the source for all three macros)
     if !src.contains("include") {
         return Ok(None);
     }
-    let code = expand_include_code(src, dir, 0, read)?;
+    let code = expand_include_code(src, dir, 0, read, lines)?;
     let src = code.as_deref().unwrap_or(src);
     if !src.contains("include_str!(") && !src.contains("include_bytes!(") {
         return Ok(code);
@@ -7279,7 +7337,11 @@ pub fn expand_includes_with(src: &str, dir: &std::path::Path, read: &dyn Fn(&std
             }
         }
         out.push('"');
+        // (a call written over several lines: its line breaks after the literal, so that the lines after it stay)
         let consumed = end_abs - (src.len() - rest.len());
+        for _ in 0..rest[i..consumed].matches('\n').count() {
+            out.push('\n');
+        }
         rest = &rest[consumed..];
         changed = true;
     }
@@ -7315,23 +7377,33 @@ fn include_path(after: &str) -> Option<(String, &str)> {
 }
 
 /// Expand `include!("file.rs")` in place. Items consume the invocation's semicolon, while expressions keep it.
-fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>) -> Result<Option<String>, String> {
+/// The code starts a line of its own, so that its lines and columns are its file's, and what follows the call goes on
+/// a line after it at the column it was at; `lines` notes where each is
+fn expand_include_code(
+    src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>, lines: &mut IncludeLines,
+) -> Result<Option<String>, String> {
     if !src.contains("include!(") {
         return Ok(None);
     }
     if depth > 32 {
         return Err("include! nests too deep".into());
     }
+    let newlines = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as u32;
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
     let mut changed = false;
+    // (the line `out` ends on, and the line `src[at..]` starts on)
+    let (mut out_line, mut src_line) = (1, 1);
     while let Some(k) = src[at..].find("include!(") {
         let i = at + k;
         let line_start = src[..i].rfind('\n').map(|k| k + 1).unwrap_or(0);
         let skip = src[line_start..i].contains("//") || src[..i].ends_with(|c: char| c == '"' || c == '_' || c == ':' || c.is_alphanumeric());
         let parsed = (!skip).then(|| include_path(&src[i + "include!(".len()..])).flatten();
         let Some((p, tail)) = parsed else {
+            let n = newlines(&src[at..i + "include!(".len()]);
             out.push_str(&src[at..i + "include!(".len()]);
+            out_line += n;
+            src_line += n;
             at = i + "include!(".len();
             continue;
         };
@@ -7340,14 +7412,15 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
             .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
             .map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
         // (a `#!` line that is not an inner attribute is a shebang: dropped where items go (outside any braces),
-        // kept, as rustc does, in an expression or a statement)
+        // kept, as rustc does, in an expression or a statement. Its line break stays, for the lines after it)
         let top = src[..i].bytes().fold(0i32, |d, b| d + (b == b'{') as i32 - (b == b'}') as i32) == 0;
         let code = match code.strip_prefix("#!") {
-            Some(r) if top && !r.trim_start().starts_with('[') => r.split_once('\n').map(|x| x.1).unwrap_or("").to_string(),
+            Some(r) if top && !r.trim_start().starts_with('[') => r.find('\n').map_or(String::new(), |e| r[e..].to_string()),
             _ => code,
         };
         let sub = dir.join(&p);
-        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read)? {
+        let mut nested = IncludeLines::default();
+        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)? {
             Some(c) => c,
             None => code,
         };
@@ -7373,22 +7446,45 @@ fn expand_include_code(src: &str, dir: &std::path::Path, depth: u32, read: &dyn 
         };
         let end = src.len() - tail.len();
         let stmt = tail.trim_start().starts_with(';') && crate::parse::parse_expr(&code).is_err();
+        let n = newlines(&src[at..i]);
         out.push_str(&src[at..i]);
-        if stmt {
-            out.push_str(&code);
-            out.push('\n');
-            at = end + tail.find(';').unwrap() + 1;
+        out_line += n;
+        src_line += n;
+        // (items where only the indentation is before them take the call's line; else the code starts the next)
+        if stmt && line_start >= at && src[line_start..i].bytes().all(|c| c == b' ' || c == b'\t') {
+            out.truncate(out.len() - (i - line_start));
         } else {
-            let code = code.trim();
-            out.push('(');
-            out.push_str(code);
-            // A trailing line comment in the included file must end before the closing delimiter.
-            if code.lines().last().is_some_and(|line| line.contains("//")) {
-                out.push('\n');
-            }
-            out.push(')');
-            at = end;
+            out.push_str(if stmt { "\n" } else { "(\n" });
+            out_line += 1;
         }
+        let file = lines.files.len() as u32 + 1;
+        lines.files.push(std::path::PathBuf::from(&p));
+        lines.segs.push((out_line, file, 1));
+        // (and the files it included, beside it)
+        let beside = std::path::Path::new(&p).parent().unwrap_or(std::path::Path::new(""));
+        lines.files.extend(nested.files.iter().map(|f| beside.join(f)));
+        lines.segs.extend(nested.segs.iter().map(|&(l, f, first)| (out_line + l - 1, file + f, first)));
+        out.push_str(&code);
+        out_line += newlines(&code);
+        // (a trailing line comment in the included file ends before what follows)
+        if !code.ends_with('\n') {
+            out.push('\n');
+            out_line += 1;
+        }
+        // (what follows the call: an item's after its `;`, an expression's from its `)`, which closes the code)
+        let resume = if stmt { end + tail.find(';').unwrap() + 1 } else { end };
+        let column_at = if stmt { resume } else { end - 1 };
+        src_line += newlines(&src[i..resume]);
+        lines.segs.push((out_line, 0, src_line));
+        let rest = &src[resume..];
+        if !stmt || !rest[..rest.find('\n').unwrap_or(rest.len())].trim().is_empty() {
+            let column = src[..column_at].rfind('\n').map_or(0, |k| k + 1);
+            out.extend(std::iter::repeat_n(' ', src[column..column_at].chars().count()));
+        }
+        if !stmt {
+            out.push(')');
+        }
+        at = resume;
         changed = true;
     }
     out.push_str(&src[at..]);
@@ -7474,10 +7570,67 @@ const VALUE: V = include!("value.rs");
             "value.rs" => Ok(b"V { n: 12 } // generated\n".to_vec()),
             _ => unreachable!(),
         };
-        let expanded = expand_includes_with(source, std::path::Path::new(""), &read).unwrap().unwrap();
+        let mut lines = IncludeLines::default();
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read, &mut lines).unwrap().unwrap();
         assert!(expanded.starts_with("struct V { n: u8 }\n"));
-        assert!(expanded.contains("const VALUE: V = (V { n: 12 } // generated"));
-        assert!(expanded.contains("\n);"));
+        assert!(expanded.contains("const VALUE: V = (\nV { n: 12 } // generated\n"));
+        // (the `)` and the `;` at their columns, on a line after the code)
+        let call = "const VALUE: V = include!(\"value.rs\"";
+        assert!(expanded.ends_with(&format!("\n{});\n", " ".repeat(call.len()))), "{expanded:?}");
+        assert_eq!(lines.files, [std::path::Path::new("items.rs"), std::path::Path::new("value.rs")]);
+        assert_eq!(lines.segs, [(1, 1, 1), (2, 0, 1), (4, 2, 1), (5, 0, 2)]);
+    }
+
+    /// The lines and columns of the code `include!` puts in are its file's, and those after the call the including
+    /// file's: an item after indentation takes the call's line, one after other code and an expression start the next;
+    /// what follows the call keeps its column. A file the included code includes is beside it, and a call written over
+    /// several lines keeps its lines
+    #[test]
+    fn included_code_keeps_its_lines_and_columns() {
+        let read = |path: &std::path::Path| match path.to_str().unwrap() {
+            "consts.rs" => Ok(b"pub const A: u32 = 1;\n// two\n".to_vec()),
+            "d/outer.rs" => Ok(b"// outer\n    include!(\"inner.rs\");\nconst O: u8 = 0;\n".to_vec()),
+            "d/inner.rs" => Ok(b"const I: u8 = 0;".to_vec()),
+            "e.rs" => Ok(b"{\n    1u32\n}\n".to_vec()),
+            "s.txt" => Ok(b"text\n".to_vec()),
+            other => unreachable!("{other}"),
+        };
+        let source = "mod m {\n    include!(\"consts.rs\");\n}\nmod n { include!(\"consts.rs\"); const B: u8 = 0; }\ninclude!(\"d/outer.rs\");\nconst S: &str = include_str!(\n    \"s.txt\"\n);\nfn f() -> u32 { include!(\"e.rs\") + 1 }\n";
+        let mut lines = IncludeLines::default();
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read, &mut lines).unwrap().unwrap();
+        let want = [
+            "mod m {",
+            "pub const A: u32 = 1;",
+            "// two",
+            "",
+            "}",
+            "mod n { ",
+            "pub const A: u32 = 1;",
+            "// two",
+            "                               const B: u8 = 0; }",
+            "// outer",
+            "const I: u8 = 0;",
+            "",
+            "const O: u8 = 0;",
+            "",
+            "const S: &str = \"text\\n\"",
+            "",
+            ";",
+            "fn f() -> u32 { (",
+            "{",
+            "    1u32",
+            "}",
+            "                               ) + 1 }",
+            "",
+        ];
+        assert_eq!(expanded.split('\n').collect::<Vec<_>>(), want);
+        assert_eq!(lines.files, ["consts.rs", "consts.rs", "d/outer.rs", "d/inner.rs", "e.rs"].map(std::path::PathBuf::from));
+        // (the lines of `want` → (file, line): 0 the source, k lines.files[k - 1])
+        let located: Vec<_> = (1..=want.len() as u32).map(|l| lines.locate(l)).collect();
+        assert_eq!(located, [
+            (0, 1), (1, 1), (1, 2), (0, 2), (0, 3), (0, 4), (2, 1), (2, 2), (0, 4), (3, 1), (4, 1), (3, 2), (3, 3),
+            (0, 5), (0, 6), (0, 7), (0, 8), (0, 9), (5, 1), (5, 2), (5, 3), (0, 9), (0, 10),
+        ]);
     }
 
     #[test]
@@ -8339,3 +8492,6 @@ fn main() {
         }
     }
 }
+
+#[path = "macros_penc.rs"]
+mod penc_impl;
