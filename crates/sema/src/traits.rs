@@ -1516,7 +1516,15 @@ impl TraitDb {
             });
             if let Some((u, owner)) = value {
                 if u != x && !p.has_param(x) {
-                    return Some((owner.projection(p, t, n), u, x));
+                    // (the trait's arguments as written: `<Vec<T> as Tr<u8>>::A` of `Tr<u8, A = u16>`)
+                    let proj = match (&owner, args.as_deref()) {
+                        (BindingOwner::Written(tr), Some(a)) if !a.is_empty() => {
+                            let a: Vec<String> = a.iter().map(|&ty| p.tn(ty)).collect();
+                            format!("<{} as {tr}<{}>>::{n}", p.tn(t), a.join(", "))
+                        }
+                        _ => owner.projection(p, t, n),
+                    };
+                    return Some((proj, u, x));
                 }
             }
         }
