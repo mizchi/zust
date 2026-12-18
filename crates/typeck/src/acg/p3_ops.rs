@@ -73,6 +73,8 @@ fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
     }
 }
 
+pub(super) const NON_CONST_REF_EQ: &str = "cannot call non-const comparison operator in constant functions (E0015)";
+
 impl Cx<'_> {
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
@@ -1044,7 +1046,7 @@ impl Cx<'_> {
             })
         {
             if self.user_code && self.const_fn {
-                return err(self.op_pos(e), "cannot call a non-const comparison operator in constant functions (E0015)");
+                return err(self.op_pos(e), NON_CONST_REF_EQ);
             }
             return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
         }
