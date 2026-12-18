@@ -26,7 +26,22 @@
   ["fix", "fix", "the error taken out again: the build that follows"],
   ["check", "check", "zago check against cargo check, after an edit of a body"],
   ["test", "test", "zago test against cargo test, after an edit of a body"],
-  ["revert", "revert", "the files back as they were after two edits: the build that follows"]
+  ["revert", "revert", "the files back as they were after two edits: the build that follows"],
+  ["edit-mod", "mod", "a line in the body of a function in another module (or another crate of the workspace)"],
+  ["error-mod", "error-mod", "a type error in that function: the time until the build fails"],
+  ["fix-mod", "fix-mod", "that error taken out again: the build that follows"],
+  ["check-mod", "check-mod", "zago check against cargo check, after an edit in another module"],
+  ["check-field", "check-field", "zago check against cargo check, after a field added to a struct"],
+  ["check-build", "check-build", "zago check against cargo check, of the sources a build has just built"],
+  ["rename", "rename", "a public function renamed, and its calls in another file"],
+  ["derive-add", "derive", "a derive added to a type"],
+  ["feature-on", "feature-on", "a feature of a dependency turned on in a Cargo.toml (both configurations built before)"],
+  ["feature-off", "feature-off", "that feature turned off again"],
+  ["test-after-build", "test↔build", "a test run after a build, with a dev-dependency that turns on a feature of a crate both use"],
+  ["build-after-test", "build↔test", "the build after that test run"],
+  ["edit-pm", "proc-macro", "a line in the body of the workspace's own proc-macro"],
+  ["build-lib", "lib alone", "an edit in the workspace's library, built alone (--manifest-path, as -p would)"],
+  ["build-all", "lib, app", "the app's build after the library's alone"]
  ],
  "groups": [
   {"key": "libs", "label": "Libraries", "what": "as path dependencies of a small app, every edit inside the library (bench/scenarios.py)"},
@@ -42,6 +57,7 @@
   {"key": "derive", "group": "apps", "sub": "8 crates"},
   {"key": "async", "group": "apps", "sub": "14 crates"},
   {"key": "service", "group": "apps", "sub": "26 crates"},
+  {"key": "workspace", "group": "apps", "sub": "28 crates"},
   {"key": "gen1000", "group": "gen", "sub": "1000 functions"},
   {"key": "gen5000", "group": "gen", "sub": "5000 functions"},
   {"key": "deps", "group": "gen", "sub": "56 crates"}
