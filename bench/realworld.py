@@ -62,7 +62,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bench"))
-from ci_bench import VG_ENV  # noqa: E402
+from ci_bench import CACHEGRIND, VG_ENV  # noqa: E402
 
 APPS_DIR = os.path.join(ROOT, "cratebench/realworld/apps")
 ZAGO = os.environ.get("ZAGO") or os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), "release/zago")
@@ -157,7 +157,7 @@ def instructions(cmd, cwd):
     count of its parent's work before the fork too (the builds here run with -j 1, which forks none)"""
     logs = tempfile.mkdtemp(prefix="realworld-vg-")
     try:
-        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--trace-children=yes",
+        p = subprocess.run([*CACHEGRIND, "--trace-children=yes",
                             "--cachegrind-out-file=/dev/null", f"--log-file={logs}/%p", *cmd],
                            capture_output=True, text=True, cwd=cwd, env=clean_env(VG_ENV))
         if p.returncode != 0:

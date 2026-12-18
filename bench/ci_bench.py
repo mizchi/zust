@@ -34,12 +34,19 @@ def run_measured(cmd, cwd=ROOT):
 # Without `rep movsb` the same zustc counts within ±0.01% whatever the environment)
 VG_ENV = {"GLIBC_TUNABLES": "glibc.cpu.x86_rep_movsb_threshold=1000000000"}
 
+# (valgrind runs one thread at a time. By default the next to run is whichever thread takes its lock first, so how far
+# zustc's background threads get (prefetch_summaries, drop_aside, prep_spec's speculative split) before the main
+# thread ends was up to the scheduler: the same edit build of a cratebench crate moved by up to 2% from run to run,
+# and the crates edit KPI by 0.8% (#2233). --fair-sched=yes hands the lock over in the order the threads ask for it:
+# the same build counts the same in every run)
+CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--fair-sched=yes"]
+
 
 def instructions(cmd, cwd=ROOT, env=None):
-    """The instruction count (millions) counted with valgrind (cachegrind, no cache simulation) of the command's own
-    process. Child processes are not counted: the linker (exec'd, so not traced), and the workers a parallel build
-    forks, which valgrind does trace and reports each before the command's own count"""
-    p = subprocess.Popen(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", *cmd],
+    """The instruction count (millions) counted with valgrind (CACHEGRIND: cachegrind, no cache simulation, threads in a
+    fixed order) of the command's own process. Child processes are not counted: the linker (exec'd, so not traced), and
+    the workers a parallel build forks, which valgrind does trace and reports each before the command's own count"""
+    p = subprocess.Popen([*CACHEGRIND, "--cachegrind-out-file=/dev/null", *cmd],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
                          env={**os.environ, **VG_ENV, **(env or {})})
     _, err = p.communicate()
