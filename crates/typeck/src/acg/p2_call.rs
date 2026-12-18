@@ -13219,7 +13219,10 @@ impl Cx<'_> {
             // (the `Local` sources below). serde's `T::deserialize(&mut de)` of `fn deserialize<D: Deserializer<'de>>(d:
             // D) -> Result<Self, D::Error>` for a `T` that borrows from the input ('de, held by de), then `de.end()`)
             let param_apart = || !ref_self && matches!(pt, Ty::Param(k) if !self.prog.ret_names_param(id, k));
-            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || param_apart()) && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
+            let ranked_argument = || self.bound_call != 0 && !ref_self && i + skip == 1 && matches!(pt, Ty::Param(_))
+                && matches!(strip_paren(a), Expr::Ref(false, _)) && self.bk_hrtb_argument_apart(id).is_some();
+            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || param_apart() || ranked_argument())
+                && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
             // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
             let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
             // (a call's result passed for a reference: the loans it holds live until the call too, as a `&x`
@@ -15169,8 +15172,15 @@ impl Cx<'_> {
                     Some(Ty::Struct(sid)) => sid,
                     _ => return None,
                 };
-                let id = self.prog.method(sid, m)?;
-                self.declared_ret(id)
+                if let Some(id) = self.prog.method(sid, m) {
+                    return self.declared_ret(id);
+                }
+                if !generic_args.is_empty() || !arguments.is_empty() || !self.prog.is_prelude_pin(sid) {
+                    return None;
+                }
+                // A pin projection returns a struct that carries the generic
+                // arguments written on the caller's pinned receiver.
+                self.generic_pinned_method_result(self.gen_ty(r, depth + 1)?, m)
             }
             Expr::Field(b, f, _) => {
                 // (a field of a struct with no type parameters, however the struct was reached: its declared type)
@@ -15266,6 +15276,33 @@ impl Cx<'_> {
             result = Some(ty);
         }
         result
+    }
+
+    #[cold]
+    fn generic_pinned_method_result(&self, receiver: Ty, method: &str) -> Option<Ty> {
+        let prog = self.prog;
+        let (_, Ty::Struct(owner)) = prog.pinned_reference(receiver)? else { return None };
+        let id = prog.self_method_of(owner, method)?;
+        let signature = &prog.sigs[id as usize];
+        let [parameter] = signature.params.as_slice() else { return None };
+        if signature.impl_trait.is_some() || signature.trait_of.is_some()
+            || prog.overloads.contains_key(&prog.names[id as usize]) || !matches!(signature.ret, Ty::Struct(_))
+        {
+            return None;
+        }
+        // Exact matching skips identical nominal types, whose type parameters
+        // already stand for the same indices in the caller.
+        if *parameter == receiver
+            && (0..signature.generics.len()).all(|index| param_in(prog, *parameter, index as u8))
+        {
+            return Some(signature.ret);
+        }
+        let mut solution = vec![None; signature.generics.len()];
+        if !prog.match_ty_exact(*parameter, receiver, &mut solution) {
+            return None;
+        }
+        let arguments: Vec<_> = solution.into_iter().collect::<Option<_>>()?;
+        Some(prog.subst(signature.ret, &arguments))
     }
 
     /// gen_ty of a call of fn id: OPAQUE for an opaque result type, the declared type when it names no type parameter
