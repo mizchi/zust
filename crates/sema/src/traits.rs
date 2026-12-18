@@ -701,6 +701,7 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)
 pub fn display_name(s: &str) -> String {
     let s = s.replace("__u_", "").replace('#', "");
+    let s = unrenamed_prelude_names(&s);
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -725,6 +726,26 @@ pub fn display_name(s: &str) -> String {
         i += 1;
     }
     hide_default_hasher(&out)
+}
+
+/// The prelude's types renamed beside a program's own of the name shown as std names them: `__p_LinkedList<f64>` as
+/// `LinkedList<f64>` (a word that starts with `__p_` and names no such type is kept)
+pub fn unrenamed_prelude_names(s: &str) -> String {
+    if !s.contains("__p_") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find("__p_") {
+        let (head, tail) = rest.split_at(k);
+        out.push_str(head);
+        let end = tail[4..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(tail.len(), |e| e + 4);
+        let word_start = !head.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        out.push_str(if word_start { crate::prelude::unrenamed(&tail[..end]) } else { &tail[..end] });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A collection's default hasher left out, as rustc prints it: `HashMap<u8, String>`, not

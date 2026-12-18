@@ -4669,6 +4669,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("BTreeMap", "__btreemap_hash_impl"),
         ("BTreeSet", "__btreeset_hash_impl"),
         ("Pin", "__pin_hash_impl"),
+        // (`Box::pin`'s: a Pin the program does not name)
+        ("pin", "__pin_hash_impl"),
         ("ManuallyDrop", "__manuallydrop_hash_impl"),
     ] {
         if sc.has(ty) {
