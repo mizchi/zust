@@ -343,11 +343,19 @@ pub fn doc_code_blocks(root: &Path) -> usize {
     n
 }
 
-/// The `mod x;` declarations of a file (line by line, as they are written), with their `#[path = ".."]`
+/// The `mod x;` declarations at the top of a file (line by line, as they are written), with their `#[path = ".."]`.
+/// One inside braces (an inline `mod a { mod b; }`, whose file is `a/b.rs`) is left out
 fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = vec![];
     let mut path = None;
+    let mut depth = 0i64;
     for line in text.lines() {
+        let top = depth == 0;
+        depth += braces(line);
+        if !top {
+            path = None;
+            continue;
+        }
         let l = line.trim();
         if let Some(p) = l.strip_prefix("#[path").and_then(|r| r.split('"').nth(1)) {
             path = Some(p.to_string());
@@ -374,8 +382,30 @@ fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// The `{` less the `}` of a line of Rust, outside strings, char literals and a `//` comment
+fn braces(line: &str) -> i64 {
+    let (mut d, mut quoted) = (0, false);
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'\'' if !quoted && b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'/' if !quoted && b.get(i + 1) == Some(&b'/') => break,
+            b'{' if !quoted => d += 1,
+            b'}' if !quoted => d -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    d
+}
+
 fn doc_code_blocks_in(text: &str) -> usize {
-    let (mut n, mut open) = (0, false);
+    // (the open fence: its character, `` ` `` or `~`, and its length)
+    let mut open: Option<(u8, usize)> = None;
+    let mut n = 0;
     // (inside a `/** .. */` or `/*! .. */` comment)
     let mut block = false;
     for line in text.lines() {
@@ -400,12 +430,21 @@ fn doc_code_blocks_in(text: &str) -> usize {
         } else {
             continue;
         };
-        let Some(info) = doc.trim().strip_prefix("```") else { continue };
-        if open {
-            open = false;
+        let t = doc.trim();
+        let Some(&c) = t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~')) else { continue };
+        let len = t.bytes().take_while(|&x| x == c).count();
+        if len < 3 {
             continue;
         }
-        open = true;
+        let info = &t[len..];
+        if let Some((oc, on)) = open {
+            // (closed by the same character, at least as many, and nothing after them)
+            if oc == c && len >= on && info.trim().is_empty() {
+                open = None;
+            }
+            continue;
+        }
+        open = Some((c, len));
         let runs = info.split([',', ' ']).map(str::trim).all(|a| {
             matches!(a, "" | "rust" | "should_panic" | "no_run" | "compile_fail" | "test_harness" | "standalone_crate")
                 || a.starts_with("edition")
@@ -584,6 +623,9 @@ mod tests {
         // (block doc comments too, and not a plain block comment or `////`)
         let text = "/*!\n * ```\n * assert!(true);\n * ```\n */\n/**\n```\nx();\n```\n*/\n/*\n```\n```\n*/\n//// ```\n//// ```\n";
         assert_eq!(doc_code_blocks_in(text), 2);
+        // (`~~~` fences, and a longer fence that holds a shorter one)
+        let text = "/// ~~~rust\n/// x();\n/// ~~~\n/// ````\n/// ```\n/// not a fence's end\n/// ```\n/// ````\n/// ~~~text\n/// ~~~\n";
+        assert_eq!(doc_code_blocks_in(text), 2);
     }
 
     /// The library's own files: its `mod x;` files and `#[path]`, and not a bin's file beside it
@@ -597,7 +639,9 @@ mod tests {
             std::fs::write(p, s).unwrap();
         };
         let block = "/// ```\n/// x();\n/// ```\n";
-        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\n"));
+        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\nmod e {{\n    mod f;\n}}\n"));
+        // (not the library's: `mod f;` inside `mod e { }` is src/e/f.rs)
+        put("src/f.rs", block);
         put("src/a.rs", &format!("{block}mod inner;\n"));
         put("src/a/inner.rs", block);
         put("src/b/mod.rs", block);
