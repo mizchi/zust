@@ -4074,7 +4074,7 @@ impl Session {
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
         if !prog.tdb.user.is_empty() {
-            check_required_trait_members(&src, &items[..user_src], &sums[..user_src], &ext_items)?;
+            check_required_trait_members(&prog, &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
         if let Some(e) = fn_ref_cast_const(&prog, src0) {
@@ -19984,7 +19984,7 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
 /// ext: the dependencies' items (ext_items): their traits' members are read, their impls not checked (their own builds
 /// did)
 #[cold]
-fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> R<()> {
+fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> R<()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Member<'a> {
         Method(&'a str),
@@ -20010,7 +20010,9 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary], 
     }
 
     let mut traits = FxMap::default();
-    let mut requirements = FxMap::<u32, Vec<Member<'_>>>::default();
+    // (each with its trait member's item: whether its where clause asks Sized of Self, which an impl for an unsized
+    // type may leave out, is asked only of a missing one)
+    let mut requirements = FxMap::<u32, Vec<(Member<'_>, usize)>>::default();
     for (i, (item, summary)) in items.iter().zip(sums).enumerate() {
         match item.kind {
             ItemKind::TraitHeader => {
@@ -20029,10 +20031,29 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary], 
                     None
                 };
                 if let Some(required) = required {
-                    requirements.entry(owner).or_default().push(required);
+                    requirements.entry(owner).or_default().push((required, i));
                 }
             }
             _ => {}
+        }
+    }
+    // (E0371: an impl of a trait for the object type of a trait of the program's that has it among its supertraits
+    // (`trait Bar: Foo {}`, `impl Foo for dyn Bar {}`), which the object type implements already. The trait itself
+    // (`impl Foo for dyn Foo`) is the summary's)
+    for (item, summary) in items.iter().zip(sums) {
+        if item.kind != ItemKind::ImplHeader {
+            continue;
+        }
+        let Some(tr) = summary.impl_trait.as_deref().filter(|tr| !tr.contains('<') && prog.tdb.user.contains(*tr)) else { continue };
+        let text = &src[item.start..item.end];
+        if !text.contains("dyn") {
+            continue;
+        }
+        if let Some((principal, shown)) = impl_object_principal(text).filter(|(p, _)| p != tr && prog.tdb.user.contains(p.as_str()))
+            && prog.bound_implies(&principal, &[tr], false, 0)
+        {
+            let error = format!("1:1: the object type `{shown}` automatically implements the trait `{tr}` (E0371)");
+            return Err(relocate(error, item, src));
         }
     }
     if requirements.is_empty() {
@@ -20073,8 +20094,18 @@ fn check_required_trait_members(src: &str, items: &[SrcItem], sums: &[Summary], 
             continue;
         }
         let members = supplied.get(&(i as u32)).map(Vec::as_slice).unwrap_or(&[]);
-        let missing: Vec<_> = required.iter().filter(|entry| !members.contains(entry))
-            .map(|entry| format!("`{}`", entry.name())).collect();
+        let mut missing: Vec<_> = required.iter().filter(|(entry, _)| !members.contains(entry)).collect();
+        // (a method whose where clause asks Sized of Self (`fn foo() where Self: Sized;`), which rustc lets an impl for
+        // an unsized type leave out (trivial_impl_sized): `impl Foo for str {}`, `.. for dyn Debug`, `.. for [T]`)
+        let sized = |&&(entry, at): &&(Member<'_>, usize)| match entry {
+            Member::Method(_) => sums[at].fns.last().is_some_and(|(_, sig)| prog.self_sized_method(&sig.generics)),
+            Member::Type(_) => assoc_type_self_sized(prog, item_text(&src[items[at].start..items[at].end])),
+            Member::Const(_) => false,
+        };
+        if missing.iter().any(sized) && impl_self_unsized(src, items, sums, item) {
+            missing.retain(|entry| !sized(entry));
+        }
+        let missing: Vec<_> = missing.iter().map(|(entry, _)| format!("`{}`", entry.name())).collect();
         if !missing.is_empty() {
             let error = format!("1:1: not all trait items implemented, missing: {} in `impl {name}` (E0046)", missing.join(", "));
             return Err(relocate(error, item, src));
@@ -32755,6 +32786,63 @@ fn trait_self_implies_sized(
         }));
     }
     false
+}
+
+/// The principal trait of an impl header's self type when it is a trait object of a plain path (`impl Foo for dyn Bar
+/// + Send`: `Bar`), read from its text, with the object type as rustc shows it (`(dyn Bar + Send + 'static)`)
+fn impl_object_principal(text: &str) -> Option<(String, String)> {
+    use crate::parse::{Bound, ItemKind as ParsedItem, Ty as ParsedType};
+    let open = text.matches('{').count().saturating_sub(text.matches('}').count());
+    let parsed = crate::parse::parse_file(&format!("{text}{}", "}".repeat(open))).ok()?;
+    let Some(ParsedItem::Impl(_, _, ParsedType::Dyn(bounds), _)) = parsed.items.first().map(|item| &item.kind) else { return None };
+    let principal = bounds.iter().find_map(|b| match b {
+        Bound::Trait(false, path) if path.segs.len() == 1 && path.segs[0].args.is_empty() && !matches!(path.segs[0].name.as_str(), "Send" | "Sync" | "Unpin") => {
+            Some(path.segs[0].name.clone())
+        }
+        _ => None,
+    })?;
+    let shown = crate::ast_summary::object_type_display(&principal, bounds);
+    Some((principal, shown))
+}
+
+/// Whether a trait's associated type asks Sized of Self in its own where clause (`type X where Self: Sized;`), which an
+/// impl for an unsized type may leave out as a method
+fn assoc_type_self_sized(prog: &Program, text: &str) -> bool {
+    use crate::parse::{Bound, ItemKind as ParsedItem, Ty as ParsedType};
+    if !(text.contains("where") && text.contains("Self")) {
+        return false;
+    }
+    let Ok(parsed) = crate::parse::parse_file(&format!("trait __Z {{ {text} }}")) else { return false };
+    let Some(ParsedItem::Trait(_, _, _, members)) = parsed.items.first().map(|item| &item.kind) else { return false };
+    let Some(ParsedItem::Type(_, generics, _, _)) = members.first().map(|item| &item.kind) else { return false };
+    generics.preds.iter().any(|(ty, bounds)| {
+        matches!(ty, ParsedType::Path(None, path) if path.segs.len() == 1 && path.segs[0].name == "Self")
+            && bounds.iter().any(|b| matches!(b, Bound::Trait(false, path) if path.segs.last().is_some_and(|s| prog.bound_implies_sized(&s.name))))
+    })
+}
+
+/// Whether an impl header's self type is unsized whatever the impl's parameters are (`str`, `[T]`, `dyn Tr`, a tuple or
+/// a struct of the program's whose last field is one): read from the program's text, as only an impl that leaves out
+/// a required method asks
+fn impl_self_unsized(src: &str, items: &[SrcItem], sums: &[Summary], header: &SrcItem) -> bool {
+    use crate::parse::{Fields, GParam, ItemKind as ParsedItem};
+    let text = &src[header.start..header.end];
+    let open = text.matches('{').count().saturating_sub(text.matches('}').count());
+    let Ok(parsed) = crate::parse::parse_file(&format!("{text}{}", "}".repeat(open))) else { return false };
+    let Some(ParsedItem::Impl(_, _, self_ty, _)) = parsed.items.first().map(|item| &item.kind) else { return false };
+    let last_field = |name: &str| {
+        let index = sums.iter().position(|sm| sm.structs.first().is_some_and(|(n, _)| n == name))?;
+        let parsed = crate::parse::parse_file(&src[items[index].start..items[index].end]).ok()?;
+        let Some(ParsedItem::Struct(_, generics, fields)) = parsed.items.first().map(|item| &item.kind) else { return None };
+        let last = match fields {
+            Fields::Tuple(fields) => fields.last()?.clone(),
+            Fields::Named(fields) => fields.last()?.1.clone(),
+            Fields::Unit => return None,
+        };
+        let params = generics.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None });
+        Some((params.collect(), last))
+    };
+    crate::program::written_type_unsized(self_ty, &[], &last_field, 4)
 }
 
 /// Whether the program's trait `name` bounds Self by Sized and by no other trait (`trait A: Sized`, `trait A where

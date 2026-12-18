@@ -7078,6 +7078,15 @@ impl Program {
                     }
                 }
                 if !p.sigs[d as usize].has_body && !found {
+                    // (a method whose where clause asks Sized of Self (`fn foo() where Self: Sized;`), which an impl for
+                    // an unsized type may leave out, as rustc (trivial_impl_sized): of a struct that is or may be unsized
+                    // (`struct W { t: [u8] }`, `W<str>` or `W<T>` of `struct W<T: ?Sized>`) or a tuple, the impl's text
+                    // tells, which the check of every impl's members reads (check_required_trait_members))
+                    if p.self_sized_method(&p.sigs[d as usize].generics)
+                        && (p.struct_tail_unsized(*sid, 0) || p.is_tuple(*sid) || p.unsized_params.get(&p.base_of(*sid)).is_some_and(|v| !v.is_empty()))
+                    {
+                        continue;
+                    }
                     let sn = &p.structs[*sid as usize].name;
                     // (the line of the impl block)
                     let line = sums
@@ -19267,6 +19276,27 @@ impl Program {
     }
 
     /// Whether type parameters remain in the type
+    /// Whether a struct is unsized whatever its type arguments are: its last field is `str`, a slice, a trait object,
+    /// or a struct that is (`struct W(u8, [u8])`, `W<str>` of `struct W<T: ?Sized>(u8, T)`). Not one whose last field is
+    /// a parameter, which may be sized
+    pub fn struct_tail_unsized(&self, sid: u32, depth: u32) -> bool {
+        let sid = sid & !crate::types::DST_TAG;
+        if sid as usize >= self.structs.len() || depth >= 8 || self.structs[sid as usize].is_enum {
+            return false;
+        }
+        match self.structs[sid as usize].fields.last().map(|f| f.1) {
+            Some(Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => true,
+            Some(Ty::Struct(x)) => self.struct_tail_unsized(x, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// Whether a trait's method asks Sized of Self (`fn foo() where Self: Sized;`, `where Self: Copy`; the trait's
+    /// supertraits are among Self's bounds too): an impl for an unsized type may leave it out, as rustc
+    pub fn self_sized_method(&self, generics: &[(String, Vec<String>)]) -> bool {
+        generics.first().is_some_and(|(name, bounds)| name == "Self" && bounds.iter().any(|b| self.bound_implies_sized(b)))
+    }
+
     pub fn has_param(&self, t: Ty) -> bool {
         match t {
             Ty::Param(_) => true,
@@ -27566,4 +27596,41 @@ fn binds_member(s: &str, name: &str) -> bool {
         }
         j < b.len() && b[j] == b'=' && b.get(j + 1) != Some(&b'=')
     })
+}
+
+/// Whether a written type is unsized whatever the impl's parameters are: `str`, a slice, a trait object, or a tuple or
+/// a struct of the program's whose last field is one (`last_field` gives a struct's type parameters and its last
+/// field's type), with the struct's arguments put for its parameters (`W<str>` of `struct W<T: ?Sized>(u8, T)`)
+pub fn written_type_unsized(ty: &crate::parse::Ty, subst: &[(String, crate::parse::Ty)], last_field: &dyn Fn(&str) -> Option<(Vec<String>, crate::parse::Ty)>, depth: u32) -> bool {
+    use crate::parse::{GArg, Ty as T};
+    match ty {
+        T::Slice(_) | T::Dyn(_) => true,
+        T::Tuple(v) => v.last().is_some_and(|t| written_type_unsized(t, subst, last_field, depth)),
+        T::Path(None, path) if path.segs.len() == 1 && path.segs[0].fn_args.is_none() => {
+            let seg = &path.segs[0];
+            if seg.args.is_empty() {
+                if let Some((_, t)) = subst.iter().find(|(n, _)| *n == seg.name) {
+                    return written_type_unsized(t, &[], last_field, depth);
+                }
+                if seg.name == "str" {
+                    return true;
+                }
+            }
+            if depth == 0 {
+                return false;
+            }
+            let Some((params, last)) = last_field(&seg.name) else { return false };
+            // (the arguments in the scope they are written in: a parameter of the outer struct is its argument)
+            let resolve = |t: &T| match t {
+                T::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
+                    subst.iter().find(|(n, _)| *n == p.segs[0].name).map_or_else(|| t.clone(), |(_, v)| v.clone())
+                }
+                _ => t.clone(),
+            };
+            let args = seg.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(resolve(t)) } else { None });
+            let inner: Vec<(String, T)> = params.into_iter().zip(args).collect();
+            written_type_unsized(&last, &inner, last_field, depth - 1)
+        }
+        _ => false,
+    }
 }

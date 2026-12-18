@@ -706,6 +706,26 @@ fn self_invariantly(t: &PTy, inv: bool) -> bool {
 }
 
 /// The names of the paths in a type (`Box<dyn Foo>` → Box, Foo)
+/// A trait object as rustc shows it in an error: its principal, its auto traits in rustc's order whatever the
+/// written one, and its lifetime, `'static` by default (`dyn Bar + Sync + Send` is `(dyn Bar + Send + Sync + 'static)`)
+pub fn object_type_display(principal: &str, bounds: &[Bound]) -> String {
+    let mut autos: Vec<&str> = bounds
+        .iter()
+        .filter_map(|b| match b {
+            Bound::Trait(false, path) => path.segs.last().map(|s| s.name.as_str()).filter(|name| matches!(*name, "Send" | "Sync" | "Unpin")),
+            _ => None,
+        })
+        .collect();
+    autos.sort_unstable();
+    autos.dedup();
+    let lifetime = bounds.iter().find_map(|b| match b {
+        Bound::Lifetime(l) => Some(l.as_str()),
+        _ => None,
+    });
+    let autos: String = autos.iter().map(|name| format!(" + {name}")).collect();
+    format!("(dyn {principal}{autos} + {})", lifetime.unwrap_or("'static"))
+}
+
 fn ty_names(t: &PTy, out: &mut Vec<String>) {
     ty_path_names(t, out, true);
 }
@@ -6494,7 +6514,7 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         if let (Some(t), Some(p)) = (sm.impl_trait.as_deref(), principal.as_deref()) {
             // (the object type itself, not a reference to it: `impl Tr for &mut (dyn Tr + 'a)` is an impl of its own)
             if t == p && std::ptr::eq(self_path, self_ty) {
-                return Err(format!("the object type `dyn {p}` automatically implements the trait `{t}` (E0371)"));
+                return Err(format!("the object type `{}` automatically implements the trait `{t}` (E0371)", object_type_display(p, bs)));
             }
             if t == "Drop" {
                 return err("the `Drop` trait may only be implemented for local structs, enums, and unions (E0120)");
