@@ -15138,15 +15138,20 @@ impl Cx<'_> {
             }
             Expr::Match(scrutinee, arms) => self.gen_match_type(scrutinee, arms, depth + 1),
             Expr::MethodCall(r, m, generic_args, arguments, _) => {
-                if m == "get_mut" && generic_args.is_empty() && arguments.is_empty()
+                if matches!(m.as_str(), "get_mut" | "as_mut") && generic_args.is_empty() && arguments.is_empty()
                     && let Some(known) = self.gen_ty(r, depth + 1)
                     && let Ty::Struct(receiver) = self.strip_refs(known)
                     && let [target] = self.prog.structs[receiver as usize].args.as_slice()
                 {
-                    if matches!(known, Ty::Struct(_)) && self.prog.is_prelude_pin(receiver) && matches!(target, Ty::Ref(true, _)) {
-                        return Some(*target);
+                    if self.prog.is_prelude_pin(receiver) && matches!(target, Ty::Ref(true, _)) {
+                        if m == "as_mut" && self.tracks_associated_receiver() {
+                            return Some(Ty::Struct(receiver));
+                        }
+                        if m == "get_mut" && matches!(known, Ty::Struct(_)) {
+                            return Some(*target);
+                        }
                     }
-                    if self.std_struct_name(receiver) == "Cursor" {
+                    if m == "get_mut" && self.std_struct_name(receiver) == "Cursor" {
                         return Some(Ty::Ref(true, intern(*target)));
                     }
                 }
@@ -15155,7 +15160,11 @@ impl Cx<'_> {
                 if let Some(t) = self.gen_bound_assoc_ret(e, false, depth) {
                     return Some(t);
                 }
-                let _ = (r, m);
+                if generic_args.is_empty() && self.tracks_associated_receiver()
+                    && let Some(result) = self.declared_inherent_result(r, m, arguments.len(), depth)
+                {
+                    return Some(result);
+                }
                 let sid = match self.peek(r).map(|t| self.strip_refs(t)) {
                     Some(Ty::Struct(sid)) => sid,
                     _ => return None,
@@ -15185,7 +15194,12 @@ impl Cx<'_> {
                 while let Ty::Ref(_, i) = t {
                     t = *i;
                 }
-                let Ty::Struct(sid) = t else { return None };
+                let Ty::Struct(mut sid) = t else { return None };
+                if self.prog.is_prelude_pin(sid) && self.tracks_associated_receiver()
+                    && let [Ty::Ref(_, Ty::Struct(pointee))] = self.prog.structs[sid as usize].args.as_slice()
+                {
+                    sid = *pointee;
+                }
                 let sd = &self.prog.structs[sid as usize];
                 if let Some(x) = sd.fields.iter().find(|x| x.0 == *f) {
                     return Some(x.1);
@@ -15194,6 +15208,9 @@ impl Cx<'_> {
                 // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
                 let base = &self.prog.structs[sd.base? as usize];
                 let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
+                    return Some(self.prog.subst(ft, &sd.args));
+                }
                 if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
                     return Some(ft);
                 }
@@ -15306,6 +15323,15 @@ impl Cx<'_> {
                 gens.iter().position(|g| g.0 == p.segs[0].name).map(|i| Ty::Param(i as u8))
             }
             t => {
+                if !self.prog.bound_inherent_methods.is_empty()
+                    && matches!(t, crate::parse::Ty::Path(_, path) if path.segs.len() >= 2)
+                    && let Ok(subject @ crate::types::TySyn::Assoc(..)) = crate::ast_types::tysyn(t, None)
+                {
+                    let names: Vec<_> = gens.iter().map(|(name, _)| name.as_str()).collect();
+                    if let Ok(ty @ Ty::Assoc(_)) = self.prog.resolve_g(&subject, &names) {
+                        return Some(ty);
+                    }
+                }
                 let d = format!("{t:?}");
                 if gens.iter().any(|g| d.contains(&format!("\"{}\"", g.0))) {
                     return None;
@@ -15679,7 +15705,9 @@ impl Cx<'_> {
     /// bounds give (`type SerializeMap: SerializeMap<..>`), as rustc takes it (serde_json's `map.end()` of a `Value::Object`,
     /// `SerializeMap::end`, not `SerializeSeq::end` of the same `Compound`)
     pub(crate) fn assoc_bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
-        if self.env.params.is_empty() || !self.prog.multi_trait_methods.contains(method) {
+        if self.env.params.is_empty()
+            || !(self.prog.multi_trait_methods.contains(method) || self.prog.bound_inherent_methods.contains(method))
+        {
             return None;
         }
         let mut g = self.gen_ty(recv, 0)?;
@@ -15700,21 +15728,31 @@ impl Cx<'_> {
         if !matches!(t, Ty::Struct(_)) {
             return None;
         }
-        // (the traits the parameter's bounds name, then the bounds those traits put on the associated type)
+        let declared_bounds = pbounds.iter().filter_map(|bound| {
+            let head = bound.split('<').next().unwrap_or(bound).trim();
+            let (key, _) = self.trait_for_assoc_bound(head)?;
+            self.prog.assoc_bounds.get(&(key.clone(), a.name.clone()))
+        }).flatten();
+        let predicates = self.prog.fn_preds.get(&self.root);
+        let names: Vec<_> = predicates.map(|_| gens.iter().map(|(name, _)| name.as_str()).collect()).unwrap_or_default();
+        let where_bounds = predicates.into_iter().flatten().filter(|(subject, qualifier, _)| {
+            qualifier.is_empty()
+                && matches!(subject, crate::types::TySyn::Assoc(..))
+                && self.prog.resolve_g(subject, &names) == Ok(Ty::Assoc(a))
+        }).flat_map(|(_, _, bounds)| bounds);
+        let method_path = format!("{}::{method}", self.ty_key(t));
         let mut found: Option<(u32, String)> = None;
-        for pb in pbounds {
-            let head = pb.split('<').next().unwrap_or(pb).trim();
-            let Some((key, _)) = self.trait_for_assoc_bound(head) else { continue };
-            let Some(abs) = self.prog.assoc_bounds.get(&(key.clone(), a.name.clone())) else { continue };
-            for ab in abs {
-                let ah = ab.split('<').next().unwrap_or(ab).trim();
-                let Some((tr, _)) = self.trait_for_assoc_bound(ah) else { continue };
-                if let Some(id) = self.trait_candidate(&format!("{}::{method}", self.ty_key(t)), tr).or_else(|| self.trait_default(tr, method, t)) {
-                    if found.as_ref().is_some_and(|(_, f)| f != tr) {
-                        return None;
-                    }
-                    found = Some((id, tr.clone()));
+        for bound in declared_bounds.chain(where_bounds) {
+            let head = bound.split('<').next().unwrap_or(bound).trim();
+            let Some((tr, _)) = self.trait_for_assoc_bound(head) else { continue };
+            if self.explicit_trait.as_ref().is_some_and(|(name, requested)| name == method && requested != tr) {
+                continue;
+            }
+            if let Some(id) = self.trait_candidate(&method_path, tr).or_else(|| self.trait_default(tr, method, t)) {
+                if found.as_ref().is_some_and(|(_, other)| other != tr) {
+                    return None;
                 }
+                found = Some((id, tr.clone()));
             }
         }
         let (id, tr) = found?;
@@ -15740,6 +15778,39 @@ impl Cx<'_> {
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
         Some(Expr::Call(Box::new(Expr::Path(q, p)), args))
+    }
+
+    fn tracks_associated_receiver(&self) -> bool {
+        !self.prog.bound_inherent_methods.is_empty()
+            && self.prog.fn_preds.get(&self.root).is_some_and(|predicates| {
+                predicates.iter().any(|(subject, _, _)| matches!(subject, crate::types::TySyn::Assoc(..)))
+            })
+    }
+
+    /// Substitute the declared receiver's arguments into an inherent method's result.
+    #[cold]
+    fn declared_inherent_result(&self, receiver: &Expr, method: &str, arity: usize, depth: u32) -> Option<Ty> {
+        let declared = self.strip_refs(self.gen_ty(receiver, depth + 1)?);
+        let Ty::Struct(sid) = declared else { return None };
+        let id = self.prog.self_method(sid, method)?;
+        let signature = &self.prog.sigs[id as usize];
+        if !signature.has_self || signature.impl_trait.is_some() || signature.trait_of.is_some() || signature.params.len() != arity + 1 {
+            return None;
+        }
+        let mut args = vec![None; signature.generics.len()];
+        let self_ty = signature.self_ty?;
+        let matched = if self_ty == declared {
+            // An identical struct matches without visiting its arguments. Bind those
+            // arguments so the return type still carries the caller's projections.
+            self.prog.structs[sid as usize].args.iter().all(|&arg| self.prog.match_ty_exact(arg, arg, &mut args))
+        } else {
+            self.prog.match_ty_exact(self_ty, declared, &mut args)
+        };
+        if !matched {
+            return None;
+        }
+        let args = args.into_iter().collect::<Option<Vec<_>>>()?;
+        Some(self.prog.subst(signature.ret, &args))
     }
 
     /// The object's trait name of a type `&..&dyn Tr` (its principal's last segment, as `__dyn_Tr` names its impls)
