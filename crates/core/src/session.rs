@@ -9765,7 +9765,7 @@ fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &Ty
     let sig = &prog.sigs[id as usize];
     let head = text.split('{').next().unwrap_or("");
     let at = head.find("-> impl ")?;
-    if head[..at].contains('=') || head[at..].contains(" where") {
+    if head[..at].contains('=') || (head[at..].contains(" where") && (head[at..].contains('=') || prog.fn_preds.get(&id).is_some_and(|ps| !ps.is_empty()))) {
         return None;
     }
     let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
@@ -9804,7 +9804,7 @@ fn generic_opaque_binding_error(prog: &Program, f: &ItemFn, text: &str, env: &Ty
         let rigid = match want {
             Ty::Struct(s) if prog.is_placeholder(s) => true,
             _ if prog.mentions_assoc(want) => prog.names_placeholder(want, 0),
-            _ => !prog.has_param(want) && !prog.names_placeholder(want, 0),
+            _ => !prog.has_param(want),
         };
         if rigid && !prog.has_param(got) && !prog.names_placeholder(got, 0) && !prog.mentions_assoc(got) {
             let show = |t: Ty| crate::traits::display_name(&prog.tn(t));
@@ -10172,6 +10172,153 @@ fn param_bound_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty, 
         }
     }
     None
+}
+
+/// The first binding of the program's traits in a generic fn's `-> impl Tr<Assoc = X>` that its hidden type t, naming
+/// the fn's type parameters as their placeholders, gives another value by an impl of the program's: `(a, a)` for
+/// `impl Pair<Left = A, Right = B>` is E0271 "type mismatch resolving `<(A, A) as Pair>::Right == B`" for every
+/// instance. The impl's value and the binding's are each made of the parameters, projections of them and types of
+/// their own, and two such types that differ are never one type, but for a projection of a member that the head binds
+/// on a parameter (`<T as Pair>::Left` of `T: Pair<Left = u8>`, which is u8): a value or binding that names one is not
+/// asked. A fn with where clauses, or whose parameters' traits bind a member through their supertraits, is left out
+fn param_binding_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty, names: &[String], text: &str, at: &str) -> Option<String> {
+    let user = |b: &str| {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        prog.tdb.user.contains(n.rsplit("::").next().unwrap_or(n))
+    };
+    if !env.is_empty() || !names.iter().any(|b| b.contains('=') && user(b)) {
+        return None;
+    }
+    let head = text.split('{').next().unwrap_or("");
+    let at_ret = head.find("-> impl ")?;
+    // (where clauses on the parameters alone, which bind nothing (`where T: Clone`): their bounds are the
+    // parameters', as the head's)
+    if whole_word(head, "where").is_some_and(|w| head[w..].contains('=') || prog.fn_preds.get(&id).is_some_and(|ps| !ps.is_empty())) {
+        return None;
+    }
+    // (the members the head binds on the parameters: `Left` of `T: Pair<Left = u8>` or `impl Pair<Left = A>`)
+    let before = &head[..at_ret];
+    let head_bound: Vec<&str> = before.match_indices('=').filter_map(|(k, _)| {
+        let name = before[..k].trim_end();
+        let start = name.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |j| j + 1);
+        (start < name.len()).then(|| &name[start..])
+    }).collect();
+    let sig = &prog.sigs[id as usize];
+    // (a parameter's trait that binds a member through its supertraits (`trait Sub: Trait<Assoc = ()>`))
+    let mut seen: Vec<String> = vec![];
+    let mut todo: Vec<(String, bool)> = sig.generics.iter().flat_map(|g| g.1.iter().map(|b| (b.clone(), true))).collect();
+    while let Some((b, own)) = todo.pop() {
+        if b.contains('=') && !own {
+            return None;
+        }
+        let n = b.split('<').next().unwrap_or(&b).trim();
+        let n = n.rsplit("::").next().unwrap_or(n).to_string();
+        if seen.contains(&n) || seen.len() > 64 {
+            continue;
+        }
+        todo.extend(prog.trait_supers.get(&n).into_iter().flatten().map(|b| (b.clone(), false)));
+        seen.push(n);
+    }
+    let gn: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+    let inst: Vec<Ty> = sig.generics.iter().enumerate().map(|(k, (n, bs))| Ty::Struct(prog.placeholder(id, k as u32, n, bs))).collect();
+    let head_projection = |t: Ty| prog.mentions_assoc(t) && {
+        let s = prog.tn(t);
+        head_bound.iter().any(|m| s.contains(&format!(">::{m}")))
+    };
+    // (as rustc writes them: a projection's trait without the bound's bindings (`<T as Pair>::Right`, not `<T as
+    // Pair<Left = u8>>::Right`), an `impl Trait` argument's parameter as its bounds (`impl Pair<Left = A>`))
+    let show = |s: String| {
+        let mut s = projection_traits_unbound(&s);
+        for (n, bs) in &sig.generics {
+            if n.starts_with("__impl") && !bs.is_empty() {
+                let shown: Vec<String> = bs.iter().map(|b| crate::traits::bound_text(b)).collect();
+                s = replace_word(&s, n, &format!("impl {}", shown.join(" + ")));
+            }
+        }
+        crate::traits::display_name(&s)
+    };
+    for b in names.iter().filter(|b| b.contains('=') && user(b)) {
+        let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, b, &gn, &inst) else { continue };
+        if prog.has_param(got) || prog.has_param(want) || has_hole_ty(got) || has_hole_ty(want) || head_projection(got) || head_projection(want) {
+            continue;
+        }
+        return Some(format!("{at}type mismatch resolving `{} == {}`: it is `{}` (E0271)", show(proj), show(prog.tn(want)), show(prog.tn(got))));
+    }
+    None
+}
+
+/// A type's text with each projection's trait written without its bindings: `<T as Pair<Left = u8>>::Right` is
+/// `<T as Pair>::Right` (a trait's arguments other than bindings kept: `<T as Tr<u8, A = u16>>::B` is `<T as Tr<u8>>::B`)
+fn projection_traits_unbound(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if s[i..].starts_with(" as ") {
+            // (the trait's path, then its arguments to the matching `>`)
+            let mut j = i + 4;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b':') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'<' {
+                let (mut depth, mut k, mut start) = (1, j + 1, j + 1);
+                let mut kept: Vec<&str> = vec![];
+                while k < b.len() && depth > 0 {
+                    match b[k] {
+                        b'<' | b'(' | b'[' => depth += 1,
+                        b'>' | b')' | b']' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 || (depth == 1 && b[k] == b',') {
+                        let arg = s[start..k].trim();
+                        let binding = arg.find('=').is_some_and(|e| {
+                            let name = arg[..e].trim();
+                            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        });
+                        if !binding && !arg.is_empty() {
+                            kept.push(arg);
+                        }
+                        start = k + 1;
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    out.push_str(&s[i..j]);
+                    if !kept.is_empty() {
+                        out.push('<');
+                        out.push_str(&kept.join(", "));
+                        out.push('>');
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let c = s[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// s with each whole-word occurrence of the identifier `word` replaced by `with`
+fn replace_word(s: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let id = |c: char| c.is_alphanumeric() || c == '_';
+    while let Some(k) = rest.find(word) {
+        let before = rest[..k].chars().next_back();
+        let after = rest[k + word.len()..].chars().next();
+        out.push_str(&rest[..k]);
+        if before.is_some_and(id) || after.is_some_and(id) {
+            out.push_str(word);
+        } else {
+            out.push_str(with);
+        }
+        rest = &rest[k + word.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A type std's own impls make `IntoIterator` (or say it is not): an array or slice, a reference to one of these,
@@ -10733,8 +10880,27 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         let mut parsed = None;
         let mut env = vec![];
         let (t, params) = if sig.is_generic() {
+            // (one the written bindings of the program's traits settled over a parameter's value, `Vec<u8>` of `vec![t]`
+            // for `-> impl Tr<A = u8>` with `impl<T> Tr for Vec<T> { type A = T; }`: the parameters' placeholders
+            // name it, as rustc's `Vec<T>`)
+            let user_binds = || prog.opaque_binds.get(&id).is_some_and(|bs| bs.iter().any(|(tr, ns)| !ns.is_empty() && prog.tdb.user.contains(tr.as_str())));
             match generic_hidden(id) {
-                Some(t) => (t, false),
+                Some(t) => {
+                    let mut named = None;
+                    if user_binds() && let Some(f) = parse_fn(src, &items[ii])?
+                        && let Some((pt, e)) = placeholder_hidden(id, &f, ii).filter(|(pt, _)| prog.names_placeholder(*pt, 0))
+                    {
+                        named = Some((f, pt, e));
+                    }
+                    match named {
+                        Some((f, pt, e)) => {
+                            parsed = Some(f);
+                            env = e;
+                            (pt, true)
+                        }
+                        None => (t, false),
+                    }
+                }
                 None => {
                     let Some(f) = parse_fn(src, &items[ii])? else { continue };
                     let Some((t, e)) = placeholder_hidden(id, &f, ii) else { continue };
@@ -10751,6 +10917,9 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         if !params && !ground(t) {
             continue;
         }
+        // (a hidden type inferred with the placeholders that names none of them, `(u8, u16)` of `p.split()` for `T:
+        // Pair<L = u8, R = u16>`: its bindings naming the parameters are asked after the bounds (param_binding_error))
+        let of_placeholders = parsed.is_some();
         let f = match parsed {
             Some(f) => f,
             None => {
@@ -10806,6 +10975,10 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             if let Some(e) = param_bound_error(prog, id, &env, t, &names, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(e) = param_binding_error(prog, id, &env, t, &names, &text, &format!("{}:1: ", items[ii].line)) {
+                return Ok(Some(e));
+            }
             continue;
         }
         // (a body whose value is an untyped literal and that has no `return` of another)
@@ -10816,6 +10989,12 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         }
         for b in &names {
             if let Some(e) = check(t, b, &format!("{}:1: ", items[ii].line)) {
+                return Ok(Some(e));
+            }
+        }
+        if of_placeholders {
+            let text = blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or(""));
+            if let Some(e) = param_binding_error(prog, id, &env, t, &names, &text, &format!("{}:1: ", items[ii].line)) {
                 return Ok(Some(e));
             }
         }
