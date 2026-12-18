@@ -168,10 +168,14 @@
     <ul class="note">
       <li><b>Libraries</b>: base64, hashbrown, rand and syn as path dependencies of a small app, every edit inside the
         library (<code>bench/scenarios.py</code>, through <code>bench/rustc_ratio.py</code>).</li>
-      <li><b>Real-world apps</b> (<code>cratebench/realworld/apps/</code>): four programs over popular crates, each pinned by
+      <li><b>Real-world apps</b> (<code>cratebench/realworld/apps/</code>): five programs over popular crates, each pinned by
         its Cargo.lock. errors (thiserror, 4 crates), derive (serde's derives, 8), async (tokio::sync and futures, 14),
-        service (regex, chrono, tracing, indexmap and the rest, 26). Each tool builds its own copy in a fixed directory
-        (<code>bench/realworld.py</code>).</li>
+        service (regex, chrono, tracing, indexmap and the rest, 26), and workspace (the service as a workspace: its model
+        and store in a library, a derive of its own in a proc-macro crate, 28). Each tool builds its own copy in a fixed
+        directory (<code>bench/realworld.py</code>). Besides the edits the libraries get, the apps get the development
+        loop's others where they have what those edit: another module's function, a rename across files, a derive added,
+        a feature turned on and off, build and test after each other with a dev-dependency's feature, the workspace's own
+        proc-macro, its library built alone.</li>
       <li><b>Generated code</b>: gen1000 and gen5000, one file of 1000 or 5000 generated functions (<code>bench/gen.py</code>),
         built by zustc, <code>rustc -C incremental</code> and blaze (<code>bench/vs_blaze.py</code>, <code>bench/rustc_ratio.py</code>);
         deps, 56 crates, 50 of them generated (<code>bench/deps_bench.py</code>).</li>
@@ -454,9 +458,11 @@
 
   // ---- the page ----
 
-  const APPS = ['errors', 'derive', 'async', 'service'];
+  const APPS = ['errors', 'derive', 'async', 'service', 'workspace'];
   const SC = [['cold', 'cold'], ['no-op', 'no-op'], ['edit-app', 'edit in main'], ['edit-type', 'edit a derived type']];
-  const DEV = ['edit-field', 'error', 'fix', 'check', 'test'];
+  const DEV = ['edit-field', 'error', 'fix', 'check', 'test', 'edit-mod', 'error-mod', 'fix-mod', 'check-mod', 'check-field',
+    'check-build', 'rename', 'derive-add', 'feature-on', 'feature-off', 'test-after-build', 'build-after-test', 'edit-pm',
+    'build-lib', 'build-all'];
   const appTime = (r, tool, sc) => {
     const t = tool === 'zust' ? r : r.tools && r.tools[tool];
     if (!t || t.error || !t.times) return null;

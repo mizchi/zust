@@ -52,10 +52,16 @@ vendor/ のクレート自身のテスト (lib・bin・tests/。doc テストは
   - `errors`: thiserror + anyhow。エラーの enum、`?` と `From`、`context`、ソースの連鎖
   - `async`: tokio::sync + futures。async fn、チャネル、Mutex、select、ストリームのコンビネータ
   - `service`: 上のすべてに regex・chrono・tracing・indexmap を加えた、5 ファイルのサービス
+  - `workspace`: service をワークスペースにしたもの。モデルとストアをライブラリ (`core/`、ws-core) に、derive を
+    ワークスペース自身の proc-macro クレート (`derive/`、ws-derive) に分け、アプリを根に置く
 - `bench/realworld.py`: `python3 bench/realworld.py [名前..] [--no-valgrind] [--tools cargo,blaze,forge] [--no-cargo]
   [--rustc]` (リポジトリの根で、`cargo build --release -p zustc -p zago` の後。初回はクレートを crates.io から取るので
   ネットワークが要る)。アプリごとに、cold・no-op・edit-app (`fn main` の先頭に 1 行)・edit-type (derive の付いた型に
-  doc コメント) のビルドの時間と命令数 (cachegrind、プロセスごと)、edit-app のフェーズの内訳を出す。同じシナリオを
+  doc コメント) のビルドの時間と命令数 (cachegrind、プロセスごと)、edit-app のフェーズの内訳を出す。zago と cargo では
+  開発ループのほかの編集も計る (編集する場所があるアプリだけ): 別モジュールの関数の本体 (edit-mod)、そこへの型エラーと
+  その修正、その後や型にフィールドを足した後・ビルドの直後の check、ファイルをまたぐ関数名の変更、derive の追加、
+  依存の feature の on/off、dev-dependency が feature を足す状態での build と test の交互、ワークスペースの proc-macro
+  の本体、ライブラリだけのビルド (`--manifest-path`) とその後のアプリのビルド。同じシナリオを
   ほかのビルドツールでも計り、時間・プログラムの出力・zago の時間との比を並べる。ツールは cargo (rustc の debug
   プロファイル、インクリメンタル)、blaze (indexable-inc/blaze、デーモンが常駐する cargo の代わり)、forge
   (0xtlt/forge、LLVM の代わりに forge のコード生成を使う cargo) で、既定は cargo と、入っている blaze・forge

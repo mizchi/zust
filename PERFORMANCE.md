@@ -41,10 +41,14 @@ of the development loop on real code, zago against cargo:
 
 - `bench/scenarios.py`: apps of `cratebench/popular` with the library they use (base64, hashbrown, rand, syn) copied
   out of the registry as a path dependency, and edited the way one edits a crate of one's own workspace;
-- `bench/realworld.py`: apps on crates.io (errors, derive, async, service).
+- `bench/realworld.py`: apps on crates.io (errors, derive, async, service, and the service as a workspace with a library
+  and a proc-macro crate of its own).
 
 The edits: the body of a plain or a generic function, a new public function, a comment, a function's signature with its
-calls, a struct's field, the app's `main`, a type error and the build that fixes it, `check` and `test` after an edit.
+calls, a struct's field, the app's `main`, a type error and the build that fixes it, `check` and `test` after an edit;
+on the apps also a function in another module (built, checked, and with a type error), `check` after a build, a rename
+across files, a derive added, a dependency's feature turned on and off, build and test after each other with a
+dev-dependency's feature, the workspace's own proc-macro, and its library built alone.
 The workflow's summary counts the paths where zustc is ahead.
 
 Measured 2026-12-10 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). **zustc is ahead on 45 of 100

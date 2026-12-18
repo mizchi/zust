@@ -53,7 +53,7 @@ MIN_MS = 10.0
 SCENARIO_PROJECTS = ["base64", "hashbrown", "rand", "syn"]
 SCENARIO_METRICS = ["cold", "no-op", "body", "generic", "add-fn", "comment", "sig", "field", "app", "error", "fix",
                     "check", "test", "revert"]
-REALWORLD_APPS = ["async", "derive", "errors", "service"]
+REALWORLD_APPS = ["async", "derive", "errors", "service", "workspace"]
 
 
 def environment():
