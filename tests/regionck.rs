@@ -22368,3 +22368,56 @@ fn associated_type_static_from_where_clause_supertraits() {
         (none, Some((9, "may not live long enough")), Some((9, "may not live long enough"))),
     ]);
 }
+
+#[test]
+fn shared_fields_of_call_results_keep_their_own_loans() {
+    let view = r#"
+struct View<'buffer, 'input> {
+    contents: &'buffer [u8],
+    remaining: &'input [u8],
+}
+struct Buffer(Vec<u8>);
+impl Buffer {
+    fn complete<'input>(&mut self, input: &'input [u8]) -> Option<View<'_, 'input>> {
+        Some(View { contents: &self.0, remaining: &input[1..] })
+    }
+}
+"#;
+    let source = |pattern: &str, field: &str| format!(r#"{view}
+pub fn select(input: &[u8]) -> &[u8] {{
+    let mut remaining = input;
+    {{
+        let mut buf = Buffer(vec![1]);
+        if let Some({pattern}) = buf.complete(remaining) {{
+            remaining = {field};
+        }}
+    }}
+    remaining
+}}
+fn main() {{}}
+"#);
+    let tuple = r#"
+fn pair<'short, 'long>(short: &'short u8, long: &'long u8) -> (&'short u8, &'long u8) {
+    (short, long)
+}
+pub fn select(input: &u8) -> &u8 {
+    let mut remaining = input;
+    {
+        let short = 1;
+        remaining = pair(&short, remaining).1;
+    }
+    remaining
+}
+fn main() {}
+"#;
+    for edition in [2021, 2024] {
+        for source in [source("done", "done.remaining"), source("View { remaining: rest, .. }", "rest"), tuple.to_string()] {
+            let diagnostics = check_ed(&source, edition);
+            assert!(diagnostics.is_empty(), "edition {edition}\n{source}\n{diagnostics:?}");
+        }
+        let source = source("done", "done.contents");
+        let diagnostics = check_ed(&source, edition);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+        assert!(diagnostics[0].1.contains("E0515") && diagnostics[0].1.contains("buf"), "{diagnostics:?}");
+    }
+}
