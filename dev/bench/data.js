@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797601496547,
+  "lastUpdate": 1797601505171,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -333496,6 +333496,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 406.785,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb16126ad806c00bd47e9daedc9f53445c7d154b",
+          "message": "KPI: run cachegrind with --fair-sched=yes, so background threads do not move the counts (#2240)\n\nThe crates edit KPI moved by about 0.8% from run to run with the same zustc: zustc's background threads (prefetch_summaries, drop_aside, prep_spec's speculative split) got as far as valgrind's default lock let them before the main thread ended. ci_bench.CACHEGRIND runs cachegrind with --fair-sched=yes for the counts of zustc and zago; the zust-analyzer session keeps its command.\n\nFixes #2233\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-18T13:33:22Z",
+          "tree_id": "37ef38505270d5fb2ec45d9b0155ab3308d2293f",
+          "url": "https://github.com/mizchi/zust/commit/eb16126ad806c00bd47e9daedc9f53445c7d154b"
+        },
+        "date": 1797601503797,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.989,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.494,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.011,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 31.04,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.561,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.46,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 20.604,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 493.187,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 407.137,
             "unit": "MiB"
           }
         ]
