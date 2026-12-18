@@ -20,5 +20,6 @@
  {"time": "2026-11-29T13:02:35Z", "commit": "eb64f044", "label": "Checked types in hover", "detail": "zust-analyzer shows the types zustc's check infers"},
  {"time": "2026-12-03T00:16:09Z", "commit": "05a43d92", "label": "serde and syn check", "detail": "zago check of serde and syn is clean: the first of the named crates (serde, tokio, anyhow, syn, regex)"},
  {"time": "2026-12-03T20:56:09Z", "commit": "d22e5334", "label": "Playground", "detail": "zustc in the browser, on GitHub Pages"},
- {"time": "2026-12-04T19:05:24Z", "commit": "70d02d84", "label": "tokio's bodies", "detail": "with std::sync::Weak, zago check of tokio (full) passes its items and reaches its fn bodies"}
+ {"time": "2026-12-04T19:05:24Z", "commit": "70d02d84", "label": "tokio's bodies", "detail": "with std::sync::Weak, zago check of tokio (full) passes its items and reaches its fn bodies"},
+ {"time": "2026-12-17T15:28:25Z", "commit": "f70ba546", "label": "Speculative prep", "detail": "speculative preparation and kept programs (#2193): in instructions, rw-derive's edit-type build -78% and rw-errors' edit-app -46%; the service app's edit-app build from 4.1 s to 0.3 s"}
 ]
