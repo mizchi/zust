@@ -5,7 +5,7 @@ use crate::penc::{PEnc, PRd};
 
 impl PEnc for Clause {
     fn penc(&self, w: &mut Vec<u8>) {
-        let Clause { n, self_ty, args, body, item, exact, loose, where_ok, assocs, alias, head, maybe_unsized } = self;
+        let Clause { n, self_ty, args, body, item, exact, loose, where_ok, assocs, alias, head, direct_self_regions, maybe_unsized } = self;
         PEnc::penc(n, w);
         PEnc::penc(self_ty, w);
         PEnc::penc(args, w);
@@ -17,10 +17,11 @@ impl PEnc for Clause {
         PEnc::penc(assocs, w);
         PEnc::penc(alias, w);
         PEnc::penc(head, w);
+        PEnc::penc(direct_self_regions, w);
         PEnc::penc(maybe_unsized, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(Clause { n: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, args: PEnc::pdec(r)?, body: PEnc::pdec(r)?, item: PEnc::pdec(r)?, exact: PEnc::pdec(r)?, loose: PEnc::pdec(r)?, where_ok: PEnc::pdec(r)?, assocs: PEnc::pdec(r)?, alias: PEnc::pdec(r)?, head: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)? })
+        Some(Clause { n: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, args: PEnc::pdec(r)?, body: PEnc::pdec(r)?, item: PEnc::pdec(r)?, exact: PEnc::pdec(r)?, loose: PEnc::pdec(r)?, where_ok: PEnc::pdec(r)?, assocs: PEnc::pdec(r)?, alias: PEnc::pdec(r)?, head: PEnc::pdec(r)?, direct_self_regions: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)? })
     }
 }
 
@@ -80,7 +81,7 @@ impl PEnc for Pred {
 
 impl PEnc for TraitDb {
     fn penc(&self, w: &mut Vec<u8>) {
-        let TraitDb { assoc_supers, default_assoc_types, closed_gats, nominal_impls, projected_subject_traits, impl_projections, overlap_projections, clauses, future_output_clauses, future_static_parameters, callable_signatures, nominal_callable_bounds, hr_where, user, prelude, auto_supers, other_assoc, lt_traits, has_trait_arg_regions, static_traits } = self;
+        let TraitDb { assoc_supers, default_assoc_types, closed_gats, nominal_impls, projected_subject_traits, impl_projections, overlap_projections, clauses, future_output_clauses, future_static_parameters, callable_signatures, nominal_callable_bounds, hr_where, user, prelude, auto_supers, other_assoc, lt_traits, lt_traits_without_type_predicates, has_trait_arg_regions, static_traits } = self;
         PEnc::penc(assoc_supers, w);
         PEnc::penc(default_assoc_types, w);
         PEnc::penc(closed_gats, w);
@@ -99,10 +100,11 @@ impl PEnc for TraitDb {
         PEnc::penc(auto_supers, w);
         PEnc::penc(other_assoc, w);
         PEnc::penc(lt_traits, w);
+        PEnc::penc(lt_traits_without_type_predicates, w);
         PEnc::penc(has_trait_arg_regions, w);
         PEnc::penc(static_traits, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(TraitDb { assoc_supers: PEnc::pdec(r)?, default_assoc_types: PEnc::pdec(r)?, closed_gats: PEnc::pdec(r)?, nominal_impls: PEnc::pdec(r)?, projected_subject_traits: PEnc::pdec(r)?, impl_projections: PEnc::pdec(r)?, overlap_projections: PEnc::pdec(r)?, clauses: PEnc::pdec(r)?, future_output_clauses: PEnc::pdec(r)?, future_static_parameters: PEnc::pdec(r)?, callable_signatures: PEnc::pdec(r)?, nominal_callable_bounds: PEnc::pdec(r)?, hr_where: PEnc::pdec(r)?, user: PEnc::pdec(r)?, prelude: PEnc::pdec(r)?, auto_supers: PEnc::pdec(r)?, other_assoc: PEnc::pdec(r)?, lt_traits: PEnc::pdec(r)?, has_trait_arg_regions: PEnc::pdec(r)?, static_traits: PEnc::pdec(r)? })
+        Some(TraitDb { assoc_supers: PEnc::pdec(r)?, default_assoc_types: PEnc::pdec(r)?, closed_gats: PEnc::pdec(r)?, nominal_impls: PEnc::pdec(r)?, projected_subject_traits: PEnc::pdec(r)?, impl_projections: PEnc::pdec(r)?, overlap_projections: PEnc::pdec(r)?, clauses: PEnc::pdec(r)?, future_output_clauses: PEnc::pdec(r)?, future_static_parameters: PEnc::pdec(r)?, callable_signatures: PEnc::pdec(r)?, nominal_callable_bounds: PEnc::pdec(r)?, hr_where: PEnc::pdec(r)?, user: PEnc::pdec(r)?, prelude: PEnc::pdec(r)?, auto_supers: PEnc::pdec(r)?, other_assoc: PEnc::pdec(r)?, lt_traits: PEnc::pdec(r)?, lt_traits_without_type_predicates: PEnc::pdec(r)?, has_trait_arg_regions: PEnc::pdec(r)?, static_traits: PEnc::pdec(r)? })
     }
 }
