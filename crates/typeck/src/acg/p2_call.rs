@@ -10498,7 +10498,7 @@ impl Cx<'_> {
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem")
                 && sol[slot].is_none_or(|ty| has_hole(self.prog, ty))
-                && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
+                && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
                 && !matches!(item, Ty::Ref(..))
                 && !has_hole(self.prog, item)
                 && sol[slot].is_none_or(|hint| crate::acg::hole_fits(self.prog, hint, item))
