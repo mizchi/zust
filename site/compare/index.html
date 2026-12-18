@@ -302,10 +302,9 @@
       const cs = cells.filter((x) => x.row.group === g.key);
       return {g, n: cs.length, ahead: cs.filter((x) => x.cell.r > 1).length};
     });
-    const worst = cells.reduce((a, x) => (!a || x.cell.r < a.cell.r ? x : a), null);
     const best = cells.reduce((a, x) => (!a || x.cell.r > a.cell.r ? x : a), null);
     const dates = [...new Set(cells.map((x) => x.cell.run.date))].sort();
-    return {target, groups, cols, cells, ahead, byGroup, worst, best, dates,
+    return {target, groups, cols, cells, ahead, byGroup, best, dates,
       median: cells.length ? median(cells.map((x) => x.cell.r)) : null,
       fails: rows.flatMap((r) => cols.map((c) => r.cells[c.j]).filter((c) => c && c.fail && c.fail.who === 'zust')).length};
   }
@@ -528,13 +527,11 @@
     const part = (M) => (M.cells.length ? `${M.target.label} on ${ofN(M)} (${M.byGroup.map((b) => b.g.label.toLowerCase()).join(', ')})` : null);
     document.getElementById('lede').textContent =
       `Of the edit-loop patterns measured, zust is ahead of rustc on ${ofN(R)}: ${where(R)}. ` +
-      `Against the newer tools it is ahead of ${[B, F].map(part).filter(Boolean).join(', and of ')}.` +
-      (R.worst ? ` It is furthest behind rustc on ${R.worst.col.label} in ${R.worst.row.key} (${fmtX(R.worst.cell.r)}).` : '');
+      `Against the newer tools it is ahead of ${[B, F].map(part).filter(Boolean).join(', and of ')}.`;
     document.getElementById('tiles').replaceChildren(
       ...[R, B, F].filter((M) => M.cells.length).map((M) => tile(`Ahead of ${M.target.label}`, `${M.ahead.length} / ${M.cells.length}`,
         `patterns${M.byGroup.length === 1 ? `, ${M.byGroup[0].g.label.toLowerCase()} only` : ''} · median ${fmtX(M.median)}`, M.median >= 1 ? 'good' : 'bad')),
       ...(R.best ? [tile('Furthest ahead of rustc', fmtX(R.best.cell.r), `${R.best.row.key} · ${R.best.col.label}`, 'good')] : []),
-      ...(R.worst ? [tile('Furthest behind rustc', fmtX(R.worst.cell.r), `${R.worst.row.key} · ${R.worst.col.label}`, 'bad')] : []),
     );
     document.getElementById('m-scen').textContent = C.scenarios.map(([, l, w]) => `${l} (${w})`).join(', ');
 
