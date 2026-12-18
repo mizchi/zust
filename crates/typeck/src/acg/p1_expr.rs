@@ -10134,8 +10134,18 @@ impl Cx<'_> {
         }
         // Resolve a standard Borrow impl before a trait path turns into an autoderef method call.
         if let (Expr::Path(None, path), [receiver]) = (&**func, cargs.as_slice())
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Borrow" && method.name == "borrow" && owner.args.is_empty() && method.args.is_empty()
+            && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
+            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true)
+        {
+            let lowered = self.keep_expr(lowered);
+            return self.lower_borrow(lowered, c, expected);
+        }
+        if let (Expr::Path(None, path), [receiver]) = (&**func, cargs.as_slice())
             && let [prefix @ .., owner, method] = path.segs.as_slice()
             && owner.name == "Borrow" && method.name == "borrow" && method.args.is_empty()
+            && let [GArg::Ty(target)] = owner.args.as_slice()
             && match prefix {
                 [] => !path.global && self.prog.borrow_imported
                     && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")),
@@ -10146,16 +10156,10 @@ impl Cx<'_> {
             && self.callee(func).is_none_or(|(id, _)| {
                 self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
             })
+            && let Some((lowered, _)) = self.borrow_std_ufcs(receiver, self.parse_ty(target)?)
         {
-            let lowered = match owner.args.as_slice() {
-                [] => self.borrow_rewrite(receiver, expected, true),
-                [GArg::Ty(target)] => self.borrow_std_ufcs(receiver, self.parse_ty(target)?),
-                _ => None,
-            };
-            if let Some((lowered, _)) = lowered {
-                let lowered = self.keep_expr(lowered);
-                return self.lower_borrow(lowered, c, expected);
-            }
+            let lowered = self.keep_expr(lowered);
+            return self.lower_borrow(lowered, c, expected);
         }
         // A standard trait path uses the argument's referent as Self. In
         // particular, a Clone wrapper owns another wrapper even if it derefs
