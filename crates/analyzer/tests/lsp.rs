@@ -511,6 +511,57 @@ fn crate_level_diagnostics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file whose code `include!` puts in the crate is checked with it: its errors are at its own lines (and cleared
+/// once fixed), and the lines after the include are the including file's
+#[test]
+fn included_code_diagnostics() {
+    use zust_analyzer::Server;
+    let dir = std::env::temp_dir().join(format!("zust_analyzer_include_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, t: &str| {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    put("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    put("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    let main = "// main\ninclude!(\"gen.rs\");\nfn main() {\n    println!(\"{}\", h());\n}\n";
+    put("src/main.rs", main);
+    put("src/gen.rs", "// gen\npub fn h() -> u32 {\n    1\n}\n");
+    let mut srv = Server::new();
+    let root = format!("file://{}", dir.display());
+    srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": root}}).to_string());
+    let uri = |p: &str| format!("file://{}", dir.join(p).display());
+    let shown = |out: Vec<String>| -> Vec<(String, Vec<String>)> {
+        out.iter()
+            .map(|m| serde_json::from_str::<Value>(m).unwrap())
+            .filter(|v| v["method"] == "textDocument/publishDiagnostics")
+            .map(|v| (v["params"]["uri"].as_str().unwrap().to_string(), v["params"]["diagnostics"].as_array().unwrap().iter().map(|d| format!("{}:{}: {}", d["range"]["start"]["line"], d["range"]["start"]["character"], d["message"].as_str().unwrap())).collect()))
+            .collect()
+    };
+    let open = |srv: &mut Server, p: &str, text: &str, v: u32| {
+        srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri(p), "languageId": "rust", "version": v, "text": text}}}).to_string())
+    };
+    let change = |srv: &mut Server, p: &str, text: &str, v: u32| {
+        srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri(p), "version": v}, "contentChanges": [{"text": text}]}}).to_string())
+    };
+    assert_eq!(shown(open(&mut srv, "src/main.rs", main, 1)), [(uri("src/main.rs"), vec![])]);
+    // (an error after the include: at the including file's line, 0-based)
+    let r = shown(change(&mut srv, "src/main.rs", "// main\ninclude!(\"gen.rs\");\nfn main() {\n    let x: u32 = \"s\";\n    println!(\"{}\", h() + x);\n}\n", 2));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/main.rs") && d.len() == 1 && d[0].starts_with("3:17: mismatched types")), "{r:?}");
+    let r = shown(change(&mut srv, "src/main.rs", main, 3));
+    assert!(r.contains(&(uri("src/main.rs"), vec![])), "{r:?}");
+    // (the included file opened with an error, not saved: checked with its crate (not alone: `no main function`), at
+    // its own line)
+    let r = shown(open(&mut srv, "src/gen.rs", "// gen\npub fn h() -> u32 {\n    \"s\"\n}\n", 1));
+    assert!(r.iter().any(|(u, d)| *u == uri("src/gen.rs") && d.len() == 1 && d[0].starts_with("2:4: mismatched types")), "{r:?}");
+    assert!(r.iter().all(|(u, d)| *u != uri("src/main.rs") || d.is_empty()), "{r:?}");
+    // (fixed: cleared)
+    let r = shown(change(&mut srv, "src/gen.rs", "// gen\npub fn h() -> u32 {\n    1\n}\n", 2));
+    assert!(r.contains(&(uri("src/gen.rs"), vec![])), "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Hold the worker's result until after didClose, so the race does not depend on scheduling.
 #[test]
 fn closing_a_document_discards_its_pending_crate_check() {

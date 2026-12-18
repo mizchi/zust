@@ -530,6 +530,7 @@ impl Cx<'_> {
             self.bk.guard_arm = false;
             self.bk_bind_end();
             r?;
+            self.bk_bind_option_call_fields(pat, scrut);
             if let Ty::Struct(sid) = place.ty()
                 && let Pat::TupleStruct(path, fields) = pat
                 && path.segs.last().is_some_and(|segment| segment.name == "Err")
@@ -835,6 +836,7 @@ impl Cx<'_> {
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
+        self.bk_bind_option_call_fields(lpat, lexpr);
         if concrete_pattern {
             self.record_concrete_pattern(0);
         } else if let Pat::TupleStruct(path, fields) = &**lpat
