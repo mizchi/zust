@@ -99,8 +99,12 @@ impl Graph {
                 .filter(|&m| self.pkgs[m].m.name == name && version.is_none_or(|v| self.pkgs[m].m.version == v))
                 .collect();
             if found.is_empty() {
-                // (cargo's `-p` also takes a dependency of the workspace, built alone: zago builds members only)
-                return Err(if self.pkgs.iter().any(|p| p.m.name == name) {
+                // (cargo's `-p` also takes a dependency of the workspace, built alone: zago builds members only. A
+                //  member's name with another version is no match at all, as in cargo)
+                let dependency = (0..self.pkgs.len()).any(|i| {
+                    !self.members.contains(&i) && self.pkgs[i].m.name == name && version.is_none_or(|v| self.pkgs[i].m.version == v)
+                });
+                return Err(if dependency {
                     format!("`-p {spec}`: zago builds the workspace's members only, and `{name}` is a dependency")
                 } else {
                     format!("package ID specification `{spec}` did not match any packages")
@@ -396,7 +400,8 @@ pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
         }
         let text = std::fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
         let text = lock::with_deps(&text, &lock, &added)?;
-        let tmp = lock_path.with_extension("lock.zago-tmp");
+        // (a name of this process's own: two loads at once each rename a whole file, of the same text)
+        let tmp = lock_path.with_extension(format!("lock.zago-tmp-{}", std::process::id()));
         std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &lock_path)).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     }
     Ok(Graph(Arc::new(g)))
@@ -467,9 +472,13 @@ fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep, path_version: Option<&str>) -> 
     fits(lock, &cands, d, path_version).first().copied()
 }
 
-/// The newest package of the whole lock that fits a dependency (as cargo picks a locked package for a new one)
+/// The newest package of the whole lock that fits a dependency (as cargo picks a locked package for a new one). A
+/// path package is a candidate for a path dependency only: a registry dependency of the name of a member is not
+/// that member (only `[patch]` makes it one, and a patched edge is in the lock already)
 fn pick_newest(lock: &Lock, d: &Dep, path_version: Option<&str>) -> Option<usize> {
-    let cands: Vec<usize> = (0..lock.packages.len()).filter(|&li| lock.packages[li].name == d.package).collect();
+    let cands: Vec<usize> = (0..lock.packages.len())
+        .filter(|&li| lock.packages[li].name == d.package && lock.packages[li].source.is_none() == d.path.is_some())
+        .collect();
     fits(lock, &cands, d, path_version).into_iter().max_by_key(|&li| Version::parse(&lock.packages[li].version))
 }
 

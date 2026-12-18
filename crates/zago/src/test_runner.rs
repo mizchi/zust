@@ -316,30 +316,90 @@ fn run_one(exe: &Path, dir: &Path, name: &str, ignored: bool, harness: bool, sho
     (outcome, out, err)
 }
 
-/// The code blocks of the doc comments (`///`, `//!`) in the `.rs` files under a directory that rustdoc would run as
-/// doc tests: a block whose info string is empty or names only rust and rustdoc's test attributes, not `ignore`
-pub fn doc_code_blocks(dir: &Path) -> usize {
+/// The code blocks of a library's doc comments that rustdoc would run as doc tests: those of its root file and of
+/// the files of its `mod x;` declarations (`x.rs`, `x/mod.rs`, `#[path]`), whose info string is empty or names only
+/// rust and rustdoc's test attributes (not `ignore`, nor another language)
+pub fn doc_code_blocks(root: &Path) -> usize {
     let mut n = 0;
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                todo.push(path);
-            } else if path.extension().is_some_and(|x| x == "rs") && let Ok(text) = std::fs::read_to_string(&path) {
-                n += doc_code_blocks_in(&text);
+    let mut seen = std::collections::BTreeSet::new();
+    // (a file, and whether its modules' files are beside it: the root, a `mod.rs` and a `#[path]` file)
+    let mut todo = vec![(root.to_path_buf(), true)];
+    while let Some((file, beside)) = todo.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        n += doc_code_blocks_in(&text);
+        let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        let dir = if beside { parent.clone() } else { file.with_extension("") };
+        for (name, path) in mod_decls(&text) {
+            match path {
+                Some(p) => todo.push((parent.join(p), true)),
+                None if dir.join(format!("{name}.rs")).is_file() => todo.push((dir.join(format!("{name}.rs")), false)),
+                None => todo.push((dir.join(&name).join("mod.rs"), true)),
             }
         }
     }
     n
 }
 
+/// The `mod x;` declarations of a file (line by line, as they are written), with their `#[path = ".."]`
+fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = vec![];
+    let mut path = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(p) = l.strip_prefix("#[path").and_then(|r| r.split('"').nth(1)) {
+            path = Some(p.to_string());
+            continue;
+        }
+        if l.starts_with("#[") {
+            continue;
+        }
+        let mut rest = l;
+        if let Some(r) = rest.strip_prefix("pub") {
+            rest = r.trim_start();
+            if rest.starts_with('(') {
+                rest = rest.split_once(')').map_or("", |(_, r)| r).trim_start();
+            }
+        }
+        if let Some(name) = rest.strip_prefix("mod ").and_then(|r| r.trim().strip_suffix(';')) {
+            let name = name.trim().trim_start_matches("r#");
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                out.push((name.to_string(), path.take()));
+            }
+        }
+        path = None;
+    }
+    out
+}
+
 fn doc_code_blocks_in(text: &str) -> usize {
     let (mut n, mut open) = (0, false);
+    // (inside a `/** .. */` or `/*! .. */` comment)
+    let mut block = false;
     for line in text.lines() {
         let l = line.trim_start();
-        let Some(doc) = l.strip_prefix("///").or_else(|| l.strip_prefix("//!")) else { continue };
+        let doc = if block {
+            let (body, end) = match l.split_once("*/") {
+                Some((b, _)) => (b, true),
+                None => (l, false),
+            };
+            block = !end;
+            body.trim_start().strip_prefix('*').unwrap_or(body)
+        } else if let Some(d) = l.strip_prefix("///").filter(|d| !d.starts_with('/')).or_else(|| l.strip_prefix("//!")) {
+            d
+        } else if let Some(d) = l.strip_prefix("/**").filter(|d| !d.starts_with(['*', '/'])).or_else(|| l.strip_prefix("/*!")) {
+            match d.split_once("*/") {
+                Some((b, _)) => b,
+                None => {
+                    block = true;
+                    d
+                }
+            }
+        } else {
+            continue;
+        };
         let Some(info) = doc.trim().strip_prefix("```") else { continue };
         if open {
             open = false;
@@ -521,6 +581,32 @@ mod tests {
         let text = "//! ```\n//! assert!(true);\n//! ```\n/// ```rust,no_run\n/// x();\n/// ```\n/// ```ignore\n/// x\n/// ```\n\
                     /// ```text\n/// out\n/// ```\n/// ```edition2021\n/// ```\n// ```\n// ```\nfn f() {}\n";
         assert_eq!(doc_code_blocks_in(text), 3);
+        // (block doc comments too, and not a plain block comment or `////`)
+        let text = "/*!\n * ```\n * assert!(true);\n * ```\n */\n/**\n```\nx();\n```\n*/\n/*\n```\n```\n*/\n//// ```\n//// ```\n";
+        assert_eq!(doc_code_blocks_in(text), 2);
+    }
+
+    /// The library's own files: its `mod x;` files and `#[path]`, and not a bin's file beside it
+    #[test]
+    fn doc_code_blocks_follow_the_modules() {
+        let dir = std::env::temp_dir().join(format!("zago-doc-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |p: &str, s: &str| {
+            let p = dir.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let block = "/// ```\n/// x();\n/// ```\n";
+        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\n"));
+        put("src/a.rs", &format!("{block}mod inner;\n"));
+        put("src/a/inner.rs", block);
+        put("src/b/mod.rs", block);
+        put("src/other/c.rs", block);
+        put("src/d.rs", "fn d() {}\n");
+        put("src/main.rs", block);
+        put("src/bin/tool.rs", block);
+        assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

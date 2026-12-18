@@ -71,13 +71,23 @@ pub fn parse(text: &str) -> Result<Lock, String> {
 }
 
 impl Lock {
-    /// The locked package a dependency entry names
+    /// The locked package a dependency entry names. An entry without a source that fits several names the path
+    /// package among them, as cargo reads it: a path package's entry never names its source
     pub fn find(&self, d: &LockDep) -> Option<usize> {
-        let mut it = self.packages.iter().enumerate().filter(|(_, p)| {
-            p.name == d.name && d.version.as_ref().is_none_or(|v| *v == p.version) && d.source.as_ref().is_none_or(|s| p.source.as_ref() == Some(s))
-        });
-        let first = it.next()?.0;
-        if it.next().is_some() { None } else { Some(first) }
+        let fit: Vec<usize> = (0..self.packages.len())
+            .filter(|&i| {
+                let p = &self.packages[i];
+                p.name == d.name && d.version.as_ref().is_none_or(|v| *v == p.version) && d.source.as_ref().is_none_or(|s| p.source.as_ref() == Some(s))
+            })
+            .collect();
+        match fit[..] {
+            [one] => Some(one),
+            _ if d.source.is_none() => match fit.iter().filter(|&&i| self.packages[i].source.is_none()).collect::<Vec<_>>()[..] {
+                [&one] => Some(one),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -110,7 +120,9 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
             out.extend(lines[..h].iter().copied());
         }
         let end = heads.get(b + 1).copied().unwrap_or(lines.len());
-        let mut new: Vec<String> = added.iter().filter(|a| a.0 == b).map(|a| entry(a.1)).collect();
+        // (an edge the package lists already, in whatever form its entry has, is not added again)
+        let listed = |t: usize| lock.packages[b].deps.iter().any(|x| lock.find(x) == Some(t));
+        let mut new: Vec<String> = added.iter().filter(|a| a.0 == b && !listed(a.1)).map(|a| entry(a.1)).collect();
         if new.is_empty() {
             out.extend(lines[h..end].iter().copied());
             continue;
@@ -120,10 +132,19 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
         let mut entries: Vec<String> = vec![];
         let (mut from, mut to) = (keys_end, keys_end);
         if let Some(d) = (h + 1..keys_end).find(|&i| lines[i].starts_with("dependencies = [")) {
-            let close = (d..keys_end).find(|&i| lines[i].trim_end().ends_with(']')).ok_or("Cargo.lock: a `dependencies` array without its end")?;
-            let body: String = lines[d..=close].concat();
-            let inner = &body[body.find('[').unwrap_or(0) + 1..body.rfind(']').unwrap_or(body.len())];
-            entries = inner.split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect();
+            // (the entries as the parser read them, not the array's text, which may hold comments)
+            let close = (d..keys_end).find(|&i| without_comment(lines[i]).trim_end().ends_with(']'))
+                .ok_or("Cargo.lock: a `dependencies` array without its end")?;
+            entries = lock.packages[b].deps.iter().map(|x| {
+                let mut e = x.name.clone();
+                if let Some(v) = &x.version {
+                    e += &format!(" {v}");
+                }
+                if let Some(s) = &x.source {
+                    e += &format!(" ({s})");
+                }
+                e
+            }).collect();
             (from, to) = (d, close + 1);
         } else if let Some(r) = (h + 1..keys_end).find(|&i| lines[i].starts_with("replace = ")) {
             (from, to) = (r, r);
@@ -137,6 +158,9 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
         entries.sort_by_key(key);
         entries.dedup();
         out.extend(lines[h..from].iter().copied());
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
         out.push_str("dependencies = [\n");
         for e in &entries {
             out.push_str(&format!(" \"{e}\",\n"));
@@ -148,6 +172,19 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
         out.push_str(text);
     }
     Ok(out)
+}
+
+/// A line of TOML without its comment: from a `#` outside a string (a git source has one in its string)
+fn without_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }
 
 pub fn cargo_home() -> PathBuf {
@@ -327,5 +364,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             .replacen("name = \"zz\"\nversion = \"0.1.0\"\n", "name = \"zz\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n", 1);
         assert_eq!(out, want);
         assert_eq!(parse(&out).unwrap().packages[0].deps.len(), 5);
+        // (an array with a comment, and a lock whose last line has no newline)
+        // (and an edge listed already, in a longer form than cargo's, is not added again)
+        let text = format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"zz\", # local\n]\n\n\
+             [[package]]\nname = \"fnv\"\nversion = \"1.0.7\"\nsource = \"{git}\"\n\n\
+             [[package]]\nname = \"q\"\nversion = \"0.1.0\"\ndependencies = [\n \"fnv 1.0.7 ({git})\",\n]\n\n\
+             [[package]]\nname = \"zz\"\nversion = \"0.1.0\""
+        );
+        let l = parse(&text).unwrap();
+        let out = with_deps(&text, &l, &[(0, 1), (2, 1), (3, 1)]).unwrap();
+        let want = text
+            .replacen(" \"zz\", # local\n", " \"fnv\",\n \"zz\",\n", 1)
+            .replacen("name = \"zz\"\nversion = \"0.1.0\"", "name = \"zz\"\nversion = \"0.1.0\"\ndependencies = [\n \"fnv\",\n]\n", 1);
+        assert_eq!(out, want);
+    }
+
+    /// An entry without a source that a path package and a registry package of one name and version both fit names
+    /// the path package (a path package's entry never has its source), as cargo reads it
+    #[test]
+    fn find_prefers_the_path_package() {
+        let l = parse(&format!(
+            "version = 4\n\n[[package]]\nname = \"fnv\"\nversion = \"1.0.7\"\nsource = \"{CRATES_IO}\"\n\n[[package]]\nname = \"fnv\"\nversion = \"1.0.7\"\n"
+        ))
+        .unwrap();
+        let d = |source: Option<&str>| LockDep { name: "fnv".into(), version: Some("1.0.7".into()), source: source.map(str::to_string) };
+        assert_eq!(l.find(&d(None)), Some(1));
+        assert_eq!(l.find(&d(Some(CRATES_IO))), Some(0));
     }
 }

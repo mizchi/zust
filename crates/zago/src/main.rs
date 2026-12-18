@@ -327,10 +327,10 @@ fn main() {
             if only.is_empty() && !ro.list {
                 for m in compile::selection(&g) {
                     let p = &g.pkgs[m].m;
-                    let Some(dir) = p.lib.as_ref().and_then(|l| l.path.parent()) else { continue };
+                    let Some(lib) = &p.lib else { continue };
                     let raw = zago::manifest::read(&p.manifest_path).ok();
                     let doctest = raw.as_ref().and_then(|t| zago::toml::get(t, &["lib", "doctest"])).and_then(|v| v.as_bool());
-                    let n = if doctest == Some(false) { 0 } else { zago::test_runner::doc_code_blocks(dir) };
+                    let n = if doctest == Some(false) { 0 } else { zago::test_runner::doc_code_blocks(&lib.path) };
                     if n > 0 {
                         let blocks = if n == 1 { "code block" } else { "code blocks" };
                         eprintln!("note: `{}` has {n} {blocks} in its docs: zago does not run doc tests yet (mizchi/zust#28)", p.name);

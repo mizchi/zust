@@ -285,6 +285,9 @@ fn package_flag_selects_members_like_cargo() {
     assert_eq!(out, "b extra\n");
     let (ok, _, err) = zago(&["build", "-p", "nosuch"], &m, &t);
     assert!(!ok && err.contains("package ID specification `nosuch` did not match any packages"), "{err}");
+    // (a member's name with another version matches nothing, as in cargo)
+    let (ok, _, err) = zago(&["build", "-p", "c@9.9.9"], &m, &t);
+    assert!(!ok && err.contains("package ID specification `c@9.9.9` did not match any packages"), "{err}");
     let (ok, _, err) = zago(&["build", "--workspace"], &m, &t);
     assert!(ok, "build --workspace: {err}");
 }
@@ -323,6 +326,14 @@ fn new_dependency_the_lock_has_a_package_for() {
     // (and the lock is now as the manifests want it)
     let (ok, _, err) = zago(&["build", "--locked"], &m, &t);
     assert!(ok, "{err}");
+    // (a registry dependency named like a member is not that member: it needs a package the lock does not have)
+    ws.write(&[(
+        "b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = \"0.2\"\n",
+    )]);
+    let (ok, _, err) = zago(&["build"], &m, &t);
+    assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");
+    assert_eq!(read(), want);
 }
 
 fn copy_dir(from: &Path, to: &Path) {
