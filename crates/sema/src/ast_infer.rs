@@ -7274,7 +7274,7 @@ impl Inf<'_> {
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             let root = self.find(receiver);
             if self.shape[root as usize].is_none() && self.int_lit[root as usize] && self.prog.impl_targs.contains_key("From") {
-                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                 self.int_into_conversions.push((receiver, result));
                 return result;
             }
@@ -7282,7 +7282,7 @@ impl Inf<'_> {
                 && self.is_vec(base) && self.prog.self_method(base, n).is_none()
             {
                 let element = self.adt_args[start as usize];
-                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                 self.vec_box_conversions.push((element, result));
                 return result;
             }
@@ -7292,7 +7292,7 @@ impl Inf<'_> {
                 && count > 0 && !self.is_vec(base) && self.prog.self_method(base, n).is_none()
                 && (self.prog.is_tuple(base) || self.resolve(receiver).is_none())
             {
-                let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                 self.adt_into_conversions.push((receiver, result));
                 return result;
             }
@@ -7353,7 +7353,7 @@ impl Inf<'_> {
                     }
                     Some(crate::program::PrimPick::Own) => {
                         self.prim_own = true;
-                        let v = self.method_call_rest(recv, n, tf, args, expected, io_position);
+                        let v = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                         self.pre_recv = None;
                         return v;
                     }
@@ -7367,11 +7367,11 @@ impl Inf<'_> {
             if let Some(r) = self.ref_impl_method(recv, n, tf, args, named.as_deref(), expected) {
                 return r;
             }
-            let r = self.method_call_rest(recv, n, tf, args, expected, io_position);
+            let r = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
             self.pre_recv = None;
             return r;
         }
-        let result = self.method_call_rest(recv, n, tf, args, expected, io_position);
+        let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
         if self.prog.track_path_values && n == "as_ref" && args.is_empty() && tf.is_empty()
             && named.as_deref().is_none_or(|trait_name| trait_name == "AsRef")
             && self.path_as_ref_bound(recv)
@@ -7760,7 +7760,8 @@ impl Inf<'_> {
     }
 
     fn method_call_rest(
-        &mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>, io_position: Option<(u32, u32)>,
+        &mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>,
+        io_position: Option<(u32, u32)>, named_trait: Option<&str>,
     ) -> u32 {
         // (this call's, not one in its receiver or arguments)
         let prim_own = std::mem::take(&mut self.prim_own);
@@ -8233,6 +8234,35 @@ impl Inf<'_> {
                     && call.self_ty.is_some_and(|ty| self.fits(rv, ty, 0))
             });
             callee = candidates.next().filter(|_| candidates.next().is_none());
+        }
+        // A method on the pointee taking this exact Pin is found before a trait
+        // method on the Pin wrapper that needs another receiver adjustment.
+        if callee.is_some_and(|id| prog.sigs[id as usize].impl_trait.is_some())
+            && sid.is_some_and(|sid| prog.is_prelude_pin(sid))
+            && let Some(receiver) = self.resolve(rv)
+            && let Some((true, target @ Ty::Struct(owner))) = prog.pinned_reference(receiver)
+            && let Some(method) = prog.method(owner, n)
+        {
+            let hidden_inherent = prog.inherent_method_hidden(owner, n);
+            let fits = |id: u32| {
+                let signature = &prog.sigs[id as usize];
+                signature.has_self
+                    && (!hidden_inherent || signature.impl_trait.is_some())
+                    && named_trait.is_none_or(|name| signature.impl_trait.as_deref()
+                        .is_some_and(|tr| crate::traits::trait_name(tr) == name))
+                    && signature.params.first().is_some_and(|&formal| {
+                        prog.match_ty_exact(formal, receiver, &mut vec![None; signature.generics.len()])
+                    })
+                    && prog.impl_bounds_hold(id, target)
+            };
+            if let Ok(Some(id)) = prog.arbitrary_receiver_method(method, fits) {
+                let receiver = self.known(target);
+                let arguments = self.argument_vars(args, Some(id), Some(receiver), tf, None, expected);
+                self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+                let result = self.apply_recv(Some(id), arguments, receiver);
+                self.turbofish = None;
+                return result;
+            }
         }
         if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
