@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797607576677,
+  "lastUpdate": 1797607586126,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -542904,6 +542904,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3c3622a8f71837e1dc52173c9f633ad8552b7c48"
         },
         "date": 1797603893602,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2213,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6583,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bab596fddda270b357cd32c65b1d2125d90426d6",
+          "message": "Resolve Futures stream collection and pinned slice arguments (#2143)\n\n* Resolve Futures stream collection and pinned slice arguments\n\n* Infer fallible stream collection types through await (#2155)\n\n* Infer fallible stream collection item and error types\n\n* Preserve partial call types for awaited futures\n\n* Use open return hints to infer stream collection outputs\n\n* Infer stream collection types through executor calls and open Vec results",
+          "timestamp": "2026-12-18T23:58:59+09:00",
+          "tree_id": "a9a8793772152e2d700936e71d6f83fd39bd8ba5",
+          "url": "https://github.com/mizchi/zust/commit/bab596fddda270b357cd32c65b1d2125d90426d6"
+        },
+        "date": 1797607584118,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
