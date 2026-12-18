@@ -1748,6 +1748,10 @@ pub struct Program {
     /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
     /// their placeholders implement (assoc_placeholder_closed). (the trait whose where clause it is, the associated type)
     pub assoc_where_unread: FxSet<(String, String)>,
+    /// The associated types the program's traits declare with parameters of their own (`type A<'a>;`), by name:
+    /// an error shows their projections with the arguments (`<T as Tr>::A<'a>`), which their placeholders do not
+    /// keep (opaque_bound_error's param_lack does not judge them)
+    pub gat_declared: FxSet<String>,
     /// generic fns returning `impl Trait`: (parameters, body, has self), to type each instance's body
     /// (the declared return type with a hole for each `impl`, `Result<ScopeGuard<Self, _>, E>`, when it is not an
     /// `impl` itself: what the body's type is merged into)
@@ -4302,6 +4306,7 @@ impl Program {
             assocs: vec![],
             assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
+            gat_declared: Default::default(),
             opaque_generic: Default::default(),
             opaque_binds: Default::default(),
             opaque_return_bounds: Default::default(),
@@ -4454,6 +4459,10 @@ impl Program {
                 }
                 if bs.first().is_some_and(|b| b == "#gatwhere") {
                     p.assoc_where_unread.insert((tr.clone(), n.clone()));
+                    continue;
+                }
+                if bs.first().is_some_and(|b| b == "#gatdecl") {
+                    p.gat_declared.insert(n.clone());
                     continue;
                 }
                 p.assoc_bounds.insert((tr.clone(), n.clone()), bs.clone());

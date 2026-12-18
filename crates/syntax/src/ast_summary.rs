@@ -7281,6 +7281,11 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 }
                 let mut sm = Summary::default();
                 sm.assoc_bounds.push((ow.base.clone(), n.clone(), names));
+                // (a generic associated type, `type A<'a>;`: marked, as its projections an error shows with their
+                // arguments, `<T as Tr>::A<'a>` (Program::gat_declared))
+                if !g.params.is_empty() {
+                    sm.assoc_bounds.push((ow.base.clone(), n.clone(), vec!["#gatdecl".to_string()]));
+                }
                 return Ok(sm);
             }
             ItemKind::Type(name, ..) => {
