@@ -67,7 +67,9 @@ impl Ws {
     /// `zago check` does: this may take seconds, so the server runs it off its main thread
     pub fn plan(manifest: &Path) -> Result<Ws, String> {
         let manifest = zago::resolve::find_manifest(Some(manifest))?;
-        let g = zago::resolve::load(&manifest)?;
+        // (as `cargo metadata` under rust-analyzer: a dependency just added that the lock has a package for gets its
+        //  edge written into Cargo.lock)
+        let g = zago::resolve::load(&manifest, false)?;
         let o = zago::compile::BuildOpts { test: true, ..Default::default() };
         let (crates, labels, failed) = zago::compile::plan_for_check(&g, &o)?;
         let dir = norm(&g.ws_dir);

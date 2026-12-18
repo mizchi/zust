@@ -21,6 +21,8 @@ commands:
 
 options:
   --manifest-path <Cargo.toml>   the package (default: the nearest Cargo.toml)
+  -p, --package <name>           only this member of the workspace (again for more; `name@version` too)
+  --workspace                    every member of the workspace
   -r, --release                  optimize (zustc -O); output in target/zust/release
   -F, --features <a,b>           features of the package (`dep/feat` for a dependency's)
   --all-features, --no-default-features
@@ -41,7 +43,9 @@ options:
   ZAGO_TEST_TIMEOUT=<secs> (300) stops a test, ZAGO_TEST_SLOW=<secs> (60) marks it slow
   ZUST_STORE=1 (or a directory) shares the outputs of registry crates between projects, in
     $XDG_CACHE_HOME/zust/store (~/.cache/zust/store); ZUST_STORE_MAX=<size> (2G) is its budget
-  --locked / --offline / --frozen are accepted: zago always uses Cargo.lock as it is and never downloads";
+  --locked / --frozen       fail where Cargo.lock lacks a dependency the manifests declare (zago adds it otherwise,
+                            when the lock has a package that fits)
+  --offline is accepted: zago never downloads";
 
 fn die(m: &str) -> ! {
     eprintln!("error: {m}");
@@ -145,6 +149,10 @@ fn main() {
     let mut only: Vec<String> = vec![];
     let mut no_run = false;
     let mut fail_fast = false;
+    // (`-p` / `--package`, `--workspace`: the members to build in place of the default selection)
+    let mut packages: Vec<String> = vec![];
+    let mut workspace = false;
+    let mut locked = false;
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| die(&format!("`{name}` needs a value")));
         match a.as_str() {
@@ -153,6 +161,8 @@ fn main() {
                 break;
             }
             "--manifest-path" => manifest = Some(val(&a).into()),
+            "-p" | "--package" => packages.push(val(&a)),
+            "--workspace" | "--all" => workspace = true,
             "-r" | "--release" => o.release = true,
             "-F" | "--features" => o.features.extend(val(&a).split([',', ' ']).filter(|f| !f.is_empty()).map(str::to_string)),
             "--all-features" => o.all_features = true,
@@ -178,7 +188,8 @@ fn main() {
                     die("only `--format-version 1` exists");
                 }
             }
-            "--locked" | "--offline" | "--frozen" | "-q" | "--quiet" => {}
+            "--locked" | "--frozen" => locked = true,
+            "--offline" | "-q" | "--quiet" => {}
             "--lib" if cmd == "test" || cmd == "t" => only.push("(lib)".into()),
             "--bins" if cmd == "test" || cmd == "t" => only.push("(bin ".into()),
             // (cargo's `--tests`: every target that has tests, unit tests too)
@@ -189,6 +200,8 @@ fn main() {
             "--fail-fast" if cmd == "test" || cmd == "t" => fail_fast = true,
             s if (cmd == "test" || cmd == "t") && !s.starts_with('-') => test_filter.push(s.to_string()),
             s if s.starts_with("--manifest-path=") => manifest = Some(s["--manifest-path=".len()..].into()),
+            s if s.starts_with("--package=") => packages.push(s["--package=".len()..].to_string()),
+            s if s.starts_with("-p") && s.len() > 2 => packages.push(s[2..].to_string()),
             s if s.starts_with("--features=") => o.features.extend(s["--features=".len()..].split(',').filter(|f| !f.is_empty()).map(str::to_string)),
             s if s.starts_with("--target=") => o.target = Some(s["--target=".len()..].to_string()),
             s if s.starts_with("--filter-platform=") => filter = Some(s["--filter-platform=".len()..].to_string()),
@@ -197,7 +210,10 @@ fn main() {
         }
     }
     let path = resolve::find_manifest(manifest.as_deref()).unwrap_or_else(|e| die(&e));
-    let g = resolve::load(&path).unwrap_or_else(|e| die(&e));
+    let mut g = resolve::load(&path, locked).unwrap_or_else(|e| die(&e));
+    if !packages.is_empty() || workspace {
+        g.select(&packages, workspace).unwrap_or_else(|e| die(&e));
+    }
     match cmd.as_str() {
         "build" | "b" => {
             let t0 = std::time::Instant::now();
@@ -306,6 +322,21 @@ fn main() {
                 }
             }
             let sum = zago::test_runner::run(&exes, &ro, &built.out_dir.join("test-times")).unwrap_or_else(|e| die(&e));
+            // (cargo also runs the libraries' doc tests, and zago does not yet: say so where a library's docs have
+            //  code blocks, so that a doc test is not taken for one that passed)
+            if only.is_empty() && !ro.list {
+                for m in compile::selection(&g) {
+                    let p = &g.pkgs[m].m;
+                    let Some(dir) = p.lib.as_ref().and_then(|l| l.path.parent()) else { continue };
+                    let raw = zago::manifest::read(&p.manifest_path).ok();
+                    let doctest = raw.as_ref().and_then(|t| zago::toml::get(t, &["lib", "doctest"])).and_then(|v| v.as_bool());
+                    let n = if doctest == Some(false) { 0 } else { zago::test_runner::doc_code_blocks(dir) };
+                    if n > 0 {
+                        let blocks = if n == 1 { "code block" } else { "code blocks" };
+                        eprintln!("note: `{}` has {n} {blocks} in its docs: zago does not run doc tests yet (mizchi/zust#28)", p.name);
+                    }
+                }
+            }
             std::process::exit(if sum.ok() { 0 } else { 101 });
         }
         "metadata" => {

@@ -81,6 +81,75 @@ impl Lock {
     }
 }
 
+/// A lock's text with dependency edges added (`(package, dependency)`, lock indices), as cargo writes them: each
+/// package's `dependencies` sorted by name, version and source, and an entry naming the version where the lock has
+/// two of the name, and the source where it has two of the name and version. The rest of the text is kept
+pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<String, String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let heads: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim_end() == "[[package]]").collect();
+    // (version 1 keeps the root in `[root]` and the checksums in `[metadata]`, and names each entry's source;
+    //  version 2 has no `version` key either, and is written as 3 is)
+    let v1 = lock.version < 2 && lines.iter().any(|l| matches!(l.trim_end(), "[root]" | "[metadata]"));
+    if v1 || heads.len() != lock.packages.len() {
+        return Err("Cargo.lock is in the old format (version 1): run `cargo update` or `cargo generate-lockfile`".into());
+    }
+    let entry = |li: usize| {
+        let p = &lock.packages[li];
+        let same: Vec<&LockPkg> = lock.packages.iter().filter(|q| q.name == p.name).collect();
+        if same.len() == 1 {
+            p.name.clone()
+        } else if same.iter().filter(|q| q.version == p.version).count() == 1 || p.source.is_none() {
+            format!("{} {}", p.name, p.version)
+        } else {
+            format!("{} {} ({})", p.name, p.version, p.source.as_deref().unwrap_or_default())
+        }
+    };
+    let mut out = String::with_capacity(text.len() + 64);
+    for (b, &h) in heads.iter().enumerate() {
+        if b == 0 {
+            out.extend(lines[..h].iter().copied());
+        }
+        let end = heads.get(b + 1).copied().unwrap_or(lines.len());
+        let mut new: Vec<String> = added.iter().filter(|a| a.0 == b).map(|a| entry(a.1)).collect();
+        if new.is_empty() {
+            out.extend(lines[h..end].iter().copied());
+            continue;
+        }
+        // (the block's keys end at its first blank line)
+        let keys_end = (h + 1..end).find(|&i| lines[i].trim().is_empty()).unwrap_or(end);
+        let mut entries: Vec<String> = vec![];
+        let (mut from, mut to) = (keys_end, keys_end);
+        if let Some(d) = (h + 1..keys_end).find(|&i| lines[i].starts_with("dependencies = [")) {
+            let close = (d..keys_end).find(|&i| lines[i].trim_end().ends_with(']')).ok_or("Cargo.lock: a `dependencies` array without its end")?;
+            let body: String = lines[d..=close].concat();
+            let inner = &body[body.find('[').unwrap_or(0) + 1..body.rfind(']').unwrap_or(body.len())];
+            entries = inner.split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect();
+            (from, to) = (d, close + 1);
+        } else if let Some(r) = (h + 1..keys_end).find(|&i| lines[i].starts_with("replace = ")) {
+            (from, to) = (r, r);
+        }
+        new.retain(|n| !entries.contains(n));
+        entries.extend(new);
+        let key = |e: &String| {
+            let mut it = e.splitn(3, ' ');
+            (it.next().unwrap_or_default().to_string(), it.next().map(str::to_string), it.next().map(str::to_string))
+        };
+        entries.sort_by_key(key);
+        entries.dedup();
+        out.extend(lines[h..from].iter().copied());
+        out.push_str("dependencies = [\n");
+        for e in &entries {
+            out.push_str(&format!(" \"{e}\",\n"));
+        }
+        out.push_str("]\n");
+        out.extend(lines[to..end].iter().copied());
+    }
+    if heads.is_empty() {
+        out.push_str(text);
+    }
+    Ok(out)
+}
+
 pub fn cargo_home() -> PathBuf {
     match std::env::var_os("CARGO_HOME") {
         Some(h) => PathBuf::from(h),
@@ -233,5 +302,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(l.packages.len(), 2);
         assert_eq!(l.packages[0].name, "app");
         assert_eq!(l.find(&l.packages[0].deps[0]), Some(1));
+    }
+
+    /// New edges written as cargo writes them: into a package's sorted `dependencies` (before `replace`), or as a new
+    /// array; a name the lock has twice with its version, and a name and version it has twice with the source
+    #[test]
+    fn with_deps_writes_cargos_text() {
+        let reg = CRATES_IO;
+        let git = "git+https://example.com/fnv#0123";
+        let text = format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n \"zz\",\n]\n\n\
+             [[package]]\nname = \"fnv\"\nversion = \"1.0.7\"\nsource = \"{git}\"\n\n\
+             [[package]]\nname = \"fnv\"\nversion = \"1.0.7\"\nsource = \"{reg}\"\nchecksum = \"ab\"\nreplace = \"fnv 1.0.7 ({git})\"\n\n\
+             [[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\nsource = \"{reg}\"\n\n\
+             [[package]]\nname = \"syn\"\nversion = \"2.0.0\"\nsource = \"{reg}\"\n\n\
+             [[package]]\nname = \"syn\"\nversion = \"3.0.0\"\nsource = \"{reg}\"\n\n\
+             [[package]]\nname = \"zz\"\nversion = \"0.1.0\"\n"
+        );
+        let l = parse(&text).unwrap();
+        let out = with_deps(&text, &l, &[(0, 5), (0, 4), (0, 1), (2, 3), (6, 3), (6, 3)]).unwrap();
+        let want = text
+            .replacen(" \"itoa\",\n", &format!(" \"fnv 1.0.7 ({git})\",\n \"itoa\",\n \"syn 2.0.0\",\n \"syn 3.0.0\",\n"), 1)
+            .replacen("checksum = \"ab\"\n", "checksum = \"ab\"\ndependencies = [\n \"itoa\",\n]\n", 1)
+            .replacen("name = \"zz\"\nversion = \"0.1.0\"\n", "name = \"zz\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n", 1);
+        assert_eq!(out, want);
+        assert_eq!(parse(&out).unwrap().packages[0].deps.len(), 5);
     }
 }

@@ -316,6 +316,45 @@ fn run_one(exe: &Path, dir: &Path, name: &str, ignored: bool, harness: bool, sho
     (outcome, out, err)
 }
 
+/// The code blocks of the doc comments (`///`, `//!`) in the `.rs` files under a directory that rustdoc would run as
+/// doc tests: a block whose info string is empty or names only rust and rustdoc's test attributes, not `ignore`
+pub fn doc_code_blocks(dir: &Path) -> usize {
+    let mut n = 0;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") && let Ok(text) = std::fs::read_to_string(&path) {
+                n += doc_code_blocks_in(&text);
+            }
+        }
+    }
+    n
+}
+
+fn doc_code_blocks_in(text: &str) -> usize {
+    let (mut n, mut open) = (0, false);
+    for line in text.lines() {
+        let l = line.trim_start();
+        let Some(doc) = l.strip_prefix("///").or_else(|| l.strip_prefix("//!")) else { continue };
+        let Some(info) = doc.trim().strip_prefix("```") else { continue };
+        if open {
+            open = false;
+            continue;
+        }
+        open = true;
+        let runs = info.split([',', ' ']).map(str::trim).all(|a| {
+            matches!(a, "" | "rust" | "should_panic" | "no_run" | "compile_fail" | "test_harness" | "standalone_crate")
+                || a.starts_with("edition")
+        });
+        n += runs as usize;
+    }
+    n
+}
+
 /// What a run did: each test that ran, (label, name, passed), in the order they finished; and how many were skipped
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -475,6 +514,14 @@ pub fn run(exes: &[TestExe], o: &RunOpts, times_path: &Path) -> Result<Summary, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the blocks rustdoc runs: not `ignore`, `text` or another language, nor fences outside doc comments
+    #[test]
+    fn counts_doc_code_blocks() {
+        let text = "//! ```\n//! assert!(true);\n//! ```\n/// ```rust,no_run\n/// x();\n/// ```\n/// ```ignore\n/// x\n/// ```\n\
+                    /// ```text\n/// out\n/// ```\n/// ```edition2021\n/// ```\n// ```\n// ```\nfn f() {}\n";
+        assert_eq!(doc_code_blocks_in(text), 3);
+    }
 
     #[test]
     fn panic_message() {

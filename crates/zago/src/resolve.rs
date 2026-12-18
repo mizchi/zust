@@ -68,6 +68,9 @@ pub struct GraphData {
     pub ws_dir: PathBuf,
     /// "1", "2" or "3"
     pub resolver: String,
+    /// the members `-p` (or `--workspace`) selected, in their order: what a build, check or test builds in place of
+    /// the default selection (empty: none selected)
+    pub packages: Vec<usize>,
 }
 
 impl std::ops::Deref for Graph {
@@ -81,6 +84,36 @@ impl std::ops::Deref for Graph {
 impl Graph {
     pub fn decl(&self, p: usize, e: &Edge) -> &Dep {
         &self.pkgs[p].m.deps[e.decl]
+    }
+
+    /// Selects the members named by `-p` (cargo's `--package`: `name` or `name@version`), or every member
+    /// (`--workspace`, with no names): a build, check or test of those alone, with the features they activate
+    pub fn select(&mut self, names: &[String], workspace: bool) -> R<()> {
+        let mut sel: Vec<usize> = if workspace { self.members.clone() } else { vec![] };
+        for spec in names {
+            let (name, version) = match spec.split_once('@') {
+                Some((n, v)) => (n, Some(v)),
+                None => (spec.as_str(), None),
+            };
+            let found: Vec<usize> = self.members.iter().copied()
+                .filter(|&m| self.pkgs[m].m.name == name && version.is_none_or(|v| self.pkgs[m].m.version == v))
+                .collect();
+            if found.is_empty() {
+                // (cargo's `-p` also takes a dependency of the workspace, built alone: zago builds members only)
+                return Err(if self.pkgs.iter().any(|p| p.m.name == name) {
+                    format!("`-p {spec}`: zago builds the workspace's members only, and `{name}` is a dependency")
+                } else {
+                    format!("package ID specification `{spec}` did not match any packages")
+                });
+            }
+            for m in found {
+                if !sel.contains(&m) {
+                    sel.push(m);
+                }
+            }
+        }
+        Arc::get_mut(&mut self.0).ok_or("the package graph is in use")?.packages = sel;
+        Ok(())
     }
 }
 
@@ -185,8 +218,11 @@ fn path_id(dir: &Path, name: &str, version: &str) -> String {
     if last == name { format!("path+{url}#{version}") } else { format!("path+{url}#{name}@{version}") }
 }
 
-/// Load the workspace of a manifest and the packages its Cargo.lock names
-pub fn load(manifest_path: &Path) -> R<Graph> {
+/// Load the workspace of a manifest and the packages its Cargo.lock names. A dependency a path package's manifest
+/// declares and its lock entry does not list (one just added) takes the newest locked package that fits it, as cargo
+/// does offline, and Cargo.lock gets the edge (cargo's own text for it); `locked` (`--locked`, `--frozen`) makes that
+/// an error, as it is in cargo. A dependency the lock has no package for needs a resolver (mizchi/zust#28)
+pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
     let start_dir = manifest::normalize(manifest_path.parent().unwrap());
     // (the workspace first: this manifest's, or a parent's that has this package as a member; then the package,
     //  whose fields may be inherited from it)
@@ -235,7 +271,7 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
             Some("2021") => "2".into(),
             _ => "1".into(),
         });
-    let mut g = GraphData { pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver };
+    let mut g = GraphData { pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver, packages: vec![] };
     // (locked package → loaded package)
     let mut of_lock: BTreeMap<usize, usize> = BTreeMap::new();
     // (path packages: the directory of each name and version, found through the members' path dependencies)
@@ -262,6 +298,8 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         queue.push(k);
     }
     let mut fetched = prefetch.finish();
+    // (the edges the lock lacks: the lock index of the package, and of the package its new dependency takes)
+    let mut added: Vec<(usize, usize)> = vec![];
     while let Some(k) = queue.pop() {
         // Read the named path packages before resolving their lock entries.
         // Two paths can give the same package name with different versions.
@@ -277,7 +315,15 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         let mut edges = vec![];
         let ldeps = lock.packages[li].deps.clone();
         for (di, (d, path_version)) in dependencies.iter().zip(path_versions.iter()).enumerate() {
-            let Some(target_li) = pick(&lock, &ldeps, d, path_version.as_deref()) else {
+            let fits = pick(&lock, &ldeps, d, path_version.as_deref()).or_else(|| {
+                // (a path package's dependency its lock entry does not list yet: cargo locks every dependency of a
+                //  path package but the dev-dependencies of one outside the workspace)
+                let editable = g.pkgs[k].source.is_none() && !(d.kind == DepKind::Dev && !g.pkgs[k].member);
+                let t = pick_newest(&lock, d, path_version.as_deref()).filter(|_| editable)?;
+                added.push((li, t));
+                Some(t)
+            });
+            let Some(target_li) = fits else {
                 // (not locked: a dev-dependency of a package outside the workspace, or an optional one no feature
                 //  turns on)
                 if d.kind == DepKind::Dev && !g.pkgs[k].member || d.optional {
@@ -341,6 +387,18 @@ pub fn load(manifest_path: &Path) -> R<Graph> {
         g.edges[k] = edges;
     }
     g.edges.resize_with(g.pkgs.len(), Vec::new);
+    if !added.is_empty() {
+        if locked {
+            return Err(format!(
+                "the lock file {} needs to be updated but --locked was passed to prevent this",
+                lock_path.display()
+            ));
+        }
+        let text = std::fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        let text = lock::with_deps(&text, &lock, &added)?;
+        let tmp = lock_path.with_extension("lock.zago-tmp");
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &lock_path)).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    }
     Ok(Graph(Arc::new(g)))
 }
 
@@ -405,8 +463,19 @@ impl Prefetch {
 /// The locked package a declaration resolved to: among the dependent's locked dependencies, those of the declared
 /// package, then the one that matches the version requirement and declared source.
 fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep, path_version: Option<&str>) -> Option<usize> {
-    let req = VersionReq::parse(&d.req);
     let cands: Vec<usize> = ldeps.iter().filter(|x| x.name == d.package).filter_map(|x| lock.find(x)).collect();
+    fits(lock, &cands, d, path_version).first().copied()
+}
+
+/// The newest package of the whole lock that fits a dependency (as cargo picks a locked package for a new one)
+fn pick_newest(lock: &Lock, d: &Dep, path_version: Option<&str>) -> Option<usize> {
+    let cands: Vec<usize> = (0..lock.packages.len()).filter(|&li| lock.packages[li].name == d.package).collect();
+    fits(lock, &cands, d, path_version).into_iter().max_by_key(|&li| Version::parse(&lock.packages[li].version))
+}
+
+/// The candidates (lock indices) a dependency's version requirement and source allow, in their order
+fn fits(lock: &Lock, cands: &[usize], d: &Dep, path_version: Option<&str>) -> Vec<usize> {
+    let req = VersionReq::parse(&d.req);
     let ok = |&&li: &&usize| {
         let p = &lock.packages[li];
         let v_ok = match (&req, Version::parse(&p.version)) {
@@ -429,9 +498,8 @@ fn pick(lock: &Lock, ldeps: &[LockDep], d: &Dep, path_version: Option<&str>) -> 
         };
         v_ok && src_ok
     };
-    let fit: Vec<&usize> = cands.iter().filter(ok).collect();
     // (none fits: the lock is older than the manifest, and the caller says so)
-    fit.first().map(|x| **x)
+    cands.iter().filter(ok).copied().collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -744,7 +812,7 @@ mod tests {
                 ),
             ],
         );
-        let g = load(&dir.join("app/Cargo.toml")).unwrap();
+        let g = load(&dir.join("app/Cargo.toml"), false).unwrap();
         let host = Target::host();
         let by = |r: &Resolved, name: &str, h: bool| -> Option<Vec<String>> {
             let p = g.pkgs.iter().position(|p| p.m.name == name)?;
