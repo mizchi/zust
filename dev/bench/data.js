@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797609058062,
+  "lastUpdate": 1797609067732,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -449986,6 +449986,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.049,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc711097037908245e3c41d6a274f0bb4879e472",
+          "message": "Design notes: registry crates' derived data in the store (#2215)\n\n* Design notes: registry crates' derived data in the store\n\nMeasure where a cold build's bytes go after #2193 (323 MiB on the service\napp, 162 of them from registry crates and 120 from proc-macro workers),\nsort each file a build keeps by who reads it, and propose: write no\nedit-loop state for shared crates, build the workers' crates with the\nstore, and keep what dependents and the link read in the store, read in\nplace, with a store inside the target when ZUST_STORE is unset. Tracking\nissue: #2200.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hDs6HS88Q9aMQsknS\n\n* Clarify check freshness and concurrent store eviction\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T00:21:24+09:00",
+          "tree_id": "c2c78c9511c3a2865eab99129fffdb3104d8368e",
+          "url": "https://github.com/mizchi/zust/commit/cc711097037908245e3c41d6a274f0bb4879e472"
+        },
+        "date": 1797609066096,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.914,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.103,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 77.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 70,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.484,
             "unit": "%"
           }
         ]
