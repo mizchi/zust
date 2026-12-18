@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797597143486,
+  "lastUpdate": 1797597152440,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -541791,6 +541791,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b185fa7f07f673dad906e16119128f7f68e72efb"
         },
         "date": 1797591580777,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6583,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2baa7dd6e9cb0d1587325d82759ad8e960216b32",
+          "message": "realworld.py: the development loop's other edits, and the service as a workspace (#2235)\n\n* realworld.py: the development loop's other edits, and the service as a workspace\n\nThe apps were timed on edits to fn main, a derived type and its fields, a type error in main, and check and test after\nan edit of main. Builds the development loop makes as often were not measured, and on several of them zago is far\nbehind cargo. New scenarios, on the apps that have what they edit (zago and cargo):\n\n- edit-mod, error-mod, fix-mod, check-mod: a fn outside src/main.rs (another module, or the workspace's library)\n- check-field: check after a field added; check-build: check of the sources a build has just built\n- rename: a public fn renamed with its calls in another file; derive-add: #[derive(Hash)] added to a type\n- feature-on, feature-off: a dependency's feature turned on and off in a manifest, each configuration built before\n- build-after-test, test-after-build: build and test after each other, with a dev-dependency that turns on a feature of\n  a crate the app uses\n- edit-pm: the body of the workspace's own proc-macro\n- build-lib, build-all: the workspace's library built alone (--manifest-path, as -p), then the app\n\nA fifth app, workspace: the service with its model, store and errors in a library (ws-core) and a derive of its own\n(ws-derive) used on the model's types, the app at the root. It prints what the service prints and the three\ndescriptions the derive writes (expected.txt, from cargo's build).\n\nEdits.revert writes back only the files that differ: rewriting a file as it was moves its mtime, which cargo takes for\na change of its crate. The weekly rustc ratio measures the workspace app too, and /compare/ shows it and the new\nscenarios.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* site/compare: the five apps measured with the new scenarios, on main 89e708b19\n\nbench/realworld.py --reps 5 --no-valgrind --tools cargo (forge's times kept from the last run). zago is behind\ncargo where one manifest's configuration follows another (a feature turned on or off: 0.03-0.04x; build and test\nafter each other with a dev-dependency's feature: 0.06-0.13x), where the workspace's library is built alone (0.23x,\nthen the app 0.41x), and on check after a build or a field added (0.32-0.70x), a type error in the workspace's\nlibrary (0.47x), a rename across files (0.58-0.79x) and a derive added (0.73-0.97x). The edits of the earlier\nscenarios stay at 1.07-36x on the four apps, but for service's check (0.90x; 1.14x in the last run, where the machine\nwas quieter); the workspace app is at 0.68-0.91x on check, error, edit-field and edit-type.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* site/compare: no card for the pattern furthest behind rustc\n\nThe card, and the lede's sentence that said the same, named one cell of the matrix, which says little by itself: the\nmatrix shows every cell, and the count of those ahead says how many are behind.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T12:16:47Z",
+          "tree_id": "aa006f9971c1f0aced1ee4f34f3b177fce832bff",
+          "url": "https://github.com/mizchi/zust/commit/2baa7dd6e9cb0d1587325d82759ad8e960216b32"
+        },
+        "date": 1797597151214,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
