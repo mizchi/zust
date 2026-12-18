@@ -785,13 +785,18 @@ pub fn bound_text(b: &str) -> String {
 
 /// std's traits that `implements` judges exactly for scalars and plain structs, and that a type parameter has only by
 /// its bounds
-const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
+pub(crate) const STD_EXACT: &[&str] = &["Copy", "Clone", "Debug", "Display", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 
 /// std's traits, written without arguments, none of whose supertraits (all the way up) is one of STD_EXACT nor a
 /// formatting trait: `T: ToString` gives no Display (std's blanket impl is the other way), `T: Iterator` no Debug
-const NO_EXACT_SUPERS: &[&str] = &[
+pub(crate) const NO_EXACT_SUPERS: &[&str] = &[
     "ToString", "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "FromStr", "Any", "LowerHex", "UpperHex", "Binary", "Octal",
     "LowerExp", "UpperExp", "Pointer",
+    // (and none of placeholder_lacks_op's: no `DerefMut` nor `IndexMut`)
+    "IntoIterator", "Extend", "FromIterator", "AsRef", "AsMut", "Borrow", "BorrowMut", "Into", "From", "TryFrom", "TryInto", "Fn", "FnMut",
+    "FnOnce", "ToOwned", "Sum", "Product", "Future", "IntoFuture", "Hasher", "BuildHasher", "RangeBounds", "Add", "Sub", "Mul", "Div", "Rem",
+    "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign",
+    "BitXorAssign", "ShlAssign", "ShrAssign", "Read", "Write", "Seek", "BufRead",
 ];
 
 /// The iterator traits' declared supertraits. This describes bounds on a
@@ -1768,6 +1773,13 @@ impl TraitDb {
             }
             seen.push(b.clone());
             if b.contains('<') || b.contains('(') || b.contains('=') {
+                // (one of std's with arguments, or a binding or the sugar of Fn, `IntoIterator<Item = u8>`, `AsRef<str>`,
+                // `Fn(u8) -> u8`, whose supertraits are those of the trait alone: none of STD_EXACT)
+                let head = b.split(['<', '(']).next().unwrap_or("").trim();
+                let head = head.path_tail().unwrap_or(head);
+                if !b.starts_with("for") && NO_EXACT_SUPERS.contains(&head) && !self.user.contains(head) {
+                    continue;
+                }
                 return false;
             }
             let n = b.path_tail().unwrap_or(&b).to_string();

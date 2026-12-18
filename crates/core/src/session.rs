@@ -9984,8 +9984,8 @@ fn param_lack(prog: &Program, owner: u32, env: &[(Ty, Vec<String>)], t: Ty, tr: 
         // error shows with arguments its placeholder does not keep)
         Ty::Struct(sid) if prog.is_placeholder(sid) => {
             let owned = |s: u32| prog.placeholder_of(s).is_some_and(|(o, _)| o == owner);
-            if !owned(sid) && !prog.assoc_placeholder_of(sid).is_some_and(|(base, _, name)| owned(base) && prog.assoc_placeholder_closed(sid)
-                && !prog.gat_declared.contains(crate::ast_types::split_trait_assoc(&name).0))
+            if !owned(sid) && !prog.assoc_placeholder_of(sid).is_some_and(|(base, b, name)| owned(base) && prog.assoc_placeholder_closed(sid)
+                && !prog.gat_declared_of(&b, &name))
             {
                 return None;
             }

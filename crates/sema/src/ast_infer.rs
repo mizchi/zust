@@ -8522,6 +8522,10 @@ impl Inf<'_> {
                         let k = if self.prog.has_param(p) { self.known_g(p, &mut pv) } else { self.known(p) };
                         self.unify_argument(a, k);
                     }
+                    // (a closure argument's parameters and result from the method's Fn bounds, as a call of an
+                    // impl's method (apply_with): `i.map(|x| x + 1)` of `I: Iterator<Item = u8>`, whose `x` is the
+                    // bound's u8, and so is the literal, not an i32)
+                    self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
                     self.unify_assoc_bounds(&sig.generics, &mut pv);
                     let ret = self.prog.partial_subst(ret, &sol);
                     let result = self.known_g(ret, &mut pv);
