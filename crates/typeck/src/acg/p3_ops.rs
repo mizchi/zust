@@ -1043,6 +1043,9 @@ impl Cx<'_> {
                 self.prog.subst(left, arguments) == lt && self.prog.subst(right, arguments) == rt
             })
         {
+            if self.user_code && self.const_fn {
+                return err(self.op_pos(e), "cannot call a non-const comparison operator in constant functions (E0015)");
+            }
             return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
         }
 

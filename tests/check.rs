@@ -26,6 +26,20 @@ fn main() {}
     let static_only = source.replace("for<'a> &'a str: PartialEq<T>", "&'static str: PartialEq<T>");
     let diagnostics = check(&static_only);
     assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("lifetime")), "{diagnostics:?}");
+
+    let through_alias = source.replace("&'a str: PartialEq<T>", "TextRef<'a>: PartialEq<T>");
+    let universal_alias = format!("type TextRef<'a> = &'a str;\n{through_alias}");
+    let diagnostics = check(&universal_alias);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let static_alias = format!("type TextRef<'a> = &'static str;\n{through_alias}");
+    let diagnostics = check(&static_alias);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("lifetime")), "{diagnostics:?}");
+
+    for operator in ["==", "!="] {
+        let const_comparison = source.replace("fn compare", "const fn compare").replace("left == *right", &format!("left {operator} *right"));
+        let diagnostics = check(&const_comparison);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0015")), "{diagnostics:?}");
+    }
 }
 
 #[test]

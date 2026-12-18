@@ -77,10 +77,9 @@ pub struct Pred {
 
 impl Pred {
     /// Keep only equality bounds whose outer reference lifetime is universally quantified.
-    pub fn universal_ref_eq(&self, prog: &Program, outer: usize) -> Option<(Ty, Ty)> {
+    pub fn universal_ref_eq(&self, prog: &Program, subject: &TySyn, tparams: &[&str], outer: usize) -> Option<(Ty, Ty)> {
         let (codes, binder) = self.hr.as_deref()?;
-        let [code] = codes.as_slice() else { return None };
-        if *code >= crate::types::R_STATIC || !(outer..outer + binder.len()).contains(&(*code as usize)) || self.tr != "PartialEq" {
+        if binder.is_empty() || self.tr != "PartialEq" {
             return None;
         }
         let trait_path = self.raw.split('<').next()?.trim().trim_start_matches("::");
@@ -91,8 +90,19 @@ impl Pred {
         }
         let Ty::Ref(_, inner) = self.ty else { return None };
         let [rhs] = self.args.as_deref()? else { return None };
-        (!self.raw.contains('\'') && self.eqs_read && self.eqs.is_empty()
-            && region_free_impl_pattern(prog, *inner, 0) && region_free_impl_pattern(prog, *rhs, 0))
+        if self.raw.contains('\'') || !self.eqs_read || !self.eqs.is_empty()
+            || !region_free_impl_pattern(prog, *inner, 0) || !region_free_impl_pattern(prog, *rhs, 0)
+        {
+            return None;
+        }
+        // The written arguments of an alias can differ from the regions of its expanded reference.
+        let mut offset = 0;
+        let mut expanded = vec![];
+        if !prog.splice_alias_codes(subject, Some(codes), &mut offset, &mut expanded, tparams, false, 0) || offset != codes.len() {
+            return None;
+        }
+        let [code] = expanded.as_slice() else { return None };
+        (*code < crate::types::R_STATIC && (outer..outer + binder.len()).contains(&(*code as usize)))
             .then_some((self.ty, *rhs))
     }
 }

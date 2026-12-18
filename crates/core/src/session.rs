@@ -4848,6 +4848,7 @@ impl Session {
             };
             let mut all = true;
             let mut extra = vec![];
+            let mut comparisons = vec![];
             // (the regions of the head, which a subject's codes are of)
             let head_lts: Vec<String> = sm.impl_head.as_ref().map(|h| h.lts.clone()).unwrap_or_default();
             let head_self: &[u8] = sm.impl_head.as_ref().map(|h| h.self_slots.as_slice()).unwrap_or(&[]);
@@ -4858,13 +4859,13 @@ impl Session {
                 // (a subject under a binder of its own, `for<'a> &'a T: Foo<'static, T>`: its type, with the binder's
                 // lifetimes in its codes, which the region check makes placeholders of)
                 let hr = crate::regions::where_subject_codes(subj, &head_lts, &gn, head_self);
-                let ty = match &hr {
-                    Some((body, _, _)) => crate::ast_summary::ty_of_text(body, sm.impl_self_ty.as_ref()).and_then(|t| {
-                        prog.resolve_impl_bound_ty(&t, &gn, &sm.impl_generics, sm.impl_self_ty.as_ref()).ok()
-                    }),
-                    None => None,
+                let Some((subject, codes, binder)) = hr.and_then(|(body, codes, binder)| {
+                    crate::ast_summary::ty_of_text(&body, sm.impl_self_ty.as_ref()).map(|subject| (subject, codes, binder))
+                }) else {
+                    all = false;
+                    continue;
                 };
-                let Some(ty) = ty else {
+                let Ok(ty) = prog.resolve_impl_bound_ty(&subject, &gn, &sm.impl_generics, sm.impl_self_ty.as_ref()) else {
                     all = false;
                     continue;
                 };
@@ -4893,10 +4894,9 @@ impl Session {
                 if ps.len() != bs.iter().filter(|b| !b.starts_with('?')).count() {
                     all = false;
                 }
-                if let Some((_, codes, binder)) = hr {
-                    for p in &mut ps {
-                        p.hr = Some(Box::new((codes.clone(), binder.clone())));
-                    }
+                for p in &mut ps {
+                    p.hr = Some(Box::new((codes.clone(), binder.clone())));
+                    comparisons.extend(p.universal_ref_eq(&prog, &subject, &gn, head_lts.len()));
                 }
                 extra.extend(ps);
             }
@@ -4906,7 +4906,6 @@ impl Session {
             if let Some(base) = future_base {
                 prog.tdb.add_future_where(base, ii, &extra, all);
             }
-            let comparisons: Vec<_> = extra.iter().filter_map(|p| p.universal_ref_eq(&prog, head_lts.len())).collect();
             if !comparisons.is_empty() {
                 impl_ref_eq_hr.insert(ii, comparisons);
             }
@@ -4962,11 +4961,12 @@ impl Session {
                     if binder.is_empty() || gn.contains(&body.trim()) {
                         continue;
                     }
-                    let Some(ty) = crate::ast_summary::ty_of_text(&body, None).and_then(|t| prog.resolve_g(&t, &gn).ok()) else { continue };
+                    let Some(subject) = crate::ast_summary::ty_of_text(&body, None) else { continue };
+                    let Ok(ty) = prog.resolve_g(&subject, &gn) else { continue };
                     let bs: Vec<&str> = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with('\'') && !b.starts_with('?') && !b.starts_with("for")).collect();
                     for mut p in crate::traits::preds_of(&prog, ty, &bs, &gn) {
                         p.hr = Some(Box::new((codes.clone(), binder.clone())));
-                        comparisons.extend(p.universal_ref_eq(&prog, lts.len()));
+                        comparisons.extend(p.universal_ref_eq(&prog, &subject, &gn, lts.len()));
                         if prog.tdb.lt_traits.contains(&p.tr) {
                             out.push(p);
                         }
