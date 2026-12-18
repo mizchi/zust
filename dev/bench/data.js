@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797589069450,
+  "lastUpdate": 1797589078353,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -541049,6 +541049,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/560b4e6600451fb3443160858c943afa8908967d"
         },
         "date": 1797586909351,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2212,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1694,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6582,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cc2aeae2c66c5d67a0d02627f832716b7ac9d47c",
+          "message": "Test reference impl header edits through errors, UFCS and zago dependencies (#2228)\n\nFollow-up to #2212 (#2198): an edit that makes the call an error, a UFCS call, and a path dependency's impl edited under zago run, build and check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-18T10:02:31Z",
+          "tree_id": "eed00f65b74a1078947a5d8409c3f8421280940a",
+          "url": "https://github.com/mizchi/zust/commit/cc2aeae2c66c5d67a0d02627f832716b7ac9d47c"
+        },
+        "date": 1797589076934,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
