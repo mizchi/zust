@@ -7439,10 +7439,13 @@ impl Program {
                     p.primitive_binary_operators.push((*lhs, *rhs, op, i as u32));
                 }
             }
-            if let (true, Some(Ty::Ref(true, t))) = (sg.has_self, sg.params.first()) {
+            if let (true, Some(Ty::Ref(m, t))) = (sg.has_self, sg.params.first()) {
                 // (and of a reference or a pointer type, `impl Tr for &S { fn go(&mut self) }`: `r.go()` of a local
                 // `r: &S` takes `&mut r`, a scalar local then in memory (regex's `impl Replacer for &Cow<str>`))
-                if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Ref(..) | Ty::Ptr(..)) {
+                // A receiver declared as `self: &Box<Self>` also borrows the scalar local itself.
+                if matches!(t, Ty::Box(_))
+                    || *m && (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Ref(..) | Ty::Ptr(..)))
+                {
                     if let Some(n) = p.names.get(i).and_then(|n| n.path_tail()) {
                         // (`impl Tr for &S`'s methods are named `S::__ref_go`; the call says `go`)
                         let n = n.split('#').next().unwrap_or(n);

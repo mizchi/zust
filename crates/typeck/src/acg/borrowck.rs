@@ -4851,7 +4851,7 @@ impl Cx<'_> {
                             p.proj.push(ref_deref(rm));
                             t = Some(*i);
                         }
-                        Some(Ty::Box(i)) if !matches!(target, Ty::Box(Ty::Dyn(_))) || t != Some(*target) => {
+                        Some(Ty::Box(i)) if t != Some(*target) => {
                             p.proj.push(Proj::Deref(true));
                             t = Some(*i);
                         }
