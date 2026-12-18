@@ -1263,9 +1263,78 @@ impl Inf<'_> {
         if owner.is_empty() || !self.prog.const_by_last.contains_key(*member) && !member.contains('#') {
             return None;
         }
-        let &ci = self.prog.const_index.get(format!("{owner}::{member}").as_str())?;
+        let ci = self.assoc_const_index(segs)?;
         let t = self.prog.consts[ci as usize].ty;
         (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
+    }
+
+    /// The const `T::C` names: the type's own, or else the default of the one trait among its impls that has a const of
+    /// the name (`S::C` with `trait Tr { const C: u8 = 6; } impl Tr for S {}`, as rustc's lookup finds it)
+    fn assoc_const_index(&self, segs: &[&str]) -> Option<u32> {
+        let [.., ty, c] = segs else { return None };
+        if let Some(&ci) = self.prog.const_index.get(format!("{ty}::{c}").as_str()) {
+            return Some(ci);
+        }
+        if !self.prog.const_by_last.contains_key(*c) {
+            return None;
+        }
+        let base = self.prog.base_of(*self.prog.struct_index.get(*ty)?);
+        let mut found = None;
+        for (sid, tr) in &self.prog.impls {
+            if *sid == base && let Some(&ci) = self.prog.const_index.get(format!("{tr}::{c}").as_str()) {
+                if found.is_some_and(|f| f != ci) {
+                    return None;
+                }
+                found = Some(ci);
+            }
+        }
+        found
+    }
+
+    /// The type of a constant written as a path pattern past a type, `D::C` / `Self::C` (an impl's or a trait impl's
+    /// associated const), `u8::MAX` / `char::MAX` (a primitive's) or `std::u8::MAX`: the scrutinee has that type, as
+    /// rustc's, so `let n = 3; match n { D::C => .. }` with `const C: u8` makes n a u8 and not the literal's i32. (A
+    /// type parameter's, `X::C`, is rustc's E0158 and is left alone.)
+    fn pattern_const_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() < 2 || !p.segs.iter().all(|seg| seg.fn_args.is_none()) || !p.segs.last()?.args.is_empty() {
+            return None;
+        }
+        // (`W::<u8>::C`, with type arguments: the const of one impl only, `impl W<u8> { const C: u8 }`; of more
+        // (`impl W<u16> { const C: u16 }` beside it) the arguments choose, and it is left alone)
+        if p.segs.iter().any(|seg| !seg.args.is_empty()) {
+            let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+            let ci = self.assoc_const_index(&segs).filter(|ci| !self.prog.const_group.contains_key(ci))?;
+            let t = self.prog.consts[ci as usize].ty;
+            return (t.is_int() || matches!(t, Ty::Bool | Ty::Char)).then_some(t);
+        }
+        if let Some(ci) = self.prog.std_const(p) {
+            let t = self.prog.consts[ci as usize].ty;
+            return (!self.prog.has_param(t)).then_some(t);
+        }
+        let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+        if segs.len() > 2 && matches!(segs[0], "std" | "core") && Ty::prim(segs[1]).is_some() {
+            segs.remove(0);
+        }
+        if segs.len() == 2 {
+            let prim = Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None });
+            if let Some(t) = prim {
+                return match segs[1] {
+                    "BITS" if t != Ty::Char => Some(Ty::U32),
+                    c if c != "BITS" && crate::program::prim_assoc_const(t, c).is_some() => Some(t),
+                    _ => None,
+                };
+            }
+            if matches!(segs[0], "f32" | "f64") && matches!(segs[1], "MIN" | "MAX" | "EPSILON" | "MIN_POSITIVE" | "INFINITY" | "NEG_INFINITY") {
+                return Some(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 });
+            }
+            if segs[0] == "Self" {
+                let it = self.env.self_ty.filter(|&t| !self.prog.has_param(t))?;
+                let &ci = self.prog.const_index.get(format!("{}::{}", self.prog.tn(it), segs[1]).as_str())?;
+                let t = self.prog.consts[ci as usize].ty;
+                return (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t));
+            }
+        }
+        self.assoc_const_ty(&segs)
     }
 
     fn struct_by(&self, p: &Path) -> Option<u32> {
@@ -2821,6 +2890,9 @@ impl Inf<'_> {
                     let ty = self.prog.consts[ci as usize].ty;
                     let value = self.known(ty);
                     self.unify(v, value);
+                } else if let Some(ty) = self.pattern_const_ty(p) {
+                    let value = self.known(ty);
+                    self.unify(v, value);
                 }
             }
             Pat::TupleStruct(p, elems) => {
@@ -2912,9 +2984,12 @@ impl Inf<'_> {
                     let fixed = self.known(Ty::Array(intern(Ty::Unit), elems.len() as u32));
                     self.unify(length, fixed);
                 }
+                // (the element's variable first: `let v = [1, 2]; let [a, _] = v;` resolves v to `[i32; 2]` by the
+                // literals' default, and a known i32 for the elements would not tell `let _: usize = a` or a `[D::C, _]`
+                // with `const C: usize` back to the literals, as rustc's inference does)
                 let elem = match (t, self.shape[root as usize]) {
-                    (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     (_, Some(Shape::Slc(e)) | Some(Shape::Arr(e, _))) => e,
+                    (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     _ => return,
                 };
                 for p in elems {

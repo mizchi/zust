@@ -5019,7 +5019,7 @@ impl Cx<'_> {
     /// `f64::MANTISSA_DIGITS` (u32) / `f32::MAX_EXP` (i32) ..
     #[cold]
     #[inline(never)]
-    fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
+    pub(super) fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
         if !matches!(t, Ty::F32 | Ty::F64) {
             return None;
         }

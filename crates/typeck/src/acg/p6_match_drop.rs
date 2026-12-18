@@ -1000,12 +1000,47 @@ impl Cx<'_> {
 
     /// Whether a path pattern names a constant.
     fn path_const_pat(&self, p: &Path) -> bool {
-        let [ty, item] = p.segs.as_slice() else { return false };
+        let n = p.segs.len();
+        if n < 2 {
+            return false;
+        }
+        // (a longer path is a type's const through its modules, `m::D::C`, or a primitive's through std's, `std::u16::MAX`:
+        // one through modules to a plain const has been resolved before, and is here only when a module is missing,
+        // `crate::missing::nested::KEY`, rustc's E0433)
+        if n > 2 && !p.segs[n - 2].name.starts_with(|c: char| c.is_ascii_uppercase()) && !(n == 3 && matches!(p.segs[0].name.as_str(), "std" | "core")) {
+            return false;
+        }
         let e = Expr::Path(None, p.clone());
         if let Some(ci) = self.const_of(&e) {
             return self.prog.consts[ci as usize].stat.is_none();
         }
-        Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
+        // (a primitive's: `u8::MAX`, `char::MAX`, `f32::MAX` (`f64::NAN` too, which nan_pattern rejects as rustc does),
+        // also through std's deprecated modules, `std::u16::MAX`)
+        let segs = match p.segs.as_slice() {
+            [root, rest @ ..] if rest.len() == 2 && matches!(root.name.as_str(), "std" | "core") => rest,
+            segs => segs,
+        };
+        let [ty, item] = segs else { return false };
+        if !ty.args.is_empty() || !item.args.is_empty() {
+            return false;
+        }
+        match Ty::prim(&ty.name) {
+            Some(t) if t.is_float() => Self::float_inherent_const(t, &item.name).is_some(),
+            Some(t) if t.is_int() || t == Ty::Char => (t != Ty::Char || item.name != "BITS") && crate::program::prim_assoc_const(t, &item.name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether a path pattern `T::C` names an associated const through a type parameter (`Self` of a trait's default
+    /// body too), which depends on the parameter.
+    fn generic_const_pat(&self, p: &Path) -> bool {
+        let [ty, item] = p.segs.as_slice() else { return false };
+        if !ty.args.is_empty() || !item.args.is_empty() || !self.prog.const_by_last.contains_key(&item.name) || self.lookup(&ty.name).is_some() {
+            return false;
+        }
+        // (by the generics the fn declares, its base's for an instance: `Self` is one of a trait's default methods)
+        let declares = |id: u32| self.prog.sigs.get(id as usize).is_some_and(|sig| sig.generics.iter().any(|(name, _)| *name == ty.name));
+        declares(self.root) || declares(self.rg.base)
     }
 
     /// A NaN constant matches nothing: rustc rejects it as a pattern.
@@ -1699,6 +1734,11 @@ impl Cx<'_> {
                     self.same(SP, pt, pd.ty())?;
                 }
                 Ok(())
+            }
+            // (`X::C` with X a type parameter, `Self::C` in a trait's default body: a const of the parameter's trait,
+            // which rustc cannot evaluate to a pattern)
+            Pat::Path(path) if self.user_code && self.variant_on(path, p.ty()).is_none() && self.generic_const_pat(path) => {
+                Err(self.at(path.pos, "constant pattern cannot depend on generic parameters (E0158)".into()))
             }
             Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
                 let t = p.ty();

@@ -24210,3 +24210,168 @@ fn part228_method_calls_that_no_impl_or_inherent_method_fits() {
         ("use std::f64::consts::*;\nfn run() { println!(\"{:.3} {:.3}\", (TAU / 4.0).sin(), (E * 1.0).ln()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part229_const_paths_in_patterns_type_the_scrutinee() {
+    // A const path in a pattern gives the scrutinee the const's type, as rustc's check of the pattern does, where the
+    // literal scrutinee fell back to i32 and the pattern was "mismatched types: expected `i32`, found `u8`": an
+    // associated const (`D::C`, `m::D::C`, `W::<u8>::C`), `Self::C` in an impl, a trait's default through a type that
+    // implements it (`S::C` with `impl Tr for S {}`), and a primitive's const (`u8::MAX`, `u64::BITS`, `std::u16::MAX`,
+    // `char::MAX`, `f32::MAX`). A later use of another type is E0308 at the use. The elements of a slice pattern take the
+    // array's element type from a later use (`let [a, _] = v; let _: u8 = a;`). `X::C` with X a type parameter is E0158
+    // "constant pattern cannot depend on generic parameters". Each as rustc 1.97
+    part118_cases(&[
+        // (a p01)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => println!(\"c {}\", std::mem::size_of_val(&n)), _ => println!(\"other\") } }\n", None, None),
+        // (a p02)
+        ("struct D;\nimpl D { const C: usize = 1; }\nfn run() { let n = 1; if let D::C = n { println!(\"{}\", std::mem::size_of_val(&n)); } }\n", None, None),
+        // (a p03)
+        ("trait T { const C: u16; }\nstruct S;\nimpl T for S { const C: u16 = 7; }\nfn run() { let n = 7; match n { S::C => println!(\"s {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p04)
+        ("struct D;\nimpl D { const C: u64 = 2; fn g(&self) -> usize { let n = 2; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", D.g()); }\n", None, None),
+        // (a p05)
+        ("trait T { const C: i16; fn g() -> usize; }\nstruct S;\nimpl T for S { const C: i16 = -1; fn g() -> usize { let n = -1; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", S::g()); }\n", None, None),
+        // (a p06)
+        ("fn run() { let n = 255; match n { u8::MAX => println!(\"max {}\", std::mem::size_of_val(&n)), _ => println!(\"no\") } }\n", None, None),
+        // (a p07)
+        ("fn run() { let n = 0; match n { i64::MIN => println!(\"min\"), _ => println!(\"other {}\", std::mem::size_of_val(&n)) } }\n", None, None),
+        // (a p08)
+        ("fn run() { let c = 'a'; match c { char::MAX => println!(\"max\"), _ => println!(\"other\") } }\n", None, None),
+        // (a p09)
+        ("#[allow(deprecated)]\nfn run() { let n = 65535; match n { std::u16::MAX => println!(\"m {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p10)
+        ("#[allow(deprecated)]\nfn run() { let n = 1; match n { core::u32::MAX => {}, _ => println!(\"{}\", std::mem::size_of_val(&n)) } }\n", None, None),
+        // (a p11)
+        ("fn run() { let n = 32; match n { u32::BITS => println!(\"bits {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p12)
+        ("struct D;\nimpl D { const C: u8 = 4; }\nfn run() { let o = Some(4); if let Some(D::C) = o { println!(\"{}\", std::mem::size_of_val(&o)); } }\n", None, None),
+        // (a p13)
+        ("struct D;\nimpl D { const C: u32 = 5; }\nfn run() { let t = (5, 6); if let (D::C, _) = t { println!(\"{}\", std::mem::size_of_val(&t)); } }\n", None, None),
+        // (a p14)
+        ("struct D;\nimpl D { const C: usize = 1; }\nfn run() { let v = [1, 2]; if let [D::C, _] = v { println!(\"{}\", std::mem::size_of_val(&v)); } }\n", None, None),
+        // (a p15)
+        ("fn run() { let v = [1, 2]; let [a, _] = v; let _: usize = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (a p16)
+        ("struct D;\nimpl D { const C: u8 = 1; }\nfn run() { let n = 5; match n { D::C | 5 => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p17)
+        ("struct D;\nimpl D { const C: u16 = 9; }\nfn run() { let n = 9; println!(\"{} {}\", matches!(n, D::C), std::mem::size_of_val(&n)); }\n", None, None),
+        // (a p18)
+        ("struct D;\nimpl D { const C: i8 = 2; }\nfn run() { let n = 2; let r = &n; match r { &D::C => println!(\"{}\", std::mem::size_of_val(r)), _ => {} } }\n", None, None),
+        // (a p19)
+        ("struct D;\nimpl D { const C: i8 = 2; }\nfn run() { let n = 2; match &n { D::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", Some((3, "mismatched types: expected `&i8`, found `i8`")), Some((3, "mismatched types: expected `&i8`, found `i8`"))),
+        // (a p20)
+        ("#[derive(PartialEq, Eq, Debug, Clone, Copy)]\nenum E { X, Y }\nimpl E { const A: E = E::Y; }\nfn run() { let e = E::Y; match e { E::A => println!(\"a\"), _ => println!(\"{:?}\", e) } }\n", None, None),
+        // (a p21)
+        ("struct D;\nimpl D { const B: bool = true; }\nfn run() { let b = 1 < 2; match b { D::B => println!(\"t\"), _ => println!(\"f\") } }\n", None, None),
+        // (a p22)
+        ("mod m { pub struct D; impl D { pub const C: u8 = 3; } }\nfn run() { let n = 3; match n { m::D::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p23)
+        ("trait T { const C: u8 = 6; }\nstruct S;\nimpl T for S {}\nfn run() { let n = 6; match n { S::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p24)
+        ("trait T { const C: u8; fn g() -> usize; }\nimpl T for u8 { const C: u8 = 1; fn g() -> usize { let n = 1; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", <u8 as T>::g()); }\n", None, None),
+        // (a p25)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let m = n.wrapping_add(255); println!(\"{}\", m); }\n", None, None),
+        // (a p26)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = vec![3, 4]; for x in v { if let D::C = x { println!(\"{}\", std::mem::size_of_val(&x)); } } }\n", None, None),
+        // (a p27)
+        ("struct D;\nimpl D { const C: u32 = 3; }\nfn run() { let n = 3; let k = match n { D::C => n << 31, _ => 0 }; println!(\"{}\", k); }\n", None, None),
+        // (a p28)
+        ("struct D;\nimpl D { const LO: u8 = 1; const HI: u8 = 9; }\nfn run() { let n = 5; match n { D::LO..=D::HI => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p29)
+        ("struct D;\nimpl D { const C: i64 = 3; }\nfn f(x: i64) -> bool { x == 3 }\nfn run() { let n = 3; if let D::C = n { println!(\"{}\", f(n)); } }\n", None, None),
+        // (a p30)
+        ("struct D;\nimpl D { const C: usize = 2; }\nfn run() { let v = [1, 2, 3]; match v { [_, D::C, rest] => println!(\"{} {}\", rest, std::mem::size_of_val(&v)), _ => {} } }\n", None, None),
+        // (a p31)
+        ("fn run() { let v = [1, 2]; match &v[..] { [1u64, _] => println!(\"{}\", std::mem::size_of_val(&v)), _ => {} } }\n", None, None),
+        // (a p32)
+        ("fn run() { let v = [7, 8]; let [a, b] = v; let s: u16 = a + b; println!(\"{} {}\", s, std::mem::size_of_val(&v)); }\n", None, None),
+        // (a p33)
+        ("struct D;\nimpl D { const C: f64 = 1.5; }\nfn run() { let x = 1.5; match x { D::C => println!(\"{}\", std::mem::size_of_val(&x)), _ => {} } }\n", None, None),
+        // (a p34)
+        ("fn run() { let x = 1.0; match x { f32::MAX => println!(\"m\"), _ => println!(\"{}\", std::mem::size_of_val(&x)) } }\n", None, None),
+        // (a p35)
+        ("struct W<T>(T);\nimpl W<u8> { const C: u8 = 1; }\nfn run() { let n = 1; match n { W::<u8>::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p50)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n: i32 = 3; match n { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (a p51)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let _: i32 = n; }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (a p52)
+        ("trait T { const C: u8; }\nimpl T for u16 { const C: u8 = 1; }\nfn g<X: T>() { let n = 3; match n { X::C => {} _ => {} } }\nfn run() { g::<u16>(); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p53)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { match \"a\" { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `&str`, found `u8`")), Some((3, "mismatched types: expected `&str`, found `u8`"))),
+        // (a p54)
+        ("fn run() { let v = [1, 2]; let [a, b] = v; let _: u8 = a; let _: u16 = b; }\n", Some((1, "mismatched types: expected `u16`, found `u8`")), Some((1, "mismatched types: expected `u16`, found `u8`"))),
+        // (a p56)
+        ("fn run() { let n = 3; match n { u8::MAX => {} _ => {} } let _: u16 = n; }\n", Some((1, "mismatched types: expected `u16`, found `u8`")), Some((1, "mismatched types: expected `u16`, found `u8`"))),
+        // (a p57)
+        ("struct D;\nimpl D { const C: u8 = 3; fn g(&self) { let n = 3; match n { Self::C => {} _ => {} } let _: i64 = n; } }\nfn run() { D.g(); }\n", Some((2, "mismatched types: expected `i64`, found `u8`")), Some((2, "mismatched types: expected `i64`, found `u8`"))),
+        // (a p58)
+        ("trait T { const C: u16; }\nstruct S;\nimpl T for S { const C: u16 = 7; }\nfn run() { let n = 7; if let S::C = n {} let x: u8 = n; }\n", Some((4, "mismatched types: expected `u8`, found `u16`")), Some((4, "mismatched types: expected `u8`, found `u16`"))),
+        // (a p59)
+        ("struct D;\nimpl D { const C: u8 = 4; }\nfn run() { let o = Some(4); if let Some(D::C) = o {} let _: Option<i32> = o; }\n", Some((3, "mismatched types: expected `Option<i32>`, found `Option<u8>`")), Some((3, "mismatched types: expected `Option<i32>`, found `Option<u8>`"))),
+        // (a p60)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 300; match n { D::C => {} _ => {} } }\n", Some((3, "literal out of range for `u8`")), Some((3, "literal out of range for `u8`"))),
+        // (a p61)
+        ("fn run() { let x = 1.0; match x { f64::NAN => {} _ => {} } }\n", Some((1, "cannot use NaN in patterns")), Some((1, "cannot use NaN in patterns"))),
+        // (a p62)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let m: u8 = n; let _: i32 = m; }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (b p01)
+        ("struct W;\nimpl W { const C: u8 = 3; }\nfn run() { let n: u16 = 3; match n { W::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `u16`, found `u8`")), Some((3, "mismatched types: expected `u16`, found `u8`"))),
+        // (b p03)
+        ("struct G<T>(T);\nimpl<T> G<T> { const C: u8 = 1; fn f(&self) -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", G(1).f()); }\n", None, None),
+        // (b p04)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let f = |x| match x { D::C => 1, _ => 0 }; println!(\"{}\", f(3)); }\n", None, None),
+        // (b p05)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { x if x == D::C => println!(\"{}\", std::mem::size_of_val(&x)), _ => {} } }\n", None, None),
+        // (b p06)
+        ("fn run() { let r = &[1, 2]; if let [x, _] = r { let _: &u64 = x; println!(\"{}\", std::mem::size_of_val(r)); } }\n", None, None),
+        // (b p07)
+        ("fn run() { let v = vec![1, 2]; if let [a, ..] = v.as_slice() { let _: &u8 = a; println!(\"{}\", v.len()); } }\n", None, None),
+        // (b p08)
+        ("fn run() { let v = [[1, 2], [3, 4]]; let [[a, _], _] = v; let _: u8 = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p09)
+        ("fn run() { let v = [1, 2, 3]; if let [first, rest @ ..] = &v { let _: &[u16] = rest; println!(\"{} {}\", first, std::mem::size_of_val(&v)); } }\n", None, None),
+        // (b p10)
+        ("fn run() { let v: [u8; 2] = [1, 2]; let [a, _] = v; let _: u8 = a; println!(\"{}\", a); }\n", None, None),
+        // (b p11)
+        ("fn run() { let v = [1, 2]; match v { [a, b] if a < b => println!(\"{}\", (a as u64) << 40), _ => {} } }\n", None, None),
+        // (b p12)
+        ("fn run() { let v = [1, 2]; let [a, b] = v; let c: i64 = a * b; println!(\"{} {}\", c, std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p13)
+        ("fn run() { let mut v = [1, 2]; let [a, _] = &mut v; *a = 300u32; println!(\"{:?}\", v); }\n", None, None),
+        // (b p14)
+        ("fn run() { let v = [1, 2]; for [a, b] in [v, [3, 4]] { let _: i8 = a; println!(\"{}\", b); } }\n", None, None),
+        // (b p15)
+        ("fn run() { let v = [(1, 2), (3, 4)]; let [(a, _), _] = v; let _: u32 = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p16)
+        ("#[derive(PartialEq, Eq)]\nstruct P(u8);\nimpl P { const Z: P = P(0); }\nfn run() { let p = P(0); match p { P::Z => println!(\"z\"), _ => println!(\"nz\") } }\n", None, None),
+        // (b p17)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; let m = match n { D::C => 1, _ => 2 }; println!(\"{}\", m + 1000); }\n", None, None),
+        // (b p18)
+        ("struct D;\nimpl D { const C: char = 'x'; }\nfn run() { let c = 'x'; match c { D::C => println!(\"x\"), _ => {} } }\n", None, None),
+        // (b p19)
+        ("struct D;\nimpl D { const C: &'static str = \"hi\"; }\nfn run() { let s = \"hi\"; match s { D::C => println!(\"hi\"), _ => {} } }\n", None, None),
+        // (b p20)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = [3, 4]; let r = &v[..]; match r { [D::C, x] => println!(\"{}\", x), _ => {} } }\n", None, None),
+        // (b p21)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn g(x: u8) -> u8 { x }\nfn run() { let n = 3; if let D::C = n { println!(\"{}\", g(n)); } }\n", None, None),
+        // (b p22)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; while let D::C = n { println!(\"{}\", std::mem::size_of_val(&n)); break; } }\n", None, None),
+        // (b p23)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; let D::C = n else { return; }; println!(\"{}\", std::mem::size_of_val(&n)); }\n", None, None),
+        // (b p24)
+        ("enum E { A(u8) }\nimpl E { const K: u8 = 1; }\nfn run() { let e = E::A(1); match e { E::A(E::K) => println!(\"k\"), _ => {} } }\n", None, None),
+        // (b p25)
+        ("struct D;\nimpl D { const C: i32 = 3; }\nfn run() { let n = 3u8; match n { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `u8`, found `i32`")), Some((3, "mismatched types: expected `u8`, found `i32`"))),
+        // (b p26)
+        ("fn run() { let n = 3u8; match n { i32::MAX => {} _ => {} } }\n", Some((1, "mismatched types: expected `u8`, found `i32`")), Some((1, "mismatched types: expected `u8`, found `i32`"))),
+        // (b p27)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = [1, 2]; let [a, b] = v; let _: u8 = a; let _: i16 = b; }\n", Some((3, "mismatched types: expected `i16`, found `u8`")), Some((3, "mismatched types: expected `i16`, found `u8`"))),
+        // (b p28)
+        ("trait T { const C: u8 = 6; }\nstruct S;\nimpl T for S {}\nfn run() { let n = S::C; let m = 3; let _ = n == m; println!(\"{}\", std::mem::size_of_val(&m)); }\n", None, None),
+        // (a u8 scrutinee: the instance's `C` would type it)
+        ("trait T { const C: u8; }\nimpl T for u16 { const C: u8 = 1; }\nfn g<X: T>() { let n: u8 = 3; match n { X::C => {} _ => {} } }\nfn run() { g::<u16>(); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (`Self::C` in a trait's default method that is called)
+        ("trait T { const C: u8; fn f() -> u8 { let n: u8 = 3; match n { Self::C => 1, _ => 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() { println!(\"{}\", S::f()); }\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+    ]);
+}
