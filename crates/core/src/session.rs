@@ -25694,8 +25694,7 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
 /// the fragment itself in rustc, not at an expression it begins: at the `$x` for an ident or path fragment (src, the
 /// program as the check read it, has the macro's matcher), at the argument for an expression
 fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
-    // (E0601 is at the end of the crate as written already: no_main_at)
-    if col <= 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
+    if col == 0 {
         return None;
     }
     let start = match line {
@@ -25706,6 +25705,22 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
     let row = &text[start..];
     let row = &row[..row.find('\n').unwrap_or(row.len())];
     let (mut byte, _) = row.char_indices().nth(col - 1)?;
+    // The message is user-written, so the normal message-based placement
+    // heuristics do not apply to this macro's diagnostic.
+    let spelling = row[byte..].trim_start_matches("r#");
+    let name = spelling.strip_prefix("std").or_else(|| spelling.strip_prefix("core"))
+        .and_then(|rest| rest.trim_start().strip_prefix("::"))
+        .map_or(spelling, str::trim_start);
+    if name.trim_start_matches("r#").strip_prefix("compile_error")
+        .is_some_and(|rest| rest.trim_start().starts_with('!'))
+    {
+        let (line, column) = spans.proc_location(start + byte)?;
+        return Some((line as usize, column as usize + 1));
+    }
+    // (E0601 is at the end of the crate as written already: no_main_at)
+    if col == 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
+        return None;
+    }
     // (a by-value method's receiver moved out of a reference (E0507): zustc reports it at the method's name, rustc at
     // the receiver, which ends with the token before the `.`)
     if msg.contains("takes `self` by value") {
