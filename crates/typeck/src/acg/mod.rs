@@ -877,6 +877,7 @@ impl<'p> Cx<'p> {
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
+            cast_lints: (false, false),
             check_unsized_assoc_locals: false,
             int_as_float: 0,
             raw_ref: 0,
@@ -1074,10 +1075,24 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     Some(item)
 }
 
+/// Iterator's items, stable or not (an unstable one is rustc's E0658, not E0599), and IntoIterator's of std's blanket
+/// impl for every iterator
+const ITERATOR_ITEMS: &[&str] = &[
+    "Item", "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip",
+    "intersperse", "intersperse_with", "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while",
+    "take_while", "map_while", "skip", "take", "scan", "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref",
+    "collect", "try_collect", "collect_into", "partition", "partition_in_place", "is_partitioned", "try_fold",
+    "try_for_each", "fold", "reduce", "try_reduce", "all", "any", "find", "find_map", "try_find", "position", "rposition",
+    "max", "min", "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned", "cycle",
+    "array_chunks", "sum", "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le",
+    "gt", "ge", "is_sorted", "is_sorted_by", "is_sorted_by_key", "__iterator_get_unchecked", "into_iter", "IntoIter",
+];
+
 /// The methods and associated fns a bound of std's trait gives a type parameter: the trait's, its supertraits', and
-/// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`). None for
-/// another trait, or one of the program's of the name
-fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str]> {
+/// those of std's blanket impls for what implements it (`ToOwned` of a `Clone`, `ToString` of a `Display`,
+/// `IntoIterator` of an `Iterator`), with its associated types' names. None for another trait, one of the program's
+/// of the name, or one whose `Target` the method lookup goes on to (`Deref`, `DerefMut`)
+fn std_bound_items(prog: &Program, bound: &str) -> Option<Vec<&'static str>> {
     // (a closure trait's, `Fn() -> dyn Debug`: its call methods only, whatever its signature names)
     let head = bound.trim();
     if let Some(k) = head.find('(')
@@ -1086,21 +1101,68 @@ fn std_bound_items(prog: &Program, bound: &str) -> Option<&'static [&'static str
         && matches!(name.rsplit("::").next(), Some("Fn" | "FnMut" | "FnOnce"))
         && !["Fn", "FnMut", "FnOnce"].iter().any(|n| prog.tdb.user.contains(*n))
     {
-        return Some(&["call", "call_mut", "call_once"]);
+        return Some(vec!["call", "call_mut", "call_once", "Output"]);
     }
     let tr = bound.split('<').next().unwrap_or(bound).trim();
     if prog.tdb.user.contains(tr) {
         return None;
     }
-    Some(match tr.rsplit("::").next().unwrap_or(tr) {
-        "Copy" | "Clone" => &["clone", "clone_from", "to_owned", "clone_into"],
-        "PartialEq" | "Eq" => &["eq", "ne", "assert_receiver_is_total_eq"],
-        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge", "eq", "ne"],
-        "Ord" => &["cmp", "max", "min", "clamp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "assert_receiver_is_total_eq"],
-        "Hash" => &["hash", "hash_slice"],
-        "Default" => &["default"],
-        "Debug" => &["fmt"],
-        "Display" => &["fmt", "to_string"],
+    let short = tr.rsplit("::").next().unwrap_or(tr);
+    // (of std's iterator traits: Iterator's, and the subtrait's own)
+    let iterator = |own: &[&'static str]| ITERATOR_ITEMS.iter().chain(own).copied().collect::<Vec<_>>();
+    Some(match short {
+        // (an operator's: its method and `Output`; the assigning one's method)
+        "Add" => vec!["add", "Output"],
+        "Sub" => vec!["sub", "Output"],
+        "Mul" => vec!["mul", "Output"],
+        "Div" => vec!["div", "Output"],
+        "Rem" => vec!["rem", "Output"],
+        "BitAnd" => vec!["bitand", "Output"],
+        "BitOr" => vec!["bitor", "Output"],
+        "BitXor" => vec!["bitxor", "Output"],
+        "Shl" => vec!["shl", "Output"],
+        "Shr" => vec!["shr", "Output"],
+        "Neg" => vec!["neg", "Output"],
+        "Not" => vec!["not", "Output"],
+        "AddAssign" => vec!["add_assign"],
+        "SubAssign" => vec!["sub_assign"],
+        "MulAssign" => vec!["mul_assign"],
+        "DivAssign" => vec!["div_assign"],
+        "RemAssign" => vec!["rem_assign"],
+        "BitAndAssign" => vec!["bitand_assign"],
+        "BitOrAssign" => vec!["bitor_assign"],
+        "BitXorAssign" => vec!["bitxor_assign"],
+        "ShlAssign" => vec!["shl_assign"],
+        "ShrAssign" => vec!["shr_assign"],
+        "Copy" | "Clone" => vec!["clone", "clone_from", "to_owned", "clone_into"],
+        "PartialEq" | "Eq" => vec!["eq", "ne", "assert_receiver_is_total_eq"],
+        "PartialOrd" => vec!["partial_cmp", "lt", "le", "gt", "ge", "eq", "ne"],
+        "Ord" => vec!["cmp", "max", "min", "clamp", "partial_cmp", "lt", "le", "gt", "ge", "eq", "ne", "assert_receiver_is_total_eq"],
+        "Hash" => vec!["hash", "hash_slice"],
+        "Default" => vec!["default"],
+        "Debug" => vec!["fmt"],
+        "Display" => vec!["fmt", "to_string"],
+        "Iterator" | "FusedIterator" | "TrustedLen" => iterator(&[]),
+        "DoubleEndedIterator" => iterator(&["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"]),
+        "ExactSizeIterator" => iterator(&["len", "is_empty"]),
+        "IntoIterator" => vec!["into_iter", "Item", "IntoIter"],
+        "FromIterator" => vec!["from_iter"],
+        "Extend" => vec!["extend", "extend_one", "extend_reserve"],
+        "Sum" => vec!["sum"],
+        "Product" => vec!["product"],
+        "Into" => vec!["into"],
+        "From" => vec!["from"],
+        "TryInto" => vec!["try_into", "Error"],
+        "TryFrom" => vec!["try_from", "Error"],
+        "AsRef" => vec!["as_ref"],
+        "AsMut" => vec!["as_mut"],
+        "Borrow" => vec!["borrow"],
+        "BorrowMut" => vec!["borrow_mut", "borrow"],
+        "ToString" => vec!["to_string"],
+        "FromStr" => vec!["from_str", "Err"],
+        "Index" => vec!["index", "Output"],
+        "IndexMut" => vec!["index_mut", "index", "Output"],
+        "Error" => vec!["source", "description", "cause", "provide", "type_id", "fmt", "to_string"],
         _ => return None,
     })
 }
@@ -1287,6 +1349,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.ret = sig.ret;
     cx.is_main = sig.is_main;
     cx.user_code = user_code;
+    cx.cast_lints = prog.cast_lints_of_fn(root);
     cx.check_unsized_assoc_locals = placeholder && user_code;
     cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
@@ -1936,11 +1999,12 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                 let es = crate::ast_closure::macro_exprs(g);
                 if es.is_empty() {
                     if let Some(es) = crate::ast_closure::macro_args(g) {
-                        // (a formatting macro's `&x` is read for its value; another's takes x's address (`vec![&mut x]`))
+                        // (a formatting macro's `&x` is read for its value; another's takes x's address (`vec![&mut x]`),
+                        // and so does a formatting macro's `&mut x`, which `println!("{}", &mut x)` lowers as a borrow)
                         let fmt = matches!(name, "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "write" | "writeln" | "panic" | "assert" | "debug_assert" | "unreachable" | "todo" | "unimplemented");
                         for e in &es {
                             match e {
-                                Expr::Ref(_, x) if fmt => visit(x, out, mm),
+                                Expr::Ref(false, x) if fmt => visit(x, out, mm),
                                 Expr::Path(..) | Expr::Lit(_, _) => {}
                                 e => visit(e, out, mm),
                             }
@@ -2334,6 +2398,8 @@ pub struct Cx<'p> {
     pub ret: Ty,
     pub is_main: bool,
     pub user_code: bool,
+    /// Cast lint levels of the item whose expressions are being lowered.
+    pub cast_lints: (bool, bool),
     check_unsized_assoc_locals: bool,
     /// The text of the last integer literal reported where a float was expected (its address: the operator around
     /// it reports rustc's E0277 instead)
@@ -6129,7 +6195,19 @@ impl Cx<'_> {
                     } else { None };
                     let const_drop = self.const_fn && self.bk_on();
                     let const_source = if const_drop { self.bk_const_move_source(init) } else { None };
+                    // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
+                    // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
+                    let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
+                        match self.fn_item_value(init) {
+                            Some(f) => Some((f, true)),
+                            None => self.fn_item_within(init, 0).map(|f| (f, false)),
+                        }
+                        .filter(|&(f, _)| !self.prog.sigs[f as usize].is_generic())
+                    } else { None };
                     self.bind(name.clone(), ty, v);
+                    if let Some((f, direct)) = fn_item_init && let Some((loc, _)) = self.lookup(&name) {
+                        self.rg.fn_item_locals.push((loc, f, direct));
+                    }
                     if const_drop {
                         self.bk_const_variant(&name, init, const_source);
                     }

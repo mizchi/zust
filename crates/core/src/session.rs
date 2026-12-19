@@ -3367,7 +3367,9 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
+        let tokens_for_capture = |build: bool| src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()))
+            .or_else(|| if build { Some(src0_all_toks()) } else { None });
+        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &tokens_for_capture, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -3707,7 +3709,7 @@ impl Session {
         }
         // (naming lints: the first item whose name breaks its case convention)
         if deny_style.iter().any(|&d| d) && self.ctx.lib.is_none() {
-            if let Some((line, msg)) = first_bad_name(&src, &items[..user_src], deny_style) {
+            if let Some((line, msg)) = first_bad_name(&src, src0, &src0_lines, &src0_all_toks, &items[..user_src], &sums[..user_src], &marks, deny_style) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -4429,6 +4431,11 @@ impl Session {
         });
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
+        if deny_trivial_casts != (false, false) && own_lines != 0 {
+            prog.cast_lint_dependency_items.clone_from(&ext_items);
+            // These probes contain this crate's initializers on synthetic lines.
+            prog.cast_lint_dependency_items[user_src..user].fill(false);
+        }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
@@ -4704,7 +4711,10 @@ impl Session {
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
         if src[..user_end].contains("ops") {
-            prog.op_imports = use_imports(&src, decls(), "ops", crate::program::op_trait_bit);
+            // (one pass for both: the operators' bits, and Index / IndexMut's above them)
+            let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
+            prog.op_imports = bits & 0x0fff;
+            prog.index_imports = bits >> 12 & 3;
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
@@ -7672,11 +7682,14 @@ fn top_level_semi(text: &str) -> bool {
 /// those of the calls the program's own items make
 fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool], moved: &mut Option<String>) -> Option<String> {
     use crate::parse::{Expr, GParam, Stmt, Ty as P};
-    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") {
+    if prog.opaque.is_empty() && !prog.struct_index.contains_key("__AsyncFut") && prog.opaque_shown.is_empty() {
         return None;
     }
     // (the results, by the fn's name: the written result, its bounds)
     let mut ops: FxMap<&str, (u32, String, Vec<String>)> = FxMap::default();
+    // (the results of the methods of inherent impls, by the method's name, where no other fn has that name: `s.make()`
+    // is that method's whatever `s` is)
+    let mut methods: FxMap<&str, u32> = FxMap::default();
     // (and the futures of `async fn`s and of fns written `-> impl Future<Output = T>`, which zustc gives one type,
     // `__AsyncFut<T>`)
     let futures = (0..prog.sigs.len() as u32).filter(|&id| matches!(prog.sigs[id as usize].ret, crate::types::Ty::Struct(s) if prog.is_async_fut(s)));
@@ -7686,16 +7699,40 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
     let own_words: FxSet<&str> = items.iter().take(prog.prelude_from as usize).enumerate().filter(|&(ii, _)| own(ii))
         .flat_map(|(_, it)| it.idents.iter().filter_map(|&(a, b)| src.get(a as usize..b as usize)))
         .collect();
-    for id in prog.opaque.iter().copied().chain(futures) {
+    // (and the fns whose result is the closure their body ends in, which zustc gives the closure's type: `-> impl Fn()
+    // -> u8 { || 1 }`)
+    let mut lifted: Vec<u32> = prog.opaque_shown.keys().copied()
+        .filter(|&id| matches!(prog.sigs.get(id as usize).map(|s| s.ret), Some(crate::types::Ty::Struct(s)) if prog.is_closure(prog.base_of(s))))
+        .collect();
+    lifted.sort_unstable();
+    for id in prog.opaque.iter().copied().chain(futures).chain(lifted) {
         let Some(sig) = prog.sigs.get(id as usize) else { continue };
+        // (not a trait's method nor an impl's of a trait, whose result the trait declares)
         let name = prog.names[id as usize].as_str();
-        if sig.impl_of.is_some() || sig.self_ty.is_some() || ops.contains_key(name) || !own_words.contains(name.rsplit("::").next().unwrap_or(name)) {
+        if sig.trait_of.is_some() || ops.contains_key(name) || sig.impl_of.is_some() != sig.self_ty.is_some() {
+            continue;
+        }
+        let method = sig.has_self && sig.self_ty.is_some();
+        let last = name.rsplit("::").next().unwrap_or(name);
+        if !own_words.contains(last) || method && (methods.contains_key(last) || prog.fns_named(last).is_none_or(|fs| fs != [id])) {
             continue;
         }
         let Some(ii) = prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
         let Some(f) = items.get(ii as usize).and_then(|it| parse_fn(src, it).ok().flatten()) else { continue };
-        if f.sig.generics.params.iter().any(|g| !matches!(g, GParam::Lifetime(_))) {
+        // (a generic fn's result only where its bounds name none of the fn's type parameters (`-> impl Debug` of `fn
+        // make<T: Debug>(t: T)`), whose instances' results all have those bounds, and not of a generic impl)
+        let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
+            GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
+            GParam::Lifetime(_) => None,
+        }).collect();
+        if sig.self_ty.is_some() && sig.generics.len() > tps.len() {
             continue;
+        }
+        if let Some(r) = &f.sig.ret && !tps.is_empty() {
+            let text = crate::parse::ty_text(r);
+            if text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| tps.contains(&w) || w == "Self") {
+                continue;
+            }
         }
         let (text, bounds) = match &f.sig.ret {
             Some(t @ P::Impl(bs)) => (crate::parse::ty_text(t), crate::ast_summary::bound_names(bs).unwrap_or_default().iter().map(|b| {
@@ -7711,7 +7748,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             }
             _ => continue,
         };
-        ops.insert(prog.names[id as usize].as_str(), (id, text, bounds));
+        if method {
+            methods.insert(last, id);
+        }
+        ops.insert(name, (id, text, bounds));
     }
     // (an item that writes `async`: its `async` blocks are each a type of their own too. Only where the prelude has
     // `async`'s items, which it takes for a program that writes the word, and then the program's text once)
@@ -7751,6 +7791,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         src: &'a str,
         items: &'a [SrcItem],
         ops: &'a FxMap<&'a str, (u32, String, Vec<String>)>,
+        methods: &'a FxMap<&'a str, u32>,
         // (the fn whose body this is, and the results' names a pattern of it binds)
         me: u32,
         f: &'a ItemFn,
@@ -7828,6 +7869,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     K::Opaque(id) if self.ops.values().any(|o| o.0 == id && o.2.iter().any(|b| b == "Clone")) => Some(K::Opaque(id)),
                     _ => None,
                 },
+                // (a method of an inherent impl that no other fn's name is: `s.make()`)
+                Expr::MethodCall(_, m, g, _, _) if g.is_empty() && let Some(&id) = self.methods.get(m.as_str()) => (id != self.me).then_some(K::Opaque(id)),
                 Expr::Paren(x) => self.kind_with(x, depth + 1, env),
                 Expr::Unary(op, x, _) if op == "*" => match self.kind_with(x, depth + 1, env)? {
                     K::Ref(k) => Some(*k),
@@ -7958,6 +8001,10 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 if b.starts_with(['\'', '?']) || b == "use" {
                     continue;
                 }
+                // (a trait of the program's of that name is not std's)
+                if self.prog.tdb.user.contains(b.as_str()) {
+                    return None;
+                }
                 let (t, m): (&[&'static str], &[&'static str]) = match b.as_str() {
                     "Clone" => (&["Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
                     "Copy" => (&["Copy", "Clone"], &["clone", "clone_from", "to_owned", "clone_into"]),
@@ -7984,6 +8031,16 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     "Error" => (&["Error", "Debug", "Display"], &["source", "description", "cause", "provide", "fmt", "to_string"]),
                     "Future" => (&["Future", "IntoFuture"], &["poll", "into_future"]),
                     "IntoFuture" => (&["IntoFuture"], &["into_future"]),
+                    // (the conversions, whose methods every type has, `into` / `try_into` / `borrow`, and `Any`'s
+                    // `type_id`: `downcast_ref` and `is` are `dyn Any`'s)
+                    "Into" => (&["Into"], &[]),
+                    "TryInto" => (&["TryInto"], &[]),
+                    "From" => (&["From"], &[]),
+                    "TryFrom" => (&["TryFrom"], &[]),
+                    "Borrow" => (&["Borrow"], &[]),
+                    "BorrowMut" => (&["BorrowMut", "Borrow"], &[]),
+                    "ToOwned" => (&["ToOwned"], &["to_owned", "clone_into"]),
+                    "Any" => (&["Any"], &[]),
                     _ => return None,
                 };
                 traits.extend_from_slice(t);
@@ -7995,6 +8052,72 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 }
             }
             Some((traits, methods))
+        }
+        // (a written type std converts to only from the types it names: a scalar or `String`, whose `From` / `TryFrom`
+        // impls no impl of the program's can add to for a result)
+        fn conversion_target(t: &P) -> Option<&str> {
+            let P::Path(None, p) = t else { return None };
+            let [seg] = p.segs.as_slice() else { return None };
+            Self::conversion_name(seg).filter(|_| !p.global)
+        }
+        fn conversion_name(seg: &crate::parse::Seg) -> Option<&str> {
+            (seg.args.is_empty() && matches!(seg.name.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "char" | "String"))
+                .then_some(seg.name.as_str())
+        }
+        // (the types a result's bounds write `Into<T>` (or `TryInto<T>`) for, `impl Into<u32>`'s `u32`)
+        fn conversions(&self, id: u32, tr: &str) -> Vec<String> {
+            let Some(o) = self.ops.values().find(|o| o.0 == id) else { return vec![] };
+            let text = trim_std_paths(&o.1);
+            let open = format!("{tr}<");
+            text.strip_prefix("impl ").unwrap_or(&text).split('+').filter_map(|b| {
+                let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+                b.strip_prefix(open.as_str()).and_then(|r| r.strip_suffix('>')).map(str::to_string)
+            }).collect()
+        }
+        fn gives_conversion(&self, id: u32, tr: &str, target: &str) -> bool {
+            self.conversions(id, tr).iter().any(|t| t == target)
+        }
+        // (`let y: u32 = x.into();` / `let y: Result<u8, _> = x.try_into();` of a result whose bounds write no
+        // `Into<u32>` / `Into<u8>` or `TryInto<u8>`: E0277, `u32: From<impl Debug>`, at the method; E0308 where they
+        // write the one conversion to another type, `impl Into<u16>`)
+        fn conversion_into(&self, e: &Expr, t: &P) -> Option<(crate::parse::Pos, String)> {
+            let Expr::MethodCall(x, m, g, a, sp) = e else { return None };
+            if !g.is_empty() || !a.is_empty() || !matches!(m.as_str(), "into" | "try_into") || self.extern_crates || self.user.contains(&format!("fn {m}")) {
+                return None;
+            }
+            let target = if m == "into" {
+                Self::conversion_target(t)?
+            } else {
+                let P::Path(None, p) = t else { return None };
+                let [seg] = p.segs.as_slice() else { return None };
+                match (seg.name.as_str(), seg.args.as_slice()) {
+                    ("Result", [crate::parse::GArg::Ty(t), _]) => Self::conversion_target(t)?,
+                    _ => return None,
+                }
+            };
+            let (id, ..) = self.hidden_by(x)?;
+            let (intos, tries) = (self.conversions(id, "Into"), self.conversions(id, "TryInto"));
+            if intos.iter().any(|t| t == target) || m == "try_into" && tries.iter().any(|t| t == target) {
+                return None;
+            }
+            let shown = self.shown(&K::Opaque(id));
+            // (one `Into<u16>` (or for `try_into`, one `TryInto<u8>` and no `Into`): the method's result is that
+            // type's, and the annotation another, E0308)
+            match (m.as_str(), intos.as_slice(), tries.as_slice()) {
+                ("into", [only], _) => {
+                    return Some((crate::parse::expr_pos(e), format!("mismatched types: expected `{target}`, found `{only}` (E0308)")));
+                }
+                ("try_into", [], [only]) => {
+                    let found = format!("Result<{only}, <{shown} as TryInto<{only}>>::Error>");
+                    return Some((crate::parse::expr_pos(e), format!("mismatched types: expected `Result<{target}, _>`, found `{found}` (E0308)")));
+                }
+                ("try_into", _, [_, ..]) => return None,
+                _ => {}
+            }
+            let tr = if m == "into" { "From" } else { "TryFrom" };
+            let at = if sp.at.line != 0 { sp.at } else { crate::parse::expr_pos(e) };
+            Some((at, format!("the trait bound `{target}: {tr}<{shown}>` is not satisfied (E0277)")))
         }
         // (the traits a method of `Iterator` asks of the iterator besides: `rev`'s `Self: DoubleEndedIterator`)
         fn method_needs(name: &str) -> &'static [&'static str] {
@@ -8102,6 +8225,25 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 Stmt::Expr(Expr::Call(c, args), _) if matches!(&**c, Expr::Path(..)) => args.iter().find_map(path_name),
                 _ => None,
             };
+            // (`x.max(x)` of a result Ord gives and Copy does not: `max(self, ..)` moves the receiver, and the argument
+            // uses it after, E0382 there; `min` and `clamp` the same)
+            let call = match &b.stmts[j] {
+                Stmt::Let(_, _, Some(e), _, _) | Stmt::Expr(e, _) => Some(e),
+                _ => None,
+            };
+            if let Some(Expr::MethodCall(v, m, g, args, _)) = call
+                && g.is_empty()
+                && matches!(m.as_str(), "max" | "min" | "clamp")
+                && let Some(x) = path_name(v)
+                && let Some(a) = args.iter().find(|a| path_name(a).as_deref() == Some(x.as_str()))
+                && let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned()
+                && let Some((traits, _)) = self.known(id)
+                && traits.contains(&"Ord")
+                && !traits.contains(&"Copy")
+            {
+                self.moved.get_or_insert((crate::parse::expr_pos(a), format!("use of moved value: `{x}` (E0382)")));
+                return;
+            }
             let Some(x) = moved else { return };
             let Some(Some(K::Opaque(id))) = self.env.get(&x).cloned() else { return };
             let Some((traits, _)) = self.known(id) else { return };
@@ -8261,6 +8403,9 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         // result is its own type, not the pointer's)
                         if let (Some(t), Some(e)) = (ty, init) && let Some(m) = self.fn_item_as_pointer(e, t) {
                             self.report(e, m);
+                        }
+                        if let (Some(t), Some(e)) = (ty, init) && self.found.is_none() && let Some(found) = self.conversion_into(e, t) {
+                            self.found = Some(found);
                         }
                         if let Some(b) = els {
                             self.block(b, false, depth + 1);
@@ -8475,12 +8620,15 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         let t = self.shown(&K::Opaque(id));
                         let m = if !methods.contains(&name.as_str()) {
                             // (std's words for an iterator's method of a value that is not one, and for `to_string`
-                            // without Display)
-                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp" | "max" | "min");
+                            // without Display; `cmp` without Ord is Iterator's to rustc, `max` / `min` and `to_owned`
+                            // blanket impls' whose bounds the value does not meet (`&mut I: Iterator`, `T: Clone`))
+                            let shared = matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "partial_cmp" | "max" | "min");
                             Some(if !shared && ITERATOR_METHODS.contains(&name.as_str()) && !traits.contains(&"Iterator") {
                                 format!("`{t}` is not an iterator (E0599)")
                             } else if name == "to_string" && !traits.contains(&"Display") {
                                 format!("`{t}` doesn't implement `std::fmt::Display` (E0599)")
+                            } else if matches!(name.as_str(), "max" | "min" | "to_owned" | "clone_into") && !traits.contains(&"Iterator") {
+                                format!("the method `{name}` exists for opaque type `{t}`, but its trait bounds were not satisfied (E0599)")
                             } else {
                                 format!("no method named `{name}` found for opaque type `{t}` in the current scope (E0599)")
                             })
@@ -8586,6 +8734,39 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     }
                 }
                 Expr::Call(c, args) if let Expr::Path(None, p) = &**c => {
+                    // (`u32::from(x)` / `String::from(x)` / `u8::try_from(x)` of a result: E0277, `u32: From<impl
+                    // Debug>`, std's impls to these being from the types it names; `try_from` holds by `Into<u8>`)
+                    if let ([a], [ty_seg, f]) = (args.as_slice(), p.segs.as_slice())
+                        && !p.global && f.args.is_empty()
+                        && matches!(f.name.as_str(), "from" | "try_from")
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("fn {}", f.name))
+                        && let Some(target) = Self::conversion_name(ty_seg)
+                        && let Some((id, ..)) = self.hidden_by(a)
+                        && !(f.name == "try_from" && self.gives_conversion(id, "Into", target))
+                    {
+                        let tr = if f.name == "from" { "From" } else { "TryFrom" };
+                        let m = format!("the trait bound `{target}: {tr}<{}>` is not satisfied (E0277)", self.shown(&K::Opaque(id)));
+                        self.report(a, m);
+                    }
+                    // (`HashSet::from([x])` / `HashMap::from([(x, v)])` and the BTree ones of a result as the key: E0277 at
+                    // the call for the first of Eq and Hash (Ord for a BTree one) its bounds do not give)
+                    if let ([Expr::Array(xs)], [.., coll, f]) = (args.as_slice(), p.segs.as_slice())
+                        && f.name == "from" && f.args.is_empty() && coll.args.is_empty() && !p.global
+                        && matches!(coll.name.as_str(), "HashSet" | "HashMap" | "BTreeSet" | "BTreeMap")
+                        && !self.extern_crates
+                        && !self.user.contains(&format!("struct {}", coll.name))
+                        && let Some(k) = xs.first().and_then(|x| match x {
+                            Expr::Tuple(kv) if coll.name.ends_with("Map") => kv.first(),
+                            _ if coll.name.ends_with("Set") => Some(x),
+                            _ => None,
+                        })
+                        && let Some((id, traits, _)) = self.hidden_by(k)
+                        && let Some(tr) = (if coll.name.starts_with("Hash") { &["Eq", "Hash"][..] } else { &["Ord"][..] }).iter().find(|t| !traits.contains(t))
+                    {
+                        let m = format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.shown(&K::Opaque(id)));
+                        self.report(c, m);
+                    }
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
                     if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
                         && !pattern_shadows(self.f, &name)
@@ -8710,7 +8891,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             !words.iter().any(|w| matches!(*w, "impl" | "Self" | "_" | "__AsyncFut") || tps.contains(w))
         });
         let shadow = ops.keys().copied().filter(|n| pattern_shadows(&f, n)).collect();
-        let mut w = W { prog, src, items, ops: &ops, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
+        let mut w = W { prog, src, items, ops: &ops, methods: &methods, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
         w.block(&f.block, true, 0);
         // (an item hoisted out of a fn body: at the line it was written on)
         let at = |p: crate::parse::Pos, m: String| {
@@ -11732,6 +11913,51 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
     format!("{}:1: {e}", it.line)
 }
 
+/// Names of constants, unit structs, and imported unit variants in the flattened source.
+fn pattern_value_names<'a>(src: &'a str, items: &[SrcItem], sums: &'a [Summary], marks: &[(usize, usize)]) -> FxSet<&'a str> {
+    let mut names = FxSet::default();
+    let mut enums: FxMap<&str, &[crate::types::VariantSyn]> = FxMap::default();
+    for (item, sum) in items.iter().zip(sums) {
+        if !matches!(item.kind, ItemKind::Normal) || crate::prep::hoisted_at(marks, item.line).is_some() {
+            continue;
+        }
+        names.extend(sum.consts.iter().map(|(name, ..)| name.as_str()));
+        if sum.unit {
+            names.extend(sum.structs.iter().map(|(name, _)| name.as_str()));
+        }
+        enums.extend(sum.enums.iter().map(|(owner, variants)| (owner.as_str(), variants.as_slice())));
+    }
+    for item in items {
+        let Some(rest) = item_text(&src[item.start..item.end]).strip_prefix("use")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ':' || c == '{'))
+        else { continue };
+        let line = src[..item.start].rfind('\n').map_or(0, |start| start + 1);
+        if src[line..item.start].starts_with(crate::prep::HOIST_MARK) {
+            continue;
+        }
+        let tree = rest.as_bytes();
+        let tokens = lexer::tokenize(tree);
+        let close = delimiter_ends(tree, &tokens);
+        let mut leaves = Vec::new();
+        use_tree_names(tree, &tokens, &close, 0, &mut Vec::new(), &mut leaves);
+        for (alias, path, _, module_only) in leaves {
+            if module_only {
+                continue;
+            }
+            if alias == b"*" {
+                let Some(variants) = path.last().and_then(|name| std::str::from_utf8(name).ok()).and_then(|name| enums.get(name)) else { continue };
+                names.extend(variants.iter().filter(|v| v.kind == crate::types::VariantKind::Unit).map(|v| v.name.as_str()));
+            } else if let [.., owner, variant] = path.as_slice()
+                && let (Ok(owner), Ok(variant), Ok(alias)) = (std::str::from_utf8(owner), std::str::from_utf8(variant), std::str::from_utf8(alias))
+                && enums.get(owner).is_some_and(|variants| variants.iter().any(|v| v.name == variant && v.kind == crate::types::VariantKind::Unit))
+            {
+                names.insert(alias);
+            }
+        }
+    }
+    names
+}
+
 /// E0434: a fn item written inside another fn (hoisted out of it) that uses a local of a fn it is in, or its `self`:
 /// `fn foo() { let y = 5; fn bar() -> u32 { y } }`. A name the program also has an item of is that item.
 /// E0435 the same way for a value a constant holds: a `const` / `static` item's, an enum's discriminant, an impl's
@@ -11739,7 +11965,10 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// ol: the crate's own lines (a workspace crate's, 0 for a program of one crate): the dependencies' items, whose own
 /// builds checked them, are not looked at
 /// (orig_lines_cell: orig's lines (split_lines), when they are split: made here if they are read)
-fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize) -> Option<String> {
+fn first_env_capture<'a, 't>(
+    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn(bool) -> Option<&'t [(u8, usize, usize)]>,
+    items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize,
+) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
@@ -11754,6 +11983,40 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     if marks.is_empty() {
         return None;
     }
+    // (where a head the flattening rewrote is in the line it was written on: `fn f(p: &a__P) -> key__Key` for
+    // `fn f(p: &P) -> Key`, a hoisted `fn names__h59` for `fn names`. Its keyword and name, the one on the line)
+    #[cold]
+    fn renamed_head_at(head: &str, l: &str) -> Option<usize> {
+        let tokens = crate::lexer::tokenize(head.as_bytes());
+        let mut words = tokens.iter().filter(|token| token.0 == 0).map(|&(_, a, b)| &head[a..b]);
+        let mut keyword = words.next()?;
+        let mut name = words.next()?;
+        while !KEYWORDS.contains(&keyword) || KEYWORDS.contains(&name) {
+            keyword = name;
+            name = words.next()?;
+        }
+        if name == "mut" {
+            name = words.next()?;
+        }
+        let name = match name.rsplit_once("__h") {
+            Some((n, h)) if !n.is_empty() && !h.trim_end_matches('_').is_empty() && h.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) => n,
+            _ => name,
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut found = memchr::memmem::find_iter(l.as_bytes(), name.as_bytes()).filter_map(|p| {
+            if l[..p].ends_with(word) || l[p + name.len()..].starts_with(word) {
+                return None;
+            }
+            let before = l[..p].trim_end();
+            let before = if keyword == "static" { before.strip_suffix("mut").map_or(before, str::trim_end) } else { before };
+            let k = before.strip_suffix(keyword)?;
+            (!k.ends_with(word)).then_some(k.len())
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+    // (the keywords an item's name follows)
+    const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
     let text_of = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     let hoisted: Vec<usize> = (0..items.len())
         .filter(|&i| {
@@ -11766,14 +12029,14 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     if hoisted.is_empty() {
         return None;
     }
-    let layout_helpers: FxMap<_, _> = sums.iter().flat_map(|summary| {
+    let layout_helpers_cell = std::cell::OnceCell::new();
+    let layout_helpers = || layout_helpers_cell.get_or_init(|| sums.iter().flat_map(|summary| {
         summary.const_fns.iter().filter_map(|(name, _, _)| {
             let name = name.strip_suffix("#const-callable-fn")?;
             summary.fns.iter().find(|(function, _)| function == name).map(|(_, sig)| (name, sig))
         })
-    }).collect();
+    }).collect::<FxMap<_, _>>());
     // (the program's item names)
-    const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
     // (the identifier after the first keyword among an item's first eight; made when a fn is looked at)
     let item_names_cell: std::cell::OnceCell<crate::fxhash::FxSet<&str>> = std::cell::OnceCell::new();
     let item_names = || item_names_cell.get_or_init(|| {
@@ -11791,48 +12054,51 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         }
         names
     });
+    let pattern_values = std::cell::OnceCell::new();
+    let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums, marks)).contains(name);
     // (a fn's own locals: its parameters, its `let`s and its `self`)
-    fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, out: &mut Vec<String>) {
+    fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
         if sig.recv.is_some() {
             out.push("self".to_string());
         }
         for (p, _) in &sig.params {
-            crate::ast_closure::pat_idents(p, out);
+            crate::ast_closure::pattern_binding_names(p, is_value_path, out);
         }
-        out.extend(crate::ast_closure::let_bindings(body).into_iter().map(|(_, n)| n));
+        out.extend(crate::ast_closure::let_bindings(body, is_value_path).into_iter().map(|(_, n)| n));
     }
     // (the first fn in `body` or nested in it (one level of items per hoisting) that names an outer local: the fn's
     // name, the local, and where the fn's text uses it free (line 0 when not known))
     // (items: whether a name is an item's, asked only of a name an outer fn has as a local: the item names are made
     // when one is)
-    fn capture(sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String], items: &dyn Fn(&str) -> bool) -> Option<(String, String, crate::parse::Pos)> {
-        let mut used = crate::ast_closure::used_vars_at(&Expr::Block(None, false, body.clone()));
+    fn capture(
+        sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String],
+        items: &dyn Fn(&str) -> bool, is_value_path: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, String, crate::parse::Pos)> {
+        let mut used = crate::ast_closure::block_used_vars_at(body, is_value_path);
         // (`self` in its own statements, not in an item inside it: serde's `deserialize` with an `impl Visitor for
         // KindVisitor` whose methods take `self`)
-        let names_self = body.stmts.iter().any(|st| !matches!(st, crate::parse::Stmt::Item(_)) && format!("{st:?}").contains("\"self\""));
-        if sig.recv.is_none() && names_self && !used.iter().any(|(n, _)| n == "self") {
+        if sig.recv.is_none() && outer.iter().any(|n| n == "self") && !used.iter().any(|(n, _)| n == "self")
+            && body.stmts.iter().any(|st| !matches!(st, Stmt::Item(_)) && format!("{st:?}").contains("\"self\""))
+        {
             used.push(("self".to_string(), Default::default()));
         }
         // (its own parameters are in its signature, not its body)
         let mut own = vec![];
         for (p, _) in &sig.params {
-            crate::ast_closure::pat_idents(p, &mut own);
+            crate::ast_closure::pattern_binding_names(p, is_value_path, &mut own);
         }
         if sig.recv.is_some() {
             own.push("self".to_string());
         }
-        used.retain(|(n, _)| !own.contains(n));
-        // (a capitalized name its own `let` binds is its local: `let T0 = ..; (T0, T1)` in serde's tuple impls, with
-        // `#[allow(non_snake_case)]`. The free-variable walk reads a bare capitalized name in a pattern as a path)
-        let upper_lets: Vec<String> = crate::ast_closure::let_bindings(body).into_iter().map(|(_, n)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase())).collect();
-        used.retain(|(n, _)| !upper_lets.contains(n));
-        if let Some((n, at)) = used.iter().find(|(n, _)| outer.contains(n) && !items(n.as_str())) {
+        used.retain(|(n, _)| outer.contains(n) && !own.contains(n));
+        if let Some((n, at)) = used.iter().find(|(n, _)| !items(n.as_str())) {
             return Some((sig.name.clone(), n.clone(), *at));
         }
         let mut mine = outer.to_vec();
-        locals_of(sig, body, &mut mine);
+        locals_of(sig, body, is_value_path, &mut mine);
         body.stmts.iter().find_map(|st| match st {
-            crate::parse::Stmt::Item(crate::parse::Item { kind: crate::parse::ItemKind::Fn(s2, Some(b2)), .. }) => capture(s2, b2, &mine, items),
+            crate::parse::Stmt::Item(crate::parse::Item { kind: crate::parse::ItemKind::Fn(s2, Some(b2)), .. }) => capture(s2, b2, &mine, items, is_value_path),
             _ => None,
         })
     }
@@ -11848,14 +12114,11 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         let head = first[..first.find('{').unwrap_or(first.len())].trim_end();
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
         let l = orig_lines.get(line.checked_sub(1)?)?;
-        let column = l.find(head).filter(|_| !head.is_empty()).or_else(|| {
-            if layout_helpers.is_empty() {
-                return None;
-            }
+        let column = memchr::memmem::find(l.as_bytes(), head.as_bytes()).filter(|_| !head.is_empty()).or_else(|| {
             // A hoisted static has a suffix that is absent in the original declaration.
             let name = head.strip_prefix("static ")?.trim_start_matches("mut ").split(|c: char| c == ':' || c.is_whitespace()).next()?;
             let (name, suffix) = name.rsplit_once("__h")?;
-            if suffix.is_empty() || !suffix.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) {
+            if suffix.is_empty() || !suffix.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) || layout_helpers().is_empty() {
                 return None;
             }
             let tokens = crate::lexer::tokenize(l.as_bytes());
@@ -11867,23 +12130,32 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                 let &(_, a, b) = if &l[a..b] == "mut" { tokens.get(i + 2)? } else { &tokens[i + 1] };
                 (&l[a..b] == name).then_some(start)
             })
+        }).or_else(|| {
+            if memchr::memmem::find(head.as_bytes(), b"__").is_some() || memchr::memmem::find(l.as_bytes(), b"::").is_some() {
+                renamed_head_at(head, l)
+            } else {
+                None
+            }
         })?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
-    // Index matching braces once the enclosure checks would otherwise
-    // tokenize more bytes than the entire original source.
+    // Reuse any tokens the front end has. Build them lazily if local scans would read the whole source again.
     let brace_index = std::cell::OnceCell::new();
     let examined = std::cell::Cell::new(0usize);
+    let indexed_slice = |a: usize, b: usize| {
+        examined.set(examined.get().saturating_add(b - a));
+        let tokens = orig_tokens(examined.get() >= orig.len())?;
+        let start = tokens.binary_search_by_key(&a, |&(_, pos, _)| pos).ok()?;
+        let end = tokens.binary_search_by_key(&b, |&(_, pos, _)| pos).ok()?;
+        Some((tokens.get(start..end)?, tokens))
+    };
     let encloses = |a: usize, b: usize| {
         let Some(seg) = orig.as_bytes().get(a..b) else { return false };
-        examined.set(examined.get().saturating_add(seg.len()));
-        if examined.get() >= orig.len() {
-            let (starts, braces) = brace_index.get_or_init(|| {
-                let mut starts = vec![];
+        if let Some((_, tokens)) = indexed_slice(a, b) {
+            let braces = brace_index.get_or_init(|| {
                 let mut braces = Vec::<(usize, usize)>::new();
                 let mut open = vec![];
-                for (kind, pos, _) in crate::lexer::tokenize(orig.as_bytes()) {
-                    starts.push(pos);
+                for &(kind, pos, _) in tokens {
                     if kind != 1 {
                         continue;
                     }
@@ -11901,12 +12173,10 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         _ => {}
                     }
                 }
-                (starts, braces)
+                braces
             });
-            if starts.binary_search(&a).is_ok() && starts.binary_search(&b).is_ok() {
-                return braces.get(braces.partition_point(|&(start, _)| start < a))
-                    .is_some_and(|&(start, end)| start < b && b <= end);
-            }
+            return braces.get(braces.partition_point(|&(start, _)| start < a))
+                .is_some_and(|&(start, end)| start < b && b <= end);
         }
         // Textual matches inside tokens still need the local enclosure check.
         let mut d = 0i32;
@@ -11927,7 +12197,16 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     // not in its initializer; an `if let` / `while let`'s in its body only. None when the text is not read)
     let scoped_lets = |a: usize, b: usize| -> Option<Vec<String>> {
         let seg = orig.as_bytes().get(a..b)?;
-        let t = crate::lexer::tokenize(seg);
+        if memchr::memmem::find(seg, b"let").is_none() {
+            return Some(vec![]);
+        }
+        let local_tokens;
+        let (seg, t) = if let Some((tokens, _)) = indexed_slice(a, b) {
+            (orig.as_bytes(), tokens)
+        } else {
+            local_tokens = crate::lexer::tokenize(seg);
+            (seg, local_tokens.as_slice())
+        };
         let w = |q: usize| if q < t.len() && t[q].0 == 0 { std::str::from_utf8(&seg[t[q].1..t[q].2]).unwrap_or("") } else { "" };
         let sym = |q: usize, c: u8| q < t.len() && t[q].0 == 1 && seg[t[q].1] == c;
         let mut open: Vec<Vec<String>> = vec![];
@@ -11964,8 +12243,12 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         d -= 1;
                     } else if t[q].0 == 0 && !path && !(t[q].1 > 0 && seg[t[q].1 - 1] == b'\'') {
                         let n = w(q);
-                        let binds = n.starts_with(|c: char| c.is_lowercase() || c == '_') && !matches!(n, "mut" | "ref" | "box" | "_");
-                        if binds && !sym(q + 1, b'(') && !sym(q + 1, b'{') && !(sym(q + 1, b':') && d > 0) {
+                        let binds = n.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                            && !matches!(n, "mut" | "ref" | "box" | "_" | "true" | "false");
+                        let explicit_binding = (q > 0 && matches!(w(q - 1), "mut" | "ref")) || sym(q + 1, b'@');
+                        if binds && !sym(q + 1, b'(') && !sym(q + 1, b'{') && !(sym(q + 1, b':') && d > 0)
+                            && (explicit_binding || !is_value_path(n))
+                        {
                             names.push(n.to_string());
                         }
                     }
@@ -12004,7 +12287,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
             let Expr::Call(callee, actuals) = unparen(root) else { continue };
             let Expr::Path(None, path) = unparen(callee) else { continue };
             let Some((name, pos)) = bare(path) else { continue };
-            let Some(signature) = layout_helpers.get(name.as_str()) else { continue };
+            let Some(signature) = layout_helpers().get(name.as_str()) else { continue };
             uses.push((name, pos));
             uses.extend(actuals.iter().flat_map(crate::ast_closure::used_vars_at));
             for (arg, (_, bounds)) in path.segs[0].args.iter().zip(&signature.generics) {
@@ -12026,7 +12309,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         match item.kind {
             crate::parse::ItemKind::Const(_, _, Some(e)) => (vec![e], vec![]),
             crate::parse::ItemKind::Static(_, _, ty, e) => {
-                let uses = if layout_helpers.is_empty() { vec![] } else { layout_uses(&ty) };
+                let uses = if layout_helpers().is_empty() { vec![] } else { layout_uses(&ty) };
                 (vec![e], uses)
             }
             crate::parse::ItemKind::Enum(_, _, vs) => (vs.into_iter().filter_map(|(_, _, d)| d).collect(), vec![]),
@@ -12103,12 +12386,12 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         outer.push("self".to_string());
                     }
                     for (p, _) in &gf.sig.params {
-                        crate::ast_closure::pat_idents(p, &mut outer);
+                        crate::ast_closure::pattern_binding_names(p, &is_value_path, &mut outer);
                     }
                     outer.extend(lets);
                     scoped.extend_from_slice(&outer[start..]);
                 }
-                None => locals_of(&gf.sig, &gf.block, &mut outer),
+                None => locals_of(&gf.sig, &gf.block, &is_value_path, &mut outer),
             }
         }
         if outer.is_empty() {
@@ -12125,12 +12408,14 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         // (a constant's value: the first local it names, with `self` (which the walk does not give) where it is written)
         let in_const = f.is_none();
         let found_use = match &f {
-            Some(f) => capture(&f.sig, &f.block, &outer, &|n| item_names().contains(n)),
+            Some(f) => capture(&f.sig, &f.block, &outer, &|n| item_names().contains(n), &is_value_path),
             None => layout_uses.into_iter().find(|(name, _)| scoped.contains(name))
                 .map(|(name, pos)| (String::new(), name, pos))
                 .or_else(|| values.iter().find_map(|e| {
                     let mut used = crate::ast_closure::used_vars_at(e);
-                    if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
+                    if outer.iter().any(|n| n == "self") && !used.iter().any(|(n, _)| n == "self")
+                        && format!("{e:?}").contains("\"self\"")
+                    {
                         used.push(("self".to_string(), Default::default()));
                     }
                     used.into_iter().find(|(n, _)| outer.contains(n) && !item_names().contains(n.as_str())).map(|(n, at)| (String::new(), n, at))
@@ -19141,7 +19426,10 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
 
 /// The naming lints (`deny` = [non_snake_case, non_camel_case_types, non_upper_case_globals]): the first fn / method,
 /// type / trait or static / const of the program whose name breaks its case convention, with rustc's message
-fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usize, String)> {
+fn first_bad_name<'a, 't>(
+    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn() -> &'t [(u8, usize, usize)],
+    items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], deny: [bool; 3],
+) -> Option<(usize, String)> {
     let snake = |n: &str| !n.chars().any(|c| c.is_uppercase());
     let camel = |n: &str| {
         let t = n.trim_matches('_');
@@ -19151,7 +19439,61 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
                 && !t.as_bytes().windows(2).any(|w| w[0] == b'_' && !w[1].is_ascii_digit()))
     };
     let upper = |n: &str| !n.chars().any(|c| c.is_lowercase());
-    for it in items {
+    let pattern_values = std::cell::OnceCell::new();
+    let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums, marks)).contains(name);
+    let hoisted_values = std::cell::OnceCell::new();
+    let columns = std::cell::OnceCell::new();
+    let delimiters = std::cell::OnceCell::new();
+    let is_local_value = |i: usize, pos: crate::parse::Pos, name: &str| {
+        let values = hoisted_values.get_or_init(|| {
+            let mut values: FxMap<&str, Vec<(usize, &str)>> = FxMap::default();
+            for (item, sum) in items.iter().zip(sums) {
+                if !matches!(item.kind, ItemKind::Normal) {
+                    continue;
+                }
+                let Some(line) = crate::prep::hoisted_at(marks, item.line) else { continue };
+                for (name, ..) in &sum.consts {
+                    values.entry(name).or_default().push((line, "const"));
+                }
+                if sum.unit {
+                    for (name, _) in &sum.structs {
+                        values.entry(name).or_default().push((line, "struct"));
+                    }
+                }
+            }
+            values
+        });
+        let Some(declarations) = values.get(name) else { return false };
+        let written_line = crate::prep::hoisted_at(marks, items[i].line).unwrap_or(items[i].line) + pos.line as usize - 1;
+        let Some(line) = orig_lines.get(written_line - 1) else { return false };
+        let bytes = orig.as_bytes();
+        let tokens = orig_tokens();
+        let line_tokens = |text: &str| {
+            let start = text.as_ptr() as usize - orig.as_ptr() as usize;
+            let a = tokens.partition_point(|&(_, p, _)| p < start);
+            let b = tokens.partition_point(|&(_, p, _)| p < start + text.len());
+            a..b
+        };
+        let word = |index: usize| tokens.get(index).filter(|t| t.0 == 0)
+            .and_then(|&(_, a, b)| orig.get(a..b)).unwrap_or("");
+        let column = pos.col as usize + if pos.line == 1 { columns.get_or_init(|| item_columns(src, orig_lines, items, marks))[i] as usize } else { 0 };
+        let offset = line.as_ptr() as usize - orig.as_ptr() as usize
+            + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at);
+        let Some(binding) = line_tokens(line).filter(|&token| word(token) == "let")
+            .min_by_key(|&token| tokens[token].1.abs_diff(offset))
+        else { return false };
+        let close = delimiters.get_or_init(|| delimiter_ends(bytes, tokens));
+        let written_name = name.split("__h").next().unwrap_or(name).rsplit("__").next().unwrap_or(name);
+        declarations.iter().any(|&(line, keyword)| orig_lines.get(line - 1).is_some_and(|line| {
+            line_tokens(line).filter(|&token| word(token) == keyword && matches!(word(token + 1), n if n == name || n == written_name))
+                .any(|declaration| {
+                    (0..declaration).rev().find(|&open| tokens[open].0 == 1 && bytes[tokens[open].1] == b'{' && close[open] > declaration)
+                        .is_some_and(|open| open < binding && binding < close[open])
+                })
+        }))
+    };
+    for (i, it) in items.iter().enumerate() {
         let text = &src[it.start..it.end];
         if text.contains("allow(non_") || text.contains("expect(non_") || text.contains("allow(nonstandard_style") || text.contains("#[cfg") || text.contains("no_mangle")
             || text.contains("extern \"C\"") || text.contains("export_name")
@@ -19243,9 +19585,10 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
                         }
                     }
                 }
-                for (pos, n) in crate::ast_closure::let_bindings(&f.block) {
-                    // (an upper-case name in a pattern may be a constant or a unit struct: only clear variables)
-                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0 {
+                for (pos, n) in crate::ast_closure::let_bindings(&f.block, &is_value_path) {
+                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0
+                        && !is_local_value(i, pos, &n)
+                    {
                         return Some((it.line + pos.line as usize - 1, format!("variable `{n}` should have a snake case name")));
                     }
                 }
@@ -20408,7 +20751,13 @@ impl Session {
         });
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
-        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let cast_lints = if closed.is_some() {
+            a.prog.cast_lints_of_fn(id as u32)
+        } else {
+            // An open instance can inline a function or constant defined in this crate.
+            a.prog.deny_trivial_casts
+        };
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32), cast_lints);
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
@@ -26079,8 +26428,14 @@ impl Session {
             Some(a.items[ii as usize].hash)
         };
         let n = a.prog.names.len();
+        let cast_probe_prefix = (a.prog.deny_trivial_casts != (false, false) && !self.const_lines.is_empty())
+            .then_some(self.const_fn.as_str());
         let mut wave: Vec<u32> = (0..n)
-            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from) && !a.is_ext(i as u32))
+            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from))
+            .filter(|&i| !a.is_ext(i as u32) || cast_probe_prefix.is_some_and(|prefix| {
+                a.prog.names[i].strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok())
+                    .is_some_and(|index| index < self.const_lines.len())
+            }))
             .map(|i| i as u32)
             .collect();
         // (then, once: the program's generic fns nothing instantiated, with a placeholder type for each type
@@ -26189,7 +26544,8 @@ impl Session {
                                     // that has no size, which rustc rejects another way)
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
-                                    let m = e.find("cycle detected when const-evaluating")
+                                    let cast_lint = e.find("trivial cast:").or_else(|| e.find("trivial numeric cast:"));
+                                    let other_diagnostic = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find(": ").filter(|_| e.ends_with("(E0133)")).map(|at| at + 2))
@@ -26217,6 +26573,8 @@ impl Session {
                                     .or_else(|| e.find("literal out of range for"))
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
+                                    // Workspace probes added for cast lints can report unrelated synthetic type errors.
+                                    let m = cast_lint.or(other_diagnostic.filter(|_| !a.is_ext(id)));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
@@ -27498,6 +27856,18 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     let called = ms.iter().any(|m| body.contains(&format!(".{m}(")) || body.contains(&format!("::{m}(")) || body.contains(&format!("{m}::<")));
                     let compares = ops && ["==", "!=", "<=", ">=", " < ", " > ", "sort", "max_by", "min_by", "contains", "dedup", "binary_search"].iter().any(|o| body.contains(o));
                     return (called || compares) && made.contains_key(&(id as u32));
+                }
+                // (std's other traits whose items the error filter knows (`I: IntoIterator`, `T: Borrow<str>`,
+                // `T: FromStr`, the assigning operators'): a fn of which no instance is made is checked whatever its
+                // body calls, as for those above. rustc's E0599 for `x.len()` of an `I: IntoIterator` in a fn nothing
+                // calls)
+                if !made.contains_key(&(id as u32))
+                    && matches!(short, "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator" | "TrustedLen" | "IntoIterator" | "FromIterator" | "Extend" | "Sum" | "Product" | "TryInto" | "TryFrom"
+                        | "Borrow" | "BorrowMut" | "FromStr" | "Index" | "IndexMut" | "Error" | "AddAssign" | "SubAssign"
+                        | "MulAssign" | "DivAssign" | "RemAssign" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign"
+                        | "ShlAssign" | "ShrAssign")
+                {
+                    return false;
                 }
             }
             // (one of which no instance is made, whatever its body calls of a trait's of the program's: no instance
@@ -34346,7 +34716,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             // reference: icu_provider's `impl Default for &DataMarkerAttributes`)
             Ty::Ref(_, i) if tr == "Default" => (!matches!(*i, Ty::Str | Ty::Slice(_)) && !p.has_param(*i) && !p.implements(t, tr)
                 && !matches!(*i, Ty::Struct(s) if crate::prelude::unrenamed(&p.structs[s as usize].name) == "CStr")).then_some((t, None)),
-            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => missing_in_field(p, *i, tr, user, cmp, depth + 1),
+            // (unless the program implements the trait for the reference itself: `impl Debug for &X` of an X with none)
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => {
+                if !p.ref_impls.is_empty() && p.ref_impls.contains(&(t, tr.to_string())) || p.ref_impl_pat_holds(t, tr) {
+                    return None;
+                }
+                missing_in_field(p, *i, tr, user, cmp, depth + 1)
+            }
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
@@ -34937,11 +35313,11 @@ fn first_accidentally_stable(src: &str, items: &[SrcItem]) -> Option<String> {
 /// The lint levels codegen checks (`#![deny(unused_must_use)]`, `trivial_casts` ..) as one byte for the cache keys: a
 /// function compiled before such a `#![deny]` was added is not reused without its check
 fn lint_bits(p: &Program) -> u16 {
-    lint_bits_for_edition(p, p.edition)
+    lint_bits_for_edition(p, p.edition, p.deny_trivial_casts)
 }
 
-fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
-    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
+fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) -> u16 {
+    (p.deny_must_use as u8 | (cast_lints.0 as u8) << 1 | (cast_lints.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16

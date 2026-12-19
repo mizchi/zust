@@ -133,11 +133,24 @@ fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
 
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
-pub fn __core_min<T: Ord + Copy>(a: T, b: T) -> T {
+pub fn __core_min<T: Ord>(a: T, b: T) -> T {
     if b < a { b } else { a }
 }
-pub fn __core_max<T: Ord + Copy>(a: T, b: T) -> T {
+pub fn __core_max<T: Ord>(a: T, b: T) -> T {
     if b < a { a } else { b }
+}
+// (core's min_by / max_by and their _by_key: the first of two equal ones for min, the second for max)
+pub fn __core_min_by<T, F: FnOnce(&T, &T) -> Ordering>(a: T, b: T, compare: F) -> T {
+    if compare(&a, &b).is_le() { a } else { b }
+}
+pub fn __core_max_by<T, F: FnOnce(&T, &T) -> Ordering>(a: T, b: T, compare: F) -> T {
+    if compare(&a, &b).is_gt() { a } else { b }
+}
+pub fn __core_min_by_key<T, F: FnMut(&T) -> K, K: Ord>(a: T, b: T, mut f: F) -> T {
+    if f(&b) < f(&a) { b } else { a }
+}
+pub fn __core_max_by_key<T, F: FnMut(&T) -> K, K: Ord>(a: T, b: T, mut f: F) -> T {
+    if f(&b) < f(&a) { a } else { b }
 }
 pub fn __core_swap<T>(a: &mut T, b: &mut T) {
     unsafe {
@@ -2948,8 +2961,8 @@ fn __exr_join_string<G>(s: &[String], sep: &str) -> String {
 
 // 安定なマージソート (下から上へ)。16 個ずつ挿入ソートしてから、作業領域と交互にマージする。
 // 要素は read / write でビット移動するので、Drop を持つ型でも二重解放しない
-fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
-    let mut lt = lt;
+fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: F) {
+    let mut less = less;
     let sz = core::mem::size_of::<T>();
     if n < 2 || sz == 0 {
         return;
@@ -2963,7 +2976,7 @@ fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
             unsafe {
                 let x = p.add(i).read();
                 let mut j = i;
-                while j > s && lt(&x, &*p.add(j - 1)) {
+                while j > s && less(&x, &*p.add(j - 1)) {
                     p.add(j).write(p.add(j - 1).read());
                     j -= 1;
                 }
@@ -2991,7 +3004,7 @@ fn __exr_merge_sort<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, lt: F) {
             unsafe {
                 while i < mid && j < hi {
                     // 右が真に小さいときだけ右を先に出す (安定)
-                    if lt(&*src.add(j), &*src.add(i)) {
+                    if less(&*src.add(j), &*src.add(i)) {
                         dst.add(k).write(src.add(j).read());
                         j += 1;
                     } else {
@@ -4477,6 +4490,87 @@ pub trait Iterator {
     fn ne<I: Iterator>(self, other: I) -> bool {
         !self.eq(other)
     }
+    // (std's lexicographic lt / le / gt / ge of two sequences: by partial_cmp, false where it is None)
+    fn lt<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Less) => true,
+            _ => false,
+        }
+    }
+    fn le<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Less) | Some(Ordering::Equal) => true,
+            _ => false,
+        }
+    }
+    fn gt<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Greater) => true,
+            _ => false,
+        }
+    }
+    fn ge<I: IntoIterator>(self, other: I) -> bool
+    where Self::Item: PartialOrd<I::Item>,
+    {
+        match Iterator::partial_cmp(self, other) {
+            Some(Ordering::Greater) | Some(Ordering::Equal) => true,
+            _ => false,
+        }
+    }
+    // (std's is_sorted and its _by / _by_key: each item against the next, `a <= b`, so a NaN in it is unsorted)
+    fn is_sorted(self) -> bool
+    where Self::Item: PartialOrd,
+    {
+        let mut it = self;
+        let mut last = match it.next() {
+            Some(x) => x,
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            if !(last <= x) {
+                return false;
+            }
+            last = x;
+        }
+        true
+    }
+    fn is_sorted_by<F: FnMut(&Self::Item, &Self::Item) -> bool>(self, compare: F) -> bool {
+        let mut it = self;
+        let mut compare = compare;
+        let mut last = match it.next() {
+            Some(x) => x,
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            if !compare(&last, &x) {
+                return false;
+            }
+            last = x;
+        }
+        true
+    }
+    fn is_sorted_by_key<K: PartialOrd, F: FnMut(Self::Item) -> K>(self, f: F) -> bool {
+        let mut it = self;
+        let mut f = f;
+        let mut last = match it.next() {
+            Some(x) => f(x),
+            None => return true,
+        };
+        while let Some(x) = it.next() {
+            let k = f(x);
+            if !(last <= k) {
+                return false;
+            }
+            last = k;
+        }
+        true
+    }
     // 終わったら最初から (元のイテレータを複製しておく)
     fn cycle(self) -> Cycle<Self> {
         Cycle { orig: __exr_clone(&self), cur: self }
@@ -5306,6 +5400,19 @@ impl<I: Iterator> Rev<I> {
     pub fn next_back(&mut self) -> Option<I::Item> {
         self.iter.next()
     }
+}
+
+// (`it.nth_back(n)` of an iterator whose next_back is its own method, as the prelude's are (acg's rewrite): std's
+// default, n items off the back and then the next one)
+pub fn __exr_nth_back<I: Iterator>(it: &mut I, n: usize) -> Option<I::Item> {
+    let mut n = n;
+    while let Some(x) = it.next_back() {
+        if n == 0 {
+            return Some(x);
+        }
+        n -= 1;
+    }
+    None
 }
 
 pub struct StepBy<I> {
@@ -6676,7 +6783,9 @@ fn __exr_fmt_lit<G>(f: &mut Formatter, s: &str) {
     f.buf.push_str(s);
 }
 
-// `{:?}` of a raw pointer: its address in hex (`0x7ffd..`), padded as a string
+// `{:?}` of a raw pointer: its address in hex (`0x7ffd..`), padded as a string. (Pushed a char at a time: a
+// `String::from` or a `&s[..]` here would take every `from` (HashMap's, HashSet's, with their sorting) and str
+// indexing into each program that prints with `{:?}`, which takes this)
 fn __exr_fmt_ptr<G>(f: &mut Formatter, a: usize) {
     let mut d: Vec<u8> = Vec::new();
     let mut v = a;
@@ -6688,7 +6797,12 @@ fn __exr_fmt_ptr<G>(f: &mut Formatter, a: usize) {
             break;
         }
     }
-    let mut s = String::from(if f.plus { "+0x" } else { "0x" });
+    let mut s = String::new();
+    if f.plus {
+        s.push('+');
+    }
+    s.push('0');
+    s.push('x');
     let lead = s.len();
     let mut i = d.len();
     while i > 0 {
@@ -6719,13 +6833,20 @@ fn __exr_pad_lead<G>(f: &mut Formatter, s: &str, lead: usize) {
         __exr_pad::<()>(f, s, 2);
         return;
     }
-    f.buf.push_str(&s[..lead]);
+    let mut i = 0;
+    while i < lead {
+        f.buf.push(sb[i] as char);
+        i += 1;
+    }
     let mut z = f.width - sb.len();
     while z > 0 {
         f.buf.push('0');
         z -= 1;
     }
-    f.buf.push_str(&s[lead..]);
+    while i < sb.len() {
+        f.buf.push(sb[i] as char);
+        i += 1;
+    }
 }
 
 // `{:p}` of a pointer to a `dyn`: `Pointer { addr: 0x.., metadata: DynMetadata(0x..) }`, the address and the vtable's
@@ -16169,6 +16290,19 @@ pub struct AtomicPtr<T> {
     v: *mut T,
 }
 
+// (std's Debug and Pointer of an AtomicPtr: the pointer it holds, its address)
+impl<T> Debug for AtomicPtr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.v, f);
+        Ok(())
+    }
+}
+impl<T> Pointer for AtomicPtr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.v, f)
+    }
+}
+
 impl<T> AtomicPtr<T> {
     pub const fn new(v: *mut T) -> AtomicPtr<T> {
         AtomicPtr { v }
@@ -18241,6 +18375,12 @@ impl<P: Display> Display for Pin<P> {
         Ok(())
     }
 }
+// (and `{:p}`: the pointer's address, as std's `impl<P: Pointer> Pointer for Pin<P>`)
+impl<P: Pointer> Pointer for Pin<P> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Pointer::fmt(&self.pointer, f)
+    }
+}
 
 // (std::task: futures run at once (see `async`), so nothing here is polled by zustc itself; these let a program
 // implement Future and poll by hand)
@@ -19825,7 +19965,8 @@ pub struct OnceLock<T> {
 impl<T: Debug> Debug for OnceLock<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let mut d = f.debug_tuple("\x4fnceLock");
-        match &self.val {
+        // (through get, which reads the value only once its Once is complete: not while another thread writes it)
+        match self.get() {
             Some(v) => d.field(v),
             None => d.field(&__DbgText { t: "<uninit>" }),
         };
@@ -20622,6 +20763,47 @@ impl<T: Display> Display for Saturating<T> {
         Ok(())
     }
 }
+// (and their `{:x}` / `{:X}` / `{:o}` / `{:b}`: the value's, as std's)
+impl<T: LowerHex> LowerHex for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: UpperHex> UpperHex for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: Octal> Octal for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: Binary> Binary for Wrapping<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
+impl<T: LowerHex> LowerHex for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: UpperHex> UpperHex for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: Octal> Octal for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: Binary> Binary for Saturating<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
 
 // (their arithmetic: wrapping / saturating, through the integers' own methods; `q += 1` too, std's
 // `AddAssign<u8> for Saturating<u8>` (toml_writer, #304))
@@ -20894,6 +21076,37 @@ impl<T: __ZeroablePrimitive + Debug> Debug for NonZero<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         __exr_debug(&self.0, f);
         Ok(())
+    }
+}
+// (and its radix and exponent formats: the number's, as std's)
+impl<T: __ZeroablePrimitive + LowerHex> LowerHex for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerHex::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + UpperHex> UpperHex for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperHex::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + Octal> Octal for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Octal::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + Binary> Binary for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Binary::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + LowerExp> LowerExp for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        LowerExp::fmt(&self.0, f)
+    }
+}
+impl<T: __ZeroablePrimitive + UpperExp> UpperExp for NonZero<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        UpperExp::fmt(&self.0, f)
     }
 }
 
@@ -21327,12 +21540,12 @@ pub struct PhantomData<T>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PhantomPinned;
 
-impl<T> PartialOrd for Reverse<T> {
+impl<T: PartialOrd> PartialOrd for Reverse<T> {
     fn partial_cmp(&self, o: &Reverse<T>) -> Option<Ordering> {
         Some(__exr_cmp_m::<T>(&o.0, &self.0))
     }
 }
-impl<T> Ord for Reverse<T> {
+impl<T: Ord> Ord for Reverse<T> {
     fn cmp(&self, o: &Reverse<T>) -> Ordering {
         __exr_cmp_m::<T>(&o.0, &self.0)
     }

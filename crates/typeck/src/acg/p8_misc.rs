@@ -1015,6 +1015,18 @@ impl Cx<'_> {
         {
             return Err(self.at(path.pos, format!("the trait bound `{}: Default` is not satisfied (E0277)", self.prog.tn(t))));
         }
+        // (a type parameter's `T::default()` in a placeholder instance, whose bounds give no `default`
+        // (param_lacks_item): read as the path zustc does not resolve, which the error filter of compile_once reports as
+        // rustc's E0599 where no where clause may give it)
+        if self.user_code && qself.is_none() && let [s, _] = path.segs.as_slice() && s.name != "Default"
+            && let Ty::Struct(sid) = t && self.prog.is_placeholder(sid)
+            && self.prog.structs[sid as usize].name.strip_suffix('#') == Some(s.name.as_str())
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| super::param_lacks_item(self.prog, bs, "default", false, self.edition()))
+        {
+            // (at the `default`, as rustc's: past the parameter's segment and its `::`)
+            let at = crate::parse::Pos { col: path.pos.col + s.name.len() as u32 + 2, ..path.pos };
+            return Err(self.at(at, format!("cannot find value `{}::default` (unsupported path)", s.name)));
+        }
         // (a type of the program's without Default: `X::default()` names no item of X (E0599), `Default::default()`
         // as an X needs the impl (E0277))
         if self.user_code && let Some(x) = self.default_lacking(t, 0) {
@@ -1360,6 +1372,7 @@ impl Cx<'_> {
         }
         let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
         self.const_depth += 1;
+        let saved_cast_lints = std::mem::replace(&mut self.cast_lints, prog.cast_lints_of_item(c.item));
         let r = match ce {
             Expr::Block(_, _, body) if infer_locals => {
                 let ((lets, _, _), margs, texts) = crate::ast_infer::infer_const(prog, &self.env, body, want);
@@ -1379,6 +1392,7 @@ impl Cx<'_> {
             _ => self.expr(ce, want),
         }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
         self.const_depth -= 1;
+        self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         if let Some(ps) = saved_params {

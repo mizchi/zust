@@ -531,11 +531,12 @@ struct Free<'a> {
     keep_wild: bool,
     /// When set, record captures at closure expressions instead of collecting free variables of this body.
     captures: Option<&'a mut CapturesByPosition>,
+    let_value_paths: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 impl Free<'_> {
     fn new(params: Vec<String>, keep_wild: bool) -> Self {
-        Self { scopes: vec![params], out: Vec::new(), at: Vec::new(), keep_wild, captures: None }
+        Self { scopes: vec![params], out: Vec::new(), at: Vec::new(), keep_wild, captures: None, let_value_paths: None }
     }
 
     fn bound(&self, n: &str) -> bool {
@@ -571,6 +572,10 @@ impl Free<'_> {
                     }
                     if let Some(b) = els {
                         self.block(b);
+                    }
+                    if let Some(is_value_path) = self.let_value_paths {
+                        pattern_binding_names(p, is_value_path, self.scopes.last_mut().unwrap());
+                    } else if els.is_some() {
                         self.bind(p);
                     } else {
                         self.bind_irrefutable(p);
@@ -758,6 +763,14 @@ pub fn used_vars(c: &Expr) -> Vec<String> {
 pub fn used_vars_at(c: &Expr) -> Vec<(String, Pos)> {
     let mut v = Free::new(Vec::new(), true);
     v.expr(c);
+    v.out.into_iter().zip(v.at).collect()
+}
+
+/// Free uses and their positions in a block, resolving bare names in let patterns.
+pub fn block_used_vars_at(block: &Block, is_value_path: &dyn Fn(&str) -> bool) -> Vec<(String, Pos)> {
+    let mut v = Free::new(Vec::new(), true);
+    v.let_value_paths = Some(is_value_path);
+    v.block(block);
     v.out.into_iter().zip(v.at).collect()
 }
 
@@ -2720,65 +2733,71 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
     ps.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (None, n)).chain(found.into_iter().map(|(p, n)| (Some(p), n))).collect()
 }
 
-/// Every `let` binding of a body (nested blocks too) with its `let`'s position, in order (the naming lint)
-pub fn let_bindings(body: &Block) -> Vec<(Pos, String)> {
-    fn names(p: &Pat, out: &mut Vec<String>) {
-        match p {
-            Pat::Ident(_, _, n, sub) => {
+/// Names a pattern binds, using known value paths to distinguish bare names.
+pub fn pattern_binding_names(p: &Pat, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+    match p {
+        Pat::Ident(r, m, n, sub) => {
+            let path_like = sub.is_none() && !*r && !*m && is_value_path(n);
+            if !path_like {
                 out.push(n.clone());
-                if let Some(s) = sub {
-                    names(s, out);
-                }
             }
-            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) => ps.iter().for_each(|q| names(q, out)),
-            Pat::Ref(_, q) => names(q, out),
-            Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| names(q, out)),
-            _ => {}
+            if let Some(s) = sub {
+                pattern_binding_names(s, is_value_path, out);
+            }
         }
+        Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) =>
+            ps.iter().for_each(|q| pattern_binding_names(q, is_value_path, out)),
+        Pat::Ref(_, q) => pattern_binding_names(q, is_value_path, out),
+        Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| pattern_binding_names(q, is_value_path, out)),
+        _ => {}
     }
-    fn block(b: &Block, out: &mut Vec<(Pos, String)>) {
+}
+
+/// Every `let` binding with its statement's position, using known value paths to distinguish bare names.
+pub fn let_bindings(body: &Block, is_value_path: &dyn Fn(&str) -> bool) -> Vec<(Pos, String)> {
+    fn block(b: &Block, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<(Pos, String)>) {
         for s in &b.stmts {
             match s {
                 Stmt::Let(p, _, init, els, pos) => {
                     let mut ns = vec![];
-                    names(p, &mut ns);
+                    pattern_binding_names(p, is_value_path, &mut ns);
                     out.extend(ns.into_iter().map(|n| (*pos, n)));
                     if let Some(e) = init {
-                        expr(e, out);
+                        expr(e, is_value_path, out);
                     }
                     if let Some(eb) = els {
-                        block(eb, out);
+                        block(eb, is_value_path, out);
                     }
                 }
-                Stmt::Expr(e, _) => expr(e, out),
+                Stmt::Expr(e, _) => expr(e, is_value_path, out),
                 Stmt::Item(_) => {}
             }
         }
     }
-    fn expr(e: &Expr, out: &mut Vec<(Pos, String)>) {
+    fn expr(e: &Expr, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<(Pos, String)>) {
         match e {
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, out),
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, is_value_path, out),
             Expr::If(c, t, els) => {
-                expr(c, out);
-                block(t, out);
+                expr(c, is_value_path, out);
+                block(t, is_value_path, out);
                 if let Some(x) = els {
-                    expr(x, out);
+                    expr(x, is_value_path, out);
                 }
             }
             Expr::While(_, c, b) => {
-                expr(c, out);
-                block(b, out);
+                expr(c, is_value_path, out);
+                block(b, is_value_path, out);
             }
             Expr::For(_, _, x, b) => {
-                expr(x, out);
-                block(b, out);
+                expr(x, is_value_path, out);
+                block(b, is_value_path, out);
             }
             Expr::Macro(..) => {}
-            _ => each_child(e, &mut |c| expr(c, out)),
+            _ => each_child(e, &mut |c| expr(c, is_value_path, out)),
         }
     }
     let mut out = vec![];
-    block(body, &mut out);
+    block(body, is_value_path, &mut out);
     out
 }
 

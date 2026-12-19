@@ -35,4 +35,5 @@ Tests: unit tests in the modules, `tests/parse.rs` (the parser against syn on zu
 `tests/split_inc.rs` (the incremental preprocessing and split against the full ones), and `tests/selfhost.sh` (its
 `enc` step; the whole crate is to be self-hosted as one step, #1604).
 
-Depends on: zust-base, proc-macro2 (the self-host build uses `tests/selfhost/mini_pm2.rs` instead).
+Depends on: zust-base, proc-macro2, memchr, unicode-ident (the self-host build uses `tests/selfhost/mini_pm2.rs`,
+`mini_memchr.rs` and `mini_unicode_ident.rs` instead).
