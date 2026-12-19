@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797674496846,
+  "lastUpdate": 1797674504629,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -552921,6 +552921,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/935947282b465da9a488d6edcfa340519f7b2625"
         },
         "date": 1797672528194,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0172318c30373f4b093a278c6b66ad8325992e09",
+          "message": "Expose integer min and max methods as function items (#2207)\n\n* Expose integer min and max methods as function items\n\n* Respect local modules in integer bound function paths\n\n* Handle integer aliases and raw bound method names\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T18:50:12+09:00",
+          "tree_id": "8357af1dbc860a83bc757c995c9cbab8886a552c",
+          "url": "https://github.com/mizchi/zust/commit/0172318c30373f4b093a278c6b66ad8325992e09"
+        },
+        "date": 1797674503483,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
