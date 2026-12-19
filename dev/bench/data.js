@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797670497269,
+  "lastUpdate": 1797670505772,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -552179,6 +552179,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/40b5e76cebaf210bd2289f4887a97cf167bdf3d3"
         },
         "date": 1797668583848,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "530268b4b448403c740879194c56a366b79b0dbb",
+          "message": "Resolve TryInto on the original receiver before dereferencing (#2203)\n\n* Resolve a wrapper’s TryInto conversion before autoderef\n\n* Keep the selected TryFrom implementation for TryInto calls\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T17:21:40+09:00",
+          "tree_id": "7a4ef68fcfc423a97a6cb23f8e2f43ab27dc1414",
+          "url": "https://github.com/mizchi/zust/commit/530268b4b448403c740879194c56a366b79b0dbb"
+        },
+        "date": 1797670504509,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
