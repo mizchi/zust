@@ -685,6 +685,45 @@ throw new Error('abort returned');
 /// The same programs built for wasm32 and run under the repository's sandbox host print what their native builds print:
 /// the build scripts run on the host, the crates are one module
 #[test]
+fn futures_then_infers_a_range_from_the_callback() {
+    let project = Scratch::new("futures-then-range");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-then-range"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::stream::{self, StreamExt};
+
+async fn request(id: u32) -> String {
+    format!("r{id}")
+}
+
+fn main() {
+    let result = block_on(
+        stream::iter(1..=4)
+            .then(request)
+            .fold(String::new(), |a, s| async move { a + &s }),
+    );
+    println!("{result}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "r1r2r3r4\n");
+}
+
+#[test]
 fn proc_macros_run_like_cargo() {
     // (a proc-macro crate of the workspace: an attribute with arguments, used through a library that re-exports it; a
     //  derive with a helper attribute, whose output calls that library; function-like macros as an item and in an
