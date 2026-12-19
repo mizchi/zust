@@ -9258,8 +9258,8 @@ impl Inf<'_> {
                     || text == "__CowStr" && self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from)
                 {
                     let n = zust_syntax::prelude::str_method_name(n);
-                    // (splitn's pattern is its second argument)
-                    let k = (n == "splitn") as usize;
+                    // (splitn's and rsplitn's pattern is their second argument)
+                    let k = matches!(n, "splitn" | "rsplitn") as usize;
                     let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
                     let h = if n == "split" && !fn_pat {
                         self.str_split_helper(avs.first().copied()).to_string()
@@ -9267,7 +9267,7 @@ impl Inf<'_> {
                         "split_ws".to_string()
                     } else if fn_pat && self.prog.index.contains_key(&format!("__exr_str_{n}_fn")) {
                         format!("{n}_fn")
-                    } else if self.chars_pattern(avs.first().copied()) && self.prog.index.contains_key(&format!("__exr_str_{n}_chars")) {
+                    } else if self.chars_pattern(avs.get(k).copied()) && self.prog.index.contains_key(&format!("__exr_str_{n}_chars")) {
                         format!("{n}_chars")
                     } else {
                         n.to_string()
@@ -9807,7 +9807,8 @@ impl Inf<'_> {
         };
         if let Some(pre) = pre {
             let name = if pre == "__exr_str_" { zust_syntax::prelude::str_method_name(name) } else { name };
-            let k = (name == "splitn") as usize;
+            // (splitn's and rsplitn's pattern is their second argument)
+            let k = matches!(name, "splitn" | "rsplitn") as usize;
             let fn_pat = self.fn_pattern(args.get(k..).unwrap_or(&[]), avs.get(k..).unwrap_or(&[]));
             let h = if name == "split" && pre == "__exr_str_" && !fn_pat {
                 self.str_split_helper(avs.first().copied()).to_string()
@@ -9815,7 +9816,7 @@ impl Inf<'_> {
                 "split_ws".to_string()
             } else if fn_pat && self.prog.index.contains_key(&format!("{pre}{name}_fn")) {
                 format!("{name}_fn")
-            } else if pre == "__exr_str_" && self.chars_pattern(avs.first().copied()) && self.prog.index.contains_key(&format!("{pre}{name}_chars")) {
+            } else if pre == "__exr_str_" && self.chars_pattern(avs.get(k).copied()) && self.prog.index.contains_key(&format!("{pre}{name}_chars")) {
                 format!("{name}_chars")
             } else {
                 name.to_string()
