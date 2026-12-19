@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797692443594,
+  "lastUpdate": 1797692452450,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -341932,6 +341932,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 413.805,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9c99132c398a3dac69eec16b659e66d7e1b5621f",
+          "message": "CI: run the tests likely to fail first; zago review fixes; guards against empty checks (#2251)\n\n- CI: in a pull request, the tests of each half that failed in its last run and the tests the change edits run in a step right after the build (scripts/ci_test_order.py, failures kept in the Actions cache); the whole run is unchanged and decides. tests/ui runs before the test run in half 1.\n- zago: the review findings of #2238 (-p dev-dependencies, an unloadable path dependency, the doc-test module walk, -p name@0.2).\n- cratebench/test.py: a crate whose cargo test ran nothing fails, --check with no crates exits with an error. CONTRIBUTING: When a check fails.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx",
+          "timestamp": "2026-12-19T14:28:27Z",
+          "tree_id": "a9be20dfa5f32ae8023dc7f8b59c3d197ca8172f",
+          "url": "https://github.com/mizchi/zust/commit/9c99132c398a3dac69eec16b659e66d7e1b5621f"
+        },
+        "date": 1797692451069,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.107,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.814,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.213,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 45.893,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.248,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.973,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.127,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 504.247,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.707,
             "unit": "MiB"
           }
         ]
