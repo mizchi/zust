@@ -1278,6 +1278,28 @@ fn bound_lts(b: &str) -> Vec<String> {
     out
 }
 
+/// A projection through the consumed parameter is independent of its loans
+/// when the selected bound impl gives it a value with no regions, such as
+/// the error type of a map visitor.
+fn generic_argument_in_result(prog: &Program, t: Ty, param: u8, tr: &str, assocs: &[(String, Ty)], depth: u32) -> bool {
+    if depth > 16 {
+        return prog.names_param(t, param);
+    }
+    match t {
+        Ty::Assoc(assoc) if assoc.base == Ty::Param(param) => {
+            let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+            owner.is_some_and(|owner| owner != tr)
+                || !assocs.iter().any(|(name, value)| {
+                    name == member && count(prog, *value, 0) == Some(0)
+                        && !super::borrowck::has_refs(prog, *value, 0)
+                })
+        }
+        Ty::Struct(id) => prog.structs[id as usize].symbolic && prog.structs[id as usize].args.iter()
+            .any(|&child| generic_argument_in_result(prog, child, param, tr, assocs, depth + 1)),
+        _ => prog.names_param(t, param),
+    }
+}
+
 /// The arguments a bound written as a string passes its trait (`Get<&'a i32, T>`: `&'a i32`, `T`), in order
 fn bound_args(b: &str) -> Vec<String> {
     let (Some(i), Some(j)) = (b.find('<'), b.rfind('>')) else { return vec![] };
@@ -4850,6 +4872,106 @@ impl Cx<'_> {
                 self.rg.constrain(r, STATIC, Var::Co, sp);
             }
         }
+    }
+
+    /// A direct field borrow of an argument can reach the result through the
+    /// argument's bound only if the selected impl exposes that region.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn confined_generic_argument_loans(
+        &self,
+        id: u32,
+        param: u8,
+        actual: Ty,
+        fields: &[(String, Expr)],
+        first_loan: u32,
+    ) -> Option<Vec<u32>> {
+        use crate::types::{OPAQUE_FROM, R_STATIC};
+        use super::strip_paren;
+        const KNOWN: u64 = 1 << 63;
+
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let (Ty::Struct(sid), Some(regions)) = (actual, sig.regions.as_deref()) else { return None };
+        let (param_name, bounds) = sig.generics.get(param as usize)?;
+        if prog.has_param(actual) || prog.holds_placeholder(actual, 0)
+            || sig.is_unsafe || sig.ret_from & (KNOWN | OPAQUE_FROM) != KNOWN
+            || prog.opaque_shown.contains_key(&id)
+            || matches!(sig.ret, Ty::Struct(id) if prog.is_async_fut(id))
+            || prog.names_param(sig.params[0], param)
+            || sig.generics.iter().enumerate().any(|(i, (_, bounds))| {
+                i != param as usize && bounds.iter().any(|bound| {
+                    bound.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| name == param_name)
+                })
+            })
+            || !prog.fn_sized_gens.get(&id).is_some_and(|own| own.contains(&(param as usize)))
+            || prog.ret_names_param(id, param)
+            || !regions.ty_outlives.is_empty() || !regions.derived_ty.is_empty()
+            || prog.fn_preds.contains_key(&id) || prog.fn_where_hr.contains_key(&id)
+        {
+            return None;
+        }
+        let [bound] = bounds.as_slice() else { return None };
+        let (trait_name, _) = bound.split_once('<')?;
+        let name = trait_name.trim();
+        let args = bound_args(bound);
+        if !prog.tdb.lt_traits_without_type_predicates.contains(name)
+            || prog.trait_ngen.get(name) != Some(&1) || prog.bound_has_supertraits(name)
+            || prog.trait_lt_supers.get(name).is_some_and(|(_, supers)| !supers.is_empty())
+            || prog.trait_super_binds.contains_key(name) || prog.trait_super_args.contains_key(name)
+            || prog.trait_self_outlives.contains_key(name)
+            || args.is_empty() || !args.iter().all(|arg| arg == "'static" || regions.lts.contains(arg))
+        {
+            return None;
+        }
+        let base = prog.base_of(sid);
+        let written_refs = prog.direct_ref_fields.get(&base)?;
+        let definition = prog.adt_regions.get(&base)?;
+        let adt = &prog.structs[sid as usize];
+        if !adt.args.is_empty() || !definition.ty_outlives.is_empty()
+            || definition.fields.len() != adt.fields.len()
+            || definition.fields.iter().zip(&adt.fields).any(|(codes, (_, ty, _))| {
+                count(prog, *ty, 0) != Some(codes.iter().filter(|&&code| code <= R_STATIC).count())
+            })
+        {
+            return None;
+        }
+        let (clause, _) = prog.tdb.select(prog, actual, name, None)?;
+        let head = clause.head.as_deref()?;
+        if !clause.direct_self_regions || !clause.body.is_empty() || clause.n != 0
+            || !head.ty_outlives.is_empty() || !head.trait_args.is_empty()
+            || head.self_slots.len() != definition.lts.len() || head.trait_lts.len() != args.len()
+            || head.self_slots.iter().chain(&head.trait_lts).any(|&code| code != R_STATIC && code as usize >= head.lts.len())
+            || generic_argument_in_result(prog, sig.ret, param, name, &clause.assocs, 0)
+        {
+            return None;
+        }
+
+        let mut scoped = vec![];
+        for (name, expr) in fields {
+            let Expr::Ref(_, place) = strip_paren(expr) else { continue };
+            let Some(index) = adt.fields.iter().position(|f| f.0 == *name) else { continue };
+            if index >= 64 || written_refs & (1 << index) == 0 {
+                continue;
+            }
+            let Some(&access) = definition.fields.get(index).and_then(|codes| codes.first()) else { continue };
+            let Some(&region) = head.self_slots.get(access as usize) else { continue };
+            // The outer reference is covariant in its own region. If that
+            // region occurs nowhere else, other field types cannot imply an
+            // outlives constraint from it to a longer region.
+            if region == R_STATIC || head.trait_lts.contains(&region)
+                || head.self_slots.iter().filter(|&&code| code == region).count() != 1
+                || definition.fields.iter().flatten().filter(|&&code| code == access).count() != 1
+                || definition.outlives.iter().any(|&(a, b)| a == access && b != access)
+                || head.outlives.iter().any(|&(a, b)| a == region && b != region)
+            {
+                continue;
+            }
+            if let Some(&loan) = self.bk.loan_of.get(&(&**place as *const Expr as usize)).filter(|&&loan| loan >= first_loan) {
+                scoped.push(loan);
+            }
+        }
+        (!scoped.is_empty()).then_some(scoped)
     }
 
     /// The trait obligations of a call's bounds on the callee's type parameters that select an impl of the program's
