@@ -276,6 +276,15 @@ fn wasm_runs_like_rustc() {
         eprintln!("wasm_runs_like_rustc: install wasm32-wasip1 to compare the pointer-width fixtures with rustc");
     }
     let mut progs: Vec<Prog> = vec![];
+    if wasi {
+        progs.push(Prog {
+            path: PathBuf::from("tests/acg/option_niche_layout.rs"),
+            edition: Some("2024"),
+            args: vec![],
+            safe: false,
+            reference: Reference::Wasi,
+        });
+    }
     for p in files("examples", "") {
         // (no_std programs have no `main` of the usual kind: they are native only)
         if std::fs::read_to_string(&p).unwrap().contains("#![no_std]") {

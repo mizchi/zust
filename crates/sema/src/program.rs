@@ -23136,6 +23136,7 @@ impl Program {
                 }
                 let repr = self.reprs.get(&self.structs[id as u32 as usize].name).copied();
                 let tag = if let Some(t) = repr {
+                    let t = self.target_integer_type(t);
                     // (`#[repr(u8)]`: the discriminants are values of that type, `!0 as u8` is 255)
                     let bits = t.bits();
                     if bits < 64 {

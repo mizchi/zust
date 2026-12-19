@@ -150,7 +150,8 @@ fn main() {
     println!("{:?} {:?}", bits::<_, 4>(None::<char>), bits::<_, 4>(Some('A')));
     println!("{:?} {:?}", bits::<_, 1>(None::<Three>), bits::<_, 1>(None::<Signed>));
     println!("{:?} {:?}", bits::<_, 1>(None::<std::cmp::Ordering>), bits::<_, 1>(None::<Option<std::cmp::Ordering>>));
-    println!("{:?}", bits::<_, 8>(None::<LevelInner>));
+    let none: usize = unsafe { transmute(None::<LevelInner>) };
+    println!("{:?}", none.to_le_bytes());
     let r: Option<bool> = unsafe { transmute(2u8) };
     let t: Option<bool> = unsafe { transmute(1u8) };
     println!("{:?} {:?}", r, t);
