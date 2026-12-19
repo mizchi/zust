@@ -316,6 +316,192 @@ fn run_one(exe: &Path, dir: &Path, name: &str, ignored: bool, harness: bool, sho
     (outcome, out, err)
 }
 
+/// The code blocks of a library's doc comments that rustdoc would run as doc tests: those of its root file and of
+/// the files of its `mod x;` declarations (`x.rs`, `x/mod.rs`, `#[path]`), whose info string is empty or names only
+/// rust and rustdoc's test attributes (not `ignore`, nor another language)
+pub fn doc_code_blocks(root: &Path) -> usize {
+    let mut n = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    // (a file, and whether its modules' files are beside it: the root, a `mod.rs` and a `#[path]` file)
+    let mut todo = vec![(root.to_path_buf(), true)];
+    while let Some((file, beside)) = todo.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        n += doc_code_blocks_in(&text);
+        let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        let dir = if beside { parent.clone() } else { file.with_extension("") };
+        for (name, path) in mod_decls(&text) {
+            match path {
+                Some(p) => todo.push((parent.join(p), true)),
+                None if dir.join(format!("{name}.rs")).is_file() => todo.push((dir.join(format!("{name}.rs")), false)),
+                None => todo.push((dir.join(&name).join("mod.rs"), true)),
+            }
+        }
+    }
+    n
+}
+
+/// The `mod x;` declarations at the top of a file (line by line, as they are written), with their `#[path = ".."]`.
+/// One inside braces (an inline `mod a { mod b; }`, whose file is `a/b.rs`) is left out
+fn mod_decls(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = vec![];
+    let mut path = None;
+    let (mut depth, mut comment) = (0i64, 0usize);
+    for line in text.lines() {
+        let top = depth == 0;
+        let line = code(line, &mut comment);
+        depth += braces(&line);
+        if !top {
+            path = None;
+            continue;
+        }
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(p) = l.strip_prefix("#[path").and_then(|r| r.split('"').nth(1)) {
+            path = Some(p.to_string());
+            continue;
+        }
+        if l.starts_with("#[") {
+            continue;
+        }
+        let mut rest = l;
+        if let Some(r) = rest.strip_prefix("pub") {
+            rest = r.trim_start();
+            if rest.starts_with('(') {
+                rest = rest.split_once(')').map_or("", |(_, r)| r).trim_start();
+            }
+        }
+        if let Some(name) = rest.strip_prefix("mod ").and_then(|r| r.trim().strip_suffix(';')) {
+            let name = name.trim().trim_start_matches("r#");
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                out.push((name.to_string(), path.take()));
+            }
+        }
+        path = None;
+    }
+    out
+}
+
+/// A line of Rust less its comments: a `//` comment, and `/* */` ones, which nest and can span lines (`comment` is
+/// the depth the lines before leave open). A `//` or `/*` in a string or a char literal is code
+fn code(line: &str, comment: &mut usize) -> String {
+    let b = line.as_bytes();
+    let (mut out, mut from, mut quoted, mut i) = (String::new(), 0, false, 0);
+    while i < b.len() {
+        if *comment > 0 {
+            match (b[i], b.get(i + 1)) {
+                (b'/', Some(b'*')) => *comment += 1,
+                (b'*', Some(b'/')) => *comment -= 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 2;
+            from = i;
+            continue;
+        }
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'\'' if !quoted && b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'/' if !quoted && b.get(i + 1) == Some(&b'/') => {
+                out.push_str(&line[from..i]);
+                return out;
+            }
+            b'/' if !quoted && b.get(i + 1) == Some(&b'*') => {
+                out.push_str(&line[from..i]);
+                out.push(' ');
+                *comment = 1;
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if *comment == 0 {
+        out.push_str(&line[from..]);
+    }
+    out
+}
+
+/// The `{` less the `}` of a line of Rust, outside strings, char literals and a `//` comment
+fn braces(line: &str) -> i64 {
+    let (mut d, mut quoted) = (0, false);
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'\'' if !quoted && b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'/' if !quoted && b.get(i + 1) == Some(&b'/') => break,
+            b'{' if !quoted => d += 1,
+            b'}' if !quoted => d -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    d
+}
+
+fn doc_code_blocks_in(text: &str) -> usize {
+    // (the open fence: its character, `` ` `` or `~`, and its length)
+    let mut open: Option<(u8, usize)> = None;
+    let mut n = 0;
+    // (inside a `/** .. */` or `/*! .. */` comment)
+    let mut block = false;
+    for line in text.lines() {
+        let l = line.trim_start();
+        let doc = if block {
+            let (body, end) = match l.split_once("*/") {
+                Some((b, _)) => (b, true),
+                None => (l, false),
+            };
+            block = !end;
+            body.trim_start().strip_prefix('*').unwrap_or(body)
+        } else if let Some(d) = l.strip_prefix("///").filter(|d| !d.starts_with('/')).or_else(|| l.strip_prefix("//!")) {
+            d
+        } else if let Some(d) = l.strip_prefix("/**").filter(|d| !d.starts_with(['*', '/'])).or_else(|| l.strip_prefix("/*!")) {
+            match d.split_once("*/") {
+                Some((b, _)) => b,
+                None => {
+                    block = true;
+                    d
+                }
+            }
+        } else {
+            continue;
+        };
+        let t = doc.trim();
+        let Some(&c) = t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~')) else { continue };
+        let len = t.bytes().take_while(|&x| x == c).count();
+        if len < 3 {
+            continue;
+        }
+        let info = &t[len..];
+        if let Some((oc, on)) = open {
+            // (closed by the same character, at least as many, and nothing after them)
+            if oc == c && len >= on && info.trim().is_empty() {
+                open = None;
+            }
+            continue;
+        }
+        open = Some((c, len));
+        let runs = info.split([',', ' ']).map(str::trim).all(|a| {
+            matches!(a, "" | "rust" | "should_panic" | "no_run" | "compile_fail" | "test_harness" | "standalone_crate")
+                || a.starts_with("edition")
+        });
+        n += runs as usize;
+    }
+    n
+}
+
 /// What a run did: each test that ran, (label, name, passed), in the order they finished; and how many were skipped
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -475,6 +661,48 @@ pub fn run(exes: &[TestExe], o: &RunOpts, times_path: &Path) -> Result<Summary, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the blocks rustdoc runs: not `ignore`, `text` or another language, nor fences outside doc comments
+    #[test]
+    fn counts_doc_code_blocks() {
+        let text = "//! ```\n//! assert!(true);\n//! ```\n/// ```rust,no_run\n/// x();\n/// ```\n/// ```ignore\n/// x\n/// ```\n\
+                    /// ```text\n/// out\n/// ```\n/// ```edition2021\n/// ```\n// ```\n// ```\nfn f() {}\n";
+        assert_eq!(doc_code_blocks_in(text), 3);
+        // (block doc comments too, and not a plain block comment or `////`)
+        let text = "/*!\n * ```\n * assert!(true);\n * ```\n */\n/**\n```\nx();\n```\n*/\n/*\n```\n```\n*/\n//// ```\n//// ```\n";
+        assert_eq!(doc_code_blocks_in(text), 2);
+        // (`~~~` fences, and a longer fence that holds a shorter one)
+        let text = "/// ~~~rust\n/// x();\n/// ~~~\n/// ````\n/// ```\n/// not a fence's end\n/// ```\n/// ````\n/// ~~~text\n/// ~~~\n";
+        assert_eq!(doc_code_blocks_in(text), 2);
+    }
+
+    /// The library's own files: its `mod x;` files and `#[path]`, and not a bin's file beside it
+    #[test]
+    fn doc_code_blocks_follow_the_modules() {
+        let dir = std::env::temp_dir().join(format!("zago-doc-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |p: &str, s: &str| {
+            let p = dir.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let block = "/// ```\n/// x();\n/// ```\n";
+        put("src/lib.rs", &format!("{block}pub mod a;\n#[cfg(test)]\nmod b;\n#[path = \"other/c.rs\"]\nmod c;\npub(crate) mod d;\nmod e {{\n    mod f;\n}}\n/*\nmod g;\n*/\n/* /* */ mod h; */ mod i;\n"));
+        // (not the library's: `mod f;` inside `mod e { }` is src/e/f.rs, and `mod g;` and `mod h;` are in comments)
+        put("src/f.rs", block);
+        put("src/g.rs", block);
+        put("src/h.rs", block);
+        put("src/i.rs", block);
+        put("src/a.rs", &format!("{block}mod inner;\n"));
+        put("src/a/inner.rs", block);
+        put("src/b/mod.rs", block);
+        put("src/other/c.rs", block);
+        put("src/d.rs", "fn d() {}\n");
+        put("src/main.rs", block);
+        put("src/bin/tool.rs", block);
+        assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn panic_message() {
