@@ -25696,7 +25696,11 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
     let (mut byte, _) = row.char_indices().nth(col - 1)?;
     // The message is user-written, so the normal message-based placement
     // heuristics do not apply to this macro's diagnostic.
-    if row[byte..].trim_start_matches("r#").strip_prefix("compile_error")
+    let spelling = row[byte..].trim_start_matches("r#");
+    let name = spelling.strip_prefix("std").or_else(|| spelling.strip_prefix("core"))
+        .and_then(|rest| rest.trim_start().strip_prefix("::"))
+        .map_or(spelling, str::trim_start);
+    if name.trim_start_matches("r#").strip_prefix("compile_error")
         .is_some_and(|rest| rest.trim_start().starts_with('!'))
     {
         let (line, column) = spans.proc_location(start + byte)?;
