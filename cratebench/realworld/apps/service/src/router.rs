@@ -51,13 +51,7 @@ fn status_of(s: &str) -> Option<Status> {
 
 pub async fn route(store: &Store, req: &Request<'_>, now: NaiveDateTime) -> Result<Response, ApiError> {
     let span = info_span!("route", method = req.method, path = req.path);
-    // (an async fn under the span, not an `async move { .. }` block: zustc does not infer the type of a block whose
-    // value comes from `?` and the function's return yet (mizchi/zust#1348))
-    dispatch(store, req, now).instrument(span).await
-}
-
-async fn dispatch(store: &Store, req: &Request<'_>, now: NaiveDateTime) -> Result<Response, ApiError> {
-    {
+    async move {
         match (req.method, req.path) {
             ("POST", "/tasks") => {
                 let new: NewTask = serde_json::from_str(req.body)?;
@@ -85,5 +79,5 @@ async fn dispatch(store: &Store, req: &Request<'_>, now: NaiveDateTime) -> Resul
                 _ => Err(ApiError::NoRoute { method: m.to_string(), path: p.to_string() }),
             },
         }
-    }
+    }.instrument(span).await
 }
