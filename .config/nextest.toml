@@ -6,14 +6,19 @@
 # (the longest tests build and run a few hundred programs: ~30s on 4 cores while the rest run beside them)
 slow-timeout = { period = "60s" }
 
+# (the longest tests first, so that none of them starts late and runs alone at the end: the parts of the tests that are
+# split in parts (`par::shards!` in tests/common/par.rs, `NAME::part_K`), then the longest of the rest. Only the order
+# changes: a test not named here runs as before)
+[[profile.default.overrides]]
+filter = 'test(/::part_[0-9]+$/)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'test(=security_regressions) | test(=wasm_bindgen_library_checks_and_builds) | test(=x86_simd_like_rustc) | test(=wasm_runs_like_rustc)'
+priority = 50
+
 [profile.ci]
 fail-fast = false
 # (a test that hangs is stopped after 5 minutes, not at the job's timeout; the slowest are listed at the end)
 slow-timeout = { period = "60s", terminate-after = 5 }
 final-status-level = "slow"
-
-# (cranelift_backend_matches_minclif builds every example twice with both backends: 211s on main's runner, past 300s on
-# a runner where the job's other long tests were 1.3-1.8x slower too; 8 minutes still stops a hang before the job's timeout)
-[[profile.ci.overrides]]
-filter = 'test(=cranelift_backend_matches_minclif)'
-slow-timeout = { period = "60s", terminate-after = 8 }
