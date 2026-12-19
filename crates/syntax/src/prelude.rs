@@ -3282,10 +3282,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
-    if need.contains("min_value") {
+    if need.contains("min_value") || need.contains("r#min_value") {
         need.extend(INTEGER_MIN_FUNCTIONS);
     }
-    if need.contains("max_value") {
+    if need.contains("max_value") || need.contains("r#max_value") {
         need.extend(INTEGER_MAX_FUNCTIONS);
     }
     if crate::prelude_names::PARTIAL_ORDER_METHOD_NAMES.iter().any(|&method| need.contains(method))

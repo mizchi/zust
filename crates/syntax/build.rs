@@ -202,7 +202,7 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "as_ptr_range", "as_mut_ptr_range",
             "align_to", "align_to_mut", "as_chunks", "as_chunks_mut", "as_rchunks", "as_rchunks_mut", "split_first_mut", "split_last_mut",
             "rchunks", "rchunks_exact", "rchunks_mut", "rchunks_exact_mut",
-            "cast_mut", "cast_const", "map_addr", "min_value", "max_value",
+            "cast_mut", "cast_const", "map_addr", "min_value", "max_value", "r#min_value", "r#max_value",
             "abort", "spin_loop_hint", "fs", "copy", "from_encoded_bytes_unchecked", "future", "ready", "Ready", "pending", "Pending",
             "r#fs", "r#copy", "r#from_encoded_bytes_unchecked", "r#future", "r#ready", "r#Ready", "r#pending", "r#Pending",
             // (`"true".parse::<bool>()` / `let b: bool = s.parse()?`: bool's FromStr, BOOL_PARSE)
