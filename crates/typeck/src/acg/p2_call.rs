@@ -10501,6 +10501,19 @@ impl Cx<'_> {
                     sol[i] = Some(Ty::Unit);
                 }
             }
+            // Iterator::partition can infer Vec<Item> from a non-reference item.
+            // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context.
+            if self.prog.names[id as usize] == "Iterator::partition"
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem")
+                && sol[slot].is_none_or(|ty| has_hole(self.prog, ty))
+                && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
+                && !matches!(item, Ty::Ref(..))
+                && !has_hole(self.prog, item)
+                && sol[slot].is_none_or(|hint| crate::acg::hole_fits(self.prog, hint, item))
+            {
+                sol[slot] = Some(item);
+            }
             for index in 0..sol.len() {
                 let Some(hint) = sol[index].filter(|&ty| has_hole(self.prog, ty)) else { continue };
                 let Some(collection) = self.vec_type_from_extend_bound(hint, &sig, index, &sol) else {

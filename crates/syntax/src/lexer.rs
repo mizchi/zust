@@ -2107,6 +2107,17 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
     }
 
     #[test]
+    fn nested_crate_items_keep_their_names_without_outer_docs() {
+        let documented = "struct dep__S; #[doc = \"API\"] impl dep__S { #[doc = \"entry\"] fn run<T>(arg: T) { fn helper() {} helper(); } }";
+        let interface = "struct dep__S; impl dep__S { fn run<T>(arg: T) { fn helper() {} helper(); } }";
+        let own = hoisted_in(documented, &["dep"]);
+        let dep = hoisted_in(interface, &["app", "dep"]);
+        let names = hoisted_names_of(&own, "helper");
+        assert_eq!(names.len(), 1, "{own}");
+        assert_eq!(names, hoisted_names_of(&dep, "helper"), "{own}\n{dep}");
+    }
+
+    #[test]
     fn hoisted_names_leave_existing_identifiers_in_scope() {
         let src = "const N__h0: u8 = 10; const N__h0_: u8 = 5; struct A; const _: () = { const N: u8 = 7; impl A { fn get() -> u8 { N + N__h0 + N__h0_ } } };";
         let out = hoist_nested_items(src).unwrap();
@@ -4219,13 +4230,31 @@ impl<'a> StableHoist<'a> {
                 }
                 j -= 1;
             }
-            for k in j..o {
+            let mut k = j;
+            while k < o {
+                // The dependency interface drops documentation attributes from retained bodies' enclosing items.
+                if k + 2 < o && self.sym(k) == b'#' && self.sym(k + 1) == b'['
+                    && &self.s[self.toks[k + 2].1..self.toks[k + 2].2] == b"doc"
+                {
+                    let mut brackets = 1;
+                    k += 2;
+                    while k < o && brackets > 0 {
+                        match self.sym(k) {
+                            b'[' => brackets += 1,
+                            b']' => brackets -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
                 let t = &self.s[self.toks[k].1..self.toks[k].2];
                 feed(t);
                 of_crate |= self.toks[k].0 == 0 && (self.prefixes.iter().any(|p| t.starts_with(p)) || stable_hoisted(t));
                 if depth == 0 && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
                     anon_const = true;
                 }
+                k += 1;
             }
             feed(&[0xFF]);
             if depth == 0 {

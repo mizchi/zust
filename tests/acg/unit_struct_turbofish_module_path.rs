@@ -15,7 +15,19 @@ struct V<'de, T> {
 fn size<T>(_: &private::PhantomData<T>) -> usize {
     std::mem::size_of::<T>()
 }
+trait Marker {
+    fn marker(self) -> usize;
+}
+
+impl<T> Marker for &private::PhantomData<T> {
+    fn marker(self) -> usize {
+        std::mem::size_of::<T>()
+    }
+}
+
 fn main() {
+    assert_eq!((&std::marker::PhantomData::<u32>).marker(), 4);
+    assert_eq!((&private::PhantomData::<u64>).marker(), 8);
     let v = V { marker: private::PhantomData::<u32>, lifetime: private::PhantomData, n: 3 };
     let w: V<String> = V { marker: std::marker::PhantomData::<String>, lifetime: core::marker::PhantomData::<&()>, n: 4 };
     let u = private::Unit;
