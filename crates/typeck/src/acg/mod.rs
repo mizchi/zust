@@ -877,6 +877,7 @@ impl<'p> Cx<'p> {
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
+            cast_lints: (false, false),
             check_unsized_assoc_locals: false,
             int_as_float: 0,
             raw_ref: 0,
@@ -1348,6 +1349,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.ret = sig.ret;
     cx.is_main = sig.is_main;
     cx.user_code = user_code;
+    cx.cast_lints = prog.cast_lints_of_fn(root);
     cx.check_unsized_assoc_locals = placeholder && user_code;
     cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
@@ -2396,6 +2398,8 @@ pub struct Cx<'p> {
     pub ret: Ty,
     pub is_main: bool,
     pub user_code: bool,
+    /// Cast lint levels of the item whose expressions are being lowered.
+    pub cast_lints: (bool, bool),
     check_unsized_assoc_locals: bool,
     /// The text of the last integer literal reported where a float was expected (its address: the operator around
     /// it reports rustc's E0277 instead)
