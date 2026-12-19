@@ -1287,6 +1287,35 @@ impl<'p> Solver<'p> {
         Some(self.known_g(assoc, &mut params))
     }
 
+    /// Preserve inference variables in the standard IntoIterator projection for an open ADT.
+    #[cold]
+    #[inline(never)]
+    fn open_into_iter_var(&mut self, v: u32, base: u32, start: u32, len: u32) -> Option<u32> {
+        let prog = self.prog;
+        if prog.user_traits.contains("IntoIterator") {
+            return None;
+        }
+        // Use parameter slots to keep the iterator's arguments open for callback inference.
+        let count = u8::try_from(len).ok().filter(|&count| count < crate::program::HOLE)?;
+        let parameters = (0..count).map(Ty::Param).collect();
+        let receiver = Ty::Struct(prog.instantiate(base, parameters).ok()?);
+        let iter = prog.std_into_iter_assoc(receiver, "IntoIter")?;
+        if iter == receiver {
+            let next = &prog.sigs[prog.method(base, "next")? as usize];
+            let blanket_iterator = next.impl_trait.as_deref() == Some("Iterator")
+                && !prog.user_traits.contains("Iterator")
+                && next.self_ty.is_some_and(|ty| {
+                    prog.match_ty_exact(ty, receiver, &mut vec![None; next.generics.len()])
+                });
+            return blanket_iterator.then_some(v);
+        }
+        if prog.struct_item.get(base as usize).is_none_or(|&item| item < prog.std_items_from) {
+            return None;
+        }
+        let mut vars = self.adt_vars_of(start, len).into_iter().map(Some).collect();
+        Some(self.known_g(iter, &mut vars))
+    }
+
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
         self.assoc_var_at(v, name, 0)
@@ -1379,10 +1408,15 @@ impl<'p> Solver<'p> {
                 let Some(def) = defs.next() else {
                     // The prelude's blanket IntoIterator for Iterator has no
                     // associated type definition specific to this ADT.
-                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") && self.known_in_full(v, 0) {
-                        let receiver = self.resolve(v)?;
-                        let iter = self.prog.assoc_of(receiver, name)?;
-                        return Some(self.known(iter));
+                    if name == "IntoIter" && tr.is_none_or(|tr| tr == "IntoIterator") {
+                        if self.known_in_full(v, 0) {
+                            let receiver = self.resolve(v)?;
+                            let iter = self.prog.assoc_of(receiver, name)?;
+                            return Some(self.known(iter));
+                        }
+                        if depth == 0 {
+                            return self.open_into_iter_var(v, b, st, l);
+                        }
                     }
                     return None;
                 };
