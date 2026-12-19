@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797648102108,
+  "lastUpdate": 1797648111152,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -336916,6 +336916,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 411.02,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71d95c5f4795922a85fea7064c5d76df4ff5f4d6",
+          "message": "CI: the tests on two runners in even halves, the longest tests in parts (#2246)\n\n* CI: the tests on two runners in even halves, the longest tests in parts\n\nThe test job took ~18 minutes, twice the other jobs: a build of ~7 minutes\nand a nextest run of ~10 that already kept the runner's 4 cores busy. Five\ntests that build and run every program spread over the cores themselves made\nup half of that run, and the longest (cranelift_backend_matches_minclif, 7.5\nminutes beside the others) ended it alone.\n\n- tests/common/par.rs: `par::part` and `par::shards!`, a test split in parts,\n  each a test of its own (`NAME::part_K`; `cargo test NAME` runs all of it):\n  cranelift_backend_matches_minclif in 8, acg_like_rustc and\n  inline_keeps_behavior in 4, outputs_match_expected in 2\n- .config/nextest.toml: the parts and the longest of the other tests start\n  first; the 8-minute timeout of the one long test is not needed any more\n- ci.yml: `test (1/2)` and `test (2/2)` each build and run half of the tests\n  (`--partition slice:K/2`), then the first the doc tests, compare.sh, bench/rt,\n  cratebench, formal/connect and the tests/ui check, the second AArch64 under\n  qemu (optional, a warning). The rust-ui and aarch64 jobs built zustc again\n  on runners of their own: their checks now use the build of a half\n- the build is one cargo run of the bins and the tests, so the test binaries\n  build beside zust-sema\n\nOn 4 cores here: the halves take 215s and 227s (474s as one run), with the\nsame results; the build 4m31s (5m22s). Fewer runner-minutes per run than\nbefore (2 jobs instead of 3 that build).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* CI: per-part floors that add up to the whole, the optional AArch64 steps on deadlines, tests/ui without the full build\n\n- tests/cranelift_backend.rs and tests/opt_inline.rs: each part's least count is its share of 260 and 130\n  (par::share: the first total % n parts take one more), so the parts together still compare at least 260 and 130.\n  260 / 8 was 32 in each part, 256 in all.\n- ci.yml: the qemu install, tests/aarch64.rs and the qemu examples have deadlines of their own (10, 10 and 15\n  minutes), so a hang there ends that step, not test (2/2) and the result of its test run. The warning step also\n  reports a step that did not succeed for another reason, a deadline included.\n- ci.yml: if the build of the workspace fails, test (1/2) builds zustc alone and still runs tests/ui against the\n  baseline, as the rust-ui job did.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T11:14:55+09:00",
+          "tree_id": "f0538d32630ebd906c931237669ff78d92632f42",
+          "url": "https://github.com/mizchi/zust/commit/71d95c5f4795922a85fea7064c5d76df4ff5f4d6"
+        },
+        "date": 1797648109815,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.831,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.102,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.633,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 33.463,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.336,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.961,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 27.651,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 571.746,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 408.594,
             "unit": "MiB"
           }
         ]
