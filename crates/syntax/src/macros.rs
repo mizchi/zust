@@ -8601,7 +8601,7 @@ const VALUE: V = include!("value.rs");
 
     /// Fragments passed on as rustc reads them (opaque_fragments_are_one_token_tree): a type of one token is no
     /// `$i:ident` there (`u8`), and a type before `<` keeps its parentheses through an expression that takes it
-    /// (`1 as $t << 1`), not where the call's rules read it (`(($x:ty) < end)` does not take it, `($x:tt < end)` does).
+    /// (`1 as $t << 1`, also in a group of the expression), not where the call's rules read it (`(($x:ty) < end)` does not take it, `($x:tt < end)` does).
     /// A type's parse error in the first rule that takes it is the call's: no later rule takes the call's tokens. A
     /// source that writes the marker's name itself keeps its groups, and nothing in it is marked; a comment or a string
     /// of the name is not that
@@ -8611,15 +8611,18 @@ const VALUE: V = include!("value.rs");
             macro_rules! outer { ($t:ty) => { inner!($t) }; }\n\
             macro_rules! eval { ($e:expr) => { $e }; }\n\
             macro_rules! shift { ($t:ty) => { eval!(1 as $t << 1) }; }\n\
+            macro_rules! nested { ($t:ty) => { eval!((1 as $t << 2)) }; }\n\
             macro_rules! lt { (($x:ty) < end) => { 3 }; ($x:tt < end) => { 4 }; }\n\
             macro_rules! louter { ($t:ty) => { lt!($t < end) }; }\n\
-            fn main() { let _ = outer!(u8); let _ = shift!(core::primitive::u32); let _ = louter!(core::primitive::u8); }\n";
+            fn main() { let _ = outer!(u8); let _ = shift!(core::primitive::u32); let _ = louter!(core::primitive::u8); let _ = nested!(core::primitive::u32); }\n";
         let named = format!("// {OPAQUE_FRAGMENT}\nconst S: &str = \"{OPAQUE_FRAGMENT}\";\n{src}");
         for (i, src) in [src, &named[..]].into_iter().enumerate() {
             for out in [expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap(), expand_reference(src).unwrap().unwrap()] {
                 let norm: String = out.split_whitespace().collect();
                 assert!(norm.contains("({2})") && !norm.contains("({1})"), "{norm}");
                 assert!(norm.contains("1as(core::primitive::u32)<<1"), "{norm}");
+                // (in a group of the expression: written out where the group is)
+                assert!(norm.contains("(1as(core::primitive::u32)<<2)"), "{norm}");
                 assert!(norm.contains("({4})") && !norm.contains("({3})"), "{norm}");
                 assert!(i == 1 || !out.contains(OPAQUE_FRAGMENT), "{out}");
                 assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
