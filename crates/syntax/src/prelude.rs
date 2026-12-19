@@ -3282,6 +3282,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__exr_cstr_lit");
         need.insert("CStr");
     }
+    if need.contains("min_value") || need.contains("r#min_value") {
+        need.extend(INTEGER_MIN_FUNCTIONS);
+    }
+    if need.contains("max_value") || need.contains("r#max_value") {
+        need.extend(INTEGER_MAX_FUNCTIONS);
+    }
     if crate::prelude_names::PARTIAL_ORDER_METHOD_NAMES.iter().any(|&method| need.contains(method))
         && sc.has_text("Ord")
     {
@@ -4672,6 +4678,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("BTreeMap", "__btreemap_hash_impl"),
         ("BTreeSet", "__btreeset_hash_impl"),
         ("Pin", "__pin_hash_impl"),
+        // (`Box::pin`'s: a Pin the program does not name)
+        ("pin", "__pin_hash_impl"),
         ("ManuallyDrop", "__manuallydrop_hash_impl"),
     ] {
         if sc.has(ty) {
