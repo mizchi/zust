@@ -18314,7 +18314,7 @@ impl Program {
     }
 
     /// Inference and lowering must agree on whether the closure owns a named capture.
-    pub fn capture_moves_by_value(&self, closure: &crate::parse::Expr, name: &str, ty: Ty) -> bool {
+    pub fn capture_moves_by_value(&self, closure: &crate::parse::Expr, name: &str, ty: Ty, edition: u16) -> bool {
         let moves_by_name = self.moved_by_name(ty);
         // IntoFuture::into_future takes its argument by value. In particular,
         // awaiting a named mutable reference consumes that reference.
@@ -18326,7 +18326,7 @@ impl Program {
                 Some(field) => self.owning_capture_field(ty, field, false),
                 None => Some(ty),
             };
-            receiver.is_some_and(|receiver| self.method_takes_self(receiver, method))
+            receiver.is_some_and(|receiver| self.method_takes_self(receiver, method, edition))
         })
     }
 
@@ -18388,10 +18388,11 @@ impl Program {
         owner: Ty,
         field: &str,
         explicit_move: bool,
+        edition: u16,
     ) -> Option<Ty> {
         let ty = self.owning_capture_field(owner, field, explicit_move)?;
         (explicit_move || crate::ast_closure::moves_capture_field(closure, name, field, &|method| {
-            self.method_takes_self(ty, method)
+            self.method_takes_self(ty, method, edition)
         })).then_some(ty)
     }
 
@@ -18409,7 +18410,13 @@ impl Program {
     /// a method of the type's own impls (inherent, or a trait's impl for the type), else a default method of a
     /// trait it has an impl of or a blanket impl's, whose receiver is the type itself. A method the receiver only
     /// derefs to (`s.trim()`) is none of these: false
-    pub fn method_takes_self(&self, t: Ty, name: &str) -> bool {
+    pub fn method_takes_self(&self, t: Ty, name: &str, edition: u16) -> bool {
+        let vec_try_into = name == "try_into" && (edition >= 2021 || self.use_names.contains("TryInto"))
+            && !self.tdb.user.contains("TryInto")
+            && matches!(t, Ty::Struct(id) if {
+                let base = self.base_of(id);
+                self.structs[base as usize].name == "Vec" && self.is_prelude_ty(Ty::Struct(base))
+            });
         // (a Box's value is the receiver where the method is the value's: `b.run()` moves out of the box; a `Copy`
         // value is copied out of it, and the box stays where it is)
         if matches!(t, Ty::Box(i) if self.implements(*i, "Copy")) {
@@ -18432,8 +18439,9 @@ impl Program {
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
         // the target's (`w.len()` beside a blanket `fn len(self)`), which is not known here)
         self.self_default_method(sid, name).map_or_else(
-            // The standard From-to-Into conversion is lowered directly and has no method instance to find.
-            || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t) || self.placeholder_method_takes_self(sid, name),
+            // These standard conversions may have been lowered without creating a method instance.
+            || vec_try_into || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t)
+                || self.placeholder_method_takes_self(sid, name),
             |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
         )
     }
@@ -26738,7 +26746,35 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
-        if let Some(r) = self.fn_by_p_inner(p, self_sid) {
+        let resolved = self.fn_by_p_inner(p, self_sid);
+        if let [prefix @ .., owner, method] = p.segs.as_slice()
+            && matches!(method.name.as_str(), "min_value" | "max_value")
+            && !owner.args && !method.args
+        {
+            let ty = match prefix {
+                [] if !p.global && !self.struct_index.contains_key(&owner.name) => {
+                    if self.aliases.contains_key(&owner.name) {
+                        self.resolve(&TySyn::Named(owner.name.clone())).ok()
+                    } else if resolved.is_none() {
+                        Ty::from_suffix(&owner.name)
+                    } else {
+                        None
+                    }
+                }
+                // Relative paths (and crate-root paths in Rust 2015) can name a user's module.
+                [root, module] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "primitive" && !root.args && !module.args
+                    && (p.global && self.edition >= 2018 || resolved.is_none()) => Ty::from_suffix(&owner.name),
+                _ => None,
+            };
+            if let Some(ty) = ty
+                && ty.is_int()
+                && let Some(&id) = self.index.get(&format!("__exr_{}_{}", self.tn(ty), method.name))
+            {
+                return Some(id);
+            }
+        }
+        if let Some(r) = resolved {
             return Some(r);
         }
         // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)

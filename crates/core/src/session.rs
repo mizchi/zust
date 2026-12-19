@@ -4653,13 +4653,19 @@ impl Session {
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)
         let sb = src.as_bytes();
-        // (only `zustc check` has the placeholders' round that reads them)
+        // Most names are only used by the placeholder check. Before edition
+        // 2021, closure capture inference also needs explicit TryInto imports.
         // (the keyword and any space after it: `use` then a newline is one too)
         // (the SIMD `contains` first: a source with no "use" at all costs one fast scan, not a byte-by-byte search)
         // (and, for `f32::consts::PI` (E0223 without `use std::f32;`), whether a `use` names a float module: in every
         // mode, only where the source has the word (a macro's expansion spaces the path: `f64 :: consts :: PI`))
         let float_paths = memchr::memmem::find(sb, b"consts").is_some();
-        let any_use = (self.checking || float_paths) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
+        let legacy_edition = edition < 2021 || source_editions.iter().any(|&(_, _, edition)| edition < 2021);
+        if legacy_edition {
+            prog.use_names.remove("TryInto");
+        }
+        let legacy_try_into = legacy_edition && src.contains("TryInto");
+        let any_use = (self.checking || float_paths || legacy_try_into) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
         for it in items[..user].iter().filter(|_| any_use) {
             for &(a, b) in &it.idents {
                 let (a, b) = (a as usize, b as usize);
@@ -4671,6 +4677,8 @@ impl Session {
                 let words = it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y));
                 if self.checking {
                     prog.use_names.extend(words.clone().map(str::to_string));
+                } else if legacy_try_into && !prog.use_names.contains("TryInto") && words.clone().any(|word| word == "TryInto") {
+                    prog.use_names.insert("TryInto".to_string());
                 }
                 if float_paths {
                     for w in words {
@@ -5852,8 +5860,10 @@ impl Session {
             }
             hash.finish()
         });
+        let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some()).then(|| {
+            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
@@ -5871,6 +5881,9 @@ impl Session {
             prog.io_scope_key(None, &mut hash);
             if let Some(key) = blanket_check_key {
                 hash.add(&key);
+            }
+            if imported_try_into {
+                hash.add("TryInto");
             }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
