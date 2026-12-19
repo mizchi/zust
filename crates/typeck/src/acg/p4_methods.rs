@@ -595,6 +595,13 @@ impl Cx<'_> {
                 return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }
         }
+        // (`p.hash(state)` of a raw pointer or a fn pointer, also a derived Hash's of its field: std's impls, which write
+        // its address (and a fat one's metadata) by the hasher's `write_usize`. It was "no method `hash` on type `fn()`")
+        if name == "hash" && matches!(rt, Ty::Ptr(..) | Ty::Fn(_)) && mc_tf.is_empty() && mc_args.len() == 1
+            && self.prog.prim_method(rt, "hash").is_none() && self.prog.index.contains_key("__exr_addr_hash")
+        {
+            return self.addr_hash(mc_recv, rt, &mc_args[0]).map(Some);
+        }
         let elem = match rt {
             Ty::Array(t, _) => *t,
             Ty::Ref(_, Ty::Slice(t)) => **t,
@@ -1344,6 +1351,37 @@ impl Cx<'_> {
     }
 
     /// Raw pointers: add / sub / offset / is_null / read / write / read_volatile / write_volatile / cast
+    /// `p.hash(state)` of a raw or fn pointer p (its type pt): the prelude's `__exr_addr_hash(address, state)`, or
+    /// `__exr_addr_meta_hash(address, metadata, state)` of a fat one (a slice's length, a trait object's table)
+    fn addr_hash(&mut self, recv: &Expr, pt: Ty, state: &Expr) -> R<V> {
+        let (v, mut vt) = self.expr(recv, None)?;
+        let Some(mut v) = v else { return Ok((None, Ty::Never)) };
+        // (through the references to it: a fat pointer is held by the address of its two words)
+        while let Ty::Ref(_, i) = vt {
+            if !i.is_agg() {
+                v = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), v, 0);
+            }
+            vt = *i;
+        }
+        let fat = pt.is_fat();
+        // (a fat pointer's two words as the target stores them)
+        let address = if fat { self.load_pointer_word(v, 0) } else { v };
+        self.scopes.push(vec![]);
+        self.bind("__exr_haddr".to_string(), Ty::Usize, Some(address));
+        let mut args = vec![path_expr("__exr_haddr")];
+        if fat {
+            let metadata = self.load_fat_metadata(v, 0);
+            self.bind("__exr_hmeta".to_string(), Ty::Usize, Some(metadata));
+            args.push(path_expr("__exr_hmeta"));
+        }
+        args.push(state.clone());
+        let helper = if fat { "__exr_addr_meta_hash" } else { "__exr_addr_hash" };
+        let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr(helper)), args));
+        let r = self.expr(call, Some(Ty::Unit));
+        self.scopes.pop();
+        r
+    }
+
     pub(crate) fn ptr_method(&mut self, mc: &Expr, pt: Ty, elem: Ty) -> R<Option<V>> {
         let Expr::MethodCall(mc_recv, mc_name, mc_tf, mc_args, span) = mc else { unreachable!() };
         let mc_recv: &Expr = mc_recv;
