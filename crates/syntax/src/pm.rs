@@ -1088,6 +1088,9 @@ pub(crate) fn expand_items_spanned(
         let mut input = String::with_capacity(iend - start);
         input.push_str(&text[start..a]);
         input.push_str(&text[e..iend]);
+        // (the item's tokens: the markers of the fragments a transcription passed on to a call in it are blank, its
+        // length kept for the places)
+        crate::macros::blank_opaque_markers(&mut input);
         let input_offset = |span: InputSpan, args_start| {
             let offset = span.range.start;
             if span.attribute {
@@ -1113,7 +1116,7 @@ pub(crate) fn expand_items_spanned(
             } else {
                 (a, a)
             };
-            let expansion = expand_kind(lib, Kind::Attr, &name, Some(&text[args_start..args_end]), &input, env)
+            let expansion = expand_kind(lib, Kind::Attr, &name, Some(&crate::macros::without_opaque_markers(&text[args_start..args_end])), &input, env)
                 .map_err(|error| locate_error(error, args_start))?;
             origins.extend(expansion.spans.into_iter().map(|(output, span)| (output, input_offset(span, args_start))));
             expansion.text

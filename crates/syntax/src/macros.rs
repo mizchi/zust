@@ -1164,7 +1164,7 @@ fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u
 /// The markers of opaque fragments (OPAQUE_FRAGMENT) left in the text, those passed to a call no `macro_rules!` read,
 /// made blank: the `(`, the name and the `)` of each, read as tokens (not in a string or a comment). The text keeps its
 /// length, so that the places recorded in it stay where they are
-fn blank_opaque_markers(text: &mut String) {
+pub(crate) fn blank_opaque_markers(text: &mut String) {
     if !OPAQUE_WRITTEN.with(|c| c.get()) || opaque_off() || !text.contains(OPAQUE_FRAGMENT) {
         return;
     }
@@ -1188,6 +1188,17 @@ fn blank_opaque_markers(text: &mut String) {
     }
     // (only ASCII bytes were replaced, by spaces)
     *text = String::from_utf8(b).unwrap_or_default();
+}
+
+/// A text a proc macro takes, or another crate reads, with the markers of the fragments a transcription passed on blank
+/// (blank_opaque_markers): a proc macro takes the fragments' tokens, as rustc's invisible groups print, and a definition
+/// another crate expands gives its calls the tokens (that expansion writes no marker of its own there)
+pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    if text.contains(OPAQUE_FRAGMENT) {
+        blank_opaque_markers(text.to_mut());
+    }
+    text
 }
 
 /// A committed fragment parse error, at the call (col counted from 0)
@@ -3794,7 +3805,7 @@ fn collect_defs(
                 EXPORTED.with(|c| c.borrow_mut().push(name.clone()));
                 exported_here.push(name.clone());
                 if let Some(defs) = &mut generated_exports {
-                    defs.push_str(&text[toks[i].1..toks[ge].2]);
+                    defs.push_str(&without_opaque_markers(&text[toks[i].1..toks[ge].2]));
                     defs.push('\n');
                 }
             }
@@ -5917,10 +5928,7 @@ fn expand_joined(
                     // (a proc macro takes the fragments' tokens: the markers of the fragments a transcription passed on
                     // to its name, as a `macro_rules!` one of the same name's (`pm::make!($t)` beside a
                     // `macro_rules! make`), are blank, the places in the text kept)
-                    let mut input = std::borrow::Cow::Borrowed(&text[args_start..toks[ge].1]);
-                    if input.contains(OPAQUE_FRAGMENT) {
-                        blank_opaque_markers(input.to_mut());
-                    }
+                    let input = without_opaque_markers(&text[args_start..toks[ge].1]);
                     let expansion = crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &input, env).map_err(|error| {
                         let offset = error.span.map_or(at, |span| args_start + span.range.start);
                         origins.proc_diagnostic(src, &text, offset, &error.message)

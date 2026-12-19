@@ -2086,13 +2086,21 @@ pub fn empty_group(input: TokenStream) -> TokenStream {
 }
 
 /// A proc macro's call that a `macro_rules!` writes, `pm::make!($t)` beside a `macro_rules! make`, takes the type's
-/// tokens, not the marker that passes a fragment on to a `macro_rules!` call as one token tree
+/// tokens, not the marker that passes a fragment on to a `macro_rules!` call as one token tree. So does an attribute's
+/// or a derive's item with such a call in it
 #[test]
 fn proc_macro_takes_a_forwarded_type_as_its_tokens() {
     let sc = Scratch::new("proc-macro-forwarded-type");
     sc.write(&[
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
-        ("src/main.rs", "macro_rules! make { ($t:ty) => { \"rules\" }; }\nmacro_rules! outer { ($t:ty) => { pm::make!($t) }; }\nfn main() { println!(\"{} {} {}\", outer!(Vec<u8>), outer!(u8), make!(u8)); }\n"),
+        ("src/main.rs", concat!(
+            "macro_rules! make { ($t:ty) => { \"rules\" }; }\nmacro_rules! outer { ($t:ty) => { pm::make!($t) }; }\n",
+            // (an attribute's and a derive's item, with a call another macro passed a type to)
+            "macro_rules! size { ($t:ty) => { core::mem::size_of::<$t>() }; }\n",
+            "macro_rules! item { ($t:ty) => { #[pm::seen] fn shown() -> usize { size!($t) } #[derive(pm::Seen)] struct S([u8; size!($t)]); }; }\n",
+            "item!(Vec<u8>);\n",
+            "fn main() { println!(\"{} {} {}\", outer!(Vec<u8>), outer!(u8), make!(u8)); let _ = S([0; 24]).0; println!(\"{} {} | {}\", shown(), seen(), derived()); }\n",
+        )),
         ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
         ("pm/src/lib.rs", r#"
 extern crate proc_macro;
@@ -2103,12 +2111,45 @@ pub fn make(input: TokenStream) -> TokenStream {
     let text: String = input.to_string().chars().filter(|c| !c.is_whitespace()).collect();
     format!("{text:?}").parse().unwrap()
 }
+
+#[proc_macro_attribute]
+pub fn seen(_: TokenStream, item: TokenStream) -> TokenStream {
+    let text: String = item.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+    format!("{item} fn seen() -> &'static str {{ {text:?} }}").parse().unwrap()
+}
+
+#[proc_macro_derive(Seen)]
+pub fn derive_seen(item: TokenStream) -> TokenStream {
+    let text: String = item.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+    format!("fn derived() -> &'static str {{ {text:?} }}").parse().unwrap()
+}
 "#),
     ]);
     let manifest = sc.0.join("Cargo.toml");
     let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
     assert!(ok, "cargo run: {err}");
-    assert_eq!(expected, "Vec<u8> u8 rules\n");
+    assert_eq!(expected, "Vec<u8> u8 rules\n24 fnshown()->usize{size!(Vec<u8>)} | structS([u8;size!(Vec<u8>)]);\n");
+    let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+/// A `#[macro_export]` macro that another macro writes, with a type it passes on to a `macro_rules!` call in its body,
+/// is expanded the same in a crate that uses it (the marker of the fragment does not go with its definition), and that
+/// crate's own calls pass their fragments on
+#[test]
+fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
+    let sc = Scratch::new("generated-export-forwarded-type");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n"),
+        ("src/main.rs", "macro_rules! one { ($t:ty) => { 1 }; }\nmacro_rules! two { ($t:ty) => { one!($t) }; }\nfn main() { println!(\"{} {}\", dep::gen!(), two!(&u8)); }\n"),
+        ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("dep/src/lib.rs", "#[macro_export]\nmacro_rules! size { ($t:ty) => { core::mem::size_of::<$t>() }; }\nmacro_rules! def { ($t:ty) => { #[macro_export] macro_rules! gen { () => { $crate::size!($t) }; } }; }\ndef!(Vec<u8>);\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "24 1\n");
     let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
     assert!(ok, "{err}");
     assert_eq!(actual, expected);
