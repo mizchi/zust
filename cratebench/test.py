@@ -99,7 +99,8 @@ def first_error(text):
 
 
 def one(name):
-    """(status, detail, cargo's outcomes, zago's outcomes) of one crate. status: match / differs / zago-fails / cargo-fails"""
+    """(status, detail, cargo's outcomes, zago's outcomes) of one crate. status: match / differs / no-tests / zago-fails /
+    cargo-fails"""
     d = os.path.join(OUT, name)
     # (removed only inside OUT: main takes only vendor/'s names, this checks it again before deleting)
     if os.path.dirname(os.path.realpath(d)) != os.path.realpath(OUT):
@@ -139,6 +140,9 @@ def one(name):
         return "zago-fails", first_error(zerr), want, {}
     _, listed, _ = run([ZAGO, "test", *SELECT, "--", "--list"], pkg, env)
     got = zago_outcomes(zerr, listed)
+    # (no test on either side is no match: a harness that runs nothing agrees with one that runs nothing)
+    if not want:
+        return "no-tests", "cargo test がテストを 1 つも走らせなかった", want, got
     if got == want:
         return "match", f"テスト {len(want)} 個", want, got
     diff = [f"{t} {n}: cargo {want.get((t, n), '-')}, zago {got.get((t, n), '-')}" for (t, n) in sorted(set(want) | set(got)) if want.get((t, n)) != got.get((t, n))]
@@ -151,7 +155,7 @@ def old_rows():
         return {}
     rows = {}
     for l in open(RESULT):
-        r = re.match(r"\| (\S+) \| (match|differs|zago-fails|cargo-fails) \|", l)
+        r = re.match(r"\| (\S+) \| (match|differs|no-tests|zago-fails|cargo-fails) \|", l)
         if r:
             rows[r.group(1)] = l.rstrip("\n")
     return rows
@@ -163,6 +167,9 @@ def main():
     if not os.path.exists(ZAGO):
         sys.exit(f"no {ZAGO}: cargo build --release -p zago first")
     names = args or (passing() if check else crates())
+    # (a check of nothing passes and tests nothing: an empty test_passing.txt is an error, not a pass)
+    if check and not names:
+        sys.exit(f"no crates to check: {os.path.relpath(PASSING)} lists none")
     # (a name is one of vendor/'s directories, never a path: its copy in out/ is removed before each run)
     known = set(os.listdir(os.path.join(HERE, "vendor")))
     unknown = [n for n in names if n not in known or os.sep in n or n in (".", "..")]

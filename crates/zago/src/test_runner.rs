@@ -325,7 +325,10 @@ pub fn doc_code_blocks(root: &Path) -> usize {
     // (a file, and whether its modules' files are beside it: the root, a `mod.rs` and a `#[path]` file)
     let mut todo = vec![(root.to_path_buf(), true)];
     while let Some((file, beside)) = todo.pop() {
-        if !seen.insert(file.clone()) {
+        // (a file once, however its path is spelled: `#[path = "a/../lib.rs"]` in a cfg'd-out `mod` names the root
+        //  again. The spelling stays for its modules' paths, which rustc reads beside the path as written)
+        let Ok(identity) = std::fs::canonicalize(&file) else { continue };
+        if !seen.insert(identity) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
@@ -701,6 +704,17 @@ mod tests {
         put("src/main.rs", block);
         put("src/bin/tool.rs", block);
         assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path back to a file already read (a cfg'd-out `mod` with `#[path = "a/../lib.rs"]`) ends the walk
+    #[test]
+    fn doc_code_blocks_read_each_file_once() {
+        let dir = std::env::temp_dir().join(format!("zago-doc-blocks-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/a")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "/// ```\n/// x();\n/// ```\n#[cfg(any())]\n#[path = \"a/../lib.rs\"]\nmod again;\n").unwrap();
+        assert_eq!(doc_code_blocks(&dir.join("src/lib.rs")), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
