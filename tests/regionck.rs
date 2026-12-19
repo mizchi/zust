@@ -24576,3 +24576,98 @@ fn part230_default_called_with_arguments() {
         ("#[derive(Debug, Default)]\nstruct P { a: u8 }\nimpl P { fn with(a: u8) -> P { P { a } } }\ntrait Mk { fn default(a: u8) -> Self; }\nimpl Mk for u32 { fn default(a: u8) -> u32 { a as u32 * 10 } }\nfn h<T: Mk + Default + std::fmt::Debug>() -> (T, T) { (<T as Mk>::default(2), <T as Default>::default()) }\nfn run() { println!(\"{:?} {:?} {:?}\", P::default(), P::with(2), h::<u32>()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part231_by_value_methods_of_bounds_and_calls_of_captured_fnmut_closures() {
+    // (#2226's review. A placeholder's method takes `self` by value when a trait of its bounds, or of their supertraits
+    // however many, declares it so, whatever the bounds' order (rustc's probe takes the by-value receiver first), and
+    // std's `into_iter` of `T: IntoIterator` or `T: Iterator` does: an `Fn` closure moving the capture out is E0507, or
+    // only `FnOnce` (E0525). A call of a captured `FnMut` closure borrows it by `&mut`: in an `Fn` closure E0596 at the
+    // call, in an `AsyncFn` one at the closure. Each as rustc 1.97)
+    const E0507: &str = "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)";
+    const E0525: &str = "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce` (E0525)";
+    const E0596: &str = "cannot borrow `c` as mutable, as it is a captured variable in a `Fn` closure (E0596)";
+    let marks = |n: usize| (0..n).map(|i| format!("trait M{i} {{}}\n")).collect::<String>();
+    let sup = |n: usize| (0..n).map(|i| format!(" + M{i}")).collect::<String>();
+    let eat = |n: usize| format!("{}trait Eater {{ fn eat(self); }}\ntrait Root: Eater{} {{}}\nfn make<T: Root>(t: T) -> impl Fn() {{ move || {{ t.eat(); }} }}\n", marks(n), sup(n));
+    let (f1, f1b) = (eat(30), eat(29));
+    let a1 = format!("{}trait Looker {{ fn look(&self); }}\ntrait Root: Looker{} {{}}\nfn make<T: Root>(t: T) -> impl Fn() {{ move || {{ t.look(); }} }}\n", marks(30), sup(30));
+    const FNMUT: &str = "    let mut c = {\n        let mut n = 0u32;\n        move || { n += 1; }\n    };\n";
+    let f4 = format!("fn f() -> impl AsyncFn() {{\n{FNMUT}    async move || {{ c(); }}\n}}\n");
+    let f5 = format!("fn f() -> impl Fn() {{\n{FNMUT}    move || {{ c(); }}\n}}\n");
+    let a5 = format!("fn f() -> impl FnMut() {{\n{FNMUT}    move || {{ c(); }}\n}}\n");
+    let a9 = format!("fn f() -> impl AsyncFnMut() {{\n{FNMUT}    async move || {{ c(); }}\n}}\n");
+    part118_cases(&[
+        // (f1: 30 supertraits besides the one that declares the method; f1b: 29)
+        (&f1, Some((33, E0507)), Some((33, E0507))),
+        (&f1b, Some((32, E0507)), Some((32, E0507))),
+        // (f2)
+        ("fn make<T: IntoIterator>(t: T) -> impl Fn() {\n    let c = move || { let _ = t.into_iter(); };\n    c\n}\n", Some((2, E0525)), Some((2, E0525))),
+        // (f3, f3b: either order of the bounds)
+        ("trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\nfn make<T: BorrowRun + EatRun>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, E0507)), Some((3, E0507))),
+        ("trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\nfn make<T: EatRun + BorrowRun>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, E0507)), Some((3, E0507))),
+        // (e1, e3)
+        ("fn make<T: Iterator>(t: T) -> impl Fn() {\n    move || { let _ = t.into_iter(); }\n}\n", Some((2, E0507)), Some((2, E0507))),
+        ("trait Eat { fn eat(self); }\ntrait Tidy: Eat {}\ntrait Root: Tidy { fn peek(&self); }\nfn make<T: Root>(t: T) -> impl Fn() { move || { t.peek(); t.eat(); } }\n", Some((4, E0507)), Some((4, E0507))),
+        // (f4, f5, e2)
+        (&f4, Some((6, E0596)), Some((6, E0596))),
+        (&f5, Some((6, E0596)), Some((6, E0596))),
+        ("fn apply<F: Fn()>(f: F) { f() }\nfn run() {\n    let mut n = 0u32;\n    let mut c = move || { n += 1; };\n    apply(|| { c(); });\n}\n", Some((5, E0596)), Some((5, E0596))),
+        // (a1: borrowed; a2: the clone moved; a3: the program's `into_iter(&self)`; a4: the other bound's method by
+        // value, not called; a5, a9: the closure is `FnMut` itself; a6, a8: the captured closure is `Fn`; a7: `FnOnce`)
+        (&a1, None, None),
+        ("fn make<T: IntoIterator + Clone>(t: T) -> impl Fn() {\n    let c = move || { let _ = t.clone().into_iter(); };\n    c\n}\n", None, None),
+        ("trait Tr { fn into_iter(&self); }\nfn make<T: Tr>(t: T) -> impl Fn() { move || { t.into_iter(); } }\n", None, None),
+        ("trait BorrowRun { fn run(&self); }\ntrait Other { fn go(self); }\nfn make<T: BorrowRun + Other>(t: T) -> impl Fn() { move || { t.run(); } }\n", None, None),
+        (&a5, None, None),
+        ("fn f() -> impl Fn() {\n    let c = {\n        let n = 0u32;\n        move || { let _ = n; }\n    };\n    move || { c(); }\n}\n", None, None),
+        ("fn make<T: Iterator>(t: T) -> impl FnOnce() { move || { let _ = t.into_iter(); } }\n", None, None),
+        ("fn f() -> impl AsyncFn() {\n    let c = {\n        let n = 0u32;\n        move || { let _ = n; }\n    };\n    async move || { c(); }\n}\n", None, None),
+        (&a9, None, None),
+    ]);
+}
+
+#[test]
+fn part231_receiver_order_of_type_parameters_methods() {
+    // (a method that several traits of a type parameter's bounds declare is the one rustc's probe takes: for a value,
+    // `self` before `&self` before `&mut self`, whatever the bounds' order and a supertrait's before its subtrait's;
+    // for a `&mut T`, `&mut self` first; for a `&T`, `&self`. Each as rustc 1.97)
+    const MOVED: &str = "use of moved value: `t`";
+    const H1: &str = "trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\n";
+    const RM: &str = "trait BorrowRun { fn run(&self); }\ntrait MutRun { fn run(&mut self); }\n";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let (t1, t5, t6) = (
+        c(H1, "fn f<T: BorrowRun + EatRun>(t: T) {\n    t.run();\n    t.run();\n}\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(t: &mut T) { let r = &*t; t.run(); let _ = r; }\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(t: &T) {\n    t.run();\n}\n"),
+    );
+    let (t7, t8, t9) = (
+        c(H1, "fn f<T: EatRun + BorrowRun>(t: T) { (&t).run(); (&t).run(); }\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(mut t: T) { let r = &t; t.run(); let _ = r; }\n"),
+        c(RM, "fn f<T: BorrowRun + MutRun>(t: T) {\n    let r = &t;\n    t.run();\n    let _ = r;\n}\n"),
+    );
+    part118_cases(&[
+        // (t1: `self` taken although `&self` is the first bound's; t2: the supertrait's `self` before the subtrait's
+        // `&self`, by a where clause; t3: the same in an `Fn` closure; t4: std's `into_iter` in an `FnMut` one)
+        (&t1, Some((5, MOVED)), Some((5, MOVED))),
+        ("trait Base { fn go(self); }\ntrait Child: Base { fn go(&self); }\nfn f<T>(t: T) where T: Child { t.go(); t.go(); }\n", Some((3, MOVED)), Some((3, MOVED))),
+        ("trait A { fn run(self); }\ntrait B: A { fn run(&self); }\nfn make<T: B>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)")), Some((3, "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)"))),
+        ("fn make<T: Iterator>(t: T) -> impl FnMut() {\n    move || { let _ = t.into_iter(); }\n}\n", Some((2, "cannot move out of `t`, a captured variable in an `FnMut` closure (E0507)")), Some((2, "cannot move out of `t`, a captured variable in an `FnMut` closure (E0507)"))),
+        // (t5: a `&mut T`'s `&mut self` first, so the shared reborrow conflicts)
+        (&t5, Some((3, "cannot borrow `*t` as mutable because it is also borrowed as immutable")), Some((3, "cannot borrow `*t` as mutable because it is also borrowed as immutable"))),
+        // (t6: a `&T`'s `&self`, not the first bound's `&mut self`; t7: `(&t)`'s `&self`, not the first bound's `self`;
+        // t8, t9: a value's `&self` before `&mut self`, in either order)
+        (&t6, None, None),
+        (&t7, None, None),
+        (&t8, None, None),
+        (&t9, None, None),
+        // (t10: a method only a supertrait declares, of `trait B: A {}`; t11: of `Self` in a default method. Before,
+        // zustc check left such a generic body unchecked)
+        ("trait A { fn eat(self); }\ntrait B: A {}\nfn f<T: B>(t: T) {\n    t.eat();\n    t.eat();\n}\n", Some((5, MOVED)), Some((5, MOVED))),
+        ("trait A { fn a(self); }\ntrait B: A + Sized { fn b(self) { self.a(); self.a(); } }\n", Some((2, "use of moved value: `self`")), Some((2, "use of moved value: `self`"))),
+        // (t12 to t14: supertraits' methods that borrow, two levels down, of a field and of a `&mut T`)
+        ("trait A { fn a(&self) -> String; }\ntrait B: A {}\ntrait C: B {}\nfn f<T: C>(v: &[T]) -> Vec<String> { v.iter().map(|t| t.a()).collect() }\n", None, None),
+        ("trait A { fn a(&self); }\ntrait B: A {}\nstruct W<T>(T);\nimpl<T: B> W<T> { fn g(&self) { self.0.a(); self.0.a(); } }\n", None, None),
+        ("trait A { fn m(&mut self); }\ntrait B: A {}\nfn f<T: B>(t: &mut T) { t.m(); t.m(); }\n", None, None),
+    ]);
+}

@@ -5823,7 +5823,8 @@ impl Cx<'_> {
     }
 
     /// The first assignment to, `&mut` of, or `&mut self` method call of a captured variable in a closure's body (a
-    /// closure in it too): where, which, whether an assignment
+    /// closure in it too), or call of a captured closure that is `FnMut` (`c()`, which borrows c by `&mut`): where,
+    /// which, whether an assignment
     pub(crate) fn fn_mutation(&self, e: &Expr, caps: &[String]) -> Option<(Sp, String, bool)> {
         let hit = |l: &Expr| borrowck::root_local(strip_paren(l)).filter(|n| caps.iter().any(|c| c == n)).map(|n| n.to_string());
         match e {
@@ -5835,6 +5836,14 @@ impl Cx<'_> {
             Expr::Ref(true, l) => {
                 if let Some(n) = hit(l) {
                     return Some((borrowck::pos(e), n, false));
+                }
+            }
+            Expr::Call(f, _) if matches!(strip_paren(f), Expr::Path(None, _)) => {
+                if let Some(n) = hit(f)
+                    && let Some(t @ Ty::Struct(_)) = self.peek(strip_paren(f))
+                    && self.bk.fnmut.contains(&t)
+                {
+                    return Some((borrowck::pos(strip_paren(f)), n, false));
                 }
             }
             Expr::MethodCall(r, m, ..) => {

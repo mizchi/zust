@@ -5426,8 +5426,18 @@ impl Cx<'_> {
                     }
                 }
             };
+            // (a type parameter's placeholder: the method its bounds' traits declare, called with the trait's signature
+            // (its instance is not compiled: zustc check's last round follows closures only))
+            // (the reference the receiver is, which the loop above takes off: not one a `Deref` reached, whose target
+            // the probe reaches by value)
+            let recv_ref = match p0_ty {
+                _ if derefs > 0 => None,
+                Ty::Ref(m, _) => Some(m),
+                _ if through_ref => wrap,
+                _ => None,
+            };
             // A bound's method must accept the receiver at this step, including any required pin.
-            if let Some(id) = self.placeholder_method(sid, &name).filter(|&id| fits_pin(id, sid)) {
+            if let Some(id) = self.placeholder_method_probe(sid, &name, recv_ref).filter(|&id| fits_pin(id, sid)) {
                 break (a, o, sid, id);
             }
             if let Some((target, method)) = pin_target_method && sid == target {
@@ -6801,12 +6811,78 @@ impl Cx<'_> {
         Ok((Some(size), Ty::Usize))
     }
 
+    /// placeholder_method, as rustc's probe takes it for a receiver taken by value (recv_ref None), or by a reference
+    /// (Some(mutable)) that the method call takes off: of the methods
+    /// `name` that the bounds' traits, or their supertraits, declare, the one the receiver's first autoderef step takes.
+    /// Of a value, a `self` method before a `&self` one, and that before a `&mut self` one (`T: BorrowRun + EatRun`'s
+    /// `t.run()` is EatRun's `run(self)`, and `T: B` with `trait B: A` takes A's `run(self)` before B's `run(&self)`); of
+    /// a `&T`, `&self` first, then `self`; of a `&mut T`, `&mut self` first (`T: M + R`'s `t.run()` of `t: &T` is R's
+    /// `run(&self)`). Not a supertrait's of trait arguments, whose signature the trait's is not
+    pub(crate) fn placeholder_method_probe(&self, sid: u32, name: &str, recv_ref: Option<bool>) -> Option<u32> {
+        let first = self.placeholder_method(sid, name)?;
+        let order: [u8; 3] = match recv_ref {
+            None => [0, 1, 2],
+            Some(true) => [2, 0, 1],
+            Some(false) => [1, 0, 2],
+        };
+        let code = self.prog.recv_code(first);
+        if code == order[0] {
+            return Some(first);
+        }
+        let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        let found = self.bound_trait_methods(bounds, name);
+        order.into_iter().take_while(|&c| c != code).find_map(|c| found.iter().copied().find(|&d| self.prog.recv_code(d) == c)).or(Some(first))
+    }
+
+    /// The methods named `name` that the program's traits of `bounds` (not `&Trait` ones), and their supertraits however
+    /// many, declare with a receiver: each trait's, the bounds' first and then their supertraits' by depth. Not one of
+    /// std's traits (Iterator's `any` through `trait Itertools: Iterator`), which the lookup after this one takes with the
+    /// where clauses on the parameter's projections (itertools' `contains`, `Self::Item: Borrow<Q>`). Not one of a
+    /// bound or a supertrait written with type arguments or bindings (`Self::Item: Borrow<Q>`, `trait E: TryInto<u8>`,
+    /// `trait B: Not<Output = Self>`), whose signature the trait's is not (`try_into`'s `Result<T, ..>` is
+    /// `Result<u8, ..>`, `not`'s `Self::Output` is `Self`): the blanket candidates', or the operator's
+    fn bound_trait_methods(&self, bounds: &[String], name: &str) -> Vec<u32> {
+        let decls = |tr: &str| -> Option<&Vec<u32>> {
+            self.prog.traits.get(tr).or_else(|| {
+                let tail = format!("::{tr}");
+                self.prog.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v)
+            })
+        };
+        let typed = |b: &String| b.contains('<') && (b.contains('=') || crate::ast_summary::bound_args(b).is_none_or(|(_, args)| !args.is_empty()));
+        let mut seen: Vec<String> = bounds.iter().filter(|b| !typed(b)).map(|b| b.split('<').next().unwrap_or(b).trim().to_string()).filter(|b| !b.starts_with('&')).collect();
+        let mut found: Vec<u32> = vec![];
+        let mut i = 0;
+        while i < seen.len() {
+            if let Some(d) = decls(&seen[i]).and_then(|ds| ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].path_tail() == Some(name)))
+                && self.prog.sigs[d as usize].trait_of.as_deref().is_some_and(|tr| self.prog.tdb.user.contains(tr))
+            {
+                found.push(d);
+            }
+            // (a trait without items has supertraits too: `trait B: A {}`. trait_supers has their names only: the ones
+            // written with type arguments are trait_super_args', with bindings only trait_super_binds')
+            let typed_supers: Vec<String> =
+                [&self.prog.trait_super_args, &self.prog.trait_super_binds].iter().filter_map(|m| m.get(seen[i].as_str())).flat_map(|(_, w)| w.iter().cloned()).collect();
+            for sup in self.prog.trait_supers.get(seen[i].as_str()).cloned().unwrap_or_default() {
+                if sup.contains('<') || typed_supers.iter().any(|w| w.split('<').next().unwrap_or(w).trim() == sup.trim()) {
+                    continue;
+                }
+                let sup = sup.trim().to_string();
+                if !seen.contains(&sup) {
+                    seen.push(sup);
+                }
+            }
+            i += 1;
+        }
+        found
+    }
+
     pub(crate) fn placeholder_method(&self, sid: u32, name: &str) -> Option<u32> {
         if !self.prog.is_placeholder(sid) {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
-        self.method_in_bounds(bounds, name).or_else(|| {
+        // (else a supertrait's: `t.eat()` of `T: B` with `trait B: A {}` and A's `fn eat(self)`)
+        self.method_in_bounds(bounds, name).or_else(|| self.bound_trait_methods(bounds, name).first().copied()).or_else(|| {
             self.prog.blanket_method(name)?;
             let mut candidates = super::bound_method_candidates(self.prog, bounds, name);
             let (id, _) = candidates.next()?;
@@ -16785,6 +16861,50 @@ impl Cx<'_> {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+        // (how each trait of the parameter's bounds, or of their supertraits, declares a method of the name: 0 `self`, 1
+        // `&self`, 2 `&mut self` (recv_code))
+        let declares = |tr: &str| -> Option<u8> {
+            self.prog.traits.get(tr)?.iter().copied()
+                .find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].path_tail().and_then(|n| n.split('#').next()) == Some(method))
+                .map(|d| self.prog.recv_code(d))
+        };
+        let supers_of = |tr: &str| -> Vec<String> {
+            let mut trs: Vec<String> = vec![tr.to_string()];
+            let mut k = 0;
+            while k < trs.len() {
+                for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                    let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                    if !trs.contains(&sup) {
+                        trs.push(sup);
+                    }
+                }
+                k += 1;
+            }
+            trs
+        };
+        // (rustc's probe takes the receiver the first autoderef step gives, by value, then by `&`, then by `&mut`: of a
+        // value, a trait's `self` before another's `&self`, and that before `&mut self` (`T: BorrowRun + EatRun`'s
+        // `t.run()` is EatRun's `run(self)`, whichever bound comes first, and `T: B` with `trait B: A` takes A's `run(self)`
+        // before B's `run(&self)`); of a `&T`, `&self` first, then `self`; of a `&mut T`, `&mut self` first. Where the
+        // traits declare it one way only, any)
+        let want = {
+            let mut codes = 0u8;
+            for (_, bounds) in gens.iter().filter(|g| g.0 == declared) {
+                for b in bounds {
+                    for tr in supers_of(b.split('<').next().unwrap_or(b).trim()) {
+                        if let Some(c) = declares(&tr).filter(|&c| c < 3) {
+                            codes |= 1 << c;
+                        }
+                    }
+                }
+            }
+            let order: [u8; 3] = match self.peek(recv) {
+                _ if references == 0 => [0, 1, 2],
+                Some(Ty::Ref(true, _)) => [2, 0, 1],
+                _ => [1, 0, 2],
+            };
+            (codes.count_ones() > 1).then(|| order.into_iter().find(|c| codes & (1 << c) != 0)).flatten()
+        };
         for (g, bounds) in gens {
             if *g != declared {
                 continue;
@@ -16828,18 +16948,11 @@ impl Cx<'_> {
                 }
                 // (the impl's method, or the trait's default when the impl leaves it out: `<u16 as S0>::scaled`; of the
                 // bound's supertraits too, `T: Child` with `trait Child: Base` and Base's method)
-                let mut trs: Vec<String> = vec![tr.to_string()];
-                let mut k = 0;
-                while k < trs.len() && trs.len() < 16 {
-                    for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
-                        let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
-                        if !trs.contains(&sup) {
-                            trs.push(sup);
-                        }
-                    }
-                    k += 1;
-                }
+                let trs = supers_of(tr);
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
+                    if want.is_some_and(|w| declares(tr) != Some(w)) {
+                        return None;
+                    }
                     // (the impl for this reference: of `impl Tr for &S<u8>` and `.. for &S<u16>`, the receiver's)
                     let ref_id = ref_own.as_ref().and_then(|key| {
                         self.trait_candidate_where(&format!("{key}::__ref_{method}"), tr, |c| {

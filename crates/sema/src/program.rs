@@ -18826,8 +18826,11 @@ impl Program {
         )
     }
 
-    /// Whether the method named m of a type parameter's placeholder takes `self` by value: the one its bounds' traits,
-    /// or their supertraits, declare (`t.eat()` of `T: Eat` with `fn eat(self)`, `t.into_iter()` of `T: IntoIterator`)
+    /// Whether the method named m of a type parameter's placeholder takes `self` by value: one its bounds' traits, or
+    /// their supertraits, declare (`t.eat()` of `T: Eat` with `fn eat(self)`), whatever the bounds' order and however
+    /// many supertraits there are. rustc's probe takes the receiver by value before it borrows it, so a by-value `run`
+    /// of one bound is the call's beside a `run(&self)` of another. And std's `into_iter` of `T: IntoIterator` (or an
+    /// `Iterator`'s, by the blanket impl), which the prelude's trait declares no fn for
     pub fn placeholder_method_takes_self(&self, sid: u32, m: &str) -> bool {
         let Some(bounds) = self.structs[sid as usize].placeholder.as_ref().filter(|_| self.is_placeholder(sid)) else { return false };
         let mut seen: Vec<String> = vec![];
@@ -18843,9 +18846,12 @@ impl Program {
             }
         }
         let mut i = 0;
-        while i < seen.len() && seen.len() < 32 {
-            if let Some(d) = self.traits.get(&seen[i]).and_then(|ds| ds.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(m))) {
-                return self.sigs[d as usize].has_self && self.recv_code(d) == 0;
+        // (each trait once: `seen` ends the search)
+        while i < seen.len() {
+            if self.traits.get(&seen[i]).is_some_and(|ds| ds.iter().any(|&d| {
+                self.names[d as usize].path_tail() == Some(m) && self.sigs[d as usize].has_self && self.recv_code(d) == 0
+            })) {
+                return true;
             }
             for s in self.trait_supers.get(&seen[i]).cloned().unwrap_or_default() {
                 let s = s.split('<').next().unwrap_or(&s).trim();
@@ -18856,7 +18862,7 @@ impl Program {
             }
             i += 1;
         }
-        false
+        m == "into_iter" && seen.iter().any(|t| matches!(t.as_str(), "IntoIterator" | "Iterator") && !self.tdb.user.contains(t.as_str()))
     }
 
     /// Whether an inherent method on the pointee takes the pin itself by value.
