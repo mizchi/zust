@@ -2,6 +2,47 @@
 use zustc::{Options, Session};
 
 #[test]
+fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
+    let source = r#"
+fn compare<T>(left: &str, right: &T) -> bool
+where for<'a> &'a str: PartialEq<T>,
+{
+    left == *right
+}
+struct Text(&'static str);
+impl<T> PartialEq<T> for Text
+where for<'a> &'a str: PartialEq<T>,
+{
+    fn eq(&self, other: &T) -> bool { self.0 == *other }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let different_rhs = source.replace("compare<T>(left: &str, right: &T)", "compare<T, U>(left: &str, right: &U)");
+    let diagnostics = check(&different_rhs);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    let static_only = source.replace("for<'a> &'a str: PartialEq<T>", "&'static str: PartialEq<T>");
+    let diagnostics = check(&static_only);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("lifetime")), "{diagnostics:?}");
+
+    let through_alias = source.replace("&'a str: PartialEq<T>", "TextRef<'a>: PartialEq<T>");
+    let universal_alias = format!("type TextRef<'a> = &'a str;\n{through_alias}");
+    let diagnostics = check(&universal_alias);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let static_alias = format!("type TextRef<'a> = &'static str;\n{through_alias}");
+    let diagnostics = check(&static_alias);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("lifetime")), "{diagnostics:?}");
+
+    for operator in ["==", "!="] {
+        let const_comparison = source.replace("fn compare", "const fn compare").replace("left == *right", &format!("left {operator} *right"));
+        let diagnostics = check(&const_comparison);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0015")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;
