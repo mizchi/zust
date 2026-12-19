@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797649943145,
+  "lastUpdate": 1797649951875,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -548098,6 +548098,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/71d95c5f4795922a85fea7064c5d76df4ff5f4d6"
         },
         "date": 1797648126953,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3f20c8ffc612ce59e882be41f39c22f65aa90d26",
+          "message": "Unify closure and opaque future branches in conditionals (#2129)",
+          "timestamp": "2026-12-19T11:46:25+09:00",
+          "tree_id": "2bfaab96219d7a8ec9a519be6fea50ebf7b8fe08",
+          "url": "https://github.com/mizchi/zust/commit/3f20c8ffc612ce59e882be41f39c22f65aa90d26"
+        },
+        "date": 1797649950580,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
