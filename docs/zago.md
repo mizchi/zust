@@ -33,6 +33,9 @@ Options:
   - `zago run` runs it as cargo does: with the program in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`, split on
     white space, then the module and the arguments. In this repository the runner is `node tests/wasm/run.mjs`.
   - Build scripts are still built for the host and run on it.
+- `-p` / `--package <name>` (also `<name>@<version>`, repeatable): the workspace members a command works on, in
+  place of the default selection (below), with the features that they turn on, as cargo's `-p`. `--workspace`
+  (`--all`) selects every member. A name that only a dependency has is an error: zago builds members only.
 - `--bin <name>`, `-j <n>`, `--time` (zustc's timings), `--no-cache`.
 - `--build-script-compiler auto|zustc|rustc`: what compiles build scripts (below). `auto`, the default, tries zustc
   and falls back to rustc.
@@ -42,7 +45,8 @@ Options:
   `exe=<name>`. Each crate's cfgs from its build script and its environment for `env!` (`CARGO_PKG_*`, `OUT_DIR`)
   are there too (`cfg=`, `env=`), and its renamed dependencies (`extern=common=crypto_common`).
 - `--filter-platform <triple>` (metadata).
-- `--locked`, `--offline`, `--frozen` are accepted. zago always uses Cargo.lock as it is and never downloads.
+- `--locked`, `--frozen`: a Cargo.lock that needs an update (below) is an error, as in cargo. `--offline` is
+  accepted: zago never downloads.
 
 Output goes to `target/zust/[<triple>/]<profile>/` (`CARGO_TARGET_DIR` moves `target`), apart from cargo's own
 output. A binary is `target/zust/debug/<name>`.
@@ -67,7 +71,10 @@ output. A binary is `target/zust/debug/<name>`.
       `default-run` apply to that selection.
   - The TOML parser is zago's own (`crates/zago/src/toml.rs`).
 - **Cargo.lock** (versions 1 to 4). zago has no resolver yet, so the versions are the lock's. Without a lock, zago
-  says to run `cargo generate-lockfile`.
+  says to run `cargo generate-lockfile`. A dependency just added to a member's (or a path package's) manifest that
+  the lock lists no edge for takes the newest package of the lock that fits it, as cargo does offline, and zago
+  writes the edge into Cargo.lock as cargo would (unless `--locked`). A dependency the lock has no package for still
+  needs `cargo update`.
 - **Sources.**
   - Workspace members and path dependencies.
   - crates.io packages in `$CARGO_HOME/registry/src`, where `cargo fetch` puts them.
@@ -432,7 +439,8 @@ zago test --lib parse -- --include-ignored
   `node tests/wasm/run.mjs`). A module starts no child process, so a `#[should_panic]` test runs in its module and the
   runner checks its exit code (101) and panic message. An arithmetic check traps there without a message, so
   `expected` cannot match it.
-- Not yet: doc tests and benchmarks.
+- Not yet: doc tests and benchmarks. Where a selected library has code blocks in its docs, `zago test` says that
+  their doc tests were not run (`note: ... zago does not run doc tests yet`).
 
 ## Not yet (mizchi/zust#28)
 
