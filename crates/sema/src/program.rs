@@ -2346,6 +2346,8 @@ pub struct ClosureDef {
     pub fake_reads: Vec<String>,
     /// ClosureSyn::param_caps
     pub param_caps: Vec<u64>,
+    /// ClosureSyn::ignored_inputs
+    pub ignored_inputs: u64,
 }
 
 impl ClosureDef {
@@ -6255,6 +6257,18 @@ impl Program {
                     ),
                     None => None,
                 };
+                let mut ignored_inputs = c.ignored_inputs;
+                if ignored_inputs != 0 {
+                    for (index, ty) in c.sig.params.iter().skip(1).take(u64::BITS as usize).enumerate() {
+                        let bit = 1 << index;
+                        if ignored_inputs & bit != 0
+                            && let TySyn::Ref(_, referent) = ty
+                            && !p.closure_annotation_regions_are_elided(referent, &gnames, 0)
+                        {
+                            ignored_inputs &= !bit;
+                        }
+                    }
+                }
                 p.closures.insert(
                     fid,
                     ClosureDef {
@@ -6272,6 +6286,7 @@ impl Program {
                         fake_reads: c.fake_reads.clone(),
                         mutated: c.mutated.clone(),
                         param_caps: c.param_caps.clone(),
+                        ignored_inputs,
                     },
                 );
                 p.closure_by.insert((first, k as u32), fid);
@@ -15292,6 +15307,27 @@ impl Program {
                 _ => self.types_without_lifetimes(ty, 0),
             }
         }).then_some(ret)
+    }
+
+    /// Check that an annotation exposes every region in its written type.
+    /// The summary has already checked that the exposed regions are elided.
+    fn closure_annotation_regions_are_elided(&self, ty: &TySyn, generics: &[&str], depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let recurse = |ty: &TySyn| self.closure_annotation_regions_are_elided(ty, generics, depth + 1);
+        let nominal = |name: &str, arity| {
+            !generics.contains(&name) && !self.aliases.contains_key(name)
+                && self.struct_index.get(name).is_some_and(|&id| self.structs[id as usize].generics.len() == arity)
+        };
+        match ty {
+            TySyn::Prim(_) | TySyn::Str | TySyn::ConstExpr(_) => true,
+            TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) => recurse(inner),
+            TySyn::Tuple(elements) => elements.iter().all(recurse),
+            TySyn::Named(name) => nominal(name, 0),
+            TySyn::App(name, args) => nominal(name, args.len()) && args.iter().all(recurse),
+            _ => false,
+        }
     }
 
     pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
