@@ -9187,7 +9187,9 @@ impl Cx<'_> {
     #[cold]
     fn conditional_variant_call(&mut self, function: &Expr, args: &[Expr], expected: Option<Ty>) -> Option<R<V>> {
         let Ty::Struct(sid) = expected? else { return None };
-        if self.prog.has_param(Ty::Struct(sid)) {
+        // (the tag is stored at 0 below: not an Option whose None is in its payload)
+        let sd = &self.prog.structs[sid as usize];
+        if self.prog.has_param(Ty::Struct(sid)) || sd.nullable_fn_pointer || sd.niche.is_some() {
             return None;
         }
         let Expr::If(condition, first, Some(second)) = function else { return None };

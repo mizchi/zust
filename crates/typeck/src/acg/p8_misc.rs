@@ -1141,7 +1141,12 @@ impl Cx<'_> {
                 }
             }
             Ty::Struct(sid) => {
-                if let Some(vi) = self.prog.structs[self.prog.base_of(sid) as usize].default_variant {
+                // (zeros are the variant of discriminant 0, but not in an Option whose None is a niche's value: zeros
+                // are a Some there)
+                let sd = &self.prog.structs[sid as usize];
+                let vi = self.prog.structs[self.prog.base_of(sid) as usize].default_variant
+                    .or_else(|| sd.niche.and_then(|_| sd.variants.iter().position(|v| v.discr == 0)));
+                if let Some(vi) = vi {
                     self.store_tag(dst, sid, vi);
                 }
             }

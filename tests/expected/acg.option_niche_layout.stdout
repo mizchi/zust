@@ -1,0 +1,53 @@
+8 8 8
+1 4 1 1
+1 1 1
+4 2 12
+3 2 32
+2 2
+18446744073709551615 2
+true
+Some(LevelFilter(Some(Level(Info))))
+LevelFilter(None) 18446744073709551615 true Some(LevelFilter(None))
+LevelFilter(Some(Level(Info))) 2 false Some(LevelFilter(Some(Level(Info))))
+LevelFilter(Some(Level(Trace))) 0 false Some(LevelFilter(Some(Level(Trace))))
+[2] [2] [255]
+[254] [0]
+[255, 255, 255, 255] [65, 0, 0, 0]
+[255] [254]
+[254] [2]
+[255, 255, 255, 255, 255, 255, 255, 255]
+None Some(true)
+[None, Some(Level(Trace)), Some(Level(Error))] Some(0) Some(2)
+[None, Some(Level(Debug)), Some(Level(Warn))] Some(Some(Level(Warn))) Some(None)
+false true
+7 true z
+Some(Pair { a: 7, b: true, c: 'z' }) None false true
+y300
+x9
+none
+[Some('a'), Some('é'), Some('z'), None] 3
+Some(Some(None)) Some(None) None
+Some(Info) None
+Trace
+Some(Trace) Some(Error)
+2
+[Some(Low), Some(Zero), Some(High)]
+None false
+Some(Address { line1: "a", line2: None, city: "c" }) true
+None false
+None None true None None
+(None, None, None, None)
+[Some(("a", true)), None, Some(("b", false))]
+Some(("a", true)) [None, None, Some(("b", false))]
+1
+yes
+none
+no
+drop two
+kept true
+drop one
+true
+true
+drop three
+end
+drop four

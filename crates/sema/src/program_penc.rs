@@ -795,7 +795,7 @@ impl PEnc for ScalarConstFn {
 
 impl PEnc for StructDef {
     fn penc(&self, w: &mut Vec<u8>) {
-        let StructDef { name, fields, size, align, deep, variants, is_enum, default_variant, tag, nullable_fn_pointer, generics, base, args, symbolic, placeholder, placeholder_of, maybe_unsized, laid } = self;
+        let StructDef { name, fields, size, align, deep, variants, is_enum, default_variant, tag, nullable_fn_pointer, niche, generics, base, args, symbolic, placeholder, placeholder_of, maybe_unsized, laid } = self;
         PEnc::penc(name, w);
         PEnc::penc(fields, w);
         PEnc::penc(size, w);
@@ -806,6 +806,7 @@ impl PEnc for StructDef {
         PEnc::penc(default_variant, w);
         PEnc::penc(tag, w);
         PEnc::penc(nullable_fn_pointer, w);
+        PEnc::penc(niche, w);
         PEnc::penc(generics, w);
         PEnc::penc(base, w);
         PEnc::penc(args, w);
@@ -816,7 +817,7 @@ impl PEnc for StructDef {
         PEnc::penc(laid, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(StructDef { name: PEnc::pdec(r)?, fields: PEnc::pdec(r)?, size: PEnc::pdec(r)?, align: PEnc::pdec(r)?, deep: PEnc::pdec(r)?, variants: PEnc::pdec(r)?, is_enum: PEnc::pdec(r)?, default_variant: PEnc::pdec(r)?, tag: PEnc::pdec(r)?, nullable_fn_pointer: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, base: PEnc::pdec(r)?, args: PEnc::pdec(r)?, symbolic: PEnc::pdec(r)?, placeholder: PEnc::pdec(r)?, placeholder_of: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)?, laid: PEnc::pdec(r)? })
+        Some(StructDef { name: PEnc::pdec(r)?, fields: PEnc::pdec(r)?, size: PEnc::pdec(r)?, align: PEnc::pdec(r)?, deep: PEnc::pdec(r)?, variants: PEnc::pdec(r)?, is_enum: PEnc::pdec(r)?, default_variant: PEnc::pdec(r)?, tag: PEnc::pdec(r)?, nullable_fn_pointer: PEnc::pdec(r)?, niche: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, base: PEnc::pdec(r)?, args: PEnc::pdec(r)?, symbolic: PEnc::pdec(r)?, placeholder: PEnc::pdec(r)?, placeholder_of: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)?, laid: PEnc::pdec(r)? })
     }
 }
 

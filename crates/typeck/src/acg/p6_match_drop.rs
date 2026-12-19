@@ -2981,7 +2981,12 @@ impl Cx<'_> {
                 }
                 let sd = &self.prog.structs[sid as usize];
                 let ok = |fs: &[(String, Ty, u32)]| fs.iter().all(|f| !self.needs_drop(f.1) || self.zeroable(f.1));
-                if sd.is_enum { sd.variants.iter().find(|v| v.discr == 0).is_some_and(|v| ok(&v.fields)) } else { ok(&sd.fields) }
+                // (zeros are None in an Option whose niche's None is 0, Some of a zeroed payload in another)
+                let zeroed = match sd.niche {
+                    Some((_, _, none)) => (none != 0) as i64,
+                    None => 0,
+                };
+                if sd.is_enum { sd.variants.iter().find(|v| v.discr == zeroed).is_some_and(|v| ok(&v.fields)) } else { ok(&sd.fields) }
             }
             _ => !self.needs_drop(t),
         }

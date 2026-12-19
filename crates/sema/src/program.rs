@@ -229,6 +229,10 @@ pub struct StructDef {
     pub tag: Ty,
     /// The standard Option of a function pointer stores None as null and Some as the pointer.
     pub nullable_fn_pointer: bool,
+    /// The standard Option of a payload with a niche (bit patterns no payload takes: outside a fieldless enum's
+    /// discriminants or an enum's tags, 2 for a bool, past char::MAX) stores None as one of them, as rustc does: (the
+    /// scalar's offset, its type as an unsigned integer, None's bits). Some is the payload alone, at offset 0
+    pub niche: Option<(u32, Ty, u128)>,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -249,6 +253,43 @@ pub struct StructDef {
     pub laid: bool,
 }
 
+/// The bits of an unsigned integer of the width.
+pub fn bits_mask(bits: u32) -> u128 {
+    if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
+}
+
+/// (none of 128 bits: the niche's value is a 64-bit constant in the code)
+fn unsigned_of_bits(bits: u32) -> Option<Ty> {
+    Some(match bits {
+        8 => Ty::U8,
+        16 => Ty::U16,
+        32 => Ty::U32,
+        64 => Ty::U64,
+        _ => return None,
+    })
+}
+
+/// How many bit patterns of a scalar of the width are outside the wrapping range start..=end.
+fn niche_available(bits: u32, start: u128, end: u128) -> u128 {
+    start.wrapping_sub(end.wrapping_add(1)) & bits_mask(bits)
+}
+
+/// The bit pattern an Option takes for None from the niche start..=end of its payload's scalar, and the range the
+/// Option's values then take: rustc's `Niche::reserve` of one value. It takes the one nearer zero as a signed
+/// integer, the lower of equals (`Option<char>`'s None is -1), but 2 past a bool's 0..=1
+fn reserve_niche(bits: u32, start: u128, end: u128) -> Option<(u128, u128, u128)> {
+    let max = bits_mask(bits);
+    if niche_available(bits, start, end) == 0 {
+        return None;
+    }
+    let (down, up) = (start.wrapping_sub(1) & max, end.wrapping_add(1) & max);
+    let magnitude = |value: u128| {
+        let shift = 128 - bits;
+        (((value << shift) as i128) >> shift).unsigned_abs()
+    };
+    Some(if (start, end) != (0, 1) && magnitude(down) <= magnitude(up) { (down, down, end) } else { (up, start, up) })
+}
+
 impl StructDef {
     fn blank(name: String, is_enum: bool) -> StructDef {
         StructDef {
@@ -262,6 +303,7 @@ impl StructDef {
             default_variant: None,
             tag: Ty::U8,
             nullable_fn_pointer: false,
+            niche: None,
             generics: vec![],
             base: None,
             args: vec![],
@@ -14648,8 +14690,13 @@ impl Program {
         } else {
             It::of_ty(ty).map(|kind| self.target_const_int(kind))
         };
+        // (a transmute of another constant, by its bytes: `const OFF_USIZE: usize = unsafe { transmute(LevelFilter::OFF) };`)
+        let transmuted = |this: &Self| match crate::ast_consteval::const_transmute_int(this, &e, ty, depth + 1)? {
+            Ok(value) => Some(Ok((value, It::of_ty(ty)))),
+            Err(e) => Some(Err(e)),
+        };
         // (its places are in its initializer's text, not the source's)
-        let (v, t) = self.eval_t(&e, depth + 1, decl).map_err(|e| {
+        let (v, t) = self.eval_t(&e, depth + 1, decl).or_else(|error| transmuted(self).unwrap_or(Err(error))).map_err(|e| {
             if e.ends_with("(E0080)") {
                 CONST_ERROR_ROOT.with(|root| {
                     if root.get() == Some(None) { root.set(Some(Some(ci))); }
@@ -19286,13 +19333,14 @@ impl Program {
                         vs.push((v.name.clone(), v.kind, fs, v.discr));
                     }
                     let tag = b.tag;
-                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer, niche) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id as usize);
-                    if d.size != size || d.align != align {
+                    if d.size != size || d.align != align || d.niche != niche {
                         changed = true;
                     }
                     d.variants = vs;
                     d.nullable_fn_pointer = nullable_fn_pointer;
+                    d.niche = niche;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -19322,14 +19370,15 @@ impl Program {
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
                         .collect();
                     let tag = b.tag;
-                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, tag);
+                    let (vs, size, align, nullable_fn_pointer, niche) = self.enum_layout(&b.name, vs, tag);
                     let d = self.structs.get_mut(id);
                     let moved = d.variants.iter().zip(&vs).any(|(a, b)| a.fields.iter().zip(&b.fields).any(|(x, y)| x.2 != y.2));
-                    if d.size != size || d.align != align || moved {
+                    if d.size != size || d.align != align || moved || d.niche != niche {
                         changed = true;
                     }
                     d.variants = vs;
                     d.nullable_fn_pointer = nullable_fn_pointer;
+                    d.niche = niche;
                     d.size = size;
                     d.align = align;
                 } else {
@@ -19721,9 +19770,10 @@ impl Program {
                         .collect();
                     vs.push((v.name.clone(), v.kind, fs, v.discr));
                 }
-                let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&b.name, vs, b.tag);
+                let (vs, size, align, nullable_fn_pointer, niche) = self.enum_layout(&b.name, vs, b.tag);
                 d.variants = vs;
                 d.nullable_fn_pointer = nullable_fn_pointer;
+                d.niche = niche;
                 d.size = size;
                 d.align = align;
             } else {
@@ -19805,33 +19855,119 @@ impl Program {
         (out, off.next_multiple_of(align), align)
     }
 
-    /// Lay out the discriminant and payload, or use the null function pointer to encode None.
+    /// Lay out the discriminant and payload, or encode None in the payload: as the null function pointer, or as a
+    /// value of the payload's niche (StructDef::niche).
     fn enum_layout(
         &self,
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32, bool) {
+    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, Ty, u128)>) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
-            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false);
+            return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false, None);
         }
         if matches!(name, "Option" | "__p_Option")
             && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
-            && let [(_, ty @ Ty::Fn(_))] = payload.as_slice()
+            && let [(_, ty)] = payload.as_slice()
             && absent == "None" && present == "Some" && empty.is_empty()
             && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
                 .is_some_and(|&item| item >= self.std_items_from)
         {
-            let (size, align) = self.size_align(*ty);
+            let ty = *ty;
+            let niche = if matches!(ty, Ty::Fn(_)) {
+                None
+            } else {
+                match self.niche_range(ty).and_then(|(offset, scalar, start, end)| {
+                    Some((offset, scalar, reserve_niche(scalar.bits(), start, end)?.0))
+                }) {
+                    Some(niche) => Some(niche),
+                    None => return self.tagged_enum_layout(name, vs, tag),
+                }
+            };
+            let (size, align) = self.size_align(ty);
             let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
                 name,
                 kind,
                 fields: fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect(),
                 discr,
             }).collect();
-            return (variants, size, align, true);
+            return (variants, size, align, niche.is_none(), niche);
         }
+        self.tagged_enum_layout(name, vs, tag)
+    }
+
+    /// The scalar in a value of type ty that has bit patterns no value takes (rustc's largest niche): its offset, its
+    /// type as an unsigned integer and the wrapping range of the bits values take. A fieldless enum's discriminant, an
+    /// enum's tag, a bool, a char, and such a scalar in a struct's field or an array's element; none in a union, a
+    /// packed struct or a cell (as std's UnsafeCell hides it)
+    pub fn niche_range(&self, ty: Ty) -> Option<(u32, Ty, u128, u128)> {
+        match ty {
+            Ty::Bool => Some((0, Ty::U8, 0, 1)),
+            Ty::Char => Some((0, Ty::U32, 0, 0x10_FFFF)),
+            Ty::Array(element, len) if len > 0 => self.niche_range(*element),
+            Ty::Struct(id) => {
+                let sd = &self.structs[id as usize];
+                if sd.symbolic || sd.placeholder.is_some() || !sd.generics.is_empty() {
+                    return None;
+                }
+                let base = self.base_of(id);
+                let base_name = self.structs[base as usize].name.as_str();
+                if self.unions.contains(base_name) || self.packed.contains_key(base_name) {
+                    return None;
+                }
+                let std_name = zust_syntax::prelude::unrenamed(base_name);
+                if self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && (std_name.starts_with("Atomic") || matches!(std_name,
+                        "UnsafeCell" | "SyncUnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "OnceLock" | "LazyCell"
+                        | "LazyLock" | "Mutex" | "RwLock"))
+                {
+                    return None;
+                }
+                let fields = match sd.variants.as_slice() {
+                    _ if !sd.is_enum => &sd.fields,
+                    [] => return None,
+                    [variant] => &variant.fields,
+                    variants => {
+                        if let Some((offset, scalar, _)) = sd.niche {
+                            let payload = variants.iter().find(|variant| !variant.fields.is_empty())?.fields[0].1;
+                            let (_, _, start, end) = self.niche_range(payload)?;
+                            let (_, start, end) = reserve_niche(scalar.bits(), start, end)?;
+                            return Some((offset, scalar, start, end));
+                        }
+                        if sd.nullable_fn_pointer {
+                            return None;
+                        }
+                        let scalar = unsigned_of_bits(sd.tag.bits())?;
+                        let mask = bits_mask(scalar.bits());
+                        let min = variants.iter().map(|variant| variant.discr).min()?;
+                        let max = variants.iter().map(|variant| variant.discr).max()?;
+                        // (as rustc: the discriminants' range as the tag's bits, wrapping when the least is negative)
+                        return Some((0, scalar, min as i128 as u128 & mask, max as i128 as u128 & mask));
+                    }
+                };
+                // (rustc takes the field with the most values to spare, the first in memory of equals)
+                fields
+                    .iter()
+                    .filter_map(|&(_, field, offset)| {
+                        let (inner, scalar, start, end) = self.niche_range(field)?;
+                        Some((offset + inner, scalar, start, end))
+                    })
+                    .filter(|&(_, scalar, start, end)| niche_available(scalar.bits(), start, end) > 0)
+                    .max_by_key(|&(offset, scalar, start, end)| {
+                        (niche_available(scalar.bits(), start, end), std::cmp::Reverse(offset))
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    fn tagged_enum_layout(
+        &self,
+        name: &str,
+        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
+        tag: Ty,
+    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, Ty, u128)>) {
         let tag_size = tag.bits() / 8;
         // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
         // struct of the tag and its fields, the enum as their union)
@@ -19846,7 +19982,7 @@ impl Program {
                 align = align.max(al);
                 out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
             }
-            return (out, size.next_multiple_of(align), align, false);
+            return (out, size.next_multiple_of(align), align, false, None);
         }
         let mut laid = vec![];
         let (mut pmax, mut palign) = (0u32, 1u32);
@@ -19868,7 +20004,7 @@ impl Program {
                 discr,
             })
             .collect();
-        (out, (poff + pmax).next_multiple_of(align), align, false)
+        (out, (poff + pmax).next_multiple_of(align), align, false, None)
     }
 
     /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
@@ -23003,11 +23139,12 @@ impl Program {
                         })
                         .collect();
                 } else {
-                    let (vs, size, align, nullable_fn_pointer) = self.enum_layout(&sdefs[id].1, rv, tag);
+                    let (vs, size, align, nullable_fn_pointer, niche) = self.enum_layout(&sdefs[id].1, rv, tag);
                     let sd = self.structs.get_mut(id);
                     sd.tag = tag;
                     sd.variants = vs;
                     sd.nullable_fn_pointer = nullable_fn_pointer;
+                    sd.niche = niche;
                     sd.size = size;
                     sd.align = align;
                 }
