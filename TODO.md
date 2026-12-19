@@ -377,13 +377,15 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 - `tests/selfhost.sh` runs the `link`, `minclif` and `enc` steps, in CI. The steps that compiled slices of the syntax
   crate are gone (its modules depend on one another now); self-hosting the whole syntax crate as one step is #1604.
   The `enc` step's own `main` stops at `"x".into()` in a struct literal with `..Default::default()`.
-- `tests/selfhost_compiler.sh` (not in CI) stops at stage 1: the source `tests/selfhost/build_compiler.py` bundles is
-  incomplete. zustc stops at its first missing module (`trait_signatures`, E0583), and rustc reports 69 errors on main
-  `4bd786b`. The bundle leaves out modules the compiler uses now (`lit`, `macro_text`, `prelude_names`, `target`,
-  `store`, `const_pointer`, the files of `worker`, `unused` and `trait_signatures`) and the crates memchr and
-  unicode_ident, and its proc_macro2 stub lacks `set_span` and `FromStr`. Restoring it is the first step of
-  [#686](https://github.com/mizchi/zust/issues/686). The Self-host workflow runs `tests/selfhost_minclif.sh` on
-  compiler changes.
+- `tests/selfhost_compiler.sh` (not in CI) stops at stage 1. rustc builds the bundle `tests/selfhost/build_compiler.py`
+  writes (about 278k lines), but the Cargo-built zustc stops at a false E0434 on a bare `None` in a fn nested in another
+  fn (`crates/core/src/session/const_argument_types.rs:274` first, then each such `None` after it). Past those (every
+  bare `None` written `Option::None`, as an experiment), `zustc check` stops after about 13 minutes at
+  [#2257](https://github.com/mizchi/zust/issues/2257) (`rsplit([':', ' '])`), and
+  [#2253](https://github.com/mizchi/zust/issues/2253) (`zip(..).rev()` in `Recorder::is_stack_addr`) is next. These are
+  the next steps of [#686](https://github.com/mizchi/zust/issues/686). The bundle's top-level modules are still
+  listed by hand: a module the sources add at the top of a crate has to be added to `parts` there. The Self-host
+  workflow runs `tests/selfhost_minclif.sh` on compiler changes.
 - `bench/rust_ui.py --check` checks nothing without `--baseline`: it exits 0 whatever passes. CI runs
   `python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check`, which compares test by test and against
   `bench/rust_ui_ratchet.txt`; run that locally before pushing a change to the compiler.

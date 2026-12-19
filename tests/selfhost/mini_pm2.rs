@@ -1,4 +1,4 @@
-// A stand-in for proc_macro2 (only the part src/macros.rs uses): lexes a string into a token tree.
+// A stand-in for proc_macro2 (the part zustc's sources use: macros.rs, pm.rs, lit.rs and a few more): lexes a string into a token tree.
 // Positions (byte_range / line, column) are positions within the given string. Comments are skipped (doc comments too).
 // Both the rustc version and the zustc version use this, so their outputs can be compared even where details differ from the real proc_macro2.
 pub mod proc_macro2 {
@@ -41,6 +41,10 @@ pub mod proc_macro2 {
         }
         pub fn start(&self) -> LineColumn {
             LineColumn { line: self.line, column: self.column }
+        }
+        // (approximate: the stub keeps no end position; right for a span on one line)
+        pub fn end(&self) -> LineColumn {
+            LineColumn { line: self.line, column: self.column + (self.hi - self.lo) }
         }
     }
 
@@ -113,6 +117,41 @@ pub mod proc_macro2 {
         pub fn span(&self) -> Span {
             self.span
         }
+        pub fn set_span(&mut self, span: Span) {
+            self.span = span;
+        }
+        // (a literal's text with Rust's escapes; proc_macro2 may choose other escapes for the same value)
+        pub fn string(s: &str) -> Literal {
+            Literal { text: format!("{:?}", s), span: Span::call_site() }
+        }
+        pub fn byte_string(b: &[u8]) -> Literal {
+            let mut t = String::from("b\"");
+            for &c in b {
+                t.push_str(&std::ascii::escape_default(c).to_string());
+            }
+            t.push('"');
+            Literal { text: t, span: Span::call_site() }
+        }
+        pub fn c_string(c: &std::ffi::CStr) -> Literal {
+            let mut t = String::from("c\"");
+            for &b in c.to_bytes() {
+                t.push_str(&std::ascii::escape_default(b).to_string());
+            }
+            t.push('"');
+            Literal { text: t, span: Span::call_site() }
+        }
+    }
+
+    impl std::str::FromStr for Literal {
+        type Err = LexError;
+        fn from_str(s: &str) -> Result<Literal, LexError> {
+            let ts = TokenStream::from_str(s)?;
+            let mut it = ts.toks.into_iter();
+            match (it.next(), it.next()) {
+                (Some(TokenTree::Literal(l)), None) => Ok(l),
+                _ => Err(LexError { msg: format!("not a literal: {s}") }),
+            }
+        }
     }
 
     impl fmt::Display for Literal {
@@ -140,6 +179,9 @@ pub mod proc_macro2 {
         }
         pub fn span(&self) -> Span {
             self.span
+        }
+        pub fn set_span(&mut self, span: Span) {
+            self.span = span;
         }
     }
 
@@ -215,6 +257,23 @@ pub mod proc_macro2 {
     #[derive(Debug)]
     pub struct LexError {
         msg: String,
+    }
+
+    impl LexError {
+        // (the stub keeps no position for an error)
+        pub fn span(&self) -> Span {
+            Span::call_site()
+        }
+    }
+
+    // (`s.parse::<TokenStream>()`; the same as the inherent `TokenStream::from_str`, written out so that neither calls
+    // the other)
+    impl std::str::FromStr for TokenStream {
+        type Err = LexError;
+        fn from_str(s: &str) -> Result<TokenStream, LexError> {
+            let mut lx = Lexer { b: s.as_bytes(), s: s, i: 0, line: 1, line_start: 0, cc: (0, 0, 0) };
+            lx.stream(None)
+        }
     }
 
     impl fmt::Display for LexError {
