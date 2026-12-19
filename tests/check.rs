@@ -8169,12 +8169,29 @@ pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i
 #[test]
 fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
     let unimported = r#"fn main() { let _ = Borrow::<u32>::borrow(&7u32); }"#;
-    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
-    let diagnostics = check(unimported);
-    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{diagnostics:?}");
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    let mut check = |src: &str| session.check(src);
+    for import in [
+        "use std::borrow::Borrow;",
+        "use core::borrow::{self, Borrow};",
+        "use std::borrow::*;",
+        "use std::borrow::Borrow as r#Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::*;",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.is_empty(), "{import}: {diagnostics:?}");
+    }
+    for import in ["", "use std::borrow::Borrow as _;", "use std::borrow::Borrow as Alias;",
+        "fn elsewhere() { use std::borrow::Borrow; }",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{import}: {diagnostics:?}");
+    }
 
-    let imported = format!("use std::borrow::Borrow;\n{unimported}");
-    let diagnostics = check(&imported);
+    let method = r#"use std::borrow::Borrow as _; fn main() { let _: &u32 = 7u32.borrow(); }"#;
+    let diagnostics = check(method);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
     let qualified = unimported.replace("Borrow", "std::borrow::Borrow");

@@ -10147,8 +10147,13 @@ impl Cx<'_> {
             && owner.name == "Borrow" && method.name == "borrow" && method.args.is_empty()
             && let [GArg::Ty(target)] = owner.args.as_slice()
             && match prefix {
-                [] => !path.global && self.prog.borrow_imported
-                    && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")),
+                [] => {
+                    let (line, column) = self.origin.diagnostic_pos(path.pos);
+                    let at = self.prog.trait_import_position(line, column.saturating_sub(1));
+                    !path.global && self.prog.borrow_name_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                        .is_some_and(|(_, _, imports)| !imports.is_empty())
+                        && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
+                }
                 [root, module] => matches!(root.name.as_str(), "core" | "std") && root.args.is_empty()
                     && module.name == "borrow" && module.args.is_empty(),
                 _ => false,

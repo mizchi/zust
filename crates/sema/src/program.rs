@@ -1321,6 +1321,8 @@ pub struct Program {
     pub borrow_imported: bool,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
+    /// Source scopes that bind the standard trait under the name `Borrow`.
+    pub borrow_name_scopes: Vec<crate::lexer::TraitScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -4286,6 +4288,7 @@ impl Program {
             op_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
+            borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             impld_traits: FxSet::default(),
