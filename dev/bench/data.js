@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797704541576,
+  "lastUpdate": 1797704550645,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -558115,6 +558115,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/35cbb5232f32f6d681b60b3deaa96686b5f3daae"
         },
         "date": 1797701972117,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2220,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1696,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1fceb8720e8409a28c3cd676c632bffb0bcd634f",
+          "message": "Check method bounds before requiring a mutable capture (#2150)\n\n* Check blanket method obligations before capturing mutably\n\n* Prove default method bounds once for mutable captures\n\n* Specialize default method bounds checks for capture analysis\n\n* Use recorded Clone and Copy bounds in default method proofs\n\n* Reduce allocations when checking build stamps\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-20T03:00:24+09:00",
+          "tree_id": "2aa54ca05889194192513a66dd4342da022612d8",
+          "url": "https://github.com/mizchi/zust/commit/1fceb8720e8409a28c3cd676c632bffb0bcd634f"
+        },
+        "date": 1797704549059,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
