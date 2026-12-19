@@ -891,6 +891,55 @@ fn invoke(f: UnsafeCallback) -> u8 { unsafe { f() } }
 }
 
 #[test]
+fn an_ignored_future_parameter_still_checks_fixed_regions() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+struct Request<'a>(&'a u8);
+struct Lazy<F>(F);
+fn lazy<F, R>(callback: F) -> Lazy<F> where F: FnOnce(&mut Request<'_>) -> R {
+    Lazy(callback)
+}
+impl<F, R> Future for Lazy<F> where F: FnOnce(&mut Request<'_>) -> R {
+    type Output = R;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<R> { unreachable!() }
+}
+
+trait Apply<Input> { type Output; }
+impl<F, Input, Output> Apply<Input> for F where F: FnOnce(Input) -> Output {
+    type Output = Output;
+}
+struct Mapped<Source, F>(Source, F);
+impl<Source: Future, F, R> Future for Mapped<Source, F>
+where F: Apply<Source::Output, Output = R>,
+{
+    type Output = R;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<R> { unreachable!() }
+}
+fn result<F: Future>(_: F) -> F::Output { unreachable!() }
+
+type Fixed = Request<'static>;
+
+impl Request<'static> {
+    fn run() {
+        let value = result(Mapped(lazy(|_: &mut PARAMETER| 2u8), |x: u8| x * 10));
+        println!("{value}");
+    }
+}
+fn main() { Request::run(); }
+"#;
+    let check = |ty| Session::new(Options { jobs: 1, ..Options::default() }).check(&source.replace("PARAMETER", ty));
+    let diagnostics = check("Request<'_>");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for ty in ["Request<'static>", "Fixed", "Self"] {
+        let diagnostics = check(ty);
+        assert!(!diagnostics.is_empty(), "accepted {ty}");
+    }
+}
+
+#[test]
 fn callable_impl_inference_requires_the_future_bounds() {
     let source = include_str!("acg/callable_impl_arguments.rs");
     let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
@@ -8236,6 +8285,40 @@ pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i
 }
 
 #[test]
+fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
+    let unimported = r#"fn main() { let _ = Borrow::<u32>::borrow(&7u32); }"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    let mut check = |src: &str| session.check(src);
+    for import in [
+        "use std::borrow::Borrow;",
+        "use core::borrow::{self, Borrow};",
+        "use std::borrow::*;",
+        "use std::borrow::Borrow as r#Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::*;",
+        "mod traits { pub use core::borrow::Borrow as r#temporary; } use traits::r#temporary as Borrow;",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.is_empty(), "{import}: {diagnostics:?}");
+    }
+    for import in ["", "use std::borrow::Borrow as _;", "use std::borrow::Borrow as Alias;",
+        "fn elsewhere() { use std::borrow::Borrow; }",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{import}: {diagnostics:?}");
+    }
+
+    let method = r#"use std::borrow::Borrow as _; fn main() { let _: &u32 = 7u32.borrow(); }"#;
+    let diagnostics = check(method);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let qualified = unimported.replace("Borrow", "std::borrow::Borrow");
+    let diagnostics = check(&qualified);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
@@ -11008,6 +11091,61 @@ fn main() {}
     let errors = Session::new(Options::default()).check(source);
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert!(errors.iter().all(|error| error.msg.contains("E0515")), "{errors:?}");
+}
+
+#[test]
+fn a_pin_receiver_bound_does_not_hide_an_unpinned_extension_method() {
+    let source = r#"
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+pub trait Stream { type Item; fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>; }
+
+macro_rules! ready {
+    ($e:expr) => {
+        match $e {
+            Poll::Ready(value) => value,
+            Poll::Pending => return Poll::Pending,
+        }
+    };
+}
+
+pub trait StreamExt: Stream {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>
+    where
+        Self: Unpin,
+    {
+        Stream::poll_next(Pin::new(self), cx)
+    }
+}
+impl<S: Stream + ?Sized> StreamExt for S {}
+
+pub struct TryNextFuture<'a, S: ?Sized> {
+    stream: &'a mut S,
+}
+
+impl<S: Unpin + ?Sized> Unpin for TryNextFuture<'_, S> {}
+
+impl<T, E, S> Future for TryNextFuture<'_, S>
+where
+    S: Stream<Item = Result<T, E>> + Unpin + ?Sized,
+{
+    type Output = Result<Option<T>, E>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = ready!(self.stream.poll_next(cx));
+        Poll::Ready(res.transpose())
+    }
+}
+
+pub fn next<S: Stream + ?Sized>(stream: &mut S) -> TryNextFuture<'_, S> {
+    TryNextFuture { stream }
+}
+
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

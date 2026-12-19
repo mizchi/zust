@@ -96,13 +96,13 @@ impl Graph {
                 None => (spec.as_str(), None),
             };
             let found: Vec<usize> = self.members.iter().copied()
-                .filter(|&m| self.pkgs[m].m.name == name && version.is_none_or(|v| self.pkgs[m].m.version == v))
+                .filter(|&m| self.pkgs[m].m.name == name && version.is_none_or(|v| spec_version_matches(v, &self.pkgs[m].m.version)))
                 .collect();
             if found.is_empty() {
                 // (cargo's `-p` also takes a dependency of the workspace, built alone: zago builds members only. A
                 //  member's name with another version is no match at all, as in cargo)
                 let dependency = (0..self.pkgs.len()).any(|i| {
-                    !self.members.contains(&i) && self.pkgs[i].m.name == name && version.is_none_or(|v| self.pkgs[i].m.version == v)
+                    !self.members.contains(&i) && self.pkgs[i].m.name == name && version.is_none_or(|v| spec_version_matches(v, &self.pkgs[i].m.version))
                 });
                 return Err(if dependency {
                     format!("`-p {spec}`: zago builds the workspace's members only, and `{name}` is a dependency")
@@ -119,6 +119,12 @@ impl Graph {
         Arc::get_mut(&mut self.0).ok_or("the package graph is in use")?.packages = sel;
         Ok(())
     }
+}
+
+/// Whether the version of a `-p name@version` takes a package's version: the whole version, or (as cargo's partial
+/// version) its first components, `0.2` for `0.2.0` but not `0.20.0`. A pre-release or build is matched whole
+fn spec_version_matches(spec: &str, version: &str) -> bool {
+    spec == version || !spec.contains(['-', '+']) && version.strip_prefix(spec).is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The manifest to start from: the given one, or the nearest Cargo.toml from the current directory up
@@ -322,7 +328,9 @@ pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
             let fits = pick(&lock, &ldeps, d, path_version.as_deref()).or_else(|| {
                 // (a path package's dependency its lock entry does not list yet: cargo locks every dependency of a
                 //  path package but the dev-dependencies of one outside the workspace)
-                let editable = g.pkgs[k].source.is_none() && !(d.kind == DepKind::Dev && !g.pkgs[k].member);
+                // (a path whose manifest did not load names no package: not the locked one of its name)
+                let editable = g.pkgs[k].source.is_none() && !(d.kind == DepKind::Dev && !g.pkgs[k].member)
+                    && (d.path.is_none() || path_version.is_some());
                 let t = pick_newest(&lock, d, path_version.as_deref()).filter(|_| editable)?;
                 added.push((li, t));
                 Some(t)
@@ -614,7 +622,9 @@ pub fn features(g: &Graph, o: &Opts) -> Resolved {
 impl St<'_> {
     fn edge_ok(&self, n: Node, e: &Edge) -> bool {
         let d = self.g.decl(n.0, e);
-        if d.kind == DepKind::Dev && !(self.o.dev && self.g.pkgs[n.0].member) {
+        // (the dev-dependencies of the members tested: not of another member, whose tests are not built)
+        let tested = self.g.pkgs[n.0].member && self.o.only.as_ref().is_none_or(|only| only.contains(&n.0));
+        if d.kind == DepKind::Dev && !(self.o.dev && tested) {
             return false;
         }
         let Some(p) = &d.platform else { return true };
@@ -778,6 +788,23 @@ mod tests {
             let f = dir.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, text).unwrap();
+        }
+    }
+
+    /// `-p name@version`: the whole version, or its first components (not `0.2` for `0.20.0`), and a pre-release whole
+    #[test]
+    fn package_spec_versions() {
+        for (spec, version, takes) in [
+            ("0.2.0", "0.2.0", true),
+            ("0.2", "0.2.0", true),
+            ("0", "0.2.0", true),
+            ("0.2", "0.20.0", false),
+            ("0.2.1", "0.2.0", false),
+            ("1.0.0-alpha", "1.0.0-alpha", true),
+            ("1.0.0-al", "1.0.0-alpha", false),
+            ("1.0", "1.0.0-alpha", true),
+        ] {
+            assert_eq!(spec_version_matches(spec, version), takes, "{spec} against {version}");
         }
     }
 

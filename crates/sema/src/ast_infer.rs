@@ -389,10 +389,18 @@ enum IntoSource {
     IteratorItem(u32),
 }
 
+struct PendingClosure {
+    site: *const Expr,
+    parameters: Vec<u32>,
+    result: u32,
+    adt_start: u32,
+    captures: Box<[(String, u32)]>,
+}
+
 struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
-    pending: Vec<(*const Expr, Vec<u32>, u32)>,
+    pending: Vec<PendingClosure>,
     /// The tail expression required to satisfy this function's opaque bounds.
     opaque_tail: Option<(*const Expr, u32)>,
     opaque_receiver: Option<Box<OpaqueReceiver>>,
@@ -2584,12 +2592,28 @@ impl Inf<'_> {
 
     fn finish_closures(&mut self, mark: usize) {
         while self.pending.len() > mark {
-            let (c, vs, rv) = self.pending.remove(mark);
+            let pending = self.pending.remove(mark);
+            // A block argument can leave its scope before an enclosing call
+            // supplies the closure's parameter types.
+            let captures = if let Some((id, variables, _, _)) = self.clo_info.get(&pending.adt_start) {
+                self.prog.closures[id].captures.iter().zip(variables).filter_map(|(name, &variable)| {
+                    (self.lookup(name) != Some(variable)).then(|| (name.clone(), variable))
+                }).collect()
+            } else {
+                pending.captures.into_vec()
+            };
+            let restore_scope = !captures.is_empty();
+            if restore_scope {
+                self.scopes.push(captures);
+            }
             let saved = std::mem::take(&mut self.defer);
-            // SAFETY: c は推論の間生きている構文木の中を指す
-            let c = unsafe { &*c };
-            self.closure_body(c, &vs, rv);
+            // SAFETY: the inference owns or borrows the expression until pending work is done.
+            let closure = unsafe { &*pending.site };
+            self.closure_body(closure, &pending.parameters, pending.result);
             self.defer = saved;
+            if restore_scope {
+                self.scopes.pop();
+            }
         }
     }
 
@@ -6634,6 +6658,7 @@ impl Inf<'_> {
                 self.clo_ctx = Some((r, m));
             }
         }
+        let mut captures_registered = false;
         let k = self.clo_keys.as_ref().and_then(|ks| ks.get(&format!("@{}", c as *const Expr as usize)).or_else(|| ks.get(&ast_closure::closure_key(c))).copied());
         if let (Some((root, _)), Some(k)) = (&self.clo_ctx, k) {
             if let Some(&fid) = self.prog.closure_by.get(&(*root, k)) {
@@ -6642,6 +6667,7 @@ impl Inf<'_> {
                     let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
+                        captures_registered = true;
                     }
                 }
             }
@@ -6653,7 +6679,15 @@ impl Inf<'_> {
             self.lets.push((c as *const Expr as usize, rv));
         }
         if self.defer > 0 {
-            self.pending.push((c as *const Expr, vs, rv));
+            let captures = if captures_registered {
+                Box::default()
+            } else {
+                ast_closure::free_vars(c).into_iter().filter_map(|name| {
+                    let variable = self.lookup(&name)?;
+                    Some((name, variable))
+                }).collect()
+            };
+            self.pending.push(PendingClosure { site: c, parameters: vs, result: rv, adt_start: st, captures });
         } else {
             self.closure_body(c, &vs, rv);
         }
@@ -7732,6 +7766,24 @@ impl Inf<'_> {
         })
     }
 
+    /// Whether the target of a std Rc / Arc receiver (variable rv) is a float, or a float literal's: such an Rc is
+    /// not Ord, so its `max` / `min` / `clamp` are the float's own, through the deref
+    fn rc_target_float(&mut self, rv: u32) -> bool {
+        let root = self.find(rv);
+        let target = match self.shape[root as usize] {
+            Some(Shape::Adt(_, start, len)) if len >= 1 => Some(self.adt_vars_of(start, 1)[0]),
+            _ => None,
+        };
+        match target {
+            Some(v) => {
+                let r = self.find(v);
+                self.float_lit[r as usize] || self.resolve(v).is_some_and(|t| t.is_float())
+            }
+            None => matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(sid)))
+                if self.prog.structs[sid as usize].args.first().is_some_and(|t| t.is_float())),
+        }
+    }
+
     fn written_receiver_arguments(&self, template: Ty, receiver: Ty, count: usize) -> Option<Vec<Ty>> {
         let prog = self.prog;
         // Matching two identical types does not bind the type parameters inside
@@ -8099,6 +8151,11 @@ impl Inf<'_> {
                 if self.prog.self_method(sid, n).is_some() {
                     break;
                 }
+                // (std's Rc / Arc's `clamp` is Ord's, at the pointer's step, `rc.clamp(Rc::new(1), Rc::new(9))`: not the
+                // target number's, unless the target is a float, which is not Ord)
+                if n == "clamp" && self.prog.is_prelude_rc(self.prog.base_of(sid)) && !self.rc_target_float(rv) {
+                    break;
+                }
                 let Some(did) = self.prog.method(sid, "deref") else { break };
                 let d = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(d);
@@ -8227,8 +8284,43 @@ impl Inf<'_> {
         let mut callee = sid.and_then(|sid| {
             prog.self_method_at(sid, n, wrap).map(|id| {
                 io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
-            }).or_else(|| default_method(sid))
+            }).map(|id| {
+                // (an inherent method, or a trait impl's, is first only at its own step of the probe: a default method
+                // of a trait of the program's in scope at an earlier one is the call's, as the lowering takes it
+                // (method_call_inner))
+                if prog.sigs[id as usize].trait_of.is_some() || self.named_trait.is_some() {
+                    return id;
+                }
+                prog.earlier_step_default(sid, n, id, wrap).filter(|&d| {
+                    prog.sigs[d as usize].trait_of.as_deref().is_none_or(|tr| prog.struct_trait_named(tr.split('<').next().unwrap_or(tr).trim()))
+                }).unwrap_or(id)
+            }).or_else(|| {
+                // (of two traits' default methods of the name, the one at the earlier step, as for an inherent one
+                // above: T's `fn h(&self)` beside U's `fn h(&mut self)`, whichever the lookup met last)
+                // (the other trait named in the module, or both only through globs)
+                let id = default_method(sid)?;
+                if self.named_trait.is_some() || prog.sigs[id as usize].trait_of.is_none() {
+                    return Some(id);
+                }
+                let short = |d: u32| prog.sigs[d as usize].trait_of.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim());
+                prog.earlier_step_default(sid, n, id, wrap).filter(|&d| {
+                    short(d).is_none_or(|tr| {
+                        !prog.struct_trait_hidden(tr) && (prog.struct_trait_named(tr) || short(id).is_some_and(|tr| !prog.struct_trait_named(tr)))
+                    })
+                }).or(Some(id))
+            })
         });
+        // (not a method of an impl whose bounds surely fail of the receiver's instance, `impl<T: Clone> W<T>`'s `get`
+        // of a `W<N>`: the instance's own lookup, which passes over it to another impl or to none, and then to what the
+        // type derefs to, as the lowering's (Program::impl_bounds_surely_fail))
+        if let Some(id) = callee && self.named_trait.is_none()
+            && let Some(Shape::Adt(..)) = self.shape[root as usize]
+            && self.prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty())
+            && let Some(t @ Ty::Struct(inst)) = self.resolve(rv)
+            && self.prog.impl_bounds_surely_fail(id, t)
+        {
+            callee = self.prog.self_method_at(inst, n, wrap);
+        }
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
         // literal in the receiver before the literal defaults to i32.
@@ -8342,7 +8434,21 @@ impl Inf<'_> {
             // (and the program's `w.clone()` of a type with no Clone that derefs, `impl<T> Deref for Guard<T>`: rustc's
             // probe goes on to the target, whose clone it is, as the code generator's clone_call takes `(*w).clone()`)
             let clone_through = n == "clone" && args.is_empty() && self.user && self.named_trait.is_none() && self.not_clone(rv, 0);
-            if guard || clone_through || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq") {
+            // (`w.max(v)` of a type of the program's with an Ord of its own, derived or written: Ord's, at the
+            // receiver's step, not its target's (`W { val: 4 }.max(W { val: 5 })` of a `W<T>: Deref<Target = T>`))
+            let own_ord = matches!(n, "max" | "min" | "clamp")
+                && self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
+                && (self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Ord"))
+                    || self.prog.impls.contains(&(base, "Ord".to_string())));
+            // (and std's Rc / Arc, whose comparison traits are by the target's: `rc.max(Rc::new(5))` is
+            // `Rc<i32>`'s Ord::max, and `rc.lt(&other)` its PartialOrd's. A float's `max` / `min` / `clamp` go on to
+            // the float's own, as `Rc<f64>` is not Ord)
+            let own_ord = own_ord || self.prog.is_prelude_rc(base) && match n {
+                "ne" | "lt" | "le" | "gt" | "ge" => true,
+                "max" | "min" | "clamp" => !self.rc_target_float(rv),
+                _ => false,
+            };
+            if !own_ord && (guard || clone_through || !matches!(n, "clone" | "to_string" | "cmp" | "partial_cmp" | "eq")) {
                 let r = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(r);
                 let root = self.find(rv);
@@ -8417,6 +8523,15 @@ impl Inf<'_> {
             return self.adt(base, vec![r, element]);
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // (std's Rc / Arc's Ord `max` / `min`, at the pointer's step (above): the receiver's type, and the argument one
+        // of it, so a field of the result is reached through the deref, `p.max(q).tag`)
+        if callee.is_none() && tf.is_empty() && matches!(n, "max" | "min") && avs.len() == 1
+            && sid.is_some_and(|s| self.prog.is_prelude_rc(self.prog.base_of(s)))
+            && !self.rc_target_float(rv)
+        {
+            self.unify(avs[0], rv);
+            return rv;
+        }
         if self.gen_root.is_some() && !self.prog.num_trait_methods.is_empty()
             && !args.is_empty()
             && let Some(id) = callee

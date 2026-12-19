@@ -1,0 +1,23 @@
+Mutex { data: 3, poisoned: false, .. }
+Mutex { data: "<locked>", poisoned: false, .. }
+OnceCell(<uninit>)
+OnceCell(4)
+OnceLock(<uninit>)
+OnceLock("x")
+ManuallyDrop { value: 7 }
+UnsafeCell { .. }
+Sender { .. } Receiver { .. }
+JoinHandle { .. }
+Mutex { data: Some(2), poisoned: false, .. }
+S { m: Mutex { data: 1, poisoned: false, .. }, o: OnceCell(<uninit>), d: ManuallyDrop { value: "q" } }
+Mutex {
+    data: 3,
+    poisoned: false,
+    ..
+}
+0
+OnceCell(
+    9,
+) ManuallyDrop {
+    value: 1,
+}

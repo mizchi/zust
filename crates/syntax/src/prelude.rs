@@ -3114,8 +3114,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
                 continue;
             }
-            // (the program's own function `clamp(v, lo, hi)` does not add it)
-            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+            // (the program's own function `clamp(v, lo, hi)` does not add it; Ord's `Ord::clamp(x, lo, hi)` does)
+            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) && !(a >= 5 && &bytes[a as usize - 5..a as usize] == b"Ord::") {
                 continue;
             }
             // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
@@ -3466,9 +3466,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // Slice and collection accessors can produce a raw pointer for Debug formatting.
-        let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
-        if inferred_pointer || sc.has("*const") || sc.has("*mut") {
+        // (a raw pointer's `{:?}`, its address, and a fn pointer's, also of one no type the program writes names:
+        // the pointer `[foo, bar]` / `if c { foo } else { bar }` coerces both fn items to, a slice's `as_ptr()`. The
+        // helper is generic, so nothing more is built where nothing calls it)
+        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("AtomicPtr") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -3934,6 +3935,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
+    }
+    // (a raw or fn pointer's `hash`, its own or a derived Hash's of its field, where the program writes one's type or a
+    // NonNull: the helpers that write its address to the hasher)
+    if (need.contains("hash") || sc.has("Hash")) && (sc.has("*const") || sc.has("*mut") || sc.has("fn(") || need.contains("NonNull")) {
+        need.extend(["__exr_addr_hash", "__exr_addr_meta_hash"]);
     }
     if need.contains("BuildHasher") {
         need.insert("build_hasher");
@@ -4413,6 +4419,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // to_string_lossy: acg calls it on `s.as_str()` (#256). And an impl for a reference to str, `impl Foo for &str`
     // under a blanket `impl<T: Foo> Bar for T`: `s.bar()` is `(&*s).bar()`)
     if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str") || sc.has(" str {")) {
+        need.insert("as_str");
+    }
+    // (`let t: &str = s.borrow();` of a String: acg writes std's `String: Borrow<str>` as `s.as_str()`)
+    if need.contains("String") && sc.has("Borrow") && sc.has(".borrow()") {
         need.insert("as_str");
     }
     // A collect into String uses push_str when the elements are &str / String
@@ -4923,6 +4933,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
         }
     }
+    // (a subtrait of Iterator named alone, `-> impl DoubleEndedIterator<Item = u8> { 0..3 }`: its values are
+    // iterators, which the impls of Iterator give `next` and the rest)
+    if need.contains("DoubleEndedIterator") {
+        need.insert("Iterator");
+    }
+    // (`it.nth_back(n)` of the prelude's iterators, which give next_back as their own method: acg calls
+    // `__exr_nth_back(&mut it, n)`)
+    if sc.has(".nth_back") {
+        need.extend(["__exr_nth_back", "next_back", "Iterator"]);
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")
@@ -4994,6 +5014,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
+    // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
+    // the prelude holds it: an impl of Default of the prelude's own needs it)
+    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default;
+    let default_decl = cmp_impl || default_exc;
     let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
     for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {
@@ -5132,6 +5156,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
+    // (and Ord's max / min / clamp of std's Box / Rc / Arc, `b.max(c)` of two Boxes, whose Ord is by the targets')
+    if ["Box", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
+        if need.contains("max") || need.contains("min") {
+            need.extend(["__exr_max", "__exr_min"]);
+        }
+        if need.contains("clamp") {
+            need.insert("__exr_clamp");
+        }
+    }
     if cmp_impl {
         need.extend(["eq", "cmp", "partial_cmp", "__exr_eq_marker", "Ordering", "__exr_copy_marker"]);
     }
@@ -5143,6 +5176,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
         || (need.contains("max") || need.contains("min"))
             && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
+        // (or a string's, `"b".max("a")` / `s.as_str().min(t)`, which is Ord's. Not `v[i].max(x)`, mostly a number's)
+        || (need.contains("max") || need.contains("min"))
+            && (sc.has("\".max(") || sc.has("\".min(") || sc.has("str().max(") || sc.has("str().min("))
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)
@@ -5256,6 +5292,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Whether a program names an entry kind or refers to its `key` method. These checks run once for a program
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
+    let mut fmt_text: [Option<bool>; 7] = [None; 7];
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5455,6 +5492,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
                 continue;
             }
+            // (nor is an impl's member whose owner the program does not use, whatever the gates below say: asked next,
+            // as many members of common names (`fmt`, `eq`, `default`) belong to types few programs use)
+            if let ItemKind::ImplMember(h) = it.kind && owner(h as usize).is_some_and(|o| !need.contains(o)) {
+                continue;
+            }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,
             // `alloc::alloc(layout)` and the rest, which take a Layout, only with `Layout` written. Here, as the name can
             // come from another prelude item too: HashMap's own `alloc`)
@@ -5495,8 +5537,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
+                    // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
+                    && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || repeat_n_default || need.contains("__range_default")))
+                    && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
                 {
                     continue;
                 }
@@ -5634,6 +5678,33 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     }
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
                         continue;
+                    }
+                    // (the Debug impls of std's cells, locks, handles and channels, and UnsafeCell's Default: only for a
+                    // program that names the type (or makes the handle or channel), not for every program whose prelude
+                    // holds one, as a transmute's ManuallyDrop or a thread's JoinHandle)
+                    if matches!(name.as_deref(), Some("fmt" | "default")) {
+                        let (k, words): (usize, &[&str]) = match o {
+                            "ManuallyDrop" => (0, &["ManuallyDrop"]),
+                            "Mutex" => (1, &["Mutex"]),
+                            "OnceLock" => (2, &["OnceLock"]),
+                            "OnceCell" => (3, &["OnceCell"]),
+                            "UnsafeCell" => (4, &["UnsafeCell"]),
+                            "JoinHandle" => (5, &["JoinHandle", "spawn"]),
+                            "__Sndr" | "__Rcvr__" => (6, &["channel", "Sender", "Receiver"]),
+                            _ => (usize::MAX, &[]),
+                        };
+                        let fmt_impl = name.as_deref() == Some("fmt") || o == "UnsafeCell";
+                        if k != usize::MAX && fmt_impl && !*fmt_text[k].get_or_insert_with(|| words.iter().any(|w| sc.has(w))) {
+                            continue;
+                        }
+                        // (and UnsafeCell's Default only with the trait's declaration, as RefCell's: a crate that names
+                        // UnsafeCell and never Default (heapless, regex), or names Default but impls none of the
+                        // comparison traits (crossbeam-utils, tokio), has no `trait Default` in its prelude)
+                        if o == "UnsafeCell" && name.as_deref() == Some("default")
+                            && !(need.contains("Default") && (default_decl || need.contains("__range_default")))
+                        {
+                            continue;
+                        }
                     }
                     // (Rc / Arc's Default impl only with the trait's declaration (rc_default): a `default` other prelude
                     // items name, HashMap's `with_hasher(__exr_default())`, does not bring the trait)
@@ -6116,6 +6187,22 @@ fn process_child_types_come_only_by_use() {
     }
     let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
     assert!(out.contains("fn __core_set_current_dir") && out.contains("fn __core_current_dir") && !out.contains("pub struct __Child "));
+}
+
+#[cfg(test)]
+#[test]
+fn selects_debug_of_cells_and_handles_only_for_programs_that_name_them() {
+    let picked = |source: &str| select(source, &crate::lexer::split(source).unwrap());
+    // (a transmute holds its value in a ManuallyDrop and a program that formats takes `fmt`: neither is a reason for
+    // ManuallyDrop's Debug or the cells' helper)
+    let out = picked("struct S; impl std::fmt::Display for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"s\") } }\nfn main() { let x: u32 = unsafe { std::mem::transmute(1i32) }; println!(\"{} {}\", S, x); }");
+    assert!(!out.contains("struct __DbgText") && !out.contains("Debug for ManuallyDrop"));
+    let out = picked("use std::cell::OnceCell; fn main() { let c: OnceCell<u8> = OnceCell::new(); println!(\"{:?}\", c); }");
+    assert!(out.contains("impl<T: Debug> Debug for OnceCell<T>") && out.contains("struct __DbgText"));
+    let out = picked("use std::mem::ManuallyDrop; fn main() { println!(\"{:?}\", ManuallyDrop::new(7)); }");
+    assert!(out.contains("Debug for ManuallyDrop"));
+    let out = picked("fn main() { let (tx, rx) = std::sync::mpsc::channel::<u8>(); println!(\"{:?} {:?}\", tx, rx); }");
+    assert!(out.contains("Debug for __Sndr") && out.contains("Debug for __Rcvr__"));
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //! - The stamp file goes before a build that does the work and comes back only after it succeeded, so a failed or
 //!   interrupted build never leaves a stale one.
 
+use std::fmt::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -32,10 +33,10 @@ fn stamp(p: &Path) -> Option<[i128; 6]> {
     ])
 }
 
-fn show(s: Option<[i128; 6]>) -> String {
-    match s {
-        Some(a) => a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "),
-        None => "-".to_string(),
+fn write_stamp(out: &mut String, stamp: Option<[i128; 6]>) {
+    match stamp {
+        Some([dev, ino, size, mtime, ctime, mode]) => write!(out, "{dev} {ino} {size} {mtime} {ctime} {mode}").unwrap(),
+        None => out.push('-'),
     }
 }
 
@@ -47,9 +48,15 @@ pub fn key(args: &[String]) -> String {
         k.push_str(a);
         k.push('\u{1f}');
     }
-    k.push_str(&std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(n, _)| n.starts_with("ZUSTC_") || n.starts_with("ACG_") || n.starts_with("MINCLIF_") || n == "PATH")
+    if let Ok(dir) = std::env::current_dir() {
+        k.push_str(&dir.to_string_lossy());
+    }
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.as_encoded_bytes();
+            name == b"PATH" || name.starts_with(b"ZUSTC_") || name.starts_with(b"ACG_") || name.starts_with(b"MINCLIF_")
+        })
+        .map(|(name, value)| (name.into_string().unwrap(), value.into_string().unwrap()))
         .collect();
     env.sort();
     for (n, v) in env {
@@ -60,8 +67,8 @@ pub fn key(args: &[String]) -> String {
     }
     let exe = std::env::current_exe().ok();
     k.push('\u{1f}');
-    k.push_str(&show(exe.as_deref().and_then(stamp)));
-    k.replace('\n', "\u{1e}")
+    write_stamp(&mut k, exe.as_deref().and_then(stamp));
+    if k.contains('\n') { k.replace('\n', "\u{1e}") } else { k }
 }
 
 /// is the output as the stamp file says (nothing it names moved)?
@@ -71,10 +78,13 @@ pub fn fresh(file: &Path, key: &str) -> bool {
     if lines.next() != Some(HEAD) || lines.next() != Some(key) {
         return false;
     }
+    let mut expected = String::with_capacity(128);
     let mut any = false;
     for l in lines {
         let Some((st, p)) = l.split_once('\t') else { return false };
-        if show(stamp(Path::new(p))) != st {
+        expected.clear();
+        write_stamp(&mut expected, stamp(Path::new(p)));
+        if expected != st {
             return false;
         }
         any = true;
@@ -103,7 +113,7 @@ pub fn save(file: &Path, key: &str, inputs: &[PathBuf], probes: &[PathBuf], outp
                 return;
             }
         }
-        out.push_str(&show(st));
+        write_stamp(&mut out, st);
         out.push('\t');
         out.push_str(s);
         out.push('\n');

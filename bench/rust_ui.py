@@ -299,7 +299,11 @@ def run_one_inner(path, kind, tmp):
             return "pass", ""
         ds = directives(text)
         with tempfile.TemporaryDirectory(dir=tmp) as run_tmp:
-            env = dict(os.environ, RUST_TEST_TMPDIR=os.path.abspath(run_tmp))
+            # (MALLOC_ARENA_MAX: glibc's malloc gives the threads that contend for it an arena each, up to 8 per core,
+            # and each arena reserves 64 MiB of address space: on a loaded 4-core runner a test of many threads
+            # (unique-send-2.rs spawns 100) could reach LIMIT's 2 GiB, 32 arenas alone, and fail to spawn a thread
+            # with EAGAIN. 4 arenas reserve 256 MiB)
+            env = dict(os.environ, RUST_TEST_TMPDIR=os.path.abspath(run_tmp), MALLOC_ARENA_MAX="4")
             p = subprocess.run([*LIMIT, exe, *run_flags(ds)], capture_output=True, timeout=20, cwd=tmp, env=env)
         if p.returncode != 0:
             return "fail", run_failure(p)
@@ -491,7 +495,9 @@ def main():
             slow = sorted(x for x in base & ran if now[x] == "timeout")
             new = sorted(passing - base)
             for k, p in lost:
-                print(f"regression: {k} {p} ({now[(k, p)]})")
+                reason = REASONS.get(os.path.join(ui, p))
+                detail = f": {reason}" if reason else ""
+                print(f"regression: {k} {p} ({now[(k, p)]}){detail}")
             for k, p in slow:
                 print(f"timeout (was passing): {k} {p}")
             print(f"baseline: {len(lost)} regressions, {len(slow)} timeouts, {len(new)} newly passing")

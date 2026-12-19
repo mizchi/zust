@@ -317,6 +317,13 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   クレート内の ThinLTO なしでビルドし (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが
   2/3 ほどの時間になる)、ビルドの間に、キャッシュしたパッケージから valgrind を入れる。サイズ予算はリンカで変わるので、CI は wild 0.11.0 を入れて `ZUSTC_BENCH_LINKER=wild` で測る
   (`bench/budget.txt` も wild の大きさ)。
+  落ちそうなものから先に走らせる。pull request では、ビルドのすぐ後のステップ "Test first what is likely to fail" が、
+  その半分のテストのうち、pull request の前の実行で落ちたものと、変更が書き換えたテスト (変わった行のあるテスト関数。
+  `scripts/ci_test_order.py` が選び、各実行で落ちたものは Actions のキャッシュに残す) を走らせる。そこでの失敗は
+  ビルドの 1 分ほど後に見え、ジョブが終わるのはその 6〜8 分後になる: ジョブのステップを見る
+  (`gh api repos/OWNER/REPO/actions/runs/RUN/jobs`)。それらのテストは半分の全体の実行でもう一度走り、合否はそちらで
+  決まる (これまでどおり)。1 つ目の半分は、tests/ui の比較をテストの実行の前に走らせる: テストの次によく落ちる
+  チェックだから。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
   `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 3 つに分けて、並んだ
   ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション、
@@ -411,6 +418,18 @@ Markdown を変えたコミットでは、フックが `scripts/docs_check.sh --
 - rust-analyzer との違いや、残したことは下の [ロードマップ](#ロードマップ) (か issue) に、サポート範囲は
   [SUPPORT.md](SUPPORT.md) に書く (英語。割合のある新しい分野には tests/ui のディレクトリを
   書いた `<!-- ui:DIR -->` を付ける)。
+
+### チェックが落ちたとき
+
+- 落ちたチェックは、チェックしている対象を直して通す。テストを飛ばす・消す・弱める (`#[ignore]`、ケースを減らす、
+  assert を緩める)、ベースラインから項目を外す (`bench/rust_ui_passing.txt`、`cratebench/test_passing.txt`、
+  `cratebench/survey/passing.txt`)、上限や予算を上げる (`bench/kpi_ratchet.txt`、`bench/budget.txt`) ことで通さない。
+  その変更を頼まれたときは別で、そのときは pull request にそう書く。
+- 期待する出力 (`tests/expected/`、`UPDATE_GOLDEN=1` で書くゴールデン) を書き直すのは、出力を変えるつもりの変更で、
+  差分を読んだ後だけにする。新しい出力が正しい理由を pull request に書く。落ちたテストを通すために書き直さない。
+- それでも落ちるなら止まって、どのチェックが落ちたかを、その出力と試したことと一緒に書く。チェックの一部だけを
+  走らせた結果は合格ではない: 何を走らせなかったかを書く。
+- 新しいテストや変えたテストは、落ちうることを確かめる: テストする対象を一度壊して落ちるのを見てから、元に戻す。
 
 ### レポートの書き方
 
