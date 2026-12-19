@@ -9074,6 +9074,20 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
+            "each_ref" if avs.is_empty() && tf.is_empty() => {
+                let array = self.deref_expr(r);
+                let root = self.find(array);
+                let length = match self.shape[root as usize] {
+                    Some(Shape::Arr(_, length) | Shape::Known(Ty::Array(_, length))) => length,
+                    _ => return self.var(),
+                };
+                let element = self.with(Shape::Ref(false, el));
+                if let Some(length_var) = self.len_vars.get(&root).copied() {
+                    self.array_with_len_var(element, length, length_var)
+                } else {
+                    self.with(Shape::Arr(element, length))
+                }
+            }
             // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
             "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
                 let root = self.find(r);

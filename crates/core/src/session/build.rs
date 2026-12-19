@@ -1094,7 +1094,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut text_end = 0u64;
     let split_library = ctx.lib.is_some() && writer.is_none();
     let mut trap_functions = Vec::new();
-    let mut uses_linux_syscall = false;
+    let mut used_x86_helpers = FxSet::default();
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -1140,7 +1140,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     Target::Static(c) => static_name(c),
                     Target::Vtable(k) => vt_names[k as usize].clone(),
                     Target::Sym(ref n) => {
-                        uses_linux_syscall |= n == "__exr_x86_linux_syscall";
+                        if n.starts_with("__exr_x86_") {
+                            used_x86_helpers.insert(n.clone());
+                        }
                         n.clone()
                     }
                 },
@@ -1338,9 +1340,25 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     0xc3,                         // ret
                 ],
             ),
+            // `mov (rdi), accumulator` or `mov rsi, (rdi)`.
+            ("__exr_x86_asm_load8", &[0x8a, 0x07, 0xc3]),
+            ("__exr_x86_asm_load16", &[0x66, 0x8b, 0x07, 0xc3]),
+            ("__exr_x86_asm_load32", &[0x8b, 0x07, 0xc3]),
+            ("__exr_x86_asm_load64", &[0x48, 0x8b, 0x07, 0xc3]),
+            ("__exr_x86_asm_store8", &[0x40, 0x88, 0x37, 0xc3]),
+            ("__exr_x86_asm_store16", &[0x66, 0x89, 0x37, 0xc3]),
+            ("__exr_x86_asm_store32", &[0x89, 0x37, 0xc3]),
+            ("__exr_x86_asm_store64", &[0x48, 0x89, 0x37, 0xc3]),
+            // The port comes in DI. A write's value comes in SI; a read returns in AX.
+            ("__exr_x86_asm_in8", &[0x89, 0xfa, 0xec, 0xc3]),
+            ("__exr_x86_asm_in16", &[0x89, 0xfa, 0x66, 0xed, 0xc3]),
+            ("__exr_x86_asm_in32", &[0x89, 0xfa, 0xed, 0xc3]),
+            ("__exr_x86_asm_out8", &[0x89, 0xfa, 0x89, 0xf0, 0xee, 0xc3]),
+            ("__exr_x86_asm_out16", &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0xc3]),
+            ("__exr_x86_asm_out32", &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0xc3]),
         ];
         for &(name, code) in helpers {
-            let used = if name == "__exr_x86_linux_syscall" { uses_linux_syscall } else { prog.index.contains_key(name) };
+            let used = used_x86_helpers.contains(name) || prog.index.contains_key(name);
             if used && !funcs.iter().any(|f| f.0 == name) {
                 funcs.push((name.to_string(), code.to_vec(), vec![], false));
             }

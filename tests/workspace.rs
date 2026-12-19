@@ -1952,6 +1952,34 @@ fn main() {
 }
 
 #[test]
+fn workspace_generated_private_macro_can_be_imported_across_editions() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("generated_private_macro");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! make {
+    () => { macro_rules! made { () => { 17 }; } };
+}
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+macros::make!();
+use made as result;
+
+fn main() {
+    println!("{}", result!());
+}
+"#).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib macros macros.rs edition=2021\nbin app app.rs macros edition=2024\n").unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let target = dir.join("target");
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    let (out, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((out.as_str(), code), ("17\n", Some(0)), "{err}");
+}
+
+#[test]
 fn workspace_macro_tail_temporaries_use_the_braces_edition() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("macro_tail_editions");
     std::fs::create_dir_all(&dir).unwrap();

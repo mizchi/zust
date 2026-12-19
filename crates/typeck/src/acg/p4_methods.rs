@@ -513,6 +513,16 @@ impl Cx<'_> {
                 return r;
             }
         }
+        if name == "each_ref" && matches!(rt, Ty::Array(..))
+            && mc_args.is_empty() && mc_tf.is_empty()
+            && let Some(&helper) = self.prog.index.get("__exr_array_each_ref")
+        {
+            self.bk_builtin_recv(mc, mc_recv, false, true);
+            self.index_owns = true;
+            let (address, _, _) = self.indexable(mc_recv)?;
+            let receiver = (address, Ty::Ref(false, intern(rt)));
+            return self.call_fn(helper, Some(receiver), &[], None, expected, SP).map(Some);
+        }
         // (a Vec too, as a slice when Vec itself has no method of that name: `v.copy_from_slice(..)`)
         let vec_slice = matches!(rt, Ty::Struct(sid) if self.vec_fields(sid).is_some() && self.prog.self_method(sid, &name).is_none());
         if let (Some((f, m)), true) = (slice_fn, vec_slice || matches!(rt, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)))) {
