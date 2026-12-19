@@ -121,6 +121,74 @@ class WasmSurveyTests(unittest.TestCase):
         self.assertEqual((result["status"], result["first_error"]), ("runtime-fail", "AssertionError: wrong result"))
 
 
+class NativeMacroSurveyTests(unittest.TestCase):
+    def test_native_compiler_panic_counts_once_in_reports(self):
+        message = "thread 'main' panicked at src/compiler.rs:1:2:\ncompiler invariant\nbacktrace note"
+        profile = row("sample") | dict(rank=1, downloads=42, kind="proc-macro", category="other")
+        result = survey.base(profile, probe="native-proc-macro")
+        packages = {}
+        with TemporaryDirectory() as work:
+            package = dict(id="sample", name="sample", version="1.0.0", source="registry",
+                           targets=[dict(name="sample", kind=["proc-macro"])], manifest_path=f"{work}/Cargo.toml")
+            metadata = dict(packages=[package], resolve=dict(root="probe", nodes=[
+                dict(id="probe", deps=[dict(pkg="sample", dep_kinds=[dict(kind=None)])]),
+                dict(id="sample", deps=[]),
+            ]))
+            with patch.object(survey, "sh", side_effect=[
+                (0, json.dumps(metadata), "", 0), (101, "", message, 0),
+            ]):
+                survey.probe_in(profile, Path(work), work, 1, False, result, packages)
+        self.assertEqual(result["status"], "panic")
+        self.assertIn("compiler invariant", result["first_error"])
+        report = dict(crates={"sample": result}, packages=packages)
+        self.assertEqual(survey.summarize(report)["n_err"], 1)
+        [(kind, counts)] = survey.kinds(report)
+        self.assertIn("compiler invariant", kind)
+        self.assertEqual(counts["errors"], 1)
+        for package_errors in (packages, {}):
+            [fix] = survey.fixes(dict(report, packages=package_errors))
+            self.assertIn("compiler invariant", fix["example"])
+            self.assertEqual(fix["errors"], 1)
+            self.assertEqual(fix["alone"], ["sample"])
+
+    def test_consumer_requires_a_native_worker_and_successful_execution(self):
+        cases = [
+            ("proc-macro helper built by rustc", None, "build-fail"),
+            ("proc-macro worker sample built by zustc: 1.00 ms", 1, "runtime-fail"),
+            ("proc-macro worker sample from the store: 1.00 ms", 0, "builds"),
+        ]
+        for trace, exit_code, status in cases:
+            with self.subTest(status=status), TemporaryDirectory() as temp:
+                directory = Path(temp)
+                results = [(0, "", trace, 0)]
+                if exit_code is not None:
+                    results.append((exit_code, "", "incorrect result" if exit_code else "", 0))
+                result = {}
+                with patch.object(survey, "sh", side_effect=results) as run:
+                    survey.probe_macro_consumer(row("sample"), directory, 1, result, "sample")
+                self.assertEqual(result["status"], status)
+                self.assertEqual(run.call_count, len(results))
+                self.assertIn("zustc", run.call_args_list[0].args[0])
+                if exit_code is not None:
+                    self.assertEqual(run.call_args.args[0], [str(directory / "target/zust/debug/probe-sample")])
+
+    def test_measured_macro_profiles_are_counted_and_protected(self):
+        default = row("displaydoc") | dict(kind="lib", rank=106, downloads=100, category="other")
+        probed = survey.base(default, status="builds")
+        skipped = survey.base(default | {"name": "unmeasured", "kind": "proc-macro"})
+        self.assertEqual(probed["kind"], "proc-macro")
+        self.assertEqual(probed["target"], survey.TARGET)
+        self.assertIsNone(survey.macro_source(default | {"features": "extra"}))
+        summary = survey.summarize({"crates": {"displaydoc": probed, "unmeasured": skipped}, "packages": {}})
+        self.assertEqual(summary["C"], [probed])
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            ratchet.tighten(baseline, {"displaydoc": probed})
+            self.assertEqual(ratchet.read(baseline), {"displaydoc"})
+            result = {"displaydoc": probed | {"status": "runtime-fail"}}
+            self.assertEqual(ratchet.regressions(ratchet.read(baseline), result), ["displaydoc 1.0.0: runtime-fail"])
+
+
 class IssueRuleTests(unittest.TestCase):
     def rules(self, text):
         work = TemporaryDirectory()
