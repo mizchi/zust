@@ -22074,6 +22074,13 @@ impl Program {
                 Ty::Param(HOLE) => None,
                 Ty::Param(i) if projection => Some(format!("<{PMARK}{i}_{}>", t.text)),
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
+                // An alias argument such as F::Output can still name a parameter.
+                // Preserve it until the object's enclosing type is instantiated.
+                Ty::Assoc(assoc) if !projection && matches!(assoc.base, Ty::Param(i) if i != HOLE)
+                    && !assoc.name.contains([':', '#']) =>
+                {
+                    Some(format!("<{}>::{}", self.dyn_src(assoc.base, "")?, assoc.name))
+                }
                 ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
                 _ if projection => None,
                 ty => self.dyn_src(ty, &t.text),
