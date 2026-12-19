@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797652910436,
+  "lastUpdate": 1797652918604,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -548469,6 +548469,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3f20c8ffc612ce59e882be41f39c22f65aa90d26"
         },
         "date": 1797649950580,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9db5cde91a7cd35b6874df46a535830e4c27439f",
+          "message": "Survey: write #2087 as closed in issues.tsv (#2243)\n\n#2087 (std's BorrowMut impls, which tokio-util's FramedRead needs) is\nfixed on main 5e1fd4c and closed: its eight programs give rustc's\nresults in editions 2021 and 2024 (#2131), and tokio-util's codecs read\nand write (#2123, #2133). Its row says (2087), as the file's header asks\nonce an issue closes, and test_ratchet.py maps the three messages to the\nclosed issue.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-19T03:34:25Z",
+          "tree_id": "c35089e6d6e36174b67a4e2ab351189e791b694f",
+          "url": "https://github.com/mizchi/zust/commit/9db5cde91a7cd35b6874df46a535830e4c27439f"
+        },
+        "date": 1797652917348,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
