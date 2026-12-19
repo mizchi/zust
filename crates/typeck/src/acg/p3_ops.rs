@@ -73,6 +73,8 @@ fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
     }
 }
 
+pub(super) const NON_CONST_REF_EQ: &str = "cannot call non-const comparison operator in constant functions (E0015)";
+
 impl Cx<'_> {
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
@@ -1032,6 +1034,22 @@ impl Cx<'_> {
             }
             return Ok((None, Ty::Never));
         };
+
+        // A placeholder check can assume a comparison from its where clause. Compare the full operand types
+        // before the built-in string comparison follows any references or dereferences.
+        if matches!(op, "==" | "!=")
+            && let Some(bounds) = self.prog.fn_ref_eq_hr.get(&self.root)
+            && (self.prog.holds_placeholder(lt, 0) || self.prog.holds_placeholder(rt, 0))
+            && bounds.iter().any(|&(left, right)| {
+                let arguments = &self.rg.inst_args;
+                self.prog.subst(left, arguments) == lt && self.prog.subst(right, arguments) == rt
+            })
+        {
+            if self.user_code && self.const_fn {
+                return err(self.op_pos(e), NON_CONST_REF_EQ);
+            }
+            return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
+        }
 
         // An unsized place has the representation of its address, but its trait
         // impl is selected for the place's type. In particular, a forwarding

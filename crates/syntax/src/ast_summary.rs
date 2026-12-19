@@ -5928,8 +5928,10 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     // Pin<Box<dyn Future<Output = T> + 'a + Send>>`, takes the codes as they are, the arguments' places having none)
     let lt_only = !own.is_empty() && g.params.iter().all(|p| !matches!(p, GParam::Const(..))) && !sm.alias_fixed_lts.contains(n);
     let owned_object = g.params.is_empty() && crate::regions::dyn_default_owned(t, 0);
+    // The reference in a higher-ranked subject gets its lifetime from the alias body.
+    let reference_alias = matches!(t, PTy::Ref(..)) && g.params.iter().all(|p| matches!(p, GParam::Lifetime(_)));
     if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
-        || owned_object
+        || owned_object || reference_alias
     {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
