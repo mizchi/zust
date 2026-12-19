@@ -231,8 +231,8 @@ pub struct StructDef {
     pub nullable_fn_pointer: bool,
     /// The standard Option of a payload with a niche (bit patterns no payload takes: outside a fieldless enum's
     /// discriminants or an enum's tags, 2 for a bool, past char::MAX) stores None as one of them, as rustc does: (the
-    /// scalar's offset, its type as an unsigned integer, None's bits). Some is the payload alone, at offset 0
-    pub niche: Option<(u32, Ty, u128)>,
+    /// scalar's offset, its bit width, None's bits). Some is the payload alone, at offset 0.
+    pub niche: Option<(u32, NonZeroU32, u64)>,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -256,6 +256,11 @@ pub struct StructDef {
 /// The bits of an unsigned integer of the width.
 pub fn bits_mask(bits: u32) -> u128 {
     if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
+}
+
+struct NicheVisit<'a> {
+    id: u32,
+    parent: Option<&'a NicheVisit<'a>>,
 }
 
 /// (none of 128 bits: the niche's value is a 64-bit constant in the code)
@@ -291,6 +296,12 @@ fn reserve_niche(bits: u32, start: u128, end: u128) -> Option<(u128, u128, u128)
 }
 
 impl StructDef {
+    /// The scalar that stores an Option's discriminant, with its offset and bit pattern for None.
+    pub fn option_niche(&self) -> Option<(u32, Ty, u64)> {
+        let (offset, bits, none) = self.niche?;
+        Some((offset, unsigned_of_bits(bits.get())?, none))
+    }
+
     fn blank(name: String, is_enum: bool) -> StructDef {
         StructDef {
             name,
@@ -19880,7 +19891,7 @@ impl Program {
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, Ty, u128)>) {
+    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64)>) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
             return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false, None);
@@ -19896,8 +19907,9 @@ impl Program {
             let niche = if matches!(ty, Ty::Fn(_)) {
                 None
             } else {
-                match self.niche_range(ty).and_then(|(offset, scalar, start, end)| {
-                    Some((offset, scalar, reserve_niche(scalar.bits(), start, end)?.0))
+                match self.niche_range(ty, None).and_then(|(offset, scalar, start, end)| {
+                    let bits = NonZeroU32::new(scalar.bits())?;
+                    Some((offset, bits, reserve_niche(bits.get(), start, end)?.0 as u64))
                 }) {
                     Some(niche) => Some(niche),
                     None => return self.tagged_enum_layout(name, vs, tag),
@@ -19919,11 +19931,11 @@ impl Program {
     /// type as an unsigned integer and the wrapping range of the bits values take. A fieldless enum's discriminant, an
     /// enum's tag, a bool, a char, and such a scalar in a struct's field or an array's element; none in a union, a
     /// packed struct or a cell (as std's UnsafeCell hides it)
-    pub fn niche_range(&self, ty: Ty) -> Option<(u32, Ty, u128, u128)> {
+    fn niche_range(&self, ty: Ty, parent: Option<&NicheVisit<'_>>) -> Option<(u32, Ty, u128, u128)> {
         match ty {
             Ty::Bool => Some((0, Ty::U8, 0, 1)),
             Ty::Char => Some((0, Ty::U32, 0, 0x10_FFFF)),
-            Ty::Array(element, len) if len > 0 => self.niche_range(*element),
+            Ty::Array(element, len) if len > 0 => self.niche_range(*element, parent),
             Ty::Struct(id) => {
                 let sd = &self.structs[id as usize];
                 if sd.symbolic || sd.placeholder.is_some() || !sd.generics.is_empty() {
@@ -19942,16 +19954,25 @@ impl Program {
                 {
                     return None;
                 }
+                // Projections can resolve to a recursive type after the initial layout pass.
+                let mut ancestor = parent;
+                while let Some(visit) = ancestor {
+                    if visit.id == id {
+                        return None;
+                    }
+                    ancestor = visit.parent;
+                }
+                let visit = NicheVisit { id, parent };
                 let fields = match sd.variants.as_slice() {
                     _ if !sd.is_enum => &sd.fields,
                     [] => return None,
                     [variant] => &variant.fields,
                     variants => {
-                        if let Some((offset, scalar, _)) = sd.niche {
+                        if let Some((offset, bits, _)) = sd.niche {
                             let payload = variants.iter().find(|variant| !variant.fields.is_empty())?.fields[0].1;
-                            let (_, _, start, end) = self.niche_range(payload)?;
-                            let (_, start, end) = reserve_niche(scalar.bits(), start, end)?;
-                            return Some((offset, scalar, start, end));
+                            let (_, _, start, end) = self.niche_range(payload, Some(&visit))?;
+                            let (_, start, end) = reserve_niche(bits.get(), start, end)?;
+                            return Some((offset, unsigned_of_bits(bits.get())?, start, end));
                         }
                         if sd.nullable_fn_pointer {
                             return None;
@@ -19968,7 +19989,7 @@ impl Program {
                 fields
                     .iter()
                     .filter_map(|&(_, field, offset)| {
-                        let (inner, scalar, start, end) = self.niche_range(field)?;
+                        let (inner, scalar, start, end) = self.niche_range(field, Some(&visit))?;
                         Some((offset + inner, scalar, start, end))
                     })
                     .filter(|&(_, scalar, start, end)| niche_available(scalar.bits(), start, end) > 0)
@@ -19985,7 +20006,7 @@ impl Program {
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, Ty, u128)>) {
+    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64)>) {
         let tag_size = tag.bits() / 8;
         // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
         // struct of the tag and its fields, the enum as their union)
