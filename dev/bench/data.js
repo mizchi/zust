@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797700124250,
+  "lastUpdate": 1797700132133,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -557373,6 +557373,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/11cc002d0916b1e925ea05a77f1684f8c8fcfd9a"
         },
         "date": 1797696132908,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1696,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9102d1d0317c23fd16f0061dd4a052e8a956e551",
+          "message": "Preserve projected arguments in trait object aliases (#2134)\n\n* Preserve projected arguments in trait object aliases\n\n* Preserve the declaring trait in object alias projections\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-20T01:54:57+09:00",
+          "tree_id": "3f326cfffe4972a74e024e0107973e7bd5c0a5fc",
+          "url": "https://github.com/mizchi/zust/commit/9102d1d0317c23fd16f0061dd4a052e8a956e551"
+        },
+        "date": 1797700130910,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
