@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797689794040,
+  "lastUpdate": 1797689801994,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -555147,6 +555147,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/afd995bed6c39240ab1a2e2dd78402013c90bf7f"
         },
         "date": 1797687543532,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b82a109ca77e7e79680f776b1118aeaea042e09",
+          "message": "Check pin receivers when probing methods on generic bounds (#2192)\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T22:58:05+09:00",
+          "tree_id": "5df33af19205d82e752618762582348118c5ce3b",
+          "url": "https://github.com/mizchi/zust/commit/0b82a109ca77e7e79680f776b1118aeaea042e09"
+        },
+        "date": 1797689800928,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
