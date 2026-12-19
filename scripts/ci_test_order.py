@@ -44,9 +44,10 @@ MOST = 1000
 
 
 def read_tests(path):
-    """[(binary id, test name)] of a list file, in its order"""
+    """[(binary id, test name)] of a list file, in its order (nextest colors it where CARGO_TERM_COLOR=always,
+    as in CI)"""
     with open(path) as f:
-        pairs = [line.split() for line in f]
+        pairs = [ANSI.sub("", line).split() for line in f]
     return [(p[0], p[1]) for p in pairs if len(p) == 2]
 
 

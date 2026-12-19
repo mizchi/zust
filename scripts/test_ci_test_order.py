@@ -83,6 +83,25 @@ class Record(unittest.TestCase):
                                   "zustc::check still_here\n")
         self.assertEqual(got, ["zustc::check still_here"])
 
+    def test_keeps_a_failure_of_a_colored_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            got = self.run_record(d, "zustc::check still_here\n", "", COLORED_LIST)
+        self.assertEqual(got, ["zustc::check still_here"])
+
+
+# (`cargo nextest list --message-format oneline` as CI writes it, with CARGO_TERM_COLOR=always)
+COLORED_LIST = """\
+\x1b[35;1mzago\x1b[0m \x1b[36mbuild_script::tests\x1b[0m\x1b[36m::\x1b[0m\x1b[34;1mcfg_values\x1b[0m
+\x1b[35;1mzustc::check\x1b[0m \x1b[34;1mstill_here\x1b[0m
+"""
+
+
+class Tests(unittest.TestCase):
+    def test_reads_a_colored_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            got = order.read_tests(write(d, "list", COLORED_LIST))
+        self.assertEqual(got, [("zago", "build_script::tests::cfg_values"), ("zustc::check", "still_here")])
+
 
 class Long(unittest.TestCase):
     def test_the_tests_nextest_starts_first_are_long(self):
