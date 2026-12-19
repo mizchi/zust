@@ -5879,7 +5879,26 @@ impl Cx<'_> {
     pub(crate) fn dyn_coerces(&self, got: &str, want: &str) -> bool {
         let ((gc, gs, gy), (wc, ws, wy)) = (dyn_norm(got), dyn_norm(want));
         let gives = |a: &str| gc.is_some_and(|c| self.prog.tdb.gives_auto(self.prog, c, a) == Some(true));
-        gc == wc && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
+        let same = gc == wc || matches!((gc, wc), (Some(g), Some(w)) if self.dyn_same_but_implied(g, w));
+        same && (!ws || gs || gives("Send")) && (!wy || gy || gives("Sync"))
+    }
+
+    /// Two objects of one trait that differ only in bindings its supertraits write (`dyn Foo<Out = ()>` and `dyn Foo`
+    /// of `trait Foo: Bar<Out = ()>`): the same type, as in rustc (traits/object/redundant.rs). By the bindings' texts,
+    /// for a trait with no parameters of its own
+    fn dyn_same_but_implied(&self, g: &str, w: &str) -> bool {
+        let base = dyn_base(g);
+        if base != dyn_base(w) || g.contains('\'') || w.contains('\'') || !dyn_written_args(g).is_empty() || !dyn_written_args(w).is_empty() {
+            return false;
+        }
+        let Some((tps, sups)) = self.prog.trait_super_binds.get(base) else { return false };
+        if !tps.is_empty() {
+            return false;
+        }
+        let implied: Vec<(String, String)> = sups.iter().flat_map(|s| dyn_binding_texts(s)).collect();
+        let (gb, wb) = (dyn_binding_texts(g), dyn_binding_texts(w));
+        let covered = |own: &[(String, String)], other: &[(String, String)]| own.iter().all(|b| other.contains(b) || implied.contains(b));
+        covered(&gb, &wb) && covered(&wb, &gb)
     }
 
     /// A captured predicate used only as a method argument cannot be borrowed by the
@@ -6442,6 +6461,8 @@ impl Cx<'_> {
     fn append_super_vtables(&mut self, t: Ty, root: &str, layout: (u32, u32), original: Vec<u32>, span: Sp) -> R<Vec<u32>> {
         let supers = self.vtable_supers(root);
         if supers.is_empty() {
+            let mut original = original;
+            original.extend(self.vtable_call_entry(t, root, layout, span));
             return Ok(original);
         }
         if supers.len() > VT_SUPERS_MAX {
@@ -6456,18 +6477,21 @@ impl Cx<'_> {
             let parents = self.vtable_supers_as(&s.text, aware).into_iter().map(|p| p.key).collect();
             tables.push((Some(s), self.prog.dyn_vtable_methods(dyn_base(&s.text)).collect(), parents));
         }
+        // (a table of a trait with a callable supertrait ends with its call: vtable_call_entry)
+        let calls: Vec<Option<u32>> = tables.iter().map(|(s, ..)| s.map_or(root, |s| s.text.as_str()).to_string()).collect::<Vec<_>>()
+            .into_iter().map(|text| self.vtable_call_entry(t, &text, layout, span)).collect();
         let mut slots = std::collections::HashMap::new();
         let mut total = 0;
-        for (s, methods, parents) in &tables {
+        for ((s, methods, parents), call) in tables.iter().zip(&calls) {
             slots.insert(s.map(|s| s.key.as_str()), total);
-            total += methods.len() + 3 + parents.len();
+            total += methods.len() + 3 + parents.len() + usize::from(call.is_some());
         }
         if total >= (SUPER_VTABLE_BIAS as usize / 8) {
             return err(span, "trait object vtable is too large");
         }
         let metadata = &original[root_methods.len()..];
         let mut entries = Vec::with_capacity(total);
-        for (s, methods, parents) in &tables {
+        for ((s, methods, parents), call) in tables.iter().zip(&calls) {
             // (a supertrait with arguments: its own impl's methods, as its own object's table has them; where they do
             // not resolve, the root's)
             let own = match s {
@@ -6493,8 +6517,17 @@ impl Cx<'_> {
                 let delta = (there as i64 - here as i64) * 8;
                 entries.push(VT_LIT | ((delta + SUPER_VTABLE_BIAS) as u32));
             }
+            entries.extend(*call);
         }
         Ok(entries)
+    }
+
+    /// The entry a table of the object of tr ends with where tr has a callable supertrait (dyn_callable_super): what a
+    /// `dyn Fn(..)` of that bound's table has first, t's call (dyn_fn_call). A type whose call has no entry (the
+    /// solver proved it of tr) has an empty one
+    fn vtable_call_entry(&mut self, t: Ty, tr: &str, layout: (u32, u32), span: Sp) -> Option<u32> {
+        let bound = self.dyn_callable_super(crate::types::dyn_autos(tr).0)?.to_string();
+        Some(self.vtable_entries_of(t, &bound, layout, span, false).ok().and_then(|own| own.first().copied()).unwrap_or(u32::MAX))
     }
 
     /// The supertraits whose tables the vtable of an object of `root` embeds, each once, in a fixed order. Where no
@@ -6954,10 +6987,32 @@ impl Cx<'_> {
         }
     }
 
-    /// A call of `&dyn Fn(A) -> B` (vtable entry 0 is the closure body)
+    /// A call of `&dyn Fn(A) -> B` (vtable entry 0 is the closure body), or of the object of a trait with such a
+    /// supertrait (`&dyn Callback` of `trait Callback: Fn(u8) -> u8 {}`: the entry after its table's, vtable_call_entry)
     pub(crate) fn dyn_fn_call(&mut self, fat: Value, s: &str, args: &[&Expr], span: Sp) -> R<V> {
         let (ps, r) = self.dyn_fn_sig(s).or_else(|e| err(span, e))?;
-        self.dyn_call(fat, 0, &ps, r, args, span, None)
+        let tr = crate::types::dyn_autos(s).0;
+        let idx = if crate::ast_summary::parse_fn_bound(tr).is_some() {
+            0
+        } else {
+            self.prog.dyn_vtable_methods(dyn_base(tr)).count() + 3 + self.vtable_supers(tr).len()
+        };
+        self.dyn_call(fat, idx, &ps, r, args, span, None)
+    }
+
+    /// Whether an object of s is called: one of a Fn trait, or of a program's trait whose supertrait is one
+    fn dyn_is_callable(&self, s: &str) -> bool {
+        crate::ast_summary::parse_fn_bound(s).is_some() || self.dyn_callable_super(crate::types::dyn_autos(s).0).is_some()
+    }
+
+    /// The `Fn(..)` / `FnMut(..)` supertrait the object's trait writes, or one of its supertraits does, where none of
+    /// them has parameters of its own that it could name (`dyn Callback` of `trait Callback: Fn(u8) -> u8 {}`)
+    pub(crate) fn dyn_callable_super(&self, object: &str) -> Option<&str> {
+        let base = dyn_base(object);
+        if base.len() != object.trim().len() {
+            return None;
+        }
+        self.prog.callable_super_bound(base)
     }
 
     /// A call through a trait object to a method of an impl for the object (`impl dyn Tr`, `impl X for dyn Tr`, or a
@@ -8165,7 +8220,7 @@ impl Cx<'_> {
 
     pub(crate) fn dyn_fn_sig(&self, s: &str) -> R<(Vec<Ty>, Ty)> {
         let s = crate::types::dyn_autos(s).0;
-        let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s) else {
+        let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s).or_else(|| self.dyn_callable_super(s).and_then(crate::ast_summary::parse_fn_bound)) else {
             return Err(format!("`dyn {s}` is not a function type"));
         };
         let ps = ps.iter().map(|t| self.resolve_body_ty(t)).collect::<R<Vec<Ty>>>()?;
@@ -8180,7 +8235,11 @@ impl Cx<'_> {
             if let Some(parameter) = self.non_callable_param(func) {
                 return err(err_pos(func), format!("expected function, found `{parameter}` {}", super::RIGID_CALLABLE));
             }
-            if let Some(f) = self.rc_callee(func) {
+            if let Some((f, shared)) = self.rc_callee(func) {
+                // (an `FnMut` one behind a pointer that gives no `&mut` of what it holds: E0596)
+                if let Some(m) = shared.filter(|_| self.user_code) {
+                    return err(err_pos(func), m);
+                }
                 let call = self.keep_expr(Expr::Call(Box::new(f), cargs.clone()));
                 return self.call_value(call, expected);
             }
@@ -8205,15 +8264,18 @@ impl Cx<'_> {
         self.prog.tdb.non_callable_bounds(bounds).then_some(name.as_str())
     }
 
-    /// The callee of a call through std's Rc / Arc (behind references too) with the derefs written: `(&**f)` for a
+    /// The callee of a call through std's Rc / Arc or a guard of a cell or lock (behind references too) with the derefs written: `(&**f)` for a
     /// trait object of a `Fn` trait, `(**f)` for a closure, a fn pointer, or a Box or another Rc / Arc of one. None
-    /// when func is not one, or what it points to is not called
-    fn rc_callee(&self, func: &Expr) -> Option<Expr> {
+    /// when func is not one, or what it points to is not called. With the error of an `FnMut` one held by a pointer
+    /// that derefs only to a shared reference (an Rc, a `Ref`, an `RwLockReadGuard`: rustc's E0596)
+    fn rc_callee(&self, func: &Expr) -> Option<(Expr, Option<String>)> {
         let rc_arg = |t: Ty| match t {
             Ty::Struct(sid) => {
                 let base = self.prog.base_of(sid);
                 let std = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
-                (std && matches!(self.prog.structs[base as usize].name.as_str(), "Rc" | "Arc")).then(|| self.prog.structs[sid as usize].args.first().copied()).flatten()
+                // (and the guards that deref to what they hold: `(c.borrow_mut())()` with `c: RefCell<Box<dyn FnMut()>>`)
+                let ptr = matches!(self.prog.structs[base as usize].name.as_str(), "Rc" | "Arc" | "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard");
+                (std && ptr).then(|| self.prog.structs[sid as usize].args.first().copied()).flatten()
             }
             _ => None,
         };
@@ -8226,7 +8288,7 @@ impl Cx<'_> {
         let mut t = self.peek(func)?;
         // (the deref written, `(*f)(x)` with `f: Rc<dyn Fn(X)>`: the trait object's place, called by its reference)
         if let (Ty::Dyn(s), Expr::Unary(op, ..)) = (t, strip_paren(func)) {
-            return (op == "*" && crate::ast_summary::parse_fn_bound(s).is_some()).then(|| Expr::Paren(Box::new(Expr::Ref(false, Box::new(func.clone())))));
+            return (op == "*" && self.dyn_is_callable(s)).then(|| (Expr::Paren(Box::new(Expr::Ref(false, Box::new(func.clone())))), None));
         }
         let mut derefs = 1;
         while let Ty::Ref(_, i) = t {
@@ -8234,20 +8296,29 @@ impl Cx<'_> {
             derefs += 1;
         }
         let inner = rc_arg(t)?;
+        // (the first pointer on the way that gives only a shared reference of what it holds)
+        let shared_ptr = |t: Ty| match t {
+            Ty::Struct(sid) => matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Rc" | "Arc" | "Ref" | "RwLockReadGuard"),
+            _ => false,
+        };
+        let mut shared = shared_ptr(t).then_some(t);
         // (what the pointer holds is called: through a Box, a reference or another Rc / Arc of it)
         let mut x = inner;
         for _ in 0..8 {
             x = match x {
                 Ty::Ref(_, i) | Ty::Box(i) => *i,
                 t => match rc_arg(t) {
-                    Some(a) => a,
+                    Some(a) => {
+                        shared = shared.or(shared_ptr(t).then_some(t));
+                        a
+                    }
                     None => break,
                 },
             };
         }
         let called = match x {
             Ty::Fn(_) => true,
-            Ty::Dyn(s) => crate::ast_summary::parse_fn_bound(s).is_some(),
+            Ty::Dyn(s) => self.dyn_is_callable(s),
             Ty::Struct(sid) => self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid)),
             _ => false,
         };
@@ -8259,7 +8330,23 @@ impl Cx<'_> {
         for _ in 0..derefs {
             e = Expr::Unary("*".into(), Box::new(e), sp);
         }
-        Some(if matches!(inner, Ty::Dyn(_)) { Expr::Paren(Box::new(Expr::Ref(false, Box::new(e)))) } else { Expr::Paren(Box::new(e)) })
+        let fn_mut = match x {
+            Ty::Dyn(s) => {
+                let object = crate::types::dyn_autos(s).0;
+                crate::ast_summary::parse_fn_bound(object).or_else(|| self.dyn_callable_super(object).and_then(crate::ast_summary::parse_fn_bound)).is_some_and(|b| b.0 == "FnMut")
+            }
+            Ty::Struct(_) => self.bk.fnmut.contains(&x),
+            _ => false,
+        };
+        let shared = shared.filter(|_| fn_mut).map(|p| {
+            let Ty::Struct(sid) = p else { unreachable!() };
+            match self.prog.structs[self.prog.base_of(sid) as usize].name.as_str() {
+                n @ ("Rc" | "Arc") => format!("cannot borrow data in an `{n}` as mutable (E0596)"),
+                _ => format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(p)),
+            }
+        });
+        let e = if matches!(inner, Ty::Dyn(_)) { Expr::Paren(Box::new(Expr::Ref(false, Box::new(e)))) } else { Expr::Paren(Box::new(e)) };
+        Some((e, shared))
     }
 
     pub(crate) fn opaque_once_expr(&self, expr: &Expr) -> bool {
@@ -8547,8 +8634,13 @@ impl Cx<'_> {
                 let Some(&cid) = self.prog.closure_of_struct.get(&self.prog.base_of(sid)) else {
                     // (a type parameter's placeholder bounded by `Fn` / `FnMut` / `FnOnce` (zustc check of a generic fn
                     // nothing calls): the call is checked against the bound, its result a value of the bound's result
-                    // type; `FnMut` borrows the callee mutably, `FnOnce` takes it)
-                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.clone()))));
+                    // type; `FnMut` borrows the callee mutably, `FnOnce` takes it. A bound of a program's trait whose
+                    // supertrait is one (`C: Callback` of `trait Callback: Fn(u8) -> u8 {}`) is that one)
+                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| {
+                        bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.clone()))).or_else(|| {
+                            bs.iter().find_map(|b| self.prog.callable_super_bound(b)).and_then(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.to_string())))
+                        })
+                    });
                     if let (Some((kind, b)), true) = (bound, self.prog.is_placeholder(sid)) {
                         let (ps, ret) = self.dyn_fn_sig(&b).map_err(|e| self.at(SP, e))?;
                         // (the bound's arity and its parameters of primitive types. A placeholder's instance's type errors
@@ -8723,6 +8815,31 @@ impl Cx<'_> {
                 }
                 let once = matches!(t, Ty::Box(_))
                     && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0).is_some_and(|b| b.0 == "FnOnce");
+                // (an `FnMut` object called (`dyn FnMut(i32)`, or `dyn Sink` of `trait Sink: FnMut(i32) {}`): a `&mut`
+                // of it, through every reference, as a closure's call: `s: &dyn Sink` is behind a `&` (E0596))
+                let object = crate::types::dyn_autos(s).0;
+                let mutable = crate::ast_summary::parse_fn_bound(object)
+                    .or_else(|| self.dyn_callable_super(object).and_then(crate::ast_summary::parse_fn_bound))
+                    .is_some_and(|b| b.0 == "FnMut");
+                if mutable && is_place_expr(func) {
+                    let mut ft = self.peek(func);
+                    let mut x: &Expr = func;
+                    let mut n = 0;
+                    while let Some(Ty::Ref(_, i)) = ft {
+                        if n > 8 {
+                            break;
+                        }
+                        let sp = crate::parse::Span { start: expr_start(func), at: expr_start(func) };
+                        x = self.keep_expr(Expr::Unary("*".into(), Box::new(x.clone()), sp));
+                        ft = Some(*i);
+                        n += 1;
+                    }
+                    if matches!(ft, Some(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))) {
+                        self.bk.no_loan_src = true;
+                        self.bk_borrow(x, true, err_pos(func));
+                        self.bk.no_loan_src = false;
+                    }
+                }
                 if once && temporary.is_none() && is_place_expr(func) && self.peek(func) == Some(t) {
                     self.bk_acc(func, borrowck::Acc::Move);
                     let moved = self.temp(t);
@@ -11497,6 +11614,31 @@ struct VtSuper {
 pub(crate) fn dyn_base(object: &str) -> &str {
     let object = crate::types::dyn_autos(object).0;
     object.split('<').next().unwrap_or(object).trim()
+}
+
+/// The bindings an object's or a bound's text writes, by name, with their values' texts without spaces (`Out = ()` of
+/// `Foo<Out = ()>`)
+fn dyn_binding_texts(object: &str) -> Vec<(String, String)> {
+    let object = crate::types::dyn_autos(object).0;
+    let Some((_, rest)) = object.split_once('<') else { return vec![] };
+    let inner = rest.trim_end().strip_suffix('>').unwrap_or(rest);
+    let (mut depth, mut cur, mut out) = (0i32, String::new(), vec![]);
+    for c in inner.chars().chain([',']) {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                if let Some((name, value)) = cur.split_once('=') {
+                    out.push((name.trim().to_string(), value.chars().filter(|c| !c.is_whitespace()).collect()));
+                }
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out
 }
 
 /// The arguments an object's text writes for its trait's parameters, lifetimes and bindings left out

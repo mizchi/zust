@@ -24787,3 +24787,50 @@ fn part235_associated_types_through_bindings_and_own_impls() {
         ("trait Conv<P> { type Out; }\nstruct A;\ntrait Marker {}\nimpl<T: Marker, P> Conv<P> for T { type Out = (); }\nimpl Conv<u8> for A { type Out = u16; }\nfn run() {\n    let x: <A as Conv<u8>>::Out = \"no\";\n    let _ = x;\n}\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn part236_fn_outputs_and_callable_supertraits() {
+    // (`F::Output` of Fn-bounded parameters, and calls through a program's trait whose supertrait is `Fn(..)` /
+    // `FnMut(..)`: its objects and the parameters it bounds, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (c1, c2: a call through the object of a program's trait whose supertrait is a Fn trait is checked against
+        // that Fn bound, its argument types and its arity; c4, c8: so is one through a parameter it bounds, `FnMut`
+        // borrowing the callee mutably (E0596 behind a `&`); c5: a closure coerced to the object takes the bound's
+        // parameter types)
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run(c: &dyn Callback) -> u8 { c(\"a\") }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run(c: &dyn Callback) -> u8 { c(1, 2) }\n", Some((3, "expected 1 arguments, found 2")), Some((3, "expected 1 arguments, found 2"))),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run<C: Callback>(c: C) -> String { c(1) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed<S: Sink>(s: &S) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("trait Op: Fn(i64) -> i64 {}\nimpl<F: Fn(i64) -> i64> Op for F {}\nfn op(o: &dyn Op) -> i64 { o(1) }\nfn run() { let k: i32 = 5; let _ = op(&move |x| x + k); }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        // (c3, c6: `F::Output` of a parameter bounded by a Fn trait is the bound's result, in the body and at a call)
+        ("fn wait<F: Fn() -> u8>(f: F) -> F::Output { let _ = f; \"x\" }\n", Some((1, "mismatched types")), Some((1, "mismatched types"))),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { f() }\nfn run() { let _x: String = wait(|| 5); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (c7, c7b, m1, m2: a call of an `FnMut` object is a `&mut` of it, as a closure's: behind a `&` (the object
+        // of a program's trait whose supertrait is `FnMut(..)` too), a Box not declared `mut`, an element of `iter()`;
+        // m3–m5: through a pointer that derefs only to a shared reference (a `Ref`, an Rc, an `RwLockReadGuard`)
+        // it is E0596 at the call)
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed(s: &dyn Sink) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("fn feed(s: &dyn FnMut(i32)) { s(1) }\n", Some((1, "cannot borrow `*s` as mutable")), Some((1, "cannot borrow `*s` as mutable"))),
+        ("fn f(b: Box<dyn FnMut() -> i32>) -> i32 { b() }\n", Some((1, "cannot borrow `b` as mutable")), Some((1, "cannot borrow `b` as mutable"))),
+        ("fn f(fs: &[Box<dyn FnMut() -> i32>]) -> i32 { let mut n = 0; for f in fs.iter() { n += f(); } n }\n", Some((1, "cannot borrow `*f` as mutable")), Some((1, "cannot borrow `*f` as mutable"))),
+        ("use std::cell::RefCell;\nfn f(c: &RefCell<Box<dyn FnMut() -> i32>>) -> i32 { (c.borrow())() }\n", Some((2, "cannot borrow data in dereference of `Ref")), Some((2, "cannot borrow data in dereference of `Ref"))),
+        ("use std::rc::Rc;\nfn f(c: Rc<Box<dyn FnMut() -> i32>>) -> i32 { c() }\n", Some((2, "cannot borrow data in an `Rc` as mutable")), Some((2, "cannot borrow data in an `Rc` as mutable"))),
+        ("use std::sync::RwLock;\nfn f(m: &RwLock<Box<dyn FnMut() -> i32>>) -> i32 { (m.read().unwrap())() }\n", Some((2, "cannot borrow data in dereference of `RwLockReadGuard")), Some((2, "cannot borrow data in dereference of `RwLockReadGuard"))),
+        // (a1–a4: the same calls accepted: a parameter, an object in a field and a reference, a supertrait of a
+        // supertrait, `impl Op` and `&dyn Op` whose closures' captured literals take the bound's types, `&mut dyn Sink`;
+        // a5: `F::Output` in signatures and lets; a6: an object whose binding its supertrait implies is the object
+        // without it)
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run<C: Callback>(c: C) -> u8 { c(4) }\nfn run_dyn(c: &dyn Callback) -> u8 { c(5) }\nstruct H { cb: Box<dyn Callback> }\nfn go() -> u8 { let h = H { cb: Box::new(|x| x + 1) }; (h.cb)(1) + run(|x| x * 2) + run_dyn(&|x| x * 3) }\n", None, None),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\ntrait Logged: Callback + Send {}\nimpl<F: Callback + Send> Logged for F {}\nfn logged(c: &dyn Logged) -> u8 { c(7) }\nfn go() -> u8 { logged(&|x| x + 3) }\n", None, None),
+        ("trait Op: Fn(i64) -> i64 {}\nimpl<F: Fn(i64) -> i64> Op for F {}\nfn g<O: Op>(o: O) -> i64 { o(1) }\nfn i(o: impl Op) -> i64 { o(2) }\nfn d(o: &dyn Op) -> i64 { o(3) }\nfn go() -> i64 { let k = 5; let m = 6; let n = 7; g(move |x| x + k) + i(move |x| x * m) + d(&move |x| x - n) }\n", None, None),
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed(s: &mut dyn Sink) { for i in 0..3 { s(i); } }\nfn go() -> Vec<i32> { let mut acc = Vec::new(); { let mut push = |x: i32| acc.push(x); feed(&mut push); } acc }\n", None, None),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { f() }\nfn wait_where<T, F>(f: F) -> F::Output where F: FnOnce() -> T { f() }\nfn apply<F: FnOnce(u8) -> u8>(f: F) -> F::Output { f(2) }\nfn shown<T: std::fmt::Display, F: Fn(u8) -> T>(f: F) -> String { let v: F::Output = f(4); format!(\"{}\", v) }\nfn go() { let x: i32 = wait(|| 5); let y: u16 = wait_where(|| 6); let z: u8 = apply(|x| x + 1); let _ = (x, y, z, shown(|x| x as u32)); }\n", None, None),
+        ("trait Bar { type Out; }\ntrait Foo: Bar<Out = ()> {}\nstruct S;\nimpl Bar for S { type Out = (); }\nimpl Foo for S {}\nfn implied(x: &dyn Foo<Out = ()>) -> u8 { let _plain: &dyn Foo = x; 1 }\nfn go() -> u8 { implied(&S) }\n", None, None),
+        // (a7: a call through a parameter's Fn bound gives its argument the bound's type, the range's literals usize as
+        // rustc's; a8: a callee behind a cell's or a lock's guard is called through it; a9: `FnMut` objects
+        // called through `&mut`, a `mut` Box, `iter_mut()` and a `&mut` field)
+        ("fn run<F: Fn(usize) -> String>(f: F) -> Vec<String> { (0..3).map(|i| f(i)).collect() }\nfn run_where<F>(f: F) -> Vec<F::Output> where F: Fn(usize) -> String { (0..3).map(|i| f(i)).collect() }\n", None, None),
+        ("use std::cell::RefCell;\nuse std::sync::{Mutex, RwLock};\nstruct W { cb: RefCell<Box<dyn FnMut(u32) -> u32>> }\nimpl W { fn fire(&self, x: u32) -> u32 { (self.cb.borrow_mut())(x) } }\nfn locks(m: &Mutex<Box<dyn FnMut() -> i32 + Send>>, r: &RwLock<Box<dyn FnMut() -> i32>>, c: &RefCell<Box<dyn Fn(u8) -> u8>>) -> i32 { (m.lock().unwrap())() + (r.write().unwrap())() + (c.borrow())(1) as i32 }\n", None, None),
+        ("fn feed(s: &mut dyn FnMut(i32)) { s(1); s(2) }\nfn boxed(mut b: Box<dyn FnMut() -> i32>) -> i32 { b() + b() }\nfn each(fs: &mut Vec<Box<dyn FnMut() -> i32>>) -> i32 { let mut n = 0; for f in fs.iter_mut() { n += f(); } n }\nstruct H<'a> { f: &'a mut dyn FnMut(u8) -> u8 }\nimpl H<'_> { fn run(&mut self) -> u8 { (self.f)(2) } }\n", None, None),
+    ]);
+}

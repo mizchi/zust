@@ -1580,6 +1580,30 @@ impl TraitDb {
         })
     }
 
+    /// The `Fn(..)` / `FnMut(..)` supertrait a program's trait writes, as written (`Fn(u8) -> u8` of `trait
+    /// Callback: Fn(u8) -> u8 {}`), or one a supertrait it names without arguments writes (`trait Logged: Callback +
+    /// Send {}`): what a call of its object or of a parameter it bounds calls. has_params: a trait with parameters
+    /// of its own, whose Fn bound could name them (none is taken through one)
+    pub fn callable_super(&self, tr: &str, has_params: impl Fn(&str) -> bool) -> Option<&str> {
+        let mut todo = vec![tr];
+        for _ in 0..16 {
+            let tr = todo.pop()?;
+            let Some(supers) = self.assoc_supers.get(tr) else { continue };
+            if has_params(tr) {
+                continue;
+            }
+            for s in supers.iter().map(|s| s.trim()) {
+                if crate::ast_summary::parse_fn_bound(s).is_some_and(|(kind, _, _)| matches!(kind.as_str(), "Fn" | "FnMut")) {
+                    return Some(s);
+                }
+                if !s.contains(['<', '(', '#']) {
+                    todo.push(s);
+                }
+            }
+        }
+        None
+    }
+
     /// Prove the written supertrait with exact argument types after substituting Self and the impl's arguments.
     pub fn supertrait_bound(&self, p: &Program, t: Ty, b: &str, declaration: Substitution<'_>, implementation: Substitution<'_>) -> (Ans, Option<(String, Ty, Ty)>) {
         self.instantiated_bound(p, t, b, declaration, implementation, true)

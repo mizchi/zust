@@ -1066,7 +1066,19 @@ impl<'p> Solver<'p> {
                 if let Some(inner) = self.prog.unwind_safe_inner(t) {
                     return self.closure_sig(inner).filter(|(ps, _)| ps.is_empty());
                 }
-                let cid = *self.prog.closure_of_struct.get(&self.prog.base_of(sid))?;
+                let Some(&cid) = self.prog.closure_of_struct.get(&self.prog.base_of(sid)) else {
+                    // (a type parameter's placeholder bounded by `Fn(usize) -> String` (the check of a generic fn):
+                    // called as its bound, so `(0..3).map(|i| f(i))` makes the range's literals usize, as rustc's)
+                    if !self.prog.is_placeholder(sid) {
+                        return None;
+                    }
+                    let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+                    let (_, ps, r) = bounds
+                        .iter()
+                        .find_map(|b| crate::ast_summary::parse_fn_bound(b))
+                        .or_else(|| bounds.iter().find_map(|b| self.prog.callable_super_bound(b)).and_then(crate::ast_summary::parse_fn_bound))?;
+                    return self.bound_sig(&ps, &r);
+                };
                 let args = &self.prog.structs[sid as usize].args;
                 let s0 = &self.prog.sigs[cid as usize];
                 Some((
@@ -1075,21 +1087,27 @@ impl<'p> Solver<'p> {
                 ))
             }
             Ty::Dyn(s) => {
-                let (_, ps, r) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(s).0)?;
-                let ps = ps
-                    .iter()
-                    .map(|t| self.prog.resolve_env(t, self.env).ok())
-                    .collect::<Option<Vec<Ty>>>()?;
-                let r = self.prog.resolve_env(&r, self.env).ok()?;
-                // (a callee's `dyn Fn(T) -> T` whose T is not given: its parameter's mark (Program::dyn_canon) is
-                // the callee's, not a type here)
-                if ps.iter().chain([&r]).any(|&t| self.prog.has_param(t)) {
-                    return None;
-                }
-                Some((ps, r))
+                // (`dyn Op` of `trait Op: Fn(i64) -> i64 {}` too: a closure coerced to one takes an i64)
+                let object = crate::types::dyn_autos(s).0;
+                let (_, ps, r) = crate::ast_summary::parse_fn_bound(object).or_else(|| self.prog.callable_super_bound(object).and_then(crate::ast_summary::parse_fn_bound))?;
+                self.bound_sig(&ps, &r)
             }
             _ => None,
         }
+    }
+    /// The (parameters, result) types of an `Fn(A) -> R` bound's texts, here
+    fn bound_sig(&self, ps: &[crate::types::TySyn], r: &crate::types::TySyn) -> Option<(Vec<Ty>, Ty)> {
+        let ps = ps
+            .iter()
+            .map(|t| self.prog.resolve_env(t, self.env).ok())
+            .collect::<Option<Vec<Ty>>>()?;
+        let r = self.prog.resolve_env(r, self.env).ok()?;
+        // (a callee's `dyn Fn(T) -> T` whose T is not given: its parameter's mark (Program::dyn_canon) is
+        // the callee's, not a type here)
+        if ps.iter().chain([&r]).any(|&t| self.prog.has_param(t)) {
+            return None;
+        }
+        Some((ps, r))
     }
     /// 呼び出せる値の (引数, 戻り値) の型変数。参照は剥がす
     pub fn callable(&mut self, f: u32, n: usize) -> Option<(Vec<u32>, u32)> {
@@ -1874,14 +1892,18 @@ impl<'p> Solver<'p> {
         self.int_lit_by_bounds(generics, pv);
         self.int_lit_by_borrow(generics, pv);
         let mut waiting = vec![];
+        let prog = self.prog;
         for (g, (_, bounds)) in generics.iter().enumerate() {
-            if !bounds.iter().any(|b| b.starts_with("Fn")) {
+            // (a bound of a program's trait with a callable supertrait is one too: `C: Callback` of `trait Callback:
+            // Fn(i64) -> i64 {}` makes `|x| x + k` take an i64, and k with it)
+            let implied = if bounds.iter().any(|b| b.starts_with("Fn")) { None } else { bounds.iter().find_map(|b| prog.callable_super_bound(b)) };
+            if implied.is_none() && !bounds.iter().any(|b| b.starts_with("Fn")) {
                 if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
                     self.unify_async_fn_bound(generics, self_ty, pv, g);
                 }
                 continue;
             }
-            let Some((_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else {
+            let Some((_, ps, r)) = implied.map_or_else(|| bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)), crate::ast_summary::parse_fn_bound) else {
                 continue;
             };
             let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else {

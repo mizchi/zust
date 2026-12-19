@@ -2161,6 +2161,16 @@ fn fn_bound_outputs(ty: &mut TySyn, generics: &[(String, Vec<String>)], depth: u
     }
 }
 
+/// Whether ty names `P::Output` of a parameter P (fn_bound_outputs' projections)
+fn has_param_output(ty: &TySyn) -> bool {
+    match ty {
+        TySyn::Assoc(base, name) => (name == "Output" && matches!(&**base, TySyn::Named(_))) || has_param_output(base),
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => has_param_output(inner),
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(has_param_output),
+        _ => false,
+    }
+}
+
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
     p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, keep_arguments: bool, depth: u32,
@@ -2991,7 +3001,7 @@ impl Insts {
                 // (std's Copy or Clone of the program's type whose impls' where clauses bind an associated type to
                 // another than this instance's: E0271, `<S<u8> as Tr>::Out == u8` of `impl<T: Copy> Copy for S<T> where
                 // S<T>: Tr<Out = T>`)
-                if !own && !prog.has_param(t) && matches!(tr.as_str(), "Copy" | "Clone")
+                if matches!(tr.as_str(), "Copy" | "Clone") && !own && !prog.has_param(t)
                     && let Some((proj, got, want)) = prog.tdb.std_impl_binding_mismatch(prog, t, tr)
                 {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
@@ -6067,12 +6077,21 @@ impl Program {
                 }
                 let bound_projections = !bound_projection_names.is_empty() && !ss.generics.is_empty()
                     && ss.params.iter().chain([&ss.ret]).chain(&ss.self_ty).any(|ty| has_bound_projection(ty, &bound_projection_names));
+                // (`F::Output` of a parameter with one Fn bound is the bound's result, as in fields: `fn wait<T, F:
+                // FnOnce() -> T>(f: F) -> F::Output` gives T, coerce-diverging-through-from)
+                let fn_outputs = ss.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.starts_with("Fn")))
+                    && ss.params.iter().chain([&ss.ret]).any(has_param_output);
                 let written_signature = ss;
                 let ss_own;
-                let ss = if own.is_empty() && !bound_projections {
+                let ss = if own.is_empty() && !bound_projections && !fn_outputs {
                     ss
                 } else {
                     let mut c = ss.clone();
+                    if fn_outputs {
+                        for ty in c.params.iter_mut().chain([&mut c.ret]) {
+                            fn_bound_outputs(ty, &ss.generics, 0);
+                        }
+                    }
                     if !own.is_empty() && let Some(st) = ss.self_ty.as_ref().or(ss.trait_of.is_some().then_some(&trait_self)) {
                         c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
                         c.ret = own_assoc_syn(&c.ret, st, &own, 0);
@@ -12600,6 +12619,13 @@ impl Program {
                         {
                             let short = tr.path_tail().unwrap_or(tr);
                             return Err(format!("\u{5}{short}\u{5}the trait bound `{}: {short}` is not satisfied (E0277)", self.tn(bt)));
+                        }
+                        // (`F::Output` in a body whose F is a closure or fn: its call's result, which F's Fn bound
+                        // names, `let v: F::Output = f();`)
+                        None if n == "Output" && tr.is_none_or(|tr| matches!(tr, "FnOnce" | "FnMut" | "Fn"))
+                            && let Some((_, result)) = self.callable_sig(bt) =>
+                        {
+                            result
                         }
                         None => {
                             return Err(format!(
@@ -21717,6 +21743,13 @@ impl Program {
         let us = self.unwind_safe?;
         let Ty::Struct(sid) = t else { return None };
         (self.base_of(sid) == us).then(|| self.structs[sid as usize].args.first().copied()).flatten()
+    }
+
+    /// The `Fn(..)` / `FnMut(..)` bound a bound of a program's trait without parameters of its own implies, through
+    /// its supertraits (TraitDb::callable_super): `C: Callback` of `trait Callback: Fn(u8) -> u8 {}` is called, and
+    /// its argument closures are inferred, as an `Fn(u8) -> u8`
+    pub fn callable_super_bound(&self, bound: &str) -> Option<&str> {
+        self.tdb.callable_super(bound.trim(), |tr| self.trait_ngen.get(tr).is_some_and(|&n| n > 1))
     }
 
     /// The parameters and result of a value of type t called: a fn pointer's, a closure's (a struct's instance), and
