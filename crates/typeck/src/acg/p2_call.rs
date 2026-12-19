@@ -7174,6 +7174,15 @@ impl Cx<'_> {
         false
     }
 
+    /// An explicit Borrow target belongs to the trait call's actual Self type.
+    pub(super) fn borrow_std_ufcs(&self, recv: &Expr, target: Ty) -> Option<(Expr, Ty)> {
+        let receiver @ Ty::Ref(_, source) = self.peek(recv)? else { return None };
+        if *source != target && !crate::traits::standard_borrows(self.prog, *source, target) {
+            return None;
+        }
+        self.borrow_as(recv, receiver, self.strip_refs(receiver), target)
+    }
+
     /// recv (of type t, base what its references reach) as a `&q` by one of std's Borrow impls (borrow_rewrite)
     fn borrow_as(&self, recv: &Expr, t: Ty, base: Ty, q: Ty) -> Option<(Expr, Ty)> {
         let r = paren(recv.clone());

@@ -1321,6 +1321,8 @@ pub struct Program {
     pub borrow_imported: bool,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
+    /// Source scopes that bind the standard trait under the name `Borrow`.
+    pub borrow_name_scopes: Vec<crate::lexer::TraitScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -4288,6 +4290,7 @@ impl Program {
             op_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
+            borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             impld_traits: FxSet::default(),
@@ -9231,14 +9234,8 @@ impl Program {
                 }
             }
         }
-        if tr.strip_prefix("BorrowMut").is_some_and(|args| args.trim_start().starts_with('<'))
-            && !self.tdb.user.contains("BorrowMut")
-            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
-            && let [target] = args.as_slice()
-            && let Ok(target) = self.resolve(target)
-            && !self.has_param(target)
-        {
-            return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
+        if let Some(holds) = self.standard_borrow_bound(t, tr, &[], &[]) {
+            return holds;
         }
         // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
         // impls over the Fn traits: `async || ..`, `|| async {}`, an `async fn`). As for an Fn bound, the signature
@@ -18565,6 +18562,26 @@ impl Program {
         None
     }
 
+    /// Check a standard Borrow bound once its target is known, even when
+    /// some of the method's other type arguments are still being inferred.
+    #[inline]
+    fn standard_borrow_bound(&self, source: Ty, bound: &str, names: &[&str], solved: &[Option<Ty>]) -> Option<bool> {
+        let suffix = bound.strip_prefix("Borrow")?;
+        if !suffix.strip_prefix("Mut").unwrap_or(suffix).trim_start().starts_with('<') {
+            return None;
+        }
+        let (borrow, args) = crate::ast_summary::bound_args(bound)?;
+        if self.tdb.user.contains(&borrow) {
+            return None;
+        }
+        let [target] = args.as_slice() else { return None };
+        let target = self.partial_subst(self.resolve_g(target, names).ok()?, solved);
+        if self.has_param(target) {
+            return None;
+        }
+        Some(self.tdb.holds_borrow(self, source, &borrow, target) != crate::traits::Ans::No)
+    }
+
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
     /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
     pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {
@@ -18594,8 +18611,16 @@ impl Program {
             let args: Vec<Ty> = sol.iter().take(sg.generics.len()).map(|a| a.filter(|&a| !self.has_param(a))).collect::<Option<_>>()?;
             Some((sg.generics.iter().map(|g| g.0.as_str()).collect(), args))
         };
+        let names = std::cell::OnceCell::new();
         sg.generics.iter().zip(&sol).all(|(g, a)| match a {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                if b.starts_with("Borrow")
+                    && let Some(holds) = self.standard_borrow_bound(*a, b, names.get_or_init(|| {
+                        sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()
+                    }), &sol)
+                {
+                    return holds;
+                }
                 relaxed_bound(b)
                     || self.implements(*a, b)
                     || inst().and_then(|(gn, args)| {

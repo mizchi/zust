@@ -936,14 +936,25 @@ impl Analysis {
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
         h.add(&base);
-        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+        let relative = |lo: (u32, u32), hi: (u32, u32)| {
             if hi.0 < line_base || lo.0 > last {
-                continue;
+                return None;
             }
             let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
-            h.add(&(lo, hi));
-            h.add(visible);
+            Some((lo, hi))
+        };
+        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(visible);
+            }
+        }
+        for (lo, hi, named) in &self.prog.borrow_name_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(named);
+            }
         }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
@@ -4696,6 +4707,12 @@ impl Session {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
+            if prog.borrow_imported {
+                prog.borrow_name_scopes = lexer::borrow_name_scopes(src0, src0_toks.as_deref());
+                if !prog.borrow_name_scopes.is_empty() {
+                    prog.trait_import_hoists.clone_from(&marks);
+                }
+            }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
@@ -5836,12 +5853,15 @@ impl Session {
             hash.finish()
         });
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some()).then(|| {
+            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some()).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_name_scopes.is_empty() {
+                hash.add(&prog.borrow_name_scopes);
             }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
@@ -20373,7 +20393,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_mut_scopes = !a.prog.borrow_mut_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -20387,7 +20407,7 @@ impl Session {
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
-                    || borrow_mut_scopes && source.contains("borrow_mut")
+                    || borrow_scopes && source.contains("borrow")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),
@@ -20702,7 +20722,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -20720,14 +20740,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
