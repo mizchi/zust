@@ -22,34 +22,65 @@ def expand_enc_struct(src):
                 f"    fn dec(r: &mut crate::enc::Rd) -> Option<Self> {{\n        let mask = r.varint()?;\n        let mut v = {t}::default();\n        let mut bit = 1u64;\n{d}        let _ = bit;\n        Some(v)\n    }}\n}}\n")
     return re.sub(r"crate::enc_struct!\((\w+) \{([^}]*)\}\);", ex, src)
 
-# `mod x;` on a line of its own, with an optional `#[path = ".."]` on the line before it
-MOD_DECL = re.compile(r'^([ \t]*)(?:#\[path = "([^"]+)"\]\n[ \t]*)?((?:pub(?:\(crate\))? )?)mod (\w+);[ \t]*\n', re.M)
+# Scan only the tokens needed to follow inline module scopes. Braces and module
+# declarations in comments and literals do not affect the scope.
+MODULE_TOKEN = re.compile(
+    r'//[^\n]*|(?P<comment>/\*)'
+    r'|[bc]?r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:u\{[^}]*\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
+    r'|(?P<module>(?<!\w)(?:#\s*\[\s*path\s*=\s*"(?P<path>[^"]+)"\s*\]\s*)?'
+    r'(?P<vis>pub(?:\s*\([^)]+\))?\s+)?mod\s+(?P<name>(?:r#)?\w+)\s*(?P<end>[;{]))'
+    r'|(?P<brace>[{}])',
+    re.S,
+)
+BLOCK_COMMENT = re.compile(r'/\*|\*/')
+
+def after_block_comment(source, pos):
+    depth = 1
+    for token in BLOCK_COMMENT.finditer(source, pos):
+        depth += 1 if token.group() == "/*" else -1
+        if depth == 0:
+            return token.end()
+    return len(source)
 
 def inline_modules(source, file_path, mod_rs=None):
-    """source (file_path's text) with each `mod x;` in it replaced by `mod x { <its file> }`, recursively.
-    The file is the one rustc reads: `#[path]` is relative to file_path's directory; otherwise x.rs or x/mod.rs, in
-    file_path's directory for a mod.rs / lib.rs / main.rs or a file read through `#[path]` (mod_rs), else in the
-    directory named after file_path."""
+    """Inline external Rust modules using the current file and inline module directories."""
     here = os.path.dirname(file_path)
     if mod_rs is None:
         mod_rs = os.path.basename(file_path) in ("mod.rs", "lib.rs", "main.rs")
-    children = here if mod_rs else file_path[:-len(".rs")]
-
-    def inline(m):
-        indent, path, vis, name = m.groups()
-        if path:
-            f = os.path.join(here, path)
-        else:
-            f = os.path.join(children, name + ".rs")
-            if not os.path.exists(f):
-                f = os.path.join(children, name, "mod.rs")
-        if not os.path.exists(f):
-            # (a `mod x;` line inside a string, such as a test's source in srcmap.rs: left as written)
-            sys.stderr.write(f"note: no file for `mod {name};` in {file_path} (left as written)\n")
-            return m.group(0)
-        return f"{indent}{vis}mod {name} {{\n" + inline_modules(open(f).read(), f, bool(path)) + f"\n{indent}}}\n"
-
-    return MOD_DECL.sub(inline, source)
+    children = here if mod_rs else os.path.splitext(file_path)[0]
+    scopes = [None]
+    parts = []
+    pos = copied = 0
+    while (token := MODULE_TOKEN.search(source, pos)) is not None:
+        pos = token.end()
+        if token["comment"]:
+            pos = after_block_comment(source, pos)
+        elif token["module"]:
+            name, path = token["name"], token["path"]
+            module_name = name.removeprefix("r#")
+            directory = scopes[-1]
+            if directory is None:
+                directory = here if path else children
+            if token["end"] == "{":
+                scopes.append(os.path.join(directory, path or module_name))
+                continue
+            target = os.path.join(directory, path or (module_name + ".rs"))
+            if not path and not os.path.isfile(target):
+                target = os.path.join(directory, module_name, "mod.rs")
+            if not os.path.isfile(target):
+                sys.stderr.write(f"note: no file for mod {name}; in {file_path} (left as written)\n")
+                continue
+            with open(target) as module:
+                contents = inline_modules(module.read(), target, True if path else None)
+            parts.extend((source[copied:token.start()], f"{token['vis'] or ''}mod {name} {{\n{contents}\n}}"))
+            copied = pos
+        elif token["brace"] == "{":
+            scopes.append(scopes[-1])
+        elif token["brace"] == "}" and len(scopes) > 1:
+            scopes.pop()
+    parts.append(source[copied:])
+    return "".join(parts)
 
 def body(p):
     return inline_modules(open(p).read(), p)
