@@ -3114,8 +3114,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
                 continue;
             }
-            // (the program's own function `clamp(v, lo, hi)` does not add it)
-            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) {
+            // (the program's own function `clamp(v, lo, hi)` does not add it; Ord's `Ord::clamp(x, lo, hi)` does)
+            if *n == "clamp" && !method_call_at(bytes, a as usize, b as usize) && !(a >= 5 && &bytes[a as usize - 5..a as usize] == b"Ord::") {
                 continue;
             }
             // (`parse::<bool>()` / `bool::from_str(..)` / ParseBoolError: a mark, BOOL_PARSE)
@@ -3466,10 +3466,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
-        // Slice and collection accessors can produce a raw pointer for Debug formatting.
-        let inferred_pointer = (need.contains("as_ptr") || need.contains("as_mut_ptr")) && sc.has("?}");
-        // (and a fn pointer's `{:?}`, its address, where the program writes a fn pointer type)
-        if inferred_pointer || sc.has("*const") || sc.has("*mut") || sc.has("fn(") {
+        // (a raw pointer's `{:?}`, its address, and a fn pointer's, also of one no type the program writes names:
+        // the pointer `[foo, bar]` / `if c { foo } else { bar }` coerces both fn items to, a slice's `as_ptr()`. The
+        // helper is generic, so nothing more is built where nothing calls it)
+        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("AtomicPtr") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -4421,6 +4421,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("String") && (need.contains("to_string_lossy") || sc.has("for str") || sc.has(" str {")) {
         need.insert("as_str");
     }
+    // (`let t: &str = s.borrow();` of a String: acg writes std's `String: Borrow<str>` as `s.as_str()`)
+    if need.contains("String") && sc.has("Borrow") && sc.has(".borrow()") {
+        need.insert("as_str");
+    }
     // A collect into String uses push_str when the elements are &str / String
     if need.contains("collect") && need.contains("String") {
         need.extend(["push_str", "as_str"]);
@@ -4929,6 +4933,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
         }
     }
+    // (a subtrait of Iterator named alone, `-> impl DoubleEndedIterator<Item = u8> { 0..3 }`: its values are
+    // iterators, which the impls of Iterator give `next` and the rest)
+    if need.contains("DoubleEndedIterator") {
+        need.insert("Iterator");
+    }
+    // (`it.nth_back(n)` of the prelude's iterators, which give next_back as their own method: acg calls
+    // `__exr_nth_back(&mut it, n)`)
+    if sc.has(".nth_back") {
+        need.extend(["__exr_nth_back", "next_back", "Iterator"]);
+    }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
         || need.contains("HashMap")
@@ -5142,6 +5156,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["Box", "Vec", "vec", "String", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_cmp");
     }
+    // (and Ord's max / min / clamp of std's Box / Rc / Arc, `b.max(c)` of two Boxes, whose Ord is by the targets')
+    if ["Box", "Rc", "Arc"].iter().any(|n| need.contains(n)) {
+        if need.contains("max") || need.contains("min") {
+            need.extend(["__exr_max", "__exr_min"]);
+        }
+        if need.contains("clamp") {
+            need.insert("__exr_clamp");
+        }
+    }
     if cmp_impl {
         need.extend(["eq", "cmp", "partial_cmp", "__exr_eq_marker", "Ordering", "__exr_copy_marker"]);
     }
@@ -5153,6 +5176,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
         || (need.contains("max") || need.contains("min"))
             && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
+        // (or a string's, `"b".max("a")` / `s.as_str().min(t)`, which is Ord's. Not `v[i].max(x)`, mostly a number's)
+        || (need.contains("max") || need.contains("min"))
+            && (sc.has("\".max(") || sc.has("\".min(") || sc.has("str().max(") || sc.has("str().min("))
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)

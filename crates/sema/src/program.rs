@@ -971,6 +971,14 @@ pub fn op_trait_bit(name: &str) -> u16 {
     TRAITS.iter().position(|&trait_name| trait_name == name).map_or(0, |index| 1 << index)
 }
 
+pub fn index_trait_bit(name: &str) -> u16 {
+    match name {
+        "Index" => 1,
+        "IndexMut" => 2,
+        _ => 0,
+    }
+}
+
 pub fn op_assign_trait_bit(name: &str) -> u16 {
     const TRAITS: [&str; 10] = [
         "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
@@ -1129,6 +1137,12 @@ pub(crate) enum TupleArgument {
     IntegerArray(u32),
 }
 
+/// Kinds of a bound the method probe asks of an impl's parameter (Program::probe_bounds): a trait of the program's,
+/// one of std's derivable ones, Display
+const PROBE_USER: u8 = 1;
+const PROBE_DERIVABLE: u8 = 2;
+const PROBE_DISPLAY: u8 = 4;
+
 #[derive(Clone)]
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
@@ -1255,6 +1269,17 @@ pub struct Program {
     /// A fn's type parameters declared `?Sized`, the impl's included and the prelude's fns too, by their index in its
     /// generics: a call's expected result may bind only those to an unsized type
     pub fn_maybe_unsized: FxMap<u32, Vec<usize>>,
+    /// Of each method of the program's impls with bounds the method probe asks of the impl's parameters (a trait of
+    /// the program's, one of std's derivable ones, Display: impl_bounds_surely_fail): each one's parameter, its index
+    /// among the parameter's bounds in the sig and its kind (PROBE_USER ..). Only those the impl's header gives: a
+    /// method's own where clause adds to them, which the probe does not ask
+    probe_bounds: FxMap<u32, Vec<(u16, u16, u8)>>,
+    /// A bit per method that has probe_bounds
+    probe_mask: Vec<u64>,
+    /// A bit per method of an overload group another of which has probe_bounds
+    probe_siblings: std::sync::OnceLock<Vec<u64>>,
+    /// impl_bounds_surely_fail's answers by the method and the type (one call site asks them again at each pass)
+    probe_memo: CloneMutex<FxMap<(u32, Ty), bool>>,
     /// A struct's parameter names and its last field's type as written (base ids, the structs with `?Sized`
     /// parameters): whether an instance's tail is unsized, asked before the definition's fields are resolved
     /// (`struct Holder<T> { p: *const Tail<[u8]> }` laid out before `struct Tail<T: ?Sized>(T)`)
@@ -1286,7 +1311,8 @@ pub struct Program {
     /// `impl<T: A> A for &T`): a method of one on a value of a type parameter is its bound's trait's
     /// (Cx::bound_method_call), and only programs with one follow a body's generic types for it (gen_params_of)
     pub multi_blanket_methods: FxSet<String>,
-    /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for
+    /// of those, the types (a struct's base, a primitive) two of the traits that declare the name are implemented for;
+    /// `Ty::Param(HOLE)` for every type, where two of them have blanket impls for any type (ambiguous_for)
     pub ambiguous_methods: FxMap<String, Vec<Ty>>,
     /// the consts two impls of two of the program's traits give one type, with no inherent one of the name (`S::ID`
     /// with `impl Foo for S { const ID }` and `impl Bar for S { const ID }`): a path to one that names no trait,
@@ -1315,6 +1341,9 @@ pub struct Program {
     /// too; of the whole program, not each scope's): where one is, `x.add(1)` may be the trait's beside an inherent
     /// `add` (self_method_at)
     pub op_imports: u16,
+    /// Std's Index (bit 1) and IndexMut (bit 2) imported by the program (index_trait_bit; of the whole program): where
+    /// one is, `v.index(0)` of a Vec, slice, array, str or String is std's, `&v[0]`
+    pub index_imports: u16,
     /// the program's `use` declarations bring std's Borrow into scope (`use std::borrow::Borrow;`, a glob of
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
@@ -1426,6 +1455,9 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// The names of the default methods taking self of the program's own traits, with a mask of their lengths and
+    /// first bytes (name_bit), made the first time earlier_step_default asks: most method calls name none
+    pub user_default_names: std::sync::OnceLock<(FxSet<String>, u64)>,
     /// The names of the types with a `deref` method (their `Type::deref` in the index), made the first time
     /// has_deref asks: a method probe asks it of most calls
     pub deref_types: std::sync::OnceLock<FxSet<String>>,
@@ -1433,6 +1465,9 @@ pub struct Program {
     /// default method of the name taking self (`impl Tr for &u8 {}` with Tr's `fn f(&self) -> u8 { 1 }`), made the
     /// first time ref_impl_defaults asks: whether the impl leaves the method out is the caller's to see
     pub ref_impl_defaults: std::sync::OnceLock<FxMap<String, Vec<(Ty, String)>>>,
+    /// The names of the methods that the program's trait impls give a reference of two levels or more (`impl Tr for
+    /// &&X`'s `X::__ref___ref_m`), made the first time has_deep_ref_impl asks; None where no impl is for one
+    pub deep_ref_methods: std::sync::OnceLock<Option<FxSet<String>>>,
     /// The traits that bound an associated type of theirs (assoc_bounds' keys), by full name and by last segment, made
     /// the first time has_assoc_bounds asks
     pub assoc_bound_traits: std::sync::OnceLock<(FxSet<String>, FxSet<String>)>,
@@ -3644,31 +3679,57 @@ impl Program {
                 && line <= self.own_last_line
                 && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            let Some(position) = SCOPE_ITEM.with(|item| item.get())
-                .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
-            if position.0 == 0 || position.0 > self.own_last_line {
-                return false;
-            }
-            const NAMES_PER_SCOPE: usize = 63;
-            let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
-                let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
-                let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
-                    .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
-                names.sort_unstable();
-                names.dedup();
-                let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
-                (names, chunks)
-            });
-            let Ok(index) = names.binary_search_by(|name| name.as_str().cmp(short)) else { return false };
-            let bit = index % NAMES_PER_SCOPE;
-            let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
-                let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
-                crate::lexer::trait_name_position_scopes(source, &refs)
-            });
-            scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-                .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
+            self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
         hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
+    }
+
+    /// Whether the module of the item being compiled names the program's trait tr (declares, imports, renames or
+    /// implements it, as struct_trait_hidden reads the scopes), not only through a glob: true where that is not known,
+    /// as struct_trait_hidden is false there. A method call's probe takes the trait's default at an earlier step than
+    /// an inherent method only where it is so in scope (earlier_step_default's callers)
+    pub fn struct_trait_named(&self, tr: &str) -> bool {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        if source.is_empty() {
+            return true;
+        }
+        let short = trait_short_name_bytes(tr);
+        let named = if self.trait_scopes.iter().any(|(_, _, names)| names.iter().any(|n| n == tr)) {
+            let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return true };
+            let line = self.item_lines.get(ii as usize).copied().unwrap_or(0);
+            line == 0
+                || line > self.own_last_line
+                || self.traits_at_item(ii).is_none_or(|names| names.iter().any(|n| trait_short_name_bytes(n) == short))
+        } else {
+            self.struct_trait_scope_bits(source, short).is_none_or(|(bits, bit)| bits & (1 << bit) != 0)
+        };
+        named || renamed_in(source, short) || macro_bodies_name(&self.own_src, short)
+    }
+
+    /// The scope bits (lexer::trait_name_position_scopes) of the module of the item being compiled, with the bit of the
+    /// program's trait of the short name: None where the item or the name is not known
+    fn struct_trait_scope_bits(&self, source: &str, short: &str) -> Option<(u64, usize)> {
+        let position = SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
+        if position.0 == 0 || position.0 > self.own_last_line {
+            return None;
+        }
+        const NAMES_PER_SCOPE: usize = 63;
+        let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
+            let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+            let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
+            names.sort_unstable();
+            names.dedup();
+            let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
+            (names, chunks)
+        });
+        let index = names.binary_search_by(|name| name.as_str().cmp(short)).ok()?;
+        let bit = index % NAMES_PER_SCOPE;
+        let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
+            let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
+            crate::lexer::trait_name_position_scopes(source, &refs)
+        });
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi).map(|&(_, _, bits)| (bits, bit))
     }
 
     /// Whether the item being compiled surely lacks a blanket extension trait for a dynamic receiver: by the lexical
@@ -4189,8 +4250,10 @@ impl Program {
             self_consts: FxSet::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            user_default_names: Default::default(),
             deref_types: Default::default(),
             ref_impl_defaults: Default::default(),
+            deep_ref_methods: Default::default(),
             assoc_bound_traits: Default::default(),
             prim_picks: Default::default(),
             unions: Default::default(),
@@ -4273,6 +4336,10 @@ impl Program {
             fn_unsized_gens: FxMap::default(),
             impl_sized_gens: FxMap::default(),
             fn_maybe_unsized: FxMap::default(),
+            probe_bounds: FxMap::default(),
+            probe_mask: Vec::new(),
+            probe_siblings: Default::default(),
+            probe_memo: Default::default(),
             tail_syn: FxMap::default(),
             nongeneric_struct_ids: Vec::new(),
             has_mods: false,
@@ -4294,6 +4361,7 @@ impl Program {
             fmt_scopes: vec![],
             op_assign_imports: 0,
             op_imports: 0,
+            index_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
             borrow_name_scopes: vec![],
@@ -6099,6 +6167,45 @@ impl Program {
                         p.fn_maybe_unsized.insert(p.sigs.len() as u32, un);
                     }
                 }
+                // (the bounds the probe asks of the impl's parameters, as the header gives them: not those the method's
+                // where clause adds)
+                if ii < user
+                    && let crate::lexer::ItemKind::ImplMember(h) = it.kind
+                    && ss.generics.iter().any(|g| !g.1.is_empty())
+                    && let Some(hs) = sums.get(h as usize)
+                {
+                    let added = hs.impl_generics.iter().zip(&ss.generics).any(|(a, b)| a.1.len() != b.1.len());
+                    let mut kept: Vec<(u16, u16, u8)> = Vec::new();
+                    for (k, g) in ss.generics.iter().enumerate() {
+                        for (j, b) in g.1.iter().enumerate() {
+                            let b = b.trim();
+                            if added && !hs.impl_generics.get(k).is_some_and(|h| h.1.iter().any(|x| x.trim() == b)) {
+                                continue;
+                            }
+                            let mut kind = 0;
+                            if p.user_traits.contains(b) {
+                                kind |= PROBE_USER;
+                            }
+                            if matches!(b, "Copy" | "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+                                kind |= PROBE_DERIVABLE;
+                            }
+                            if b == "Display" || b.ends_with("::Display") {
+                                kind |= PROBE_DISPLAY;
+                            }
+                            if kind != 0 && k <= u16::MAX as usize && j <= u16::MAX as usize {
+                                kept.push((k as u16, j as u16, kind));
+                            }
+                        }
+                    }
+                    if !kept.is_empty() {
+                        let i = p.sigs.len();
+                        if p.probe_mask.len() <= i / 64 {
+                            p.probe_mask.resize(i / 64 + 1, 0);
+                        }
+                        p.probe_mask[i / 64] |= 1 << (i % 64);
+                        p.probe_bounds.insert(i as u32, kept);
+                    }
+                }
                 if ss.track_caller {
                     // (the program's entry cannot be: rustc's error, as `async fn main`'s is (E0752's neighbour))
                     // (not under `--test`, whose entry is the harness's: the crate's main is a fn there, as rustc's)
@@ -7603,7 +7710,12 @@ impl Program {
                 }
                 // (with `impl<T> A for T {}`, a type that implements B: `S.foo()` is A's and B's)
                 let ub = trs.iter().filter(|tr| unbounded_blankets.iter().any(|(u, _, _)| u == *tr)).count() as u32;
-                let ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
+                let mut ts: Vec<Ty> = seen.into_iter().filter(|&(_, c)| c + ub >= 2).map(|(t, _)| t).collect();
+                // (with two, `impl<T> A for T {}` and `impl<T> B for T {}`: every type's, `S.foo()` of any S
+                // (ambiguous_for))
+                if ub >= 2 {
+                    ts.push(Ty::Param(HOLE));
+                }
                 if !ts.is_empty() {
                     amb.insert(n.to_string(), ts);
                 }
@@ -7975,6 +8087,16 @@ impl Program {
         Some(wanted.is_none_or(|(_, want_params, want_result)| params == want_params && result == want_result))
     }
 
+    /// Whether tr is std's LowerHex, UpperHex, Octal, Binary, LowerExp or UpperExp (`__p_LowerHex` where the program
+    /// has a trait of that name)
+    fn std_radix_trait(&self, tr: &str) -> bool {
+        const RADIX: [&str; 6] = ["LowerHex", "UpperHex", "Octal", "Binary", "LowerExp", "UpperExp"];
+        match tr.strip_prefix("__p_") {
+            Some(n) => RADIX.contains(&n),
+            None => RADIX.contains(&tr) && !self.user_traits.contains(tr),
+        }
+    }
+
     fn implements_std(&self, t: Ty, tr: &str) -> Option<bool> {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
@@ -7988,7 +8110,8 @@ impl Program {
             && let Some((_, args)) = crate::ast_summary::bound_args(tr)
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
-            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other])).or_else(|| {
+            && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other]))
+                .or_else(|| self.std_lossless_try_error(t, head, &[other])).or_else(|| {
                 if head == "TryInto" {
                     self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
                 } else {
@@ -8041,6 +8164,11 @@ impl Program {
             }
         }
         match (t, tr) {
+            // (std's `impl<T: Clone> ToOwned for T` and `impl<T: Clone> ToOwned for [T]`, and its `str`'s: `T: ToOwned`
+            // of a `u8`; the program's own impls below)
+            (Ty::Str, "ToOwned") if !self.user_traits.contains("ToOwned") => Some(true),
+            (Ty::Slice(e), "ToOwned") if !self.user_traits.contains("ToOwned") && self.implements(*e, "Clone") => Some(true),
+            (_, "ToOwned") if !self.user_traits.contains("ToOwned") && !matches!(t, Ty::Slice(_) | Ty::Dyn(_)) && self.implements(t, "Clone") => Some(true),
             // (`&str: ToString`, `&T: ToString` for T: Display)
             (Ty::Ref(_, i), "ToString") => Some(*i == Ty::Str || self.implements(*i, "Display") || self.implements(*i, "ToString")),
             // alloc implements ToString for every Display, including owned user types.
@@ -8116,6 +8244,33 @@ impl Program {
             {
                 Some(true)
             }
+            // (std's FusedIterator of the prelude's iterators that std makes one, which the prelude does not write out:
+            // the collections' and strings' own iterators, ranges, Empty / Once; Fuse always; and the adapters std makes
+            // one over an iterator that is one (their first argument). `vec.into_iter()` for a `T: FusedIterator`)
+            (Ty::Struct(sid), "FusedIterator")
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+                    && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
+                    && self.method(sid, "next").is_some() =>
+            {
+                const LEAVES: &[&str] = &[
+                    "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
+                    "IntoKeys", "IntoValues", "Range", "RangeInclusive", "RangeFrom", "Empty", "Once", "OptIter", "Lines",
+                    "SplitWhitespace", "Windows", "Chunks", "Fuse",
+                ];
+                const ADAPTERS: &[&str] = &[
+                    "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
+                    "Inspect", "SkipWhile", "TakeWhile",
+                ];
+                let name = base_name(t)?;
+                if LEAVES.contains(&name) {
+                    Some(true)
+                } else if ADAPTERS.contains(&name) {
+                    self.structs[sid as usize].args.first().map(|&inner| self.implements(inner, tr))
+                } else {
+                    None
+                }
+            }
+            (Ty::Ref(true, i), "FusedIterator") => Some(self.implements(*i, tr)),
             // (`&T: Deref`, `&mut T: DerefMut`; std's Deref of its strings, collections, smart pointers and guards,
             // which the prelude gives inherent methods instead of an impl (`String: Deref<Target = str>`, `Vec<T>:
             // DerefMut`, `Rc<T>: Deref` but not DerefMut). A supertrait's goal, `unsafe impl StableDeref for String`)
@@ -8913,8 +9068,9 @@ impl Program {
         }
         // (std's Pointer of references, raw pointers and Box, whose address the compiler writes itself; `__p_Pointer`
         // where the program has a Pointer of its own, which this is not)
+        // (and of fn pointers, whose address core's `impl<F: FnPtr> Pointer for F` writes)
         let std_pointer = if self.traits.contains_key("__p_Pointer") { tr == "__p_Pointer" } else { tr == "Pointer" };
-        if std_pointer && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_)) {
+        if std_pointer && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_)) {
             return true;
         }
         if matches!(t, Ty::Ref(..)) && !self.ref_impls.is_empty() && self.ref_impls.contains(&(t, tr.to_string())) {
@@ -9480,6 +9636,9 @@ impl Program {
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
             Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
+            // (`&T` / `&mut T` write a number in a radix or as an exponent as T does: core's `impl<T: ?Sized + LowerHex>
+            // LowerHex for &T` and the five others, `__p_LowerHex` where the program has a LowerHex of its own)
+            Ty::Ref(_, i) if self.std_radix_trait(tr) => self.implements(*i, tr),
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop") || self.prim_has(t, tr),
@@ -11647,6 +11806,115 @@ impl Program {
     /// without it (`fn val() -> i32 { 5 }`) is no method candidate: `w.val()` goes on to what w derefs to
     pub fn self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_default_method_matching(sid, name, |_| true)
+    }
+
+    /// Whether two of the program's traits give the method `name` to the type t (a struct's base, a primitive):
+    /// impls of both for it, or blanket impls of both for any type (ambiguous_methods)
+    #[inline]
+    pub fn ambiguous_for(&self, name: &str, t: Ty) -> bool {
+        self.ambiguous_methods.get(name).is_some_and(|ts| ts.contains(&t) || ts.contains(&Ty::Param(HOLE)))
+    }
+
+    /// The step of rustc's probe at which a method whose first parameter is `first` takes a receiver that reaches the
+    /// type through wrap (as self_method_at ranks them): by value `self`, `&self`, `&mut self`; through a `&` `&self`,
+    /// `self`, `&mut self`; through a `&mut` `&mut self`, `self`, `&self`
+    #[inline]
+    pub fn receiver_step(first: Option<&Ty>, wrap: Option<bool>) -> u8 {
+        match (first, wrap) {
+            (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
+            (Some(Ty::Struct(_) | Ty::Param(_)), None) => 0,
+            (Some(Ty::Struct(_) | Ty::Param(_)), Some(_)) | (Some(Ty::Ref(false, _)), None) => 1,
+            (Some(Ty::Ref(..)), _) => 2,
+            _ => 3,
+        }
+    }
+
+    /// The default method named name of a trait of the program's that sid's type implements, with `self`, that rustc's
+    /// probe reaches at an earlier step than the inherent method `inherent` (receiver_step): `a.h()` of an `a: A` with
+    /// `impl A { fn h(&mut self) }` beside `trait T { fn h(&self) {} } impl T for A {}` is T's, the `&` autoref coming
+    /// before the `&mut` one (an inherent method comes first only at one step). None when there is none
+    #[inline]
+    pub fn earlier_step_default(&self, sid: u32, name: &str, inherent: u32, wrap: Option<bool>) -> Option<u32> {
+        // (the names once the build has inserted every impl, as impls_by_type)
+        self.impls_by_type.as_ref()?;
+        let (names, mask) = self.user_default_names.get_or_init(|| {
+            let names: FxSet<String> = self.tdb.user.iter().filter_map(|tr| self.traits.get(tr)).flatten().copied()
+                .filter(|&d| self.sigs[d as usize].has_body && self.sigs[d as usize].has_self)
+                .filter_map(|d| self.names[d as usize].path_tail().map(str::to_string)).collect();
+            // (and in the mask, the methods of the blanket impls of the program's traits, `impl<X> T for X { fn h(&self)
+            // .. }`, whose names the blanket map has)
+            let blanket = self.blanket.iter().filter(|&(_, &id)| !self.has_mods && self.user_trait_of(id).is_some());
+            let mask = names.iter().chain(blanket.map(|(n, _)| n)).fold(0, |m, n| m | Self::name_bit(n));
+            (names, mask)
+        });
+        if mask & Self::name_bit(name) == 0 {
+            return None;
+        }
+        self.earlier_step_default_of(sid, name, inherent, wrap, names)
+    }
+
+    /// A bit of a method's name by its length and first byte, for a mask of names (user_default_names)
+    #[inline]
+    fn name_bit(name: &str) -> u64 {
+        1 << ((name.len() as u64 * 7 + name.bytes().next().unwrap_or(0) as u64) & 63)
+    }
+
+    fn earlier_step_default_of(&self, sid: u32, name: &str, inherent: u32, wrap: Option<bool>, names: &FxSet<String>) -> Option<u32> {
+        // (only `self`, `&self` and `&mut self` of the type itself, a trait's Self: a `self: Box<Self>` is taken at
+        // the step of the Box, which receiver_step does not tell)
+        let base = self.base_of(sid);
+        let plain = |first: Option<&Ty>| match first {
+            Some(Ty::Ref(_, Ty::Struct(s)) | Ty::Struct(s)) => self.base_of(*s) == base,
+            Some(Ty::Ref(_, Ty::Param(_)) | Ty::Param(_)) => true,
+            _ => false,
+        };
+        let first = self.sigs[inherent as usize].params.first();
+        let step = Self::receiver_step(first, wrap);
+        if step == 0 || self.tdb.user.is_empty() || !plain(first) {
+            return None;
+        }
+        if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
+            return None;
+        }
+        let by_type = self.impls_by_type.as_ref()?;
+        let earlier = |d: u32| {
+            let sig = &self.sigs[d as usize];
+            sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
+        };
+        let own = by_type.get(&base).into_iter().flatten().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
+            self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name) && earlier(d))
+        });
+        // (a blanket impl's method, its own or its trait's default, `impl<X: Copy> T for X {}`: where the impl is surely
+        // for the type, and in a program without modules, whose flattened scopes would not tell a trait out of scope)
+        let blanket = (!self.has_mods).then(|| self.blanket.get(name).copied().into_iter().chain(self.blanket_all.get(name).into_iter().flatten().copied()))
+            .into_iter().flatten()
+            .filter(|&d| earlier(d) && self.user_trait_of(d).is_some_and(|tr| self.blanket_surely_for(tr, Ty::Struct(sid))));
+        // (of several, the one at the earliest step, the first declared of a step: not by the order of the set)
+        own.chain(blanket).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
+    }
+
+    /// The program's trait whose method (or default method) id is, without its arguments
+    fn user_trait_of(&self, id: u32) -> Option<&str> {
+        let sig = &self.sigs[id as usize];
+        let tr = sig.trait_of.as_deref().or(sig.impl_trait.as_deref())?;
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        self.tdb.user.contains(tr).then_some(tr)
+    }
+
+    /// Some blanket impl of the program's trait tr (`impl<X: Copy> T for X {}`) is surely for t: one zustc read all of
+    /// (TraitDb's exact clause, its where clauses read), with no trait arguments, whose where clauses and bounds are all
+    /// on its parameter (not `where Vec<X>: Clone`), each a trait of the program's or one of std's derivable ones that t
+    /// implements. (blanket_certainty takes std's bounds to hold; rustc's probe passes over an impl whose bounds fail)
+    fn blanket_surely_for(&self, tr: &str, t: Ty) -> bool {
+        self.tdb.clauses.get(tr).is_some_and(|clauses| clauses.iter().any(|c| {
+            let Some(Ty::Param(x)) = c.self_ty else { return false };
+            c.exact && c.where_ok && c.args.as_ref().is_some_and(Vec::is_empty) && c.body.iter().all(|p| {
+                p.ty == Ty::Param(x) && p.eqs.is_empty() && p.hr.is_none() && p.args.as_ref().is_some_and(Vec::is_empty)
+                    && (self.tdb.user.contains(&p.tr)
+                        || matches!(p.tr.as_str(), "Copy" | "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"))
+                    && self.implements(t.clone(), &p.tr)
+            })
+        }))
     }
 
     /// During inference, an inapplicable blanket method leaves the deref target available.
@@ -18614,10 +18882,12 @@ impl Program {
 
     /// rustc's method probe over a receiver `&..&X` (X a struct, known in full) where trait impls of the method's name
     /// are for X's references at two levels or more, one with bounds (autoref specialization, clap's
-    /// `(&&&&&&auto).value_parser()`): each step k (the receiver under k references), by value a `&self` method of
-    /// level k - 1 or a `self` one of level k, then autoref'd a `&self` / `&mut self` one of level k; the first whose
+    /// `(&&&&&&auto).value_parser()`), or for a reference of two levels or more (`impl Tr for &&&X`, `x.m()` with `x:
+    /// &&&X` beside X's own `fn m(self)`: inherent-method-order): each step k (the receiver under k references), by
+    /// value a `&self` method of level k - 1 or a `self` one of level k, then autoref'd a `self` one of level k + 1
+    /// or a `&self` / `&mut self` one of level k; X's own methods first at the step their self is; the first whose
     /// impl's bounds hold of its Self. Some((method, its level j, the step k, the receiver's levels n, the autoref's
-    /// mutability)); None where no such impls are there or none fits
+    /// mutability)), j 0 for X's own level (the lookup's); None where no such impls are there or none fits
     pub fn ref_level_probe(&self, t: Ty, method: &str) -> Option<(u32, usize, usize, usize, Option<bool>)> {
         if !matches!(t, Ty::Ref(..)) || (self.ref_impls.is_empty() && self.ref_impl_pats.is_empty()) {
             return None;
@@ -18636,6 +18906,12 @@ impl Program {
         if n > 8 || self.has_param(t) {
             return None;
         }
+        // (one more where an impl of the name is for `&&X` or deeper, the receiver autoref'd: a `self` method of an
+        // impl for `&R`)
+        let deep_names = self.has_deep_ref_impl(method);
+        if deep_names {
+            levels.push(Ty::Ref(false, intern(t)));
+        }
         // (the trait impl methods of the name for X under j references, `X::__ref_..m`: each overload)
         let of_level = |j: usize| -> Vec<u32> {
             let name = format!("{}{method}", "__ref_".repeat(j));
@@ -18643,13 +18919,27 @@ impl Program {
             let group = self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
             group.into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_some() && self.sigs[c as usize].has_self).collect()
         };
-        let by_level: Vec<Vec<u32>> = (0..=n).map(of_level).collect();
-        let with_refs = by_level.iter().skip(1).any(|l| !l.is_empty());
-        let levels_with = by_level.iter().filter(|l| !l.is_empty()).count();
-        let bounded = by_level.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
-        if !with_refs || levels_with < 2 || !bounded {
+        let by_level: Vec<Vec<u32>> = (0..=n + usize::from(deep_names)).map(of_level).collect();
+        let upto = &by_level[..=n];
+        let with_refs = upto.iter().skip(1).any(|l| !l.is_empty());
+        let levels_with = upto.iter().filter(|l| !l.is_empty()).count();
+        let bounded = upto.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
+        // (an impl for `&&X` or deeper: the lookups of X's methods and of `impl Tr for &X`'s know of none)
+        let deep = deep_names && by_level.iter().skip(2).any(|l| !l.is_empty());
+        if !deep && (!with_refs || levels_with < 2 || !bounded) {
             return None;
         }
+        // (X's own methods of the name, by the self type each takes)
+        let own: Vec<u32> = if deep {
+            self.method(sid, method).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
+                .into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_none() && self.sigs[c as usize].has_self).collect()
+        } else {
+            vec![]
+        };
+        let own_at = |want: Ty| own.iter().copied().find(|&c| self.sigs[c as usize].params.first().is_some_and(|&p0| {
+            let mut sol = vec![None; self.sigs[c as usize].generics.len().max(1)];
+            self.match_ty(p0, want, &mut sol)
+        }));
         let pick = |j: usize, want: Ty| -> Option<u32> {
             by_level.get(j)?.iter().copied().find(|&c| {
                 let sig = &self.sigs[c as usize];
@@ -18658,6 +18948,23 @@ impl Program {
                 self.match_ty(p0, want, &mut sol) && self.impl_bounds_hold(c, levels[j])
             })
         };
+        // (a blanket impl's method of the name, `impl<T: B> Tr for T`, that applies at a try: wasm-bindgen's
+        // `r.into_maybe_abi()` of `r: &S` takes it for `&S` by value before `impl Tr for &&S`'s autoref'd; the
+        // lookups know of it, so the probe leaves the call to them there)
+        let blanket = if deep { self.blanket_method(method) } else { None };
+        let blanket_at = |want: Ty| blanket.is_some_and(|b| {
+            let sig = &self.sigs[b as usize];
+            let (Some(&p0), Some(st)) = (sig.params.first(), sig.self_ty) else { return false };
+            let me = if p0 == st {
+                Some(want)
+            } else {
+                match (p0, want) {
+                    (Ty::Ref(m, i), Ty::Ref(m2, w)) if m == m2 && *i == st => Some(*w),
+                    _ => None,
+                }
+            };
+            me.is_some_and(|me| self.blanket_applies(b, me))
+        });
         for k in (0..=n).rev() {
             let tk = levels[k];
             let mut tries: Vec<(usize, Ty, Option<bool>)> = vec![];
@@ -18665,9 +18972,18 @@ impl Program {
                 tries.push((k - 1, tk, None));
             }
             tries.push((k, tk, None));
+            tries.push((k + 1, Ty::Ref(false, intern(tk)), Some(false)));
             tries.push((k, Ty::Ref(false, intern(tk)), Some(false)));
             tries.push((k, Ty::Ref(true, intern(tk)), Some(true)));
-            for (j, want, autoref) in tries {
+            for (i, &(j, want, autoref)) in tries.iter().enumerate() {
+                // (X's own method of this self type, before the trait impls' at the step and autoref)
+                let first_of_kind = i == 0 || tries[i - 1].2 != autoref;
+                if first_of_kind && !own.is_empty() && let Some(c) = own_at(want) {
+                    return Some((c, 0, k, n, autoref));
+                }
+                if blanket_at(want) {
+                    return None;
+                }
                 if let Some(c) = pick(j, want) {
                     return Some((c, j, k, n, autoref));
                 }
@@ -18700,6 +19016,86 @@ impl Program {
     /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
     pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {
         self.impl_bounds_hold_for_result(i, t, None)
+    }
+
+    /// The impl of method i is surely not for t: a bound of one of its parameters, a trait of the program's or one of
+    /// std's derivable ones, fails of the type the parameter matches in t, one with no parameters or placeholders
+    /// (`impl<T: Clone> W<T>` of a `W<N>` whose N has no Clone). rustc's probe passes over the impl's methods, to the
+    /// impl at the next step or what t derefs to (methods/probe-skips-impls-whose-bounds-fail)
+    /// Only the bounds the impl's header gives (probe_bounds): a method's own where clause on them (`fn copied(self)
+    /// where T: Copy` in `impl<T> Option<&mut T>`) is asked after the probe picks the method (E0277). Nor of a type with
+    /// a number in it for a trait of the program's: an integer literal's type is i32 until its uses say otherwise
+    /// (`Some(Some(3)).m()` with `impl Tr for i64`). Only of the program's impls: the prelude's put some of std's
+    /// method where clauses in the header (`impl<T: Copy> Option<&mut T>`)
+    #[inline]
+    pub fn impl_bounds_surely_fail(&self, i: u32, t: Ty) -> bool {
+        self.probe_mask.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0) && self.impl_bounds_fail_memo(i, t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn impl_bounds_fail_memo(&self, i: u32, t: Ty) -> bool {
+        if let Some(&known) = self.probe_memo.lock().unwrap().get(&(i, t)) {
+            return known;
+        }
+        let fails = self.impl_bounds_fail_of(i, t);
+        self.probe_memo.lock().unwrap().insert((i, t), fails);
+        fails
+    }
+
+    fn impl_bounds_fail_of(&self, i: u32, t: Ty) -> bool {
+        let Some(bounds) = self.probe_bounds.get(&i) else { return false };
+        let sg = &self.sigs[i as usize];
+        let Some(st) = sg.self_ty else { return false };
+        let mut sol = vec![None; sg.generics.len().max(1)];
+        if !self.match_ty(st, t, &mut sol) {
+            return false;
+        }
+        let mut done = usize::MAX;
+        bounds.iter().any(|&(k, j, kind)| {
+            let k = k as usize;
+            let Some(a) = sol.get(k).copied().flatten() else { return false };
+            // (each parameter's type once: whether it is one the probe can judge)
+            if done != k && (a == Ty::Never || self.has_param(a) || self.names_placeholder(a, 0)) {
+                return false;
+            }
+            done = k;
+            let Some(b) = sg.generics[k].1.get(j as usize).map(|b| b.trim()) else { return false };
+            // (Display only of a type of the program's, which has it by an impl the program writes)
+            let own_display = kind & PROBE_DISPLAY != 0 && matches!(a, Ty::Struct(sid)
+                if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&ii| ii < self.prelude_from));
+            let user = kind & PROBE_USER != 0;
+            (user || own_display || kind & PROBE_DERIVABLE != 0)
+                && !(user && self.mentions_number(a))
+                && !self.implements(a, if own_display { "Display" } else { b })
+        })
+    }
+
+    /// Whether another method of i's overload group has bounds the probe asks (impl_bounds_surely_fail)
+    pub fn probe_sibling(&self, i: u32) -> bool {
+        !self.probe_bounds.is_empty() && self.probe_siblings.get_or_init(|| {
+            let mut out = vec![0u64; self.sigs.len().div_ceil(64)];
+            for &m in self.probe_bounds.keys() {
+                if let Some(group) = self.overloads.get(self.names[m as usize].split('#').next().unwrap_or("")) {
+                    for &o in group.iter().filter(|&&o| o != m) {
+                        if let Some(w) = out.get_mut(o as usize / 64) {
+                            *w |= 1 << (o % 64);
+                        }
+                    }
+                }
+            }
+            out
+        }).get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
+    }
+
+    /// t names an integer or float type (in its arguments, behind references, in arrays, tuples' structs ..)
+    fn mentions_number(&self, t: Ty) -> bool {
+        match t {
+            _ if t.is_int() || t.is_float() => true,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.mentions_number(*i),
+            Ty::Struct(sid) => self.structs[sid as usize].args.iter().any(|&a| self.mentions_number(a)),
+            _ => false,
+        }
     }
 
     pub fn impl_bounds_hold_for_result(&self, i: u32, t: Ty, expected: Option<Ty>) -> bool {
@@ -20198,6 +20594,26 @@ impl Program {
         }
         let &id = self.struct_index.get("TryFromIntError")?;
         self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
+    }
+
+    /// Std's lossless conversions between primitives (`u16: From<u8>`) give `TryFrom` / `TryInto` by its blanket
+    /// `impl<T, U: Into<T>> TryFrom<U> for T`, whose error is `Infallible`.
+    fn std_lossless_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let [other] = args else { return None };
+        if self.user_traits.contains(tr) {
+            return None;
+        }
+        let (source, target) = match tr {
+            "TryFrom" => (*other, ty),
+            "TryInto" => (ty, *other),
+            _ => return None,
+        };
+        let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
+        if !prim(source) || !prim(target) || source == target || !prim_from(source, target) {
+            return None;
+        }
+        let &sid = self.struct_index.get("Infallible")?;
+        self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
     }
 
     /// The concrete `TryFrom<Source> for Target` used by the standard blanket `TryInto` impl.
@@ -23377,6 +23793,13 @@ impl Program {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
+    /// Whether the struct base is one of std's that has Ord, Eq, Hash, PartialOrd and PartialEq by its type
+    /// arguments' (`impl<T: Ord> Ord for Option<T>`), not a program's own of the name
+    pub fn compares_by_args(&self, base: u32) -> bool {
+        matches!(self.structs[base as usize].name.as_str(), "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" | "Reverse" | "BTreeMap" | "BTreeSet")
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
     /// The standard Rc or Arc base and pointee of a receiver.
     pub fn rc_receiver(&self, ty: Ty) -> Option<(u32, Ty)> {
         let Ty::Struct(id) = ty else { return None };
@@ -23422,6 +23845,30 @@ impl Program {
         *self.scalar_ref_impls_cell.get_or_init(|| {
             self.ref_impls.iter().any(|(r, _)| matches!(r, Ty::Ref(false, p) if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char)))
         })
+    }
+
+    /// Whether a trait impl of the program for a reference of two levels or more has a method named m
+    /// (Program::deep_ref_methods)
+    pub fn has_deep_ref_impl(&self, m: &str) -> bool {
+        if self.ref_impls.is_empty() && self.ref_impl_pats.is_empty() {
+            return false;
+        }
+        self.deep_ref_methods.get_or_init(|| {
+            // (most programs have no impl for `&&X`: the names are looked for only where one is)
+            let deep = |t: Ty| matches!(t, Ty::Ref(_, i) if matches!(*i, Ty::Ref(..)));
+            if !self.ref_impls.iter().any(|(t, _)| deep(*t)) && !self.ref_impl_pats.iter().any(|p| deep(p.0)) {
+                return None;
+            }
+            Some(self.index.keys().filter_map(|k| {
+                let mut bare = k.rsplit("::").next()?;
+                let mut levels = 0;
+                while let Some(b) = bare.strip_prefix("__ref_") {
+                    bare = b;
+                    levels += 1;
+                }
+                (levels >= 2).then(|| bare.to_string())
+            }).collect())
+        }).as_ref().is_some_and(|names| names.contains(m))
     }
 
     /// The impls for a reference whose trait, one of the program's, has a default method m taking self (see
@@ -23539,8 +23986,24 @@ impl Program {
     pub fn self_method_at(&self, sid: u32, name: &str, wrap: Option<bool>) -> Option<u32> {
         let base = self.base_of(sid);
         let owner = &self.structs[base as usize].name;
-        let key = format!("{owner}::{name}");
-        let Some(&id) = self.index.get(&key) else {
+        // (the key `Owner::name` on the stack: this lookup runs at each method call, where formatting the key was most
+        // of its cost)
+        let mut kb = [0u8; 120];
+        let heap: String;
+        let key: &str = match kb.get_mut(..owner.len() + 2 + name.len()) {
+            Some(b) => {
+                let (o, rest) = b.split_at_mut(owner.len());
+                o.copy_from_slice(owner.as_bytes());
+                rest[..2].copy_from_slice(b"::");
+                rest[2..].copy_from_slice(name.as_bytes());
+                std::str::from_utf8(b).unwrap_or_default()
+            }
+            None => {
+                heap = format!("{owner}::{name}");
+                &heap
+            }
+        };
+        let Some(&id) = self.index.get(key) else {
             return if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None };
         };
         // (the one fn of the name with `self`: it. With others, their receivers' steps decide below, `Big(1).pow(2u8)`
@@ -23558,8 +24021,10 @@ impl Program {
             let mut with_self = g.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
             with_self.clone().any(|c| c != id) && with_self.all(plain)
         };
-        if accessible(id) && self.sigs[id as usize].has_self && self.overloads.get(&key).is_none_or(|g| !others(g)) {
-            return Some(id);
+        // (not a method of an impl whose bounds surely fail of this instance, `impl<T: Clone> W<T>`'s of a `W<N>`:
+        // rustc's probe passes over it, to another impl at its step or what the type derefs to)
+        if accessible(id) && self.sigs[id as usize].has_self && self.overloads.get(key).is_none_or(|g| !others(g)) {
+            return (!self.impl_bounds_surely_fail(id, Ty::Struct(sid))).then_some(id);
         }
         // (one with `self` among the fns of the name in other impls of the type, as rustc's probe picks it: the receiver
         // steps in order, the type as the receiver reaches it, then `&` and `&mut` of it (by value: `self`, `&self`,
@@ -23567,7 +24032,7 @@ impl Program {
         // at one step an inherent method before the traits'. So `S(0).f()` with `impl Take for S { fn f(self) }` beside
         // `impl S { fn f(&self) }` is Take's and `(&s).f()` the inherent one; with `impl Other for S { unsafe fn
         // f(&self) }` instead, `S(0).f()` is the inherent one. One for sid's instance first)
-        let group = self.overloads.get(&key)?;
+        let group = self.overloads.get(key)?;
         // (a std operator trait's method (`impl ops::Add for AsciiSet { fn add(self, Self) }`) is no candidate
         // before an inherent one where the program does not import the trait: std's prelude has none of those traits,
         // so a method call reaches it only where it is imported, which a crate calling the inherent `set.add(b' ')`
@@ -23616,7 +24081,7 @@ impl Program {
             sig.self_ty.is_some_and(|st| self.match_ty(st, t, &mut vec![None; sig.generics.len()]) && self.arg_refs_agree(st, t))
         };
         let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self && accessible(c)
-            && (!hidden_inherent || !out_of_scope(c) && !std_op(c)));
+            && (!hidden_inherent || !out_of_scope(c) && !std_op(c)) && !self.impl_bounds_surely_fail(c, t));
         with_self().filter(|&c| fits(c)).min_by_key(|&c| rank(c)).or_else(|| with_self().min_by_key(|&c| rank(c)))
     }
 

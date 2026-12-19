@@ -296,6 +296,30 @@
     "docs_reports_2026-12-17-05-trait-check-214.ja": {
       "path": "docs/ja/reports/2026-12-17-05-trait-check-214.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-17-06-trait-check-215.en": {
+      "path": "docs/reports/2026-12-17-06-trait-check-215.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-06-trait-check-215.ja": {
+      "path": "docs/ja/reports/2026-12-17-06-trait-check-215.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-07-trait-check-216.en": {
+      "path": "docs/reports/2026-12-17-07-trait-check-216.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-07-trait-check-216.ja": {
+      "path": "docs/ja/reports/2026-12-17-07-trait-check-216.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-08-trait-check-217.en": {
+      "path": "docs/reports/2026-12-17-08-trait-check-217.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-17-08-trait-check-217.ja": {
+      "path": "docs/ja/reports/2026-12-17-08-trait-check-217.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -704,6 +728,39 @@
       },
       "target": {
         "source": "docs_reports_2026-12-17-05-trait-check-214.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-17-06-trait-check-215",
+      "topic": "The Japanese file docs/ja/reports/2026-12-17-06-trait-check-215.md is a faithful translation of docs/reports/2026-12-17-06-trait-check-215.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-17-06-trait-check-215.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-17-06-trait-check-215.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-17-07-trait-check-216",
+      "topic": "The Japanese file docs/ja/reports/2026-12-17-07-trait-check-216.md is a faithful translation of docs/reports/2026-12-17-07-trait-check-216.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-17-07-trait-check-216.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-17-07-trait-check-216.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-17-08-trait-check-217",
+      "topic": "The Japanese file docs/ja/reports/2026-12-17-08-trait-check-217.md is a faithful translation of docs/reports/2026-12-17-08-trait-check-217.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-17-08-trait-check-217.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-17-08-trait-check-217.ja"
       }
     }
   ]

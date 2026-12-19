@@ -175,6 +175,10 @@ pub struct RgSt {
     pub dyn_inference_groups: Vec<(Loc, Vec<Option<usize>>)>,
     /// Immutable copies of trait objects and the original place carrying their trait arguments.
     pub dyn_origins: Vec<(Loc, Loc)>,
+    /// Locals a `let` with no type written bound to a fn item, by the item: their type is the item's own,
+    /// `fn() {foo}`, not the fn pointer it coerces to. With `false`, the item is inside the value (`let v =
+    /// vec![foo];`, `let o = Some(foo);`)
+    pub fn_item_locals: Vec<(Loc, u32, bool)>,
     /// Trait-object origins in immutable tuples, indexed by each field's position.
     pub(super) dyn_tuples: Vec<(Loc, Vec<Option<super::DynTupleField>>)>,
     /// Fixed unnamed trait arguments of local values, by their position in the trait.
