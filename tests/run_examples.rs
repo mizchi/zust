@@ -132,8 +132,12 @@ fn main() { println!("{} {}", location::LOCATION, file!()); }
     }
 }
 
-#[test]
-fn outputs_match_expected() {
+// (in 2 parts, each a test of its own: all of it is ~80 CPU-seconds)
+mod outputs_match_expected {
+    crate::par::shards!(super::outputs_match_expected; part_1, part_2);
+}
+
+fn outputs_match_expected(part: usize, parts: usize) {
     let dir = private_dir("drv2");
     let mut files: Vec<PathBuf> = vec![];
     for d in ["tests/probe", "examples", "tests/acg"] {
@@ -145,9 +149,11 @@ fn outputs_match_expected() {
         }
     }
     files.sort();
+    // (DRIVER2_FILE=path tries just one file: in the first part)
     if let Ok(f) = std::env::var("DRIVER2_FILE") {
         files = vec![PathBuf::from(f)];
     }
+    let files = par::part(files, part, parts);
     let results = par::par_map(&files, |p| -> Result<(), String> {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let d = p.parent().unwrap().file_name().unwrap().to_string_lossy().to_string();
