@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797683163323,
+  "lastUpdate": 1797683171800,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -458889,6 +458889,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.041,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "444c8d653cdde21bf1cc0b41cd74d42893a30ce2",
+          "message": "Honor standard Borrow bounds during pinned method lookup (#2157)\n\n* Honor standard Borrow bounds during pinned method lookup\n\n* Print the recorded cause of rust-ui regressions\n\n* Limit Borrow UFCS lowering to the standard trait\n\n* Preserve inferred standard Borrow calls\n\n* Require a named Borrow import for explicit standard calls\n\n* Skip Borrow scope resolution without explicit trait calls\n\n* Resolve raw module and alias names in Borrow scopes\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T21:05:03+09:00",
+          "tree_id": "e4100ae6a2dd63fe616b1a1a70fdbdbc21da73f0",
+          "url": "https://github.com/mizchi/zust/commit/444c8d653cdde21bf1cc0b41cd74d42893a30ce2"
+        },
+        "date": 1797683170479,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.915,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.966,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.364,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.596,
             "unit": "%"
           }
         ]
