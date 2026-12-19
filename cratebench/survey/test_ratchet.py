@@ -158,9 +158,9 @@ class IssueRuleTests(unittest.TestCase):
         cases = [
             ("tokio-util-0.7.20/src/lib.rs:25:67304: no method named `poll_next` found for "
              "`tokio_util__codec__framed_impl__FramedImpl<&[u8], tokio_util__codec__lines_codec__LinesCodec, "
-             "tokio_util__codec__framed_impl__ReadFrame>`", 2087),
-            ("src/main.rs:8:7: no method named `borrow_mut` found for `F`", 2087),
-            ("src/main.rs:5:24: no method `borrow_mut` on type `u8`", 2087),
+             "tokio_util__codec__framed_impl__ReadFrame>`", (None, 2087)),
+            ("src/main.rs:8:7: no method named `borrow_mut` found for `F`", (None, 2087)),
+            ("src/main.rs:5:24: no method `borrow_mut` on type `u8`", (None, 2087)),
             ("src/main.rs:3:9: no method named `borrow_mut` found for `RefCell<u8>`", (None, 256)),
             ("h2-0.4.21/src/proto/connection.rs:348:87: moving a captured value out of a closure is not supported", 2088),
             ("h2-0.4.21/src/proto/streams/streams.rs:1795:18: mismatched types: expected "
