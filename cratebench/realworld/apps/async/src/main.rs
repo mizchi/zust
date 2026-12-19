@@ -126,8 +126,7 @@ async fn pool(sp: &Spawner) -> Vec<Done> {
     let (mut job_tx, job_rx) = mpsc::channel::<Job>(4);
     let (done_tx, mut done_rx) = mpsc::channel::<Done>(16);
     let job_rx = Arc::new(Mutex::new(job_rx));
-    // (the map's type named: zustc does not infer it from the workers' parameter type yet (mizchi/zust#1348))
-    let stats = Arc::new(RwLock::new(BTreeMap::<usize, u32>::new()));
+    let stats = Arc::new(RwLock::new(BTreeMap::new()));
     let mut handles = vec![];
     for id in 0..3 {
         handles.push(spawn(sp, worker(id, job_rx.clone(), done_tx.clone(), stats.clone())));
@@ -285,8 +284,7 @@ async fn run(sp: Spawner) {
 
     let sem = Arc::new(Semaphore::new(2));
     let tasks: Vec<_> = (1..=6).map(|i| spawn(&sp, limited(sem.clone(), i))).collect();
-    // (`0u32`: zustc settles a bare `0` as i32 before it sees `total += t.await` (mizchi/zust#1348))
-    let mut total = 0u32;
+    let mut total = 0;
     for t in tasks {
         total += t.await;
     }
