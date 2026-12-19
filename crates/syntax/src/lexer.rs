@@ -7699,17 +7699,18 @@ pub fn borrow_mut_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Ve
 }
 
 pub fn borrow_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<TraitScope> {
+    let has_raw_prefix = src.contains("r#");
     let own;
-    let tokens = if src.contains("r#Borrow") {
-        let mut raw = tokens.map_or_else(|| tokenize_shared(src.as_bytes()), |tokens| Arc::new(tokens.to_vec()));
-        join_raw_alias_tokens(src.as_bytes(), &mut raw);
-        own = raw;
-        &*own
-    } else if let Some(tokens) = tokens {
-        tokens
-    } else {
-        own = tokenize_shared(src.as_bytes());
-        &*own
+    let tokens = match tokens {
+        Some(tokens) if !has_raw_prefix => tokens,
+        _ => {
+            let mut shared = tokenize_shared(src.as_bytes());
+            if has_raw_prefix {
+                join_raw_alias_tokens(src.as_bytes(), &mut shared);
+            }
+            own = shared;
+            &*own
+        }
     };
     let places = trait_scope_places::<true, true>(src, Some(tokens), None, &[], &[]);
     trait_place_positions(src, tokens, places)

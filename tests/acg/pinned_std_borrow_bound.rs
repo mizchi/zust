@@ -1,6 +1,10 @@
-use std::borrow::Borrow;
 use std::pin::Pin;
 use std::sync::Arc;
+
+mod trait_exports {
+    pub use std::borrow::Borrow as r#standard;
+}
+use trait_exports::r#standard as Borrow;
 
 struct Listener<B> {
     event: B,

@@ -8248,6 +8248,7 @@ fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
         "use std::borrow::Borrow as r#Borrow;",
         "mod traits { pub use core::borrow::Borrow; } use traits::Borrow;",
         "mod traits { pub use core::borrow::Borrow; } use traits::*;",
+        "mod traits { pub use core::borrow::Borrow as r#temporary; } use traits::r#temporary as Borrow;",
     ] {
         let diagnostics = check(&format!("{import}\n{unimported}"));
         assert!(diagnostics.is_empty(), "{import}: {diagnostics:?}");
