@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797642957914,
+  "lastUpdate": 1797642967414,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -546614,6 +546614,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d1f4beebafde0a0f7da75622aa40cffed09937cb"
         },
         "date": 1797639101485,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0cb10097db99b15a1699678e8687665921f94d4",
+          "message": "End short field reborrows at generic visitor calls (#2164)\n\n* Keep short field reborrows out of generic visitor results\n\n* Isolate the Serde visitor test workspace\n\n* Skip visitor loan checks on unrelated call arguments\n\n* Encode visitor reborrow metadata in saved programs",
+          "timestamp": "2026-12-19T09:40:46+09:00",
+          "tree_id": "29c6f44a86e50d7734dfaa4edc898ccc8c98d684",
+          "url": "https://github.com/mizchi/zust/commit/c0cb10097db99b15a1699678e8687665921f94d4"
+        },
+        "date": 1797642965766,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
