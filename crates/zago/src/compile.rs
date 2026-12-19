@@ -61,6 +61,9 @@ pub struct Built {
 /// The packages a command works on, as cargo chooses them: a member's own manifest selects that member; the root
 /// manifest of a workspace selects its default members (`default-members`, else the root package, else every member)
 pub fn selection(g: &Graph) -> Vec<usize> {
+    if !g.packages.is_empty() {
+        return g.packages.clone();
+    }
     match g.root {
         Some(r) if crate::manifest::normalize(&g.pkgs[r].m.dir) != g.ws_dir => vec![r],
         _ => g.default_members.clone(),
