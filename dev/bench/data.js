@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797674504629,
+  "lastUpdate": 1797676581697,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -237227,6 +237227,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.759,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "626540750485dd5ec5828b6e9dbece0ffb72c63e",
+          "message": "zago: -p and --workspace, a new dependency the lock has a package for, and a note on doc tests (#2238)\n\n* zago: -p and --workspace, a new dependency the lock has a package for, and a note on doc tests\n\n- `-p` / `--package <name>[@<version>]` (repeatable, also `--package=` and `-p<name>`) selects the workspace\n  members a command works on, with the features they turn on; `--workspace` (`--all`) selects every member. A\n  name no member has is cargo's error, and one only a dependency has says that zago builds members only.\n- A dependency added to a path package's manifest that its lock entry does not list takes the newest locked\n  package that fits it, as cargo does offline, and Cargo.lock gets the edge in cargo's text (`lock::with_deps`).\n  `--locked` and `--frozen` make that an error, as in cargo. zust-analyzer loads the workspace the same way.\n- `zago test` says that it did not run the doc tests of a selected library whose docs have code blocks.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the review's findings on -p, the lock edges and the doc-test note\n\n- A new registry dependency named like a workspace member does not take that member: a path package is a\n  candidate for a path dependency only, so the lock still needs `cargo update` there.\n- `-p name@version` with a member's name and another version matches nothing, as in cargo.\n- `Lock::find` reads an entry without a source that a path package and a registry package both fit as the\n  path package, as cargo does, so a path edge zago writes is found again.\n- `with_deps` takes a package's entries as the parser read them (an array may hold comments), does not add an\n  edge the package lists in another form, and ends the last line before a new array. The temporary file has\n  the process id in its name.\n- The doc-test note counts the files of the library's own modules (`mod x;`, `#[path]`) from its root, not every\n  file beside it (a bin's), and `/** */` and `/*! */` comments too.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the doc-test note reads `~~~` and longer fences, and only top-level `mod x;`\n\n- A fence is three or more backticks or tildes, closed by the same character, as many or more, with nothing\n  after them (CommonMark), so `~~~rust` and a four-backtick block count.\n- A `mod x;` inside braces (`mod a { mod b; }`, whose file is `a/b.rs`) is not followed, so an unrelated\n  `b.rs` beside the root is not read as the library's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the doc-test note skips `mod x;` inside block comments\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* Preserve formatted Cargo.lock dependency fields\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T10:25:22Z",
+          "tree_id": "dd9f99b3e04bcda129a373ba1d67c8f56d708895",
+          "url": "https://github.com/mizchi/zust/commit/626540750485dd5ec5828b6e9dbece0ffb72c63e"
+        },
+        "date": 1797676579500,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 104.426,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.679,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.658,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 47.571,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.961,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1605.538,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 781.449,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 417.507,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.69,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 60.923,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 169.583,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 79.617,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 596.459,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3854.942,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 41.247,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 71.965,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 26.235,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 45.713,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 42.44,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 133.394,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.342,
             "unit": "ms"
           }
         ]
