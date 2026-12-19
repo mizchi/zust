@@ -4382,6 +4382,7 @@ fn memo<T: Clone + 'static>(cache: &'static std::thread::LocalKey<std::cell::Ref
 
 thread_local! {
     static FN_BOUNDS: std::cell::RefCell<crate::fxhash::FxMap<String, Option<(String, Vec<TySyn>, TySyn)>>> = Default::default();
+    static FN_ELIDED_INPUTS: std::cell::RefCell<crate::fxhash::FxMap<String, Option<Vec<(usize, Option<usize>)>>>> = Default::default();
     static BOUND_ARGS: std::cell::RefCell<crate::fxhash::FxMap<String, Option<(String, Vec<TySyn>)>>> = Default::default();
     static ASSOC_BINDINGS: std::cell::RefCell<crate::fxhash::FxMap<String, Vec<(String, TySyn)>>> = Default::default();
 }
@@ -4548,11 +4549,31 @@ fn callable_bound_parts(s: &str) -> Option<(Vec<PTy>, Option<Box<PTy>>)> {
     p.segs.last()?.fn_args.clone()
 }
 
-/// Callback input borrows with a fresh outer lifetime on each call.
-pub fn fn_bound_elided_inputs(s: &str) -> Option<Vec<usize>> {
+/// Callback input borrows with a fresh outer lifetime on each call. Also
+/// report the number of anonymous lifetime arguments written on a pointee path
+/// when those are its only arguments.
+pub fn fn_bound_elided_inputs(s: &str) -> Option<Vec<(usize, Option<usize>)>> {
+    memo(&FN_ELIDED_INPUTS, s, read_fn_bound_elided_inputs)
+}
+
+fn read_fn_bound_elided_inputs(s: &str) -> Option<Vec<(usize, Option<usize>)>> {
+    use crate::parse::GArg;
     let (parameters, _) = callable_bound_parts(s)?;
     Some(parameters.iter().enumerate().filter_map(|(index, p)| {
-        matches!(p, PTy::Ref(region, ..) if region.as_deref().is_none_or(|region| region == "'_")).then_some(index)
+        let PTy::Ref(region, _, pointee) = p else { return None };
+        if !region.as_deref().is_none_or(|region| region == "'_") {
+            return None;
+        }
+        let anonymous = if let PTy::Path(None, path) = &**pointee
+            && let Some((last, prefix)) = path.segs.split_last()
+            && prefix.iter().all(|seg| seg.args.is_empty())
+            && last.args.iter().all(|arg| matches!(arg, GArg::Lifetime(name) if name == "'_"))
+        {
+            Some(last.args.len())
+        } else {
+            None
+        };
+        Some((index, anonymous))
     }).collect())
 }
 
