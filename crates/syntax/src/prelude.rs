@@ -3558,6 +3558,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("array::from_fn") || sc.has_text("array :: from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    if sc.has_text("each_ref") {
+        need.extend(["__exr_array_each_ref", "MaybeUninit"]);
+    }
     // (an array's `map`: the receiver's type is not known here, so any `.map(` of a text that writes an array type or
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
     // (writes_array_len by part, kept for the dependencies' part: the scan of their megabytes. A `[` that is no array's
