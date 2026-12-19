@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797687522068,
+  "lastUpdate": 1797687529721,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -341248,6 +341248,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 391.133,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "afd995bed6c39240ab1a2e2dd78402013c90bf7f",
+          "message": "Provide real LocalKey values for thread_local! (#2156)\n\n* Provide real LocalKey values for thread_local\n\n* Keep thread-local initializer names in their original scope\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T22:21:25+09:00",
+          "tree_id": "741014f70da9ebca78e7e6a1593928394fc3dc46",
+          "url": "https://github.com/mizchi/zust/commit/afd995bed6c39240ab1a2e2dd78402013c90bf7f"
+        },
+        "date": 1797687528722,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.371,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.838,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.582,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 41.151,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.298,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.773,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.728,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 584.624,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 394.098,
             "unit": "MiB"
           }
         ]
