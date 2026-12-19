@@ -4715,7 +4715,13 @@ impl Session {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
-            if prog.borrow_imported {
+            // Only an explicit `Borrow::<T>::borrow` needs the lexical name scopes.
+            if prog.borrow_imported && src[..user_end].match_indices("Borrow").any(|(start, name)| {
+                let source = &src.as_bytes()[..user_end];
+                let after_name = skip_space(source, start + name.len());
+                source[after_name..].starts_with(b"::")
+                    && source.get(skip_space(source, after_name + 2)) == Some(&b'<')
+            }) {
                 prog.borrow_name_scopes = lexer::borrow_name_scopes(src0, src0_toks.as_deref());
                 if !prog.borrow_name_scopes.is_empty() {
                     prog.trait_import_hoists.clone_from(&marks);
