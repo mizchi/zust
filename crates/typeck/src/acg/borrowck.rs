@@ -5830,6 +5830,45 @@ impl Cx<'_> {
             && super::regionck::count(self.prog, sig.ret, 0) == Some(result().count())
     }
 
+    /// A mutable argument whose receiver and result cannot retain its borrow or contents.
+    pub(crate) fn bk_short_mutable_method_arg(&self, call: &Expr, arg: usize) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT};
+        let Some(id) = self.bk_capture_direct_method(call) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let index = arg + 1;
+        // Rule out storing what the argument points to in the receiver or in
+        // other arguments. The receiver has only its own reference region.
+        if arg != 0 || sig.params.len() != 2 || !matches!(sig.params[index], Ty::Ref(true, _))
+            || super::regionck::count(self.prog, sig.params[0], 0) != Some(1)
+        {
+            return false;
+        }
+        sig.regions.as_deref().and_then(|r| r.slots.get(index)).is_some_and(|codes| {
+            matches!(codes.as_slice(), [R_ELIDED, remaining @ ..] if remaining.iter().all(|code| matches!(*code, R_ELIDED | R_ELIDED_ADT)))
+        }) && self.bk_arg_apart(id, index)
+    }
+
+    /// The receiver's access loan cannot reach a result whose regions are static.
+    pub(crate) fn bk_static_method_receiver(&self, call: &Expr) -> bool {
+        self.bk_capture_direct_method(call).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+    }
+
+    fn bk_capture_direct_method(&self, call: &Expr) -> Option<u32> {
+        let Expr::MethodCall(receiver, name, generics, args, _) = call else { return None };
+        let ty @ Ty::Struct(sid) = self.peek(receiver)? else { return None };
+        if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
+            || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
+            || !self.prog.ref_impl_defaults(name).is_empty() || self.prog.user_trait_methods(name).len() > 1
+        {
+            return None;
+        }
+        let id = self.prog.self_method_of(sid, name)?;
+        let sig = &self.prog.sigs[id as usize];
+        (sig.params.len() == args.len() + 1 && !sig.is_generic() && !sig.is_extern && !sig.is_unsafe
+            && sig.self_ty == Some(ty) && matches!(sig.params.first(), Some(Ty::Ref(_, inner)) if **inner == ty)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])).then_some(id)
+    }
+
     pub(crate) fn bk_push(&mut self, e: Option<Ev>) {
         if let Some(e) = e {
             self.bk_ev(e);

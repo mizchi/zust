@@ -112,7 +112,9 @@ cargo nextest run --release --workspace
 
 `.config/nextest.toml` holds its settings (the `ci` profile: no fail-fast, a hung test stopped after 5 minutes). A
 test that builds and runs many programs spreads them over the cores itself (`tests/common/par.rs`), so `cargo test`
-is not slow either.
+is not slow either. One whose programs take minutes on every core is split in parts, each a test of its own
+(`par::shards!`: `cranelift_backend_matches_minclif::part_1` to `part_8`); `cargo test NAME` still runs all of it.
+nextest starts the parts and the other longest tests first.
 
 The tests cover:
 
@@ -318,6 +320,10 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
 
 - `.github/workflows/ci.yml` runs a release build, the tests (`cargo nextest run --release --workspace --profile ci`
   and the doc tests), `tests/compare.sh` and the tests/ui baseline check on every push and pull request. Its test job
+  runs on two runners side by side: each builds the workspace and runs half of the tests (`--partition slice:1/2`
+  and `slice:2/2`, every other test), the first half then the doc tests, `tests/compare.sh`, cratebench,
+  formal/connect and the tests/ui check, the second AArch64 under qemu (optional: a failure there is a warning). A
+  test split in parts (`par::shards!`) has as many parts in each half when it has an even number of them. The job
   builds without the crate-local ThinLTO (`CARGO_PROFILE_RELEASE_LTO=off`: the workspace builds in ~2/3 of the time)
   and installs valgrind from cached packages while it builds. The size budget depends on the linker, so CI installs wild 0.11.0 and measures with
   `ZUSTC_BENCH_LINKER=wild` (`bench/budget.txt` also holds wild sizes).
