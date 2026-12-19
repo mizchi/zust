@@ -240,6 +240,7 @@ crate::enc_struct!(ClosureSyn {
     param_caps,
     consumed_params,
     owning_fields,
+    ignored_inputs,
 });
 
 

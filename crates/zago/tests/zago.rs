@@ -208,6 +208,49 @@ fn main() {
 }
 
 #[test]
+fn futures_lazy_outputs_type_subsequent_callbacks() {
+    let project = Scratch::new("futures-lazy-output");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-lazy-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::future::{self, FutureExt, TryFutureExt};
+
+fn main() {
+    let value = future::lazy(|_| 2u8).map(|value| value * 10);
+    println!("{}", block_on(value));
+
+    let error = future::lazy(|_| Err::<u8, String>("bad".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(error);
+    println!("done");
+
+    let annotated = future::lazy(|_: &mut std::task::Context<'_>| Err::<u8, String>("annotated".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(annotated);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "20\nerror: bad\ndone\nerror: annotated\n");
+}
+
+#[test]
 fn tokio_framed_read_polls_with_a_discarded_ready_value() {
     let project = Scratch::new("tokio-framed-read");
     project.write(&[
@@ -310,6 +353,94 @@ fn path_workspace() {
     let (ok, _, err) = zago(&["build", "--time"], &m, &t);
     assert!(ok, "{err}");
     assert!(err.contains("fresh") && !err.contains("fns compiled") && !err.contains("link "), "a no-op build did work:\n{err}");
+}
+
+/// `-p` builds, checks and tests the members it names alone, with the features they activate (as cargo's resolver 2:
+/// b turns on a's `extra`, so a's test sees it off with `-p a` and on in the whole workspace); `name@version` and
+/// `--package=` name one too, `--workspace` selects every member, and a name no member has is an error
+#[test]
+fn package_flag_selects_members_like_cargo() {
+    let ws = Scratch::new("package-flag");
+    ws.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n"),
+        ("a/src/lib.rs", "pub fn mode() -> &'static str {\n    if cfg!(feature = \"extra\") { \"extra\" } else { \"plain\" }\n}\n\n#[test]\nfn extra_off() {\n    assert_eq!(mode(), \"plain\");\n}\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\", features = [\"extra\"] }\n"),
+        ("b/src/main.rs", "fn main() {\n    println!(\"b {}\", a::mode());\n}\n"),
+        ("c/Cargo.toml", "[package]\nname = \"c\"\nversion = \"0.2.0\"\nedition = \"2021\"\n"),
+        ("c/src/lib.rs", "#[test]\nfn c_works() {\n    assert_eq!(1 + 1, 2);\n}\n"),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"0.2.0\"\n",
+        ),
+    ]);
+    let m = ws.0.join("Cargo.toml");
+    let t = ws.0.join("target");
+    let (ok, _, err) = zago(&["build", "-p", "a"], &m, &t);
+    assert!(ok, "build -p a: {err}");
+    assert!(!t.join("zust/debug/b").exists(), "build -p a built b");
+    let (ok, _, err) = zago(&["test", "-p", "a"], &m, &t);
+    assert!(ok, "test -p a (a's extra off): {err}");
+    let (ok, _, _) = zago(&["test"], &m, &t);
+    assert!(!ok, "test of the whole workspace: b turns on a's extra, and a's test fails then");
+    for args in [&["test", "-p", "c@0.2.0"][..], &["test", "--package=c"], &["test", "-pc"]] {
+        let (ok, _, err) = zago(args, &m, &t);
+        assert!(ok, "{args:?}: {err}");
+    }
+    let (ok, out, err) = zago(&["run", "-p", "b"], &m, &t);
+    assert!(ok, "run -p b: {err}");
+    assert_eq!(out, "b extra\n");
+    let (ok, _, err) = zago(&["build", "-p", "nosuch"], &m, &t);
+    assert!(!ok && err.contains("package ID specification `nosuch` did not match any packages"), "{err}");
+    // (a member's name with another version matches nothing, as in cargo)
+    let (ok, _, err) = zago(&["build", "-p", "c@9.9.9"], &m, &t);
+    assert!(!ok && err.contains("package ID specification `c@9.9.9` did not match any packages"), "{err}");
+    let (ok, _, err) = zago(&["build", "--workspace"], &m, &t);
+    assert!(ok, "build --workspace: {err}");
+}
+
+/// A dependency just added to a manifest that Cargo.lock has a package for: zago takes the locked package and adds
+/// the edge to the lock, as cargo does offline (text byte for byte), and `--locked` refuses to change the lock
+#[test]
+fn new_dependency_the_lock_has_a_package_for() {
+    let ws = Scratch::new("lock-new-dep");
+    let lock = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n\
+                [[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n\
+                dependencies = [\n \"a\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"0.2.0\"\n";
+    ws.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("a/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n"),
+        ("b/src/main.rs", "fn main() {\n    println!(\"{}\", a::one());\n}\n"),
+        (
+            "c/Cargo.toml",
+            "[package]\nname = \"c\"\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n\n[dev-dependencies]\na = { path = \"../a\" }\n",
+        ),
+        ("c/src/lib.rs", "pub fn two() -> u32 {\n    a::one() + 1\n}\n\n#[test]\nfn two_is_two() {\n    assert_eq!(two(), 2);\n}\n"),
+        ("Cargo.lock", lock),
+    ]);
+    let m = ws.0.join("Cargo.toml");
+    let t = ws.0.join("target");
+    let read = || std::fs::read_to_string(ws.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = zago(&["build", "--locked"], &m, &t);
+    assert!(!ok && err.contains("needs to be updated but --locked was passed"), "{err}");
+    assert_eq!(read(), lock);
+    let (ok, _, err) = zago(&["test", "-p", "c"], &m, &t);
+    assert!(ok, "{err}");
+    let want = lock.replacen("name = \"c\"\nversion = \"0.2.0\"\n", "name = \"c\"\nversion = \"0.2.0\"\ndependencies = [\n \"a\",\n]\n", 1);
+    assert_eq!(read(), want);
+    // (and the lock is now as the manifests want it)
+    let (ok, _, err) = zago(&["build", "--locked"], &m, &t);
+    assert!(ok, "{err}");
+    // (a registry dependency named like a member is not that member: it needs a package the lock does not have)
+    ws.write(&[(
+        "b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = \"0.2\"\n",
+    )]);
+    let (ok, _, err) = zago(&["build"], &m, &t);
+    assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");
+    assert_eq!(read(), want);
 }
 
 #[test]
