@@ -22914,6 +22914,12 @@ impl Program {
         if sig.impl_trait.is_some() && let Some(overloads) = self.overloads.get(group) {
             let concrete = owner.filter(|&ty| !self.has_param(ty)
                 && !matches!(ty, Ty::Struct(s) if !self.structs[s as usize].generics.is_empty() && self.structs[s as usize].args.is_empty()));
+            if !sig.has_self
+                && !sig.params.is_empty()
+                && let Some(inherent) = self.unconditional_inherent_associated_fn(p, env, overloads)
+            {
+                return inherent;
+            }
             // A concrete owner selects its inherent receiver method. A bare constructor such as Vec::new
             // can also provide the type of Self.
             let receiver_method = concrete.is_some() && sig.has_self;
@@ -22936,6 +22942,40 @@ impl Program {
             Some(t) => self.fn_for_self_ty(id, t),
             None => id,
         }
+    }
+
+    /// An inherent associated function available for every instantiation
+    /// takes precedence over a trait impl on a nominal type path.
+    fn unconditional_inherent_associated_fn(&self, path: &crate::parse::Path, env: &TyEnv, overloads: &[u32]) -> Option<u32> {
+        let [prefix @ .., owner, _] = path.segs.as_slice() else { return None };
+        if prefix.is_empty() && env.params.iter().any(|(parameter, _)| parameter == &owner.name) {
+            return None;
+        }
+        let &base = self.struct_index.get(&owner.name)?;
+        if self.adt_regions.get(&base).is_some_and(|regions| !regions.lts.is_empty()) {
+            return None;
+        }
+        let mut candidates = overloads.iter().copied().filter(|&candidate| {
+            let sig = &self.sigs[candidate as usize];
+            let Some(Ty::Struct(self_ty)) = sig.self_ty else { return false };
+            let instance = &self.structs[self_ty as usize];
+            !sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
+                && instance.base == Some(base)
+                && !instance.args.is_empty()
+                && instance.args.len() == self.structs[base as usize].generics.len()
+                && sig.generics.len() == instance.args.len()
+                && self.fn_preds.get(&candidate).is_none_or(|predicates| predicates.is_empty())
+                && self.unsized_params.get(&base).is_none_or(|unsized_params| {
+                    self.fn_maybe_unsized.get(&candidate).is_some_and(|params| {
+                        unsized_params.iter().all(|index| params.contains(index))
+                    })
+                })
+                && instance.args.iter().zip(&sig.generics).enumerate().all(|(index, (&arg, (_, bounds)))| {
+                    arg == Ty::Param(index as u8) && bounds.iter().all(|bound| bound == "?Sized")
+                })
+        });
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     }
 
     /// `u32::from_str_radix(..)` where a trait impl of the program's for the number has a fn of the name too (num-traits'
