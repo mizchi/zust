@@ -7261,7 +7261,7 @@ impl Cx<'_> {
     /// The X of the one `Into<X>` / `AsRef<X>` bound of the `impl Trait` result of the non-generic fn a call names
     /// (ast_infer's opaque_conversion_target): what rustc knows `bar().into()` / `bar().as_ref()` to give
     #[cold]
-    fn opaque_conversion_target(&self, recv: &Expr, trait_name: &str) -> Option<Ty> {
+    pub(crate) fn opaque_conversion_target(&self, recv: &Expr, trait_name: &str) -> Option<Ty> {
         let prog = self.prog;
         let method = if trait_name == "Into" { "into" } else { "as_ref" };
         if prog.user_traits.contains(trait_name) || trait_name == "Into" && prog.user_traits.contains("From")

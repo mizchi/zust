@@ -9917,9 +9917,10 @@ impl Cx<'_> {
             }
         }
         // `Into::<U>::into(x)` / `<S as Into<U>>::into(x)` (ruzstd's `<NonZeroUsize as Into<usize>>::into(x)`): `x.into()`
-        // to U, the target the trait's argument names
+        // to U, the target the trait's argument names (also by std's path, `std::convert::Into::<U>::into(x)`)
         if let (Expr::Path(q, p), [x]) = (&**func, cargs.as_slice())
-            && let [tr, m] = p.segs.as_slice()
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && crate::program::std_convert_prefix(prefix)
             && tr.name == "Into" && m.name == "into" && m.args.is_empty()
             && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
             && self.lookup("Into").is_none() && !self.prog.tdb.user.contains("Into")
@@ -9976,6 +9977,14 @@ impl Cx<'_> {
                     ("Into", "into") if self.lookup("Into").is_none() => {
                         let e = self.keep_expr(mcall(x.clone(), "into", vec![]));
                         self.explicit_traits.insert(e as *const Expr as usize, "Into".to_string());
+                        // (with nothing expected, the U of the one `Into<U>` bound of the `impl Into<U>` result the
+                        // argument's call has, as for `unit().into()`: `Into::into(unit());` as a statement
+                        // (associated-types/issue-65934))
+                        if expected.is_none() && !self.prog.opaque_return_bounds.is_empty()
+                            && let Some(t) = self.opaque_conversion_target(x, "Into")
+                        {
+                            self.lets.insert(e as *const Expr as usize, t);
+                        }
                         return self.expr(e, expected);
                     }
                     ("TryFrom", "try_from") if !self.prog.tdb.user.contains("TryFrom") => {

@@ -521,7 +521,12 @@ impl<'p> Solver<'p> {
             let tr = tr.path_tail().unwrap_or(tr);
             if self.prog.trait_ngen.get(tr) == Some(&1) && !self.known_in_full(source, 0) {
                 for (name, syn) in crate::ast_summary::assoc_bindings(bound) {
-                    let name = format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC);
+                    // (a binding of a supertrait's associated type is the value's projection on that supertrait:
+                    // `Box<dyn DoubleEndedIterator<Item = isize>>` types a `vec![1, 2]`'s `<IntoIter<_> as
+                    // Iterator>::Item`)
+                    let owner = self.prog.object_binding_owner(tr, &name)
+                        .filter(|o| *o != tr && self.prog.trait_ngen.get(*o) == Some(&1)).unwrap_or(tr);
+                    let name = format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC);
                     if let Ok(want) = self.prog.resolve_g(&syn, &[])
                         && let Some(found) = self.assoc_var(source, &name)
                     {
@@ -1722,6 +1727,14 @@ impl<'p> Solver<'p> {
                             self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
                         }).collect::<Option<Vec<_>>>() else { continue };
                         for (member, wanted) in crate::ast_summary::assoc_bindings(b) {
+                            // (a binding of a supertrait's associated type, `X: Sub<Out = u16>` with `trait Sub: Base`
+                            // and Out Base's: the value's projection on Base)
+                            let tr: &str = if args.is_empty() {
+                                self.prog.object_binding_owner(tr, &member)
+                                    .filter(|o| *o != tr && self.prog.trait_ngen.get(*o) == Some(&1)).unwrap_or(tr)
+                            } else {
+                                tr
+                            };
                             let project_result = args.is_empty() && self.prog.tdb.result_projection_pattern(tr, &member).is_some();
                             let wanted = if project_result {
                                 self.prog.resolve_callable_bound_type(&wanted, &names, generics, None)
@@ -2250,13 +2263,13 @@ impl<'p> Solver<'p> {
             && depth < 4
             && self.prog.tdb.user.contains(tr)
         {
-            self.int_lit_by_impl_cold(base, st, len, tr, depth);
+            self.int_lit_by_impl_cold(root, base, st, len, tr, depth);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn int_lit_by_impl_cold(&mut self, base: u32, st: u32, len: u32, tr: &str, depth: u32) {
+    fn int_lit_by_impl_cold(&mut self, recv: u32, base: u32, st: u32, len: u32, tr: &str, depth: u32) {
         let prog = self.prog;
         let vars = self.adt_vars_of(st, len);
         let open = |s: &mut Self, v: u32| {
@@ -2272,7 +2285,12 @@ impl<'p> Solver<'p> {
         }
         let Some(clauses) = prog.tdb.clauses.get(tr) else { return };
         let mut of_base = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base));
-        let (Some(c), None) = (of_base.next(), of_base.next()) else { return };
+        let (first, second) = (of_base.next(), of_base.next());
+        if first.is_none() {
+            self.int_lit_by_blanket_impl(recv, clauses);
+            return;
+        }
+        let (Some(c), None) = (first, second) else { return };
         let Some(Ty::Struct(s)) = c.self_ty else { return };
         let args = &prog.structs[s as usize].args;
         if args.len() != vars.len() {
@@ -2296,6 +2314,30 @@ impl<'p> Solver<'p> {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// int_lit_by_impl where no impl of the trait is for the receiver's type, only one blanket impl (`impl<I> Sum8 for
+    /// I where I: Iterator<Item = u8>`): its where clauses' bindings on the receiver hold, `vec![1, 2].into_iter()`'s
+    /// `<IntoIter<{integer}> as Iterator>::Item == u8`, as rustc selects the impl (assoc-type-projection-in-default-
+    /// method), not the i32 default
+    fn int_lit_by_blanket_impl(&mut self, recv: u32, clauses: &[crate::traits::Clause]) {
+        let prog = self.prog;
+        let mut blanket = clauses.iter().filter(|c| matches!(c.self_ty, None | Some(Ty::Param(_))));
+        let (Some(c), None) = (blanket.next(), blanket.next()) else { return };
+        let Some(own @ Ty::Param(_)) = c.self_ty else { return };
+        for p in c.body.iter().filter(|p| p.ty == own && !p.eqs.is_empty()) {
+            for (name, want) in &p.eqs {
+                if prog.has_param(*want) {
+                    continue;
+                }
+                let qualified = format!("{}{}:{name}", crate::ast_types::TRAIT_ASSOC, p.tr);
+                let Some(actual) = self.assoc_var(recv, &qualified) else { continue };
+                if !self.known_in_full(actual, 0) {
+                    let w = self.known(*want);
+                    self.unify(actual, w);
+                }
             }
         }
     }

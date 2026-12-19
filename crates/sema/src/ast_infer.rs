@@ -6050,7 +6050,8 @@ impl Inf<'_> {
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
         if let (Expr::Path(q, p), [x]) = (f, args)
-            && let [tr, m] = p.segs.as_slice()
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && crate::program::std_convert_prefix(prefix)
             && tr.name == "Into" && m.name == "into" && m.args.is_empty()
             && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
             && !self.prog.user_traits.contains("Into")

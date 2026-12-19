@@ -4943,6 +4943,14 @@ impl Session {
             if !comparisons.is_empty() {
                 impl_ref_eq_hr.insert(ii, comparisons);
             }
+            // (an impl of std's Copy or Clone whose where clauses bind an associated type of a type holding its
+            // parameters: those clauses decide which instances it is for, issue-25700)
+            if all && let Some(tr @ ("Copy" | "Clone")) = sm.impl_trait.as_deref()
+                && !prog.tdb.user.contains(tr) && extra.iter().any(crate::traits::bound_struct_binding)
+                && let Some(Ok(self_ty)) = sm.impl_self_ty.as_ref().map(|t| prog.resolve_g(t, &gn))
+            {
+                prog.tdb.add_std_impl_where(tr, ii, gn.len(), self_ty, extra.clone());
+            }
             wheres.push((ii, extra, all));
             where_all.insert(ii, all);
         }

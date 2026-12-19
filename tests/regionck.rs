@@ -24759,3 +24759,31 @@ fn part234_debug_and_clone_of_std_containers_by_their_elements() {
     cases.push((&k_ok, None, None));
     part118_cases(&cases);
 }
+
+#[test]
+fn part235_associated_types_through_bindings_and_own_impls() {
+    // (associated types reached through where-clause bindings of std's Copy and Clone impls, supertraits, a type's
+    // own impl beside a blanket impl, and `Into::into` paths, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (k1–k3: std's Copy and Clone impls of the program's types hold only where their where clauses' bindings do
+        // (issue-25700): `S<T>: Tr<Out = T>` fails for `impl<T> Tr for T`, whose `Out` of `S<u8>` is `S<u8>`, so the
+        // value moves and a bound of Copy or Clone reports the binding (rustc: "type mismatch resolving `<S<u8> as
+        // Tr>::Out == u8`" at the call); k4: one whose binding holds is Copy)
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where S<T>: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn run() { let t = S::<u8>(None); drop(t); drop(t); }\n", Some((7, "use of moved value: `t`")), Some((7, "use of moved value: `t`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where S<T>: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn need<X: Copy>(_x: X) {}\nfn run() { let t = S::<u8>(None); need(t); }\n", Some((8, "type mismatch resolving `<S<u8> as Tr>::Out == u8`")), Some((8, "type mismatch resolving `<S<u8> as Tr>::Out == u8`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Clone> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { S(self.0.clone()) } }\nfn need<X: Clone>(_x: X) {}\nfn run() { let t = S::<u8>(None); need(t); }\n", Some((7, "type mismatch resolving `<S<u8> as Tr>::Out == u8`")), Some((7, "type mismatch resolving `<S<u8> as Tr>::Out == u8`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where T: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where T: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn need<X: Copy>(_x: X) {}\nfn run() { let t = S::<u8>(None); let u = t; need(t); need(u); let _ = S::<u8>(None).clone(); }\n", None, None),
+        // (i1: `Into::<U>::into` by std's path asks `U: From<T>` (rustc: "the trait bound `u8: From<u16>` is not
+        // satisfied"); i2: `Into::into` of an `impl Into<U>` result, and std's and core's paths with the target written)
+        ("fn run() {\n    let b = std::convert::Into::<u8>::into(300u16);\n    let _ = b;\n}\n", Some((2, "From<u16>")), Some((2, "From<u16>"))),
+        ("fn unit() -> impl Into<u64> { 3u8 }\nfn run() { let _ = Into::into(unit()); let _: u64 = std::convert::Into::<u64>::into(4u8); let _ = core::convert::Into::<u32>::into(5u16); let _: u64 = <u8 as std::convert::Into<u64>>::into(6); }\n", None, None),
+        // (s1: a supertrait's associated type bound through the subtrait, in an object type and a parameter bound)
+        ("trait Base { type Out; fn get(&self) -> Self::Out; }\ntrait Sub: Base {}\nstruct S<T>(T);\nimpl<T: Copy> Base for S<T> { type Out = T; fn get(&self) -> T { self.0 } }\nimpl<T: Copy> Sub for S<T> {}\nfn by_bound<X: Sub<Out = u16>>(x: X) -> u16 { x.get() }\nfn run() { let b: Box<dyn Sub<Out = i64>> = Box::new(S(5)); let _ = b.get() + 1; let _ = by_bound(S(7)); }\n", None, None),
+        // (f1: a blanket impl's Output through a type's query, beside the query's own impl of the trait)
+        ("trait AsQuery { type Query; }\nstruct Table;\nstruct Query;\nimpl AsQuery for Table { type Query = Query; }\ntrait FilterDsl<P> { type Output; }\nimpl<T: AsQuery, P> FilterDsl<P> for T where T::Query: FilterDsl<P> { type Output = <T::Query as FilterDsl<P>>::Output; }\nimpl<P> FilterDsl<P> for Query { type Output = &'static str; }\ntrait HandleDelete { type Filter; }\nimpl<T: AsQuery> HandleDelete for T where T::Query: FilterDsl<()> { type Filter = <T::Query as FilterDsl<()>>::Output; }\nfn run() { let a: <Query as FilterDsl<u8>>::Output = \"q\"; let b: <Table as HandleDelete>::Filter = \"t\"; let _ = (a, b); }\n", None, None),
+        // (o1, o2: a type's own impl beside a blanket impl of the trait for any marked type gives the projection's
+        // value, accepted and mismatched)
+        ("trait Conv<P> { type Out; }\nstruct A;\ntrait Marker {}\nimpl<T: Marker, P> Conv<P> for T { type Out = (); }\nimpl Conv<u8> for A { type Out = u16; }\nfn run() { let x: <A as Conv<u8>>::Out = 7u16; let _ = x; }\n", None, None),
+        ("trait Conv<P> { type Out; }\nstruct A;\ntrait Marker {}\nimpl<T: Marker, P> Conv<P> for T { type Out = (); }\nimpl Conv<u8> for A { type Out = u16; }\nfn run() {\n    let x: <A as Conv<u8>>::Out = \"no\";\n    let _ = x;\n}\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+    ]);
+}

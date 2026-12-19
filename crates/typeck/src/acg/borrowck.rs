@@ -946,7 +946,9 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                 }) && sd.args.iter().copied().all(part)
             } else {
                 // (std's ManuallyDrop<T> is Copy when T is, and the prelude's has no impl: its field says)
-                prog.impls.contains(&(base, "Copy".to_string()))
+                // (an instance the impl's where clause bindings exclude, `impl<T: Copy> Copy for S<T> where S<T>:
+                // Tr<Out = T>` of `S<u8>` whose `Out` is `S<u8>`: moved (issue-25700))
+                prog.impls.contains(&(base, "Copy".to_string())) && (base == sid || !prog.copy_impl_excluded(t))
                     || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))

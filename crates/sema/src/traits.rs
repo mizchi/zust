@@ -181,6 +181,10 @@ pub struct TraitDb {
     /// Lazily narrow goals on nominal types in large impl groups.
     nominal_impls: OnceLock<FxMap<String, NominalImpls>>,
     projected_subject_traits: FxSet<String>,
+    /// By std trait (Copy, Clone), the program's impls of it with where clauses binding an associated type of a type
+    /// that holds their parameters (`impl<T: Copy> Copy for S<T> where S<T>: Tr<Out = T>`), as clauses of those where
+    /// clauses alone: the impls of std's traits have no clauses, and the nominal impl table reads no where clause
+    std_impl_wheres: FxMap<String, Vec<Clause>>,
     /// Qualified projections written as trait arguments in concrete impl headers.
     impl_projections: Vec<ImplProjection>,
     /// Projected trait arguments whose bounds can be proved after matching a concrete impl.
@@ -1454,11 +1458,75 @@ impl TraitDb {
         if base == id || !ground(p, ty, 0) || p.names_placeholder(ty, 0) {
             return false;
         }
+        if let Some(wheres) = self.std_impl_wheres.get(tr)
+            && self.std_impl_where_fails(p, ty, wheres)
+        {
+            return true;
+        }
         let Some(clauses) = self.clauses.get(tr) else { return false };
         let mut candidates = clauses.iter().filter(|clause| matches!(clause.self_ty, Some(Ty::Struct(owner)) if p.base_of(owner) == base));
         candidates.any(|clause| clause.exact && clause.where_ok && clause.args.as_deref() == Some(&[])
             && clause.body.iter().any(|predicate| matches!(predicate.ty, Ty::Assoc(_))))
             && self.holds_exact(p, ty, tr) == Ans::No
+    }
+
+    /// Whether every impl of the std trait whose self type matches ty has a binding where clause that fails of it
+    /// (`S<u8>: Tr<Out = u8>` where `<S<u8> as Tr>::Out` is `S<u8>`, issue-25700). An impl without such clauses, or
+    /// one whose clauses the solver cannot decide, keeps ty
+    #[cold]
+    fn std_impl_where_fails(&self, p: &Program, ty: Ty, wheres: &[Clause]) -> bool {
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        let mut matched = false;
+        for clause in wheres {
+            let Some(self_ty) = clause.self_ty else { return false };
+            let mut sol = vec![None; clause.n];
+            if !p.match_ty_exact(self_ty, ty, &mut sol) {
+                continue;
+            }
+            if cx.body(FUEL, clause, &sol) != Ans::No {
+                return false;
+            }
+            matched = true;
+        }
+        matched
+    }
+
+    /// The binding of a where clause of the program's impl of std's tr (Copy, Clone) that ty's instance fails, when
+    /// every impl for ty's type fails one: (the projection, what it normalizes to, what the clause asks), rustc's
+    /// "type mismatch resolving `<S<u8> as Tr>::Out == u8`" (E0271) of a `S<u8>: Copy` bound
+    #[cold]
+    pub fn std_impl_binding_mismatch(&self, p: &Program, ty: Ty, tr: &str) -> Option<(String, Ty, Ty)> {
+        if self.std_impl_wheres.is_empty() || !self.excludes_projected_nominal_impl(p, ty, tr) {
+            return None;
+        }
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        self.std_impl_wheres.get(tr)?.iter().find_map(|clause| {
+            let mut sol = vec![None; clause.n];
+            if !p.match_ty_exact(clause.self_ty?, ty, &mut sol) {
+                return None;
+            }
+            clause.body.iter().find_map(|pred| {
+                let subject = cx.isubst(pred.ty, &sol, 0)?;
+                pred.eqs.iter().find_map(|(name, formal)| {
+                    let want = cx.isubst(*formal, &sol, 0)?;
+                    let found = cx.normalize(subject, name, Some(&pred.tr), None)?;
+                    (found != want).then(|| (format!("<{} as {}>::{name}", display_ty(p, subject), pred.tr), found, want))
+                })
+            })
+        })
+    }
+
+    /// Record the binding where clauses of an impl of std's tr (Copy, Clone) for std_impl_where_fails: the impl's
+    /// item, its parameters' count, its self type and the where clauses the driver read from its header
+    pub fn add_std_impl_where(&mut self, tr: &str, item: usize, n: usize, self_ty: Ty, preds: Vec<Pred>) {
+        let body: Vec<Pred> = preds.into_iter().filter(bound_struct_binding).collect();
+        if body.is_empty() {
+            return;
+        }
+        self.projected_subject_traits.insert(tr.to_string());
+        let clause = Clause { n, self_ty: Some(self_ty), args: Some(vec![]), body, item, exact: true, loose: false,
+            where_ok: true, assocs: vec![], alias: None, head: None, direct_self_regions: false, maybe_unsized: 0 };
+        self.std_impl_wheres.entry(tr.to_string()).or_default().push(clause);
     }
 
     /// Whether an associated type can be unsized given its declared bounds.
@@ -3625,6 +3693,13 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
         }
         _ => Some(false),
     }
+}
+
+/// A where clause binding an associated type of a type that holds the impl's parameters (`S<T>: Tr<Out = T>`, issue-25700):
+/// the nominal impl table, which checks only the parameters' bounds, cannot tell which instances it holds of
+pub fn bound_struct_binding(predicate: &Pred) -> bool {
+    predicate.eqs_read && !predicate.eqs.is_empty() && matches!(predicate.ty, Ty::Struct(_))
+        && predicate.hr.as_deref().is_none_or(|(_, binder)| binder.is_empty())
 }
 
 /// A bound b on t as a predicate: None when it is no trait bound (`?Sized`, a lifetime, a const parameter's type)

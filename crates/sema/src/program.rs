@@ -2129,6 +2129,38 @@ fn conversion_error_projection(trait_name: &str, member: &str) -> bool {
     member == "Error" && matches!(trait_name, "TryFrom" | "TryInto")
 }
 
+/// A field's `F::Output` of a parameter with one Fn bound (`struct A<F: FnOnce() -> T, T>(F::Output)`): the bound's
+/// result, T, as rustc normalizes the projection by the declaration's where clauses (nested-fnonce-output-projection)
+fn fn_bound_outputs(ty: &mut TySyn, generics: &[(String, Vec<String>)], depth: u32) {
+    if depth > 16 {
+        return;
+    }
+    match ty {
+        TySyn::Assoc(base, name) => {
+            if name == "Output"
+                && let TySyn::Named(param) = &**base
+                && let Some((_, bounds)) = generics.iter().find(|(n, _)| n == param)
+            {
+                let mut results = bounds.iter().filter_map(|b| parse_fn_bound(b.trim()));
+                if let (Some((_, _, result)), None) = (results.next(), results.next()) {
+                    *ty = result;
+                    return;
+                }
+            }
+            fn_bound_outputs(base, generics, depth + 1);
+        }
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
+            fn_bound_outputs(inner, generics, depth + 1);
+        }
+        TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => {
+            for ty in args {
+                fn_bound_outputs(ty, generics, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Retain the bound's trait on an unqualified parameter projection in a signature.
 fn qualify_bound_projections(
     p: &Program, ty: &mut TySyn, generics: &[(String, Vec<String>)], names: &FxSet<String>, self_ty: Option<&TySyn>, keep_arguments: bool, depth: u32,
@@ -2956,6 +2988,14 @@ impl Insts {
                     out + rest
                 }));
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
+                // (std's Copy or Clone of the program's type whose impls' where clauses bind an associated type to
+                // another than this instance's: E0271, `<S<u8> as Tr>::Out == u8` of `impl<T: Copy> Copy for S<T> where
+                // S<T>: Tr<Out = T>`)
+                if !own && !prog.has_param(t) && matches!(tr.as_str(), "Copy" | "Clone")
+                    && let Some((proj, got, want)) = prog.tdb.std_impl_binding_mismatch(prog, t, tr)
+                {
+                    return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
+                }
                 let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
@@ -5202,6 +5242,7 @@ impl Program {
         for (item, _, shape, _) in &mut sdefs {
             let Some(bounds) = sums[*item].adt_field_bounds.as_deref() else { continue };
             let mut qualify = |(_, ty): &mut (String, TySyn)| {
+                fn_bound_outputs(ty, &bounds.params, 0);
                 let mut names = FxSet::default();
                 param_projection_names(ty, &mut names);
                 if !names.is_empty() {
@@ -8344,7 +8385,7 @@ impl Program {
                                 _ => true,
                             })
                     })
-                }))
+                }) && !self.copy_impl_excluded(t))
             }
             // (iterables: iterators, `&[T; N]` / `&[T]` / `&Vec<T>`, Option, ranges and the collections with into_iter)
             (_, "IntoIterator") => {
@@ -8913,6 +8954,12 @@ impl Program {
             })),
             _ => Certainty::Yes,
         }
+    }
+
+    /// Whether the where clauses of the program's Copy impl for t's type that the nominal impl table does not read
+    /// (projections, bindings of types holding its parameters) exclude t
+    pub fn copy_impl_excluded(&self, t: Ty) -> bool {
+        self.tdb.excludes_projected_nominal_impl(self, t, "Copy")
     }
 
     /// impl_applies for implements_concrete's answer, noting how sure it is for evaluate (NOTED): the answer is
@@ -20430,9 +20477,18 @@ impl Program {
                 },
                 _ => self.normalize(t, tr, name),
             };
+            // (a binding of a supertrait's associated type, `DoubleEndedIterator<Item = u32>`: the projection on the
+            // supertrait that declares it, `<I as Iterator>::Item == u32`)
+            let mut owner = tr;
+            let got = got.or_else(|| {
+                let tail = tr.path_tail().unwrap_or(tr);
+                let o = self.object_binding_owner(tail, name).filter(|o| *o != tail)?;
+                owner = o;
+                self.normalize(t, o, name)
+            });
             let Some(got) = got else { continue };
             if got != want {
-                return Some((format!("<{} as {tr}>::{name}", self.tn(t)), want, got));
+                return Some((format!("<{} as {owner}>::{name}", self.tn(t)), want, got));
             }
         }
         None
@@ -20551,7 +20607,10 @@ impl Program {
             };
             let v = self.subst(a.value, &full);
             if found.is_some_and(|f| unique || f != v) {
-                return None;
+                // (an impl for the type itself beside a blanket impl of the trait for any type, `impl<P> FilterDsl<P>
+                // for Qy` beside `impl<T: Table, P> FilterDsl<P> for T`: coherence lets both be only where the blanket's
+                // where clauses do not hold of the type, so the type's own impl is the one (project-recursion-limit-non-fatal))
+                return if unique { None } else { self.own_impl_over_blanket(t, tr, args, name) };
             }
             found = Some(v);
         }
@@ -20566,6 +20625,37 @@ impl Program {
             }
             None
         })
+    }
+
+    /// The associated type `name` of the one impl of tr with arguments args whose self type is no bare parameter, where
+    /// impls for the type itself and a blanket impl of the trait both match t (assoc_of_targs_matching)
+    #[cold]
+    fn own_impl_over_blanket(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        let mut found: Option<Ty> = None;
+        let mut blanket = false;
+        for a in &self.assocs {
+            if a.name != name || a.trait_name != tr || a.ngat != 0 {
+                continue;
+            }
+            let Some(ta) = a.trait_args.as_ref().filter(|ta| ta.len() == args.len()) else { continue };
+            let mut sol = vec![None; a.ngen];
+            if !crate::traits::mtch(self, a.self_ty, t, &mut sol, false, 0)
+                || !ta.iter().zip(args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0))
+            {
+                continue;
+            }
+            if matches!(a.self_ty, Ty::Param(_)) {
+                blanket = true;
+                continue;
+            }
+            let full = sol.iter().copied().collect::<Option<Vec<Ty>>>()?;
+            let v = self.subst(a.value, &full);
+            if found.is_some_and(|f| f != v) {
+                return None;
+            }
+            found = Some(v);
+        }
+        found.filter(|_| blanket)
     }
 
     /// Lay out a concrete projection when a unique matching head already determines its value.
@@ -27803,6 +27893,17 @@ pub(crate) fn is_bool_expr(e: &crate::parse::Expr) -> bool {
         Expr::Lit(t, _) => t == "true" || t == "false",
         Expr::Binary(op, ..) => matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"),
         Expr::Unary(op, x, _) => op == "!" && is_bool_expr(x),
+        _ => false,
+    }
+}
+
+/// Whether the segments before a trait's in a path name nothing or std's `convert` module, `std::convert::Into` /
+/// `core::convert::Into`
+pub fn std_convert_prefix(prefix: &[crate::parse::Seg]) -> bool {
+    match prefix {
+        [] => true,
+        [root, module] => matches!(root.name.as_str(), "std" | "core") && module.name == "convert"
+            && root.args.is_empty() && module.args.is_empty(),
         _ => false,
     }
 }
