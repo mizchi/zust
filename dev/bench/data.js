@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797707340873,
+  "lastUpdate": 1797707349935,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -558486,6 +558486,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/1fceb8720e8409a28c3cd676c632bffb0bcd634f"
         },
         "date": 1797704549059,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.38,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2220,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1696,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7f8ae47d309d705f29487834b6de7c740ed2bad1",
+          "message": "Keep cast lints within the crate that declares them (#2204)\n\n* Keep cast lints within the crate that declares them\n\n* Encode per-item cast lint scope in Program snapshots\n\n* Apply cast lints to the constant that owns the initializer\n\n* Keep workspace constant probes scoped to cast diagnostics\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-20T03:46:10+09:00",
+          "tree_id": "30f69bd51a0bad50edf75cec58a19d1c827a6412",
+          "url": "https://github.com/mizchi/zust/commit/7f8ae47d309d705f29487834b6de7c740ed2bad1"
+        },
+        "date": 1797707348425,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
