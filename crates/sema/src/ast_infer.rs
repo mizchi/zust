@@ -1210,8 +1210,11 @@ impl Inf<'_> {
     /// program's and names no parameter, or a number, bool or char (`State::BIT_BUF_SIZE: u8`, whose
     /// `.div_ceil(8)` is u8's, not an integer literal's i32 (zlib-rs))
     fn assoc_const_ty(&self, segs: &[&str]) -> Option<Ty> {
-        let [.., ty, c] = segs else { return None };
-        let &ci = self.prog.const_index.get(format!("{ty}::{c}").as_str())?;
+        let [.., owner, member] = segs else { return None };
+        if owner.is_empty() || !self.prog.const_by_last.contains_key(*member) && !member.contains('#') {
+            return None;
+        }
+        let &ci = self.prog.const_index.get(format!("{owner}::{member}").as_str())?;
         let t = self.prog.consts[ci as usize].ty;
         (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
     }
@@ -4482,69 +4485,84 @@ impl Inf<'_> {
                         self.known(t)
                     }
                     None => {
-                        let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
-                        // (`core::f32::NAN` / `::core::f32::NAN` / `std::f64::consts::PI`: the primitive's constant past
-                        // std's root (num-traits, #320))
-                        if segs.len() > 2 && matches!(segs[0], "std" | "core") && Ty::prim(segs[1]).is_some() {
-                            segs.remove(0);
-                        }
-                        match Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None }) {
-                            Some(t) if t.is_int() && p.segs.len() == 2 && segs[1] == "saturating_add"
+                        // `core::f32::NAN` and `std::f64::consts::PI` name primitive constants.
+                        let path = match p.segs.as_slice() {
+                            [root, primitive, _, ..] if matches!(root.name.as_str(), "std" | "core") && Ty::prim(&primitive.name).is_some() => &p.segs[1..],
+                            path => path,
+                        };
+                        let first = path[0].name.as_str();
+                        let second = path.get(1).map_or("", |segment| segment.name.as_str());
+                        let tail = match path {
+                            [.., owner, member] => [owner.name.as_str(), member.name.as_str()],
+                            [member] => ["", member.name.as_str()],
+                            [] => unreachable!(),
+                        };
+                        match Ty::from_suffix(first).or((first == "char").then_some(Ty::Char)) {
+                            Some(t) if t.is_int() && p.segs.len() == 2 && second == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
                                 self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params: vec![t, t], ret: t })))
                             }
-                            Some(_) if segs.len() == 2 && segs[1] == "BITS" => self.known(Ty::U32),
+                            Some(_) if path.len() == 2 && second == "BITS" => self.known(Ty::U32),
                             // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
-                            Some(Ty::Char) if segs.len() == 2 && segs[1] == "UNICODE_VERSION" => {
+                            Some(Ty::Char) if path.len() == 2 && second == "UNICODE_VERSION" => {
                                 let base = self.prog.tuple_base(3);
                                 let u = self.known(Ty::U8);
                                 self.adt_ctor(base, None, (0..3).map(|i| (i.to_string(), u)).collect())
                             }
                             // A primitive's function paths fall through to function-item inference.
-                            Some(t) if segs.len() == 2 && crate::program::prim_assoc_const(t, segs[1]).is_some() => self.known(t),
+                            Some(t) if path.len() == 2 && crate::program::prim_assoc_const(t, second).is_some() => self.known(t),
                             // (`f32::consts::PI`: the float)
-                            None if segs.len() == 3 && matches!(segs[0], "f32" | "f64") && segs[1] == "consts" => {
-                                self.known(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 })
+                            None if path.len() == 3 && matches!(first, "f32" | "f64") && second == "consts" => {
+                                self.known(if first == "f32" { Ty::F32 } else { Ty::F64 })
                             }
                             // (a float's constants: `x == f32::NAN` makes `let x = 42.0;` an f32. std's only: a trait's
                             // `const TAG: f64` for f32 is read as declared)
-                            None if segs.len() == 2
-                                && matches!(segs[0], "f32" | "f64")
+                            None if path.len() == 2
+                                && matches!(first, "f32" | "f64")
                                 && matches!(
-                                    segs[1],
+                                    second,
                                     "NAN" | "INFINITY" | "NEG_INFINITY" | "EPSILON" | "MIN" | "MAX" | "MIN_POSITIVE" | "RADIX" | "MANTISSA_DIGITS"
                                         | "DIGITS" | "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP"
                                 ) =>
                             {
-                                let f = if segs[0] == "f32" { Ty::F32 } else { Ty::F64 };
-                                self.known(match segs[1] {
+                                let f = if first == "f32" { Ty::F32 } else { Ty::F64 };
+                                self.known(match second {
                                     "RADIX" | "MANTISSA_DIGITS" | "DIGITS" => Ty::U32,
                                     "MIN_EXP" | "MAX_EXP" | "MIN_10_EXP" | "MAX_10_EXP" => Ty::I32,
                                     _ => f,
                                 })
                             }
-                            // (a type's associated const of a type of its own, `StateID::ZERO` (regex-automata): that
-                            // type, where its declaration names no parameter; a key of the program's Index impls is then
-                            // not a usize)
-                            _ if self.assoc_const_ty(&segs).is_some() => {
-                                let t = self.assoc_const_ty(&segs).unwrap();
-                                self.known(t)
-                            }
-                            // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
-                            _ => match self.prog.struct_index.get(crate::types::std_unit_name(&segs)).copied() {
-                                Some(sid)
-                                    if !self.prog.structs[sid as usize].is_enum
-                                        && self.prog.structs[sid as usize].fields.is_empty()
-                                        && p.segs.iter().all(|s| s.args.is_empty()) =>
-                                {
-                                    self.adt_ctor(sid, None, vec![])
+                            _ => {
+                                // `StateID::ZERO` and other associated constants with known types.
+                                if let Some(ty) = self.assoc_const_ty(&tail) {
+                                    return self.known(ty);
                                 }
-                                // (`map(PathBuf::as_path)`, `it.map(TokenStream::unwrap_stable)`: a fn through its
-                                // type's or module's path, as a one-segment path's, so that a bound `F: FnMut(T) -> B`
-                                // learns B from it (proc-macro2's Extend<TokenStream>, which quote calls))
-                                _ => self.fn_path_value(p),
-                            },
+                                // Read a qualified unit constructor's written arguments before method lookup.
+                                if !p.segs.last().unwrap().args.is_empty()
+                                    && let Some(sid) = self.struct_by_turbofish(p)
+                                    && !self.prog.structs[sid as usize].is_enum
+                                    && self.prog.structs[sid as usize].fields.is_empty()
+                                    && self.fn_by(p).is_none()
+                                    && let Some(ty) = self.variant_turbofish(p, sid)
+                                {
+                                    return self.known(ty);
+                                }
+                                // (`std::marker::PhantomData` / `m::S`: a unit struct through a module path)
+                                match self.prog.struct_index.get(crate::types::std_unit_name(&tail)).copied() {
+                                    Some(sid)
+                                        if !self.prog.structs[sid as usize].is_enum
+                                            && self.prog.structs[sid as usize].fields.is_empty()
+                                            && p.segs.iter().all(|s| s.args.is_empty()) =>
+                                    {
+                                        self.adt_ctor(sid, None, vec![])
+                                    }
+                                    // (`map(PathBuf::as_path)`, `it.map(TokenStream::unwrap_stable)`: a fn through its
+                                    // type's or module's path, as a one-segment path's, so that a bound `F: FnMut(T) -> B`
+                                    // learns B from it (proc-macro2's Extend<TokenStream>, which quote calls))
+                                    _ => self.fn_path_value(p),
+                                }
+                            }
                         }
                     }
                 }

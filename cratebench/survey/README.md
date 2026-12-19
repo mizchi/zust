@@ -91,7 +91,11 @@ The Linux probes exercise `r-efi` GUID fields, `wasm-bindgen-shared` export name
 builds on this target and calls its memory-mapped I/O API against a word in ordinary memory. The same target checks
 `windows-result` HRESULT predicates and `windows-strings` Unicode conversion.
 
-The probe's target directory is deleted after it; `check.log` and `build.log` stay in the probe's directory.
+Each fixture in `native_macro_probes/` is a Linux executable for the default profile of the crate named by
+the file. The proc macro and any companion dependencies use the catalog versions. zago requires a native
+zustc worker to build the consumer. The probe then runs the executable and checks its behavior.
+
+The target directory is deleted after each probe. Logs for the completed steps stay in the probe directory.
 
 ## Statuses
 
@@ -103,13 +107,12 @@ The first that applies:
 | graph-fail | zago cannot plan the graph (two versions of one crate, mizchi/zust#28, and others) |
 | errors | zustc reports errors in the crate's own code |
 | blocked | the crate's own code checks, or is not read, and a dependency's does not |
-| build-fail | the check finds nothing; the build fails (code generation, linking) |
+| build-fail | the build fails during macro expansion, compilation, or linking |
 | runtime-fail | the build succeeds and the probe fails its runtime check |
-| builds | zago builds the crate and every dependency |
+| builds | zago builds the crate and every dependency, and any runtime check passes |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
-zago builds and runs proc macros through the crates that use them. The support count includes crates with a probe
-for Linux or Wasm.
+The support count includes crates with a probe for Linux or Wasm.
 
 ## Categories
 
