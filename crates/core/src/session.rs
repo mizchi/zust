@@ -34211,6 +34211,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if builtin && matches!(tr, "PartialOrd" | "Ord") && is_std_range(name) {
                         return Some((t, None));
                     }
+                    if builtin && name == "Pin" && matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+                        let target = p.std_deref_target(*def.args.first()?)?;
+                        return std_arg_missing(p, target, tr, tr, user, cmp, depth + 1);
+                    }
                     // (std's collections, cells, locks and wrappers, by what std's impl asks of their arguments: a
                     // `VecDeque<f64>` is no Eq for its `f64`, a `Cell<u8>` no Hash at all)
                     if builtin && let Some(needs) = std_impl_needs(name, tr) {
@@ -34346,7 +34350,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                             if symbolic {
                                 return crate::traits::display_ty(prog, prog.subst(ty, &derive_placeholders(prog, sid)));
                             }
-                            std_shown(&prog.tn(ty).replace("__u_", ""))
+                            std_shown(&prog.tn(ty)).replace("__u_", "")
                         })
                     }) {
                         // (the name as written: not the renamer's `__u_Error`)

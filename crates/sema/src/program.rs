@@ -8823,7 +8823,8 @@ impl Program {
             "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash"),
             "Range" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug" | "Default") => first(tr),
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
-            "Pin" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
+            "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
+            "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
             "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
@@ -9388,8 +9389,9 @@ impl Program {
                 None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
             },
             // (arrays / slices: comparison, Debug and Hash when the element implements them)
-            Ty::Array(e, _) => {
+            Ty::Array(e, len) => {
                 tr == "Sized"
+                    || (tr == "Default" && len == 0)
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
                     || self.slice_impl_fits(t, tr)
@@ -9436,7 +9438,7 @@ impl Program {
             Ty::Fn(f) => match parse_fn_bound(tr) {
                 Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
-                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "Hash"),
             },
             // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
             Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
@@ -21203,6 +21205,20 @@ impl Program {
     pub fn is_prelude_pin(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
         self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
+    /// The pointee of a reference or an implementation of std's `Deref`.
+    pub fn std_deref_target(&self, pointer: Ty) -> Option<Ty> {
+        if let Ty::Ref(_, target) | Ty::Box(target) = pointer {
+            return Some(*target);
+        }
+        if let Some((_, target)) = self.rc_receiver(pointer) {
+            return Some(target);
+        }
+        if self.user_traits.contains("Deref") {
+            return None;
+        }
+        self.normalize(pointer, "Deref", "Target")
     }
 
     /// The prelude's `__AsyncFut<T>`: the future an `async fn` / block / closure gives (its body run at the first poll)
