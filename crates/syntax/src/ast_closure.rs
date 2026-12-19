@@ -1737,9 +1737,10 @@ pub fn value_uses_only(c: &Expr, n: &str, fs: &[String]) -> bool {
 pub enum CaptureBorrow {
     Receiver,
     Argument(usize),
+    MutableArgument(usize),
 }
 
-/// A capture is read by value or shared with a call that cannot retain the borrow.
+/// A capture is read by value or borrowed by a call that cannot retain the borrow.
 pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &dyn Fn(&Expr, CaptureBorrow) -> bool) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };
     let shadowed = |name: &str| ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0);
@@ -1753,6 +1754,13 @@ pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short
     let short_borrow = |call: &Expr, i| {
         if !short_borrow(call, i) {
             return false;
+        }
+        if let CaptureBorrow::MutableArgument(_) = i {
+            // A receiver resolved outside the closure must still name the same binding.
+            let Expr::MethodCall(receiver, ..) = call else { return false };
+            let Expr::Path(None, path) = unparen(receiver) else { return false };
+            return matches!(path.segs.as_slice(), [seg] if !path.global && !shadowed(&seg.name)
+                && !binds_name_or_item(body, &seg.name, 0, true) && seg.args.is_empty());
         }
         let Expr::Call(callee, _) = call else { return true };
         let Expr::Path(None, p) = unparen(callee) else { return false };
@@ -1880,7 +1888,10 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
                 value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
             }
             for (i, arg) in args.iter().enumerate() {
-                if matches!(unparen(arg), Expr::Ref(false, x) if is_path(x, n, fs)) && short_borrow(e, CaptureBorrow::Argument(i)) {
+                if let Expr::Ref(mutable, x) = unparen(arg)
+                    && is_path(x, n, fs)
+                    && short_borrow(e, if *mutable { CaptureBorrow::MutableArgument(i) } else { CaptureBorrow::Argument(i) })
+                {
                     *seen = true;
                 } else {
                     value_walk(arg, n, fs, by_value, short_borrow, ok, seen, d + 1);
