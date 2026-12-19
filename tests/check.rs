@@ -8236,6 +8236,40 @@ pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i
 }
 
 #[test]
+fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
+    let unimported = r#"fn main() { let _ = Borrow::<u32>::borrow(&7u32); }"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    let mut check = |src: &str| session.check(src);
+    for import in [
+        "use std::borrow::Borrow;",
+        "use core::borrow::{self, Borrow};",
+        "use std::borrow::*;",
+        "use std::borrow::Borrow as r#Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::*;",
+        "mod traits { pub use core::borrow::Borrow as r#temporary; } use traits::r#temporary as Borrow;",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.is_empty(), "{import}: {diagnostics:?}");
+    }
+    for import in ["", "use std::borrow::Borrow as _;", "use std::borrow::Borrow as Alias;",
+        "fn elsewhere() { use std::borrow::Borrow; }",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{import}: {diagnostics:?}");
+    }
+
+    let method = r#"use std::borrow::Borrow as _; fn main() { let _: &u32 = 7u32.borrow(); }"#;
+    let diagnostics = check(method);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let qualified = unimported.replace("Borrow", "std::borrow::Borrow");
+    let diagnostics = check(&qualified);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();

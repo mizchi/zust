@@ -491,7 +491,9 @@ def main():
             slow = sorted(x for x in base & ran if now[x] == "timeout")
             new = sorted(passing - base)
             for k, p in lost:
-                print(f"regression: {k} {p} ({now[(k, p)]})")
+                reason = REASONS.get(os.path.join(ui, p))
+                detail = f": {reason}" if reason else ""
+                print(f"regression: {k} {p} ({now[(k, p)]}){detail}")
             for k, p in slow:
                 print(f"timeout (was passing): {k} {p}")
             print(f"baseline: {len(lost)} regressions, {len(slow)} timeouts, {len(new)} newly passing")
