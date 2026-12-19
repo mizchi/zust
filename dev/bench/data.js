@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797656275915,
+  "lastUpdate": 1797656283510,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -337828,6 +337828,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 408.742,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0c7b50312f1ab4653039b522e7d1b9c710e64849",
+          "message": "Build and protect redox_syscall on x86-64 Linux (#2115)\n\n* Respect a textual macro that shares a dependency's name\n\n* Lower shared array references without moving elements\n\n* Support tied syscall results and extra x86 clobbers\n\n* Lower x86 memory and port transfer assembly\n\n* Protect the default redox_syscall Linux consumer\n\n* Preserve scopes, temporary drops, and asm operand order\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T13:23:23+09:00",
+          "tree_id": "c2ffb1f746daa417bb4d3b549ef3dfb9b7bfc443",
+          "url": "https://github.com/mizchi/zust/commit/0c7b50312f1ab4653039b522e7d1b9c710e64849"
+        },
+        "date": 1797656282489,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.611,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.19,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.913,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.199,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.419,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.121,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 31.099,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 579.036,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 412.293,
             "unit": "MiB"
           }
         ]
