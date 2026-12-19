@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797704523418,
+  "lastUpdate": 1797704532596,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -343300,6 +343300,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.234,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1fceb8720e8409a28c3cd676c632bffb0bcd634f",
+          "message": "Check method bounds before requiring a mutable capture (#2150)\n\n* Check blanket method obligations before capturing mutably\n\n* Prove default method bounds once for mutable captures\n\n* Specialize default method bounds checks for capture analysis\n\n* Use recorded Clone and Copy bounds in default method proofs\n\n* Reduce allocations when checking build stamps\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-20T03:00:24+09:00",
+          "tree_id": "2aa54ca05889194192513a66dd4342da022612d8",
+          "url": "https://github.com/mizchi/zust/commit/1fceb8720e8409a28c3cd676c632bffb0bcd634f"
+        },
+        "date": 1797704531039,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 3.425,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.596,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 6.569,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 63.637,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 29.263,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 3.772,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 41.185,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 725.886,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 418.402,
             "unit": "MiB"
           }
         ]
