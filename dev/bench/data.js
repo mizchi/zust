@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797693451346,
+  "lastUpdate": 1797693459474,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -460731,6 +460731,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 85.47,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e7d6bd91b73cb120d5b6ed232485b3aa20b8086f",
+          "message": "tests/ui: cap glibc's malloc arenas for the test binaries under the 2 GiB limit (#2250)\n\nA test binary of many threads (run-pass box/unit/unique-send-2.rs spawns\n100) intermittently failed to spawn a thread with EAGAIN under\nbench/rust_ui.py's prlimit --as=2147483648: glibc gives the threads that\ncontend for malloc an arena each, up to 8 per core, each reserving 64 MiB\nof address space, so on a loaded 4-core machine the arenas alone can take\nthe 2 GiB. MALLOC_ARENA_MAX=4 bounds them to 256 MiB.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T14:57:36Z",
+          "tree_id": "71f4ed214f5c8b3a76bf5a3a9d232b8810806574",
+          "url": "https://github.com/mizchi/zust/commit/e7d6bd91b73cb120d5b6ed232485b3aa20b8086f"
+        },
+        "date": 1797693458349,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.915,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 63.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 77.419,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 78.947,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 85.866,
             "unit": "%"
           }
         ]
