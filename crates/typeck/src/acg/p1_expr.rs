@@ -5348,6 +5348,10 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
+                        if self.bk_captureless_callable_receiver(c, &name, &fs) {
+                            self.bk.eager_callback_loans.push(ln);
+                            continue;
+                        }
                         // (a pinned future the body only polls, `future.as_mut().poll(cx)` in `poll_fn(|cx| ..)`: what
                         // the result holds of it is what a poll result holds, what the future holds, not the pin's
                         // loan of it)
@@ -5376,8 +5380,12 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
-                        if refs && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
-                            matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_short_shared_receiver(call, lt)
+                        if (refs || mutable && matches!(lt, Ty::Struct(_)))
+                            && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
+                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
+                                || self.bk_static_method_receiver(call),
+                            crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                            _ => false,
                         }) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
@@ -5428,6 +5436,7 @@ impl Cx<'_> {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                                crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
                             }
                         }) {
                             self.bk.confined.insert(ln, sid);

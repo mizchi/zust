@@ -23,6 +23,129 @@ fn main() {}
 }
 
 #[test]
+fn visitor_keeps_a_loan_when_its_bound_requires_that_region() {
+    let src = r#"
+trait Access<'out> {
+    fn view(self) -> &'out u32;
+}
+trait Visitor<'out> {
+    type Value;
+    fn visit<A: Access<'out>>(self, access: A) -> Self::Value;
+}
+struct Data<'input> { value: u32, input: &'input str }
+struct View<'short, 'input> { data: &'short mut Data<'input> }
+
+impl<'short: 'input, 'input> Access<'input> for View<'short, 'input> {
+    fn view(self) -> &'input u32 { &self.data.value }
+}
+
+impl<'input> Data<'input> {
+    fn replace(&mut self) { self.value = 0; }
+    fn with<V: Visitor<'input>>(&'input mut self, visitor: V) -> V::Value {
+        let value = visitor.visit(View { data: &mut *self });
+        self.replace();
+        value
+    }
+}
+
+struct First;
+impl<'out> Visitor<'out> for First {
+    type Value = &'out u32;
+    fn visit<A: Access<'out>>(self, access: A) -> Self::Value { access.view() }
+}
+
+fn main() {
+    let mut data = Data { value: 12, input: "in" };
+    println!("{}", data.with(First));
+}
+"#;
+    for source in [src.to_string(), src.replace("impl<'short: 'input, 'input> Access<'input>", "impl<'short, 'input> Access<'short>")
+        .replace("fn view(self) -> &'input u32", "fn view(self) -> &'short u32")] {
+        let errors = check(&source);
+        assert!(errors.iter().any(|(_, error)| error.contains("cannot use `self` because it was mutably borrowed")), "{errors:?}");
+    }
+}
+
+#[test]
+fn visitor_keeps_the_borrow_in_the_arguments_associated_type() {
+    let errors = check(r#"
+trait Access<'out> {
+    type View;
+    fn view(self) -> Self::View;
+}
+trait Visitor<'out> {
+    fn visit<A: Access<'out>>(self, access: A) -> A::View;
+}
+struct Data<'input> { value: u32, input: &'input str }
+struct View<'short, 'input> { data: &'short mut Data<'input> }
+
+impl<'short, 'input> Access<'input> for View<'short, 'input> {
+    type View = &'short u32;
+    fn view(self) -> Self::View { &self.data.value }
+}
+
+struct First;
+impl<'out> Visitor<'out> for First {
+    fn visit<A: Access<'out>>(self, access: A) -> A::View { access.view() }
+}
+impl<'input> Data<'input> {
+    fn replace(&mut self) { self.value = 0; }
+    fn borrow(&mut self) -> &u32 {
+        let value = First.visit(View { data: &mut *self });
+        self.replace();
+        value
+    }
+}
+
+fn main() {}
+"#);
+    assert!(errors.iter().any(|(_, error)| error.contains("cannot use `self` because it was mutably borrowed")), "{errors:?}");
+}
+
+#[test]
+fn visitor_keeps_the_other_fields_borrow() {
+    let errors = check(r#"
+trait Access<'out> {
+    fn view(self) -> &'out str;
+}
+trait Visitor<'out> {
+    type Value;
+    fn visit<A: Access<'out>>(self, access: A) -> Self::Value;
+}
+struct Data<'input> { value: u32, input: &'input str }
+struct View<'short, 'out, 'input> { data: &'short mut Data<'input>, borrowed: &'out str }
+
+impl<'short, 'out, 'input> Access<'out> for View<'short, 'out, 'input> {
+    fn view(self) -> &'out str { self.borrowed }
+}
+
+struct First;
+impl<'out> Visitor<'out> for First {
+    type Value = &'out str;
+    fn visit<A: Access<'out>>(self, access: A) -> Self::Value { access.view() }
+}
+
+impl<'input> Data<'input> {
+    fn replace(&mut self) { self.value = 0; }
+    fn with(&mut self) -> usize {
+        let borrowed = String::from("borrowed");
+        let value = First.visit(View { data: &mut *self, borrowed: &borrowed });
+        self.replace();
+        drop(borrowed);
+        value.len()
+    }
+}
+
+fn main() {
+    let mut data = Data { value: 1, input: "input" };
+    println!("{}", data.with());
+}
+"#);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("cannot move out of `borrowed` because it is borrowed"), "{errors:?}");
+}
+
+#[test]
 fn projecting_a_pin_preserves_borrows_held_by_the_future() {
     let src = r#"
 use std::{future::Future, pin::Pin, task::{Context, Poll, Waker}};

@@ -86,6 +86,70 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
+    let project = Scratch::new("tokio-pinned-read");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-pinned-read"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Its AsyncRead implementation for Pin competes with Tokio's method on the pointee.
+futures-io = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["io-util"] }
+
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use std::io::{self, ErrorKind, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+struct Adapter<S>(S);
+
+impl<S: Unpin> Adapter<S> {
+    fn with_context<F, R>(&mut self, callback: F) -> Poll<io::Result<R>>
+    where
+        F: FnOnce(&mut Context<'_>, Pin<&mut S>) -> Poll<io::Result<R>>,
+    {
+        let mut context = Context::from_waker(Waker::noop());
+        callback(&mut context, Pin::new(&mut self.0))
+    }
+}
+
+impl<S: AsyncRead + Unpin> Read for Adapter<S> {
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        let mut buffer = ReadBuf::new(destination);
+        match self.with_context(|context, stream| stream.poll_read(context, &mut buffer)) {
+            Poll::Ready(Ok(_)) => Ok(buffer.filled().len()),
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending => Err(io::Error::from(ErrorKind::WouldBlock)),
+        }
+    }
+}
+
+fn main() {
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(&mut writer).poll_write(&mut context, b"abc"), Poll::Ready(Ok(3))));
+    let mut buffer = [0; 3];
+    println!("{:?}", Adapter(reader).read(&mut buffer));
+    println!("{buffer:?}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, error) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {error}");
+    let (ok, output, error) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{error}");
+    assert_eq!(output, "Ok(3)\n[97, 98, 99]\n");
+}
+
+#[test]
 fn primitive_try_from_resolves_a_dependency_impl() {
     let project = Scratch::new("primitive-try-from-dependency");
     project.write(&[
@@ -1090,6 +1154,42 @@ fn main() {
 }
 
 #[test]
+fn futures_stream_map_returns_a_buffered_async_value() {
+    let project = Scratch::new("futures-stream-map");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-map-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::stream::{self, StreamExt};
+
+fn main() {
+    let total = futures::executor::block_on(async {
+        stream::iter(1..=8u32)
+            .map(|i| async move { i * i })
+            .buffered(3)
+            .fold(0u32, |sum, square| async move { sum + square })
+            .await
+    });
+    println!("{total}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "204\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_futures_join() {
     let sc = Scratch::new("proc-macro-worker-futures-join");
     sc.write(&[
@@ -2044,6 +2144,41 @@ fn wasm_bindgen_runs_with_node_glue() {
 }
 
 #[test]
+fn futures_filter_releases_the_borrow_of_each_item() {
+    let project = Scratch::new("futures-filter-item-borrow");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-filter-item-borrow"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::stream::{self, StreamExt};
+
+fn main() {
+    let total = futures::executor::block_on(async {
+        stream::iter(1..=6u32)
+            .filter(|item| futures::future::ready(item % 2 == 0))
+            .fold(0u32, |sum, item| async move { sum + item })
+            .await
+    });
+    println!("{total}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "12\n");
+}
+
+#[test]
 fn registry_crates_run_like_cargo() {
     // (the crates on every core: each is built by cargo and by zago)
     let crates = ["fnv", "adler2", "hex", "itoa", "rustc-hash", "cfg-if", "thiserror", "wasm-bindgen-shared"];
@@ -2160,6 +2295,96 @@ fn check_takes_serde_shapes() {
     let t = tdir("serde-shapes");
     let (ok, _, err) = zago(&["check"], &m, &t);
     assert!(ok && !err.contains("error"), "{err}");
+}
+
+#[test]
+fn serde_visitor_ends_the_borrow_of_its_map_access() {
+    let project = Scratch::new("serde-visitor-loans");
+    project.write(&[
+        ("Cargo.toml", r#"
+[package]
+name = "serde-visitor-loans"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+serde = "=1.0.229"
+"#),
+        ("src/main.rs", r#"
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
+use serde::de::value::{BorrowedStrDeserializer, Error};
+use std::fmt;
+
+struct Input<'de> { remaining: &'de str }
+struct Items<'access, 'de> { input: &'access mut Input<'de> }
+
+impl<'access, 'de> MapAccess<'de> for Items<'access, 'de> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
+        if self.input.remaining.is_empty() {
+            return Ok(None);
+        }
+        let (key, rest) = self.input.remaining.split_at(1);
+        self.input.remaining = rest;
+        seed.deserialize(BorrowedStrDeserializer::<Error>::new(key)).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        seed.deserialize(BorrowedStrDeserializer::<Error>::new("value"))
+    }
+}
+
+impl<'de> Input<'de> {
+    fn finish(&mut self) { self.remaining = ""; }
+
+    fn read<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let value = visitor.visit_map(Items { input: &mut *self })?;
+        self.finish();
+        Ok(value)
+    }
+
+    fn read_qualified<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, Error> {
+        let value = Visitor::visit_map(visitor, Items { input: &mut *self })?;
+        self.finish();
+        Ok(value)
+    }
+}
+
+struct First;
+impl<'de> Visitor<'de> for First {
+    type Value = &'de str;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a map with a key")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        match map.next_key::<&'de str>()? {
+            Some(key) => Ok(key),
+            None => Err(serde::de::Error::custom("missing key")),
+        }
+    }
+}
+
+fn main() {
+    let mut input = Input { remaining: "xy" };
+    println!("{:?}", input.read(First));
+    let mut input = Input { remaining: "yz" };
+    println!("{:?}", input.read_qualified(First));
+}
+"#),
+    ]);
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let manifest = project.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &project.0.join("cargo-target"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "Ok(\"x\")\nOk(\"y\")\n");
+    for args in [&["run", "--offline"][..], &["run", "--offline", "--release"][..]] {
+        let (ok, got, err) = zago(args, &manifest, &project.0.join("target"));
+        assert!(ok, "zago {args:?}: {err}");
+        assert_eq!(got, expected);
+    }
 }
 
 /// Shapes of bytes' BytesMut (#259): `**self` of a Deref to `[u8]`, `a.eq(&r)` / `a.partial_cmp(&r)` of `impl

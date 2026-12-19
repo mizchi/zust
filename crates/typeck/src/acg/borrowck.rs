@@ -460,6 +460,8 @@ pub struct Bk {
     masks: Vec<(BorrowedContents, Vec<bool>)>,
     /// The loans of each closure's captures by reference, by the closure's address
     pub cap_loans: HashMap<usize, Vec<u32>>,
+    /// Capture loans that only serve to call a captureless receiver inside an eager map.
+    pub eager_callback_loans: Vec<u32>,
     /// `fut.await` lowered as `__exr_await(fut)` of a copy of fut: by the address of the `.await`, the future that
     /// was lowered (bk_direct follows its loans)
     pub awaited: HashMap<usize, &'static Expr>,
@@ -5251,6 +5253,65 @@ impl Cx<'_> {
         named || elided
     }
 
+    /// A receiver bound fixes the method's associated result for every
+    /// lifetime of its borrowed argument. Only the argument's contents
+    /// can flow to that result, independently of its outer borrow.
+    #[cold]
+    pub(crate) fn bk_hrtb_argument_apart(&self, id: u32) -> Option<()> {
+        use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+        use crate::program::PathTail;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let trait_name = sig.impl_trait.as_deref().or(sig.trait_of.as_deref())?;
+        if prog.trait_parameters(trait_name).len() != 1 || self.bound_call == 0 {
+            return None;
+        }
+        let Expr::MethodCall(receiver, method, ..) = (unsafe { &*(self.bound_call as *const Expr) }) else {
+            return None;
+        };
+        let Ty::Param(receiver_index) = self.strip_refs(self.gen_ty(receiver, 0)?) else {
+            return None;
+        };
+        let root = &prog.sigs[self.root as usize];
+        let (_, bounds) = root.generics.get(receiver_index as usize)?;
+        let mut candidates = bounds.iter().filter(|bound| {
+            bound.split('<').next().is_some_and(|name| name.trim() == trait_name)
+        });
+        let bound = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let parsed = crate::parse::parse_file(&format!("type __Bound = impl {bound};")).ok()?;
+        let ItemKind::Type(_, _, _, Some(PTy::Impl(bounds))) = &parsed.items.first()?.kind else { return None };
+        let [Bound::Trait(false, path)] = bounds.as_slice() else { return None };
+        let [GArg::Ty(PTy::Ref(Some(lifetime), false, _)), GArg::Bind(member, PTy::Path(None, output))]
+            = path.segs.last()?.args.as_slice() else { return None };
+        if lifetime == "'static" || lifetime == "'_"
+            || root.regions.as_deref().is_some_and(|regions| regions.lts.contains(lifetime))
+            || output.global || output.segs.len() != 1 || !output.segs[0].args.is_empty()
+            || !root.generics.iter().any(|(name, _)| *name == output.segs[0].name)
+        {
+            return None;
+        }
+        let declaration = prog.traits.get(trait_name)?.iter().find(|&&id| {
+            prog.names[id as usize].path_tail() == Some(method.as_str())
+        })?;
+        let declaration = &prog.sigs[*declaration as usize];
+        if !matches!(declaration.params.as_slice(), [Ty::Ref(_, Ty::Param(0)), Ty::Param(1)]) {
+            return None;
+        }
+        let Ty::Assoc(projection) = declaration.ret else { return None };
+        let (projected, _) = crate::ast_types::split_trait_assoc(&projection.name);
+        if projection.base == Ty::Param(0) && projected == member {
+            return Some(());
+        }
+        // Trait arguments can also be retained with the projection.
+        let (owner, projected) = projection.name.strip_prefix(crate::ast_types::TARGS_PREFIX)?.split_once('#')?;
+        let Ty::Struct(tuple) = projection.base else { return None };
+        (owner == trait_name && projected == member && prog.is_tuple(tuple)
+            && prog.structs[tuple as usize].args == [Ty::Param(0), Ty::Param(1)]).then_some(())
+    }
+
     /// The result of a call of id holds what its argument i holds by the types: the parameter's type holds a value of
     /// a type parameter the result's type names (`fn id<T>(t: T) -> T`, `fn new(t: T) -> W<T>`, the prelude's
     /// `Mutex::new`), whose regions are the argument's. Not through a reference or a pointer, whose referent the
@@ -5612,6 +5673,52 @@ impl Cx<'_> {
             )
     }
 
+    /// A captureless callable has no stored borrows. A method returning a fixed
+    /// associated type can use it without lending the receiver's place to the result.
+    pub(crate) fn bk_captureless_callable_receiver(&self, callback: &Expr, name: &str, fields: &[String]) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let Expr::MethodCall(receiver, method, generics, args, _) = call else { return false };
+        if method != "call_mut" || !generics.is_empty() || args.iter().any(|arg| mentions(arg, name) || has_macro(arg)) {
+            return false;
+        }
+        let mut place = strip_paren(receiver);
+        let mut path = Vec::new();
+        while let Expr::Field(base, field, _) = place {
+            path.push(field);
+            place = strip_paren(base);
+        }
+        if !matches!(place, Expr::Path(None, p) if ident_of(p) == Some(name))
+            || !fields.iter().eq(path.iter().rev().take(fields.len()).copied())
+        {
+            return false;
+        }
+        let Some(ty @ Ty::Struct(id)) = self.peek(receiver).map(|ty| self.strip_refs(ty)) else { return false };
+        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(id)).and_then(|id| self.prog.closures.get(id)) else { return false };
+        if !closure.captures.is_empty() || self.prog.ref_dispatch.contains_key(method)
+            || self.prog.multi_blanket_methods.contains(method)
+        {
+            return false;
+        }
+        let mut parameters = self.env.params.iter().filter(|(_, value)| *value == ty);
+        let (Some((parameter, _)), None) = (parameters.next(), parameters.next()) else { return false };
+        let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.iter().find(|(name, _)| name == parameter) else { return false };
+        let mut candidates = super::bound_method_candidates(self.prog, bounds, method);
+        let (Some((id, _)), None) = (candidates.next(), candidates.next()) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.is_unsafe && !sig.is_extern && sig.impl_trait.is_none()
+            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(0))))
+            && sig.ret_from & (crate::types::OPAQUE_FROM | 1) == 0
+            && sig.regions.is_none()
+            && matches!(sig.ret, Ty::Assoc(projection) if projection.base == Ty::Param(0) && !projection.name.starts_with("#gat:"))
+    }
+
     /// Follow a known Deref impl only when the current step has no method candidate.
     fn bk_short_receiver_method(&self, mut sid: u32, name: &str) -> Option<(Ty, u32)> {
         for _ in 0..8 {
@@ -5721,6 +5828,45 @@ impl Cx<'_> {
         codes.first() == Some(&R_ELIDED)
             && result().all(|code| code <= R_STATIC)
             && super::regionck::count(self.prog, sig.ret, 0) == Some(result().count())
+    }
+
+    /// A mutable argument whose receiver and result cannot retain its borrow or contents.
+    pub(crate) fn bk_short_mutable_method_arg(&self, call: &Expr, arg: usize) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT};
+        let Some(id) = self.bk_capture_direct_method(call) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let index = arg + 1;
+        // Rule out storing what the argument points to in the receiver or in
+        // other arguments. The receiver has only its own reference region.
+        if arg != 0 || sig.params.len() != 2 || !matches!(sig.params[index], Ty::Ref(true, _))
+            || super::regionck::count(self.prog, sig.params[0], 0) != Some(1)
+        {
+            return false;
+        }
+        sig.regions.as_deref().and_then(|r| r.slots.get(index)).is_some_and(|codes| {
+            matches!(codes.as_slice(), [R_ELIDED, remaining @ ..] if remaining.iter().all(|code| matches!(*code, R_ELIDED | R_ELIDED_ADT)))
+        }) && self.bk_arg_apart(id, index)
+    }
+
+    /// The receiver's access loan cannot reach a result whose regions are static.
+    pub(crate) fn bk_static_method_receiver(&self, call: &Expr) -> bool {
+        self.bk_capture_direct_method(call).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+    }
+
+    fn bk_capture_direct_method(&self, call: &Expr) -> Option<u32> {
+        let Expr::MethodCall(receiver, name, generics, args, _) = call else { return None };
+        let ty @ Ty::Struct(sid) = self.peek(receiver)? else { return None };
+        if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
+            || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
+            || !self.prog.ref_impl_defaults(name).is_empty() || self.prog.user_trait_methods(name).len() > 1
+        {
+            return None;
+        }
+        let id = self.prog.self_method_of(sid, name)?;
+        let sig = &self.prog.sigs[id as usize];
+        (sig.params.len() == args.len() + 1 && !sig.is_generic() && !sig.is_extern && !sig.is_unsafe
+            && sig.self_ty == Some(ty) && matches!(sig.params.first(), Some(Ty::Ref(_, inner)) if **inner == ty)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])).then_some(id)
     }
 
     pub(crate) fn bk_push(&mut self, e: Option<Ev>) {
@@ -7720,7 +7866,14 @@ impl Cx<'_> {
                 // (and what it holds by value holds: `it.map(|_| r)` with `r = st.as_str()`, E0515)
                 for a in args.iter().filter(|_| holds) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                        let eager_map = !self.bk.eager_callback_loans.is_empty() && name == "map"
+                            && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                                Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
+                        if eager_map {
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        } else {
+                            out.extend(ls.iter().copied().map(Src::Loan));
+                        }
                     }
                     if let Some(ls) = self.bk.cap_held.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         out.extend(ls.iter().map(|&l| Src::Local(l)));
