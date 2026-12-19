@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797665824277,
+  "lastUpdate": 1797665832077,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -339196,6 +339196,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 409.355,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bf9e90b27165b8d2d9f9b088d04c270d245d0f42",
+          "message": "Survey native macro consumers for the top crates (#2113)\n\n* Survey native consumers of the top proc-macro crates\n\n* Protect the native proc-macro profiles that pass\n\n* Infer the partition collection element from its iterator\n\n* Protect the native clap derive consumer\n\n* Infer qualified unit constructor arguments before method lookup\n\n* Protect the native darling derive consumer\n\n* Avoid allocating path keys for common qualified values\n\n* Compute token columns directly for ASCII sources\n\n* Keep compiler panics classified in crate survey fixes\n\n* Use the Iterator item when inferring partition collections\n\n* Keep hoisted dependency symbols stable without documentation\n\n* Count native compiler panics in survey reports\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T16:10:23+09:00",
+          "tree_id": "3a4fa5d45796860d88ee5cb228e995a67214462a",
+          "url": "https://github.com/mizchi/zust/commit/bf9e90b27165b8d2d9f9b088d04c270d245d0f42"
+        },
+        "date": 1797665831084,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.497,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.027,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.739,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 65.058,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.422,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.887,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 28.669,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 576.743,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 412.664,
             "unit": "MiB"
           }
         ]
