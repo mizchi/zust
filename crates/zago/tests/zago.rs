@@ -208,6 +208,101 @@ fn main() {
 }
 
 #[test]
+fn cast_lints_do_not_apply_to_dependency_bodies() {
+    let project = Scratch::new("cast-lints-dependency");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "cast-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cast-lib = { path = "cast-lib" }
+
+[workspace]
+"#),
+        ("cast-lib/Cargo.toml", r#"[package]
+name = "cast-lib"
+version = "0.1.0"
+edition = "2024"
+"#),
+        ("cast-lib/src/lib.rs", r#"
+pub const POINTER: *const u8 = &7u8 as *const u8;
+
+pub fn pointer<T>(value: &mut T) -> *mut T {
+    value as *mut T
+}
+
+pub fn number<T>(_: T, value: u32) -> u32 {
+    value as u32
+}
+
+pub trait AssociatedPointer {
+    const POINTER: *const u8;
+}
+
+pub fn associated_pointer<T: AssociatedPointer>() -> *const u8 {
+    T::POINTER
+}
+"#),
+        ("src/main.rs", r#"
+#![deny(trivial_casts, trivial_numeric_casts)]
+fn main() {
+    let mut value = 7;
+    let pointer = cast_lib::pointer(&mut value);
+    assert!(!cast_lib::POINTER.is_null());
+    println!("{} {}", unsafe { *pointer }, cast_lib::number((), 9));
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("zust");
+    let (ok, _, error) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {error}");
+    let (ok, output, error) = zago(&["run", "--offline", "--locked"], &manifest, &target);
+    assert!(ok, "{error}");
+    assert_eq!(output, "7 9\n");
+
+    project.write(&[("src/main.rs", r#"
+#![deny(trivial_casts)]
+fn main() {
+    let mut value = 7;
+    let pointer = &mut value as *mut i32;
+    println!("{}", unsafe { *pointer });
+}
+"#)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial cast"), "{error}");
+
+    project.write(&[("src/main.rs", r#"
+#![deny(trivial_numeric_casts)]
+const UNUSED: u32 = 7u32 as u32;
+fn main() {}
+"#)]);
+    let (ok, _, error) = zago(&["check", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial numeric cast"), "check of unused app constant: {error}");
+
+    let app = r#"
+struct App;
+impl cast_lib::AssociatedPointer for App {
+    const POINTER: *const u8 = &7u8 as *const u8;
+}
+
+fn main() {
+    assert!(!cast_lib::associated_pointer::<App>().is_null());
+}
+"#;
+    project.write(&[("src/main.rs", app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(ok, "build before enabling the lint: {error}");
+
+    let denied_app = format!("#![deny(trivial_casts)]\n{app}");
+    project.write(&[("src/main.rs", &denied_app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial cast"), "app constant read through a dependency generic: {error}");
+}
+
+#[test]
 fn futures_lazy_outputs_type_subsequent_callbacks() {
     let project = Scratch::new("futures-lazy-output");
     project.write(&[
