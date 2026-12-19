@@ -6581,6 +6581,12 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
     }
     let s = src.as_bytes();
     let toks = tokenize_shared(s);
+    // Keep generated bindings from shadowing names in the replayed initializer.
+    let prefix = "__zust_tls_";
+    let extra = src.match_indices(prefix)
+        .map(|(at, _)| s[at + prefix.len()..].iter().take_while(|&&c| c == b'_').count() + 1)
+        .max().unwrap_or(0);
+    let local = format!("{prefix}{}", "_".repeat(extra));
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     // (the tokens a..b; none when b <= a: `thread_local! { static X: ]` has no type before its end)
     let text = |a: usize, b: usize| -> String { if b <= a { String::new() } else { String::from_utf8_lossy(&s[toks[a].1..toks[b - 1].2]).into_owned() } };
@@ -6678,11 +6684,11 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             expanded.push_str(&format!(
                 "static {name}__tk: __TlsKey = __TlsKey::new(); \
                  {vis} static {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
-                 #[allow(non_snake_case)] fn {name}__get(init: Option<&mut Option<{ty}>>) -> *const {ty} \
-                 {{ let s = __exr_tls_slot::<{ty}>(&{name}__tk); if s.is_null() {{ return ::std::ptr::null(); }} \
-                 unsafe {{ if (*s).is_none() {{ \
-                 let init = match init {{ Some(slot) => slot.take(), None => None }}; \
-                 let v = match init {{ Some(value) => value, None => {{ "
+                 #[allow(non_snake_case)] fn {name}__get({local}input: Option<&mut Option<{ty}>>) -> *const {ty} \
+                 {{ let {local}slot = __exr_tls_slot::<{ty}>(&{name}__tk); if {local}slot.is_null() {{ return ::std::ptr::null(); }} \
+                 unsafe {{ if (*{local}slot).is_none() {{ \
+                 let {local}init = match {local}input {{ Some(input) => input.take(), None => None }}; \
+                 let {local}value = match {local}init {{ Some(value) => value, None => {{ "
             ));
             for token in i0..i1 {
                 if token > i0 && toks[token - 1].2 != toks[token].1 {
@@ -6698,8 +6704,8 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
                 origins.push((expanded.len(), spans.at(toks[k].1)));
             }
             expanded.push_str(&format!(
-                " }} }}; let old = core::mem::replace(&mut *s, Some(v)); \
-                 __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} (*s).as_ref().unwrap() as *const {ty} }} }} "
+                " }} }}; let old = core::mem::replace(&mut *{local}slot, Some({local}value)); \
+                 __exr_tls_made::<{ty}>(&{name}__tk); core::mem::drop(old); }} (*{local}slot).as_ref().unwrap() as *const {ty} }} }} "
             ));
             j = i1 + 1;
         }

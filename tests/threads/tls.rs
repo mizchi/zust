@@ -10,8 +10,12 @@ impl Drop for D {
     }
 }
 
+fn init() -> u32 { 1 }
+
+fn __zust_tls_input() -> u32 { 0 }
+
 thread_local! {
-    static N: Cell<u32> = Cell::new(1);
+    static N: Cell<u32> = Cell::new(init() + __zust_tls_input());
     static V: RefCell<Vec<u32>> = RefCell::new(Vec::new());
     static A: RefCell<Option<D>> = RefCell::new(None);
     static B: RefCell<Option<D>> = RefCell::new(None);
