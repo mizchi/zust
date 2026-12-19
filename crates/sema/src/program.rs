@@ -10061,6 +10061,7 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
+                    "LocalKey" | "__p_LocalKey" if ours => return true,
                     // (and NonNull, which is the raw pointer it holds)
                     "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,

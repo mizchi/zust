@@ -1,7 +1,7 @@
 // thread_local!: each thread has its own value, made at its first use there; a spawned thread's values are dropped
 // when it ends (newest first), before its join returns
 use std::cell::{Cell, RefCell};
-use std::thread;
+use std::thread::{self, LocalKey};
 
 struct D(u32);
 impl Drop for D {
@@ -10,21 +10,32 @@ impl Drop for D {
     }
 }
 
+fn init() -> u32 { 1 }
+
+fn __zust_tls_input() -> u32 { 0 }
+
 thread_local! {
-    static N: Cell<u32> = Cell::new(1);
+    static N: Cell<u32> = Cell::new(init() + __zust_tls_input());
     static V: RefCell<Vec<u32>> = RefCell::new(Vec::new());
     static A: RefCell<Option<D>> = RefCell::new(None);
     static B: RefCell<Option<D>> = RefCell::new(None);
 }
 
+static KEY: &LocalKey<Cell<u32>> = &N;
+
+fn increment(key: &'static LocalKey<Cell<u32>>, amount: u32) -> u32 {
+    let before = key.get();
+    key.set(before + amount);
+    before
+}
+
 fn main() {
-    N.set(10);
+    KEY.set(10);
     V.with_borrow_mut(|v| v.push(0));
     let hs: Vec<_> = (1..5u32)
         .map(|k| {
             thread::spawn(move || {
-                let before = N.get();
-                N.set(before + k);
+                let before = increment(&N, k);
                 for i in 0..k {
                     V.with_borrow_mut(|v| v.push(i));
                 }
