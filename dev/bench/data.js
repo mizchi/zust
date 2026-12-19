@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797707349935,
+  "lastUpdate": 1797711809855,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -239612,6 +239612,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 74.332,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c7ba98adc24e5e12af867616b78942f0290e5419",
+          "message": "Self-host bundle: inline nested and #[path] modules, add the missing modules, stand-ins for memchr and unicode_ident (#2273)\n\n* Self-host bundle: inline nested and #[path] modules, add the missing modules, stand-ins for memchr and unicode_ident\n\ntests/selfhost/build_compiler.py had fallen behind the sources: the bundle it\nwrote failed at once on `#[path = \"lexer_penc.rs\"] mod penc_impl;`, which it\ndid not inline. Now it:\n\n- inlines every `mod x;` and `#[path = \"..\"] mod x;` recursively, from where\n  rustc reads it, so nested modules cannot fall behind again;\n- adds the 10 top-level modules the sources name and the list lacked (fsw,\n  penc, prep_spec, newlines, target, macro_text, lit, prelude_names, store,\n  const_pointer);\n- replaces memchr and unicode_ident with stand-ins\n  (tests/selfhost/mini_memchr.rs, mini_unicode_ident.rs), rewriting the bare\n  paths to them (and proc_macro2) to `crate::`;\n- fills the proc_macro2 stub's gaps (Span::end, set_span, Literal::string /\n  byte_string / c_string, FromStr for TokenStream and Literal, LexError::span);\n- gives the bundle's main `--keep-obj`, which tests/selfhost_compiler.sh needs\n  to compare the stages' objects.\n\nrustc builds the bundle again (about 278k lines). Stage 1 still stops at the\nfalse E0434 on a bare `None` in a nested fn (#686); TODO.md says so.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Stop false E0434s where flattening renames a fn's head\n\nTwo modules with a type of the same name make the flattened source write\n`fn f(p: &P)` as `fn f(p: &a__P)`, and two nested fns of one name make one\n`fn inner__h0`. first_env_capture finds an item's head in its line as\nwritten, so those heads were not found, and it fell back to all of the\nouter fn's `let`s (locals_of), unscoped and with capitalized names. That\ngave false E0434s:\n\n- `let None = o else { .. }` counted `None` as a local, so a nested fn's\n  `None` was a capture (the self-host bundle stops at\n  const_argument_types.rs:274 on it).\n- a sibling block's `let drop` counted as in scope at the nested fn.\n\n- let_bindings reads a bare capitalized name in a `let .. else` as a path,\n  as pat_idents does: a refutable pattern binds no `None`. Without `else`,\n  `let T0 = ..` still binds `T0` (serde's tuple impls).\n- orig_at, when the head is not in the line, finds the item by its keyword\n  and name (a hoisted `__hN` suffix dropped), when the line has one such\n  item, so the block-scoped `let`s are read for it.\n\ntests/check.rs (e0434_with_renamed_heads) and\ntests/probe/e0434_renamed_heads.rs cover both, with the real captures\nunder renamed heads that are still E0434s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* tests/expected: the e0434_renamed_heads probe's output (rustc's)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Resolve nested module files in the self-host bundle\n\n* Resolve pattern values and streamline nested function capture checks\n\n* Reuse original source tokens in capture validation\n\n* Preserve lexical scope in nested capture and binding checks\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T05:04:04+09:00",
+          "tree_id": "fd052aef5d6b964a60220e866e8eefc6f8976ae5",
+          "url": "https://github.com/mizchi/zust/commit/c7ba98adc24e5e12af867616b78942f0290e5419"
+        },
+        "date": 1797711807331,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 194.15,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.94,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 27.888,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 87.707,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.691,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1605.748,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 782.459,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 783.249,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.102,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 94.645,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 377.075,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 77.719,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.546,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 596.959,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3850.588,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 73.159,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 119.976,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 48.858,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 83.639,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 91.456,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 234.089,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 74.401,
             "unit": "ms"
           }
         ]
