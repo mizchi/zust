@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797672521606,
+  "lastUpdate": 1797672529094,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -552550,6 +552550,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/530268b4b448403c740879194c56a366b79b0dbb"
         },
         "date": 1797670504509,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "935947282b465da9a488d6edcfa340519f7b2625",
+          "message": "Move captured Vec values into fallible array conversions (#2126)\n\n* Move captured Vec values into fallible array conversions\n\n* Respect vector definitions and editions when classifying try_into captures\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T17:52:40+09:00",
+          "tree_id": "c0c3b372e19a3978094044dae9363c1f36b2ca7b",
+          "url": "https://github.com/mizchi/zust/commit/935947282b465da9a488d6edcfa340519f7b2625"
+        },
+        "date": 1797672528194,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
