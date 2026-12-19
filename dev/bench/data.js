@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797662937264,
+  "lastUpdate": 1797662946279,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -550695,6 +550695,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c000590c2bf4ad17abae60cf3d9aa96d5c79d9df"
         },
         "date": 1797660850228,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dd3d4f9bb7de9f6687d22731a7e037456afbea18",
+          "message": "Keep poll callback context loans out of executor results (#2161)\n\n* Keep poll callback context loans out of executor results\n\n* Test Tokio lock guards through the Futures executor\n\n* Record expected output for the regression example\n\n* Avoid repeated parsing of callback input lifetimes\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T15:11:17+09:00",
+          "tree_id": "01ff2d15d85deefe8bd4ec2652039b3a9da4e079",
+          "url": "https://github.com/mizchi/zust/commit/dd3d4f9bb7de9f6687d22731a7e037456afbea18"
+        },
+        "date": 1797662944736,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
