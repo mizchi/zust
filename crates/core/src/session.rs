@@ -3367,7 +3367,9 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &src0_all_toks, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
+        let tokens_for_capture = |build: bool| src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()))
+            .or_else(|| if build { Some(src0_all_toks()) } else { None });
+        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &tokens_for_capture, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -11964,7 +11966,7 @@ fn pattern_value_names<'a>(src: &'a str, items: &[SrcItem], sums: &'a [Summary])
 /// builds checked them, are not looked at
 /// (orig_lines_cell: orig's lines (split_lines), when they are split: made here if they are read)
 fn first_env_capture<'a, 't>(
-    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn() -> &'t [(u8, usize, usize)],
+    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn(bool) -> Option<&'t [(u8, usize, usize)]>,
     items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize,
 ) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
@@ -11985,19 +11987,23 @@ fn first_env_capture<'a, 't>(
     // `fn f(p: &P) -> Key`, a hoisted `fn names__h59` for `fn names`. Its keyword and name, the one on the line)
     #[cold]
     fn renamed_head_at(head: &str, l: &str) -> Option<usize> {
-        let words: Vec<&str> = crate::lexer::tokenize(head.as_bytes()).iter().filter(|t| t.0 == 0).map(|&(_, a, b)| &head[a..b]).collect();
-        let at = words.windows(2).position(|w| KEYWORDS.contains(&w[0]) && !KEYWORDS.contains(&w[1]))?;
-        let keyword = words[at];
-        let name = match words[at + 1] {
-            "mut" => *words.get(at + 2)?,
-            n => n,
-        };
+        let tokens = crate::lexer::tokenize(head.as_bytes());
+        let mut words = tokens.iter().filter(|token| token.0 == 0).map(|&(_, a, b)| &head[a..b]);
+        let mut keyword = words.next()?;
+        let mut name = words.next()?;
+        while !KEYWORDS.contains(&keyword) || KEYWORDS.contains(&name) {
+            keyword = name;
+            name = words.next()?;
+        }
+        if name == "mut" {
+            name = words.next()?;
+        }
         let name = match name.rsplit_once("__h") {
             Some((n, h)) if !n.is_empty() && !h.trim_end_matches('_').is_empty() && h.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) => n,
             _ => name,
         };
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        let mut found = l.match_indices(name).filter_map(|(p, _)| {
+        let mut found = memchr::memmem::find_iter(l.as_bytes(), name.as_bytes()).filter_map(|p| {
             if l[..p].ends_with(word) || l[p + name.len()..].starts_with(word) {
                 return None;
             }
@@ -12114,7 +12120,7 @@ fn first_env_capture<'a, 't>(
         let head = first[..first.find('{').unwrap_or(first.len())].trim_end();
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
         let l = orig_lines.get(line.checked_sub(1)?)?;
-        let column = l.find(head).filter(|_| !head.is_empty()).or_else(|| {
+        let column = memchr::memmem::find(l.as_bytes(), head.as_bytes()).filter(|_| !head.is_empty()).or_else(|| {
             // A hoisted static has a suffix that is absent in the original declaration.
             let name = head.strip_prefix("static ")?.trim_start_matches("mut ").split(|c: char| c == ':' || c.is_whitespace()).next()?;
             let (name, suffix) = name.rsplit_once("__h")?;
@@ -12131,30 +12137,31 @@ fn first_env_capture<'a, 't>(
                 (&l[a..b] == name).then_some(start)
             })
         }).or_else(|| {
-            if head.contains("__") || l.contains("::") { renamed_head_at(head, l) } else { None }
+            if memchr::memmem::find(head.as_bytes(), b"__").is_some() || memchr::memmem::find(l.as_bytes(), b"::").is_some() {
+                renamed_head_at(head, l)
+            } else {
+                None
+            }
         })?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
-    // Reuse the front end's tokens once local scans would read the whole source again.
+    // Reuse any tokens the front end has. Build them lazily if local scans would read the whole source again.
     let brace_index = std::cell::OnceCell::new();
     let examined = std::cell::Cell::new(0usize);
     let indexed_slice = |a: usize, b: usize| {
         examined.set(examined.get().saturating_add(b - a));
-        if examined.get() < orig.len() {
-            return None;
-        }
-        let tokens = orig_tokens();
+        let tokens = orig_tokens(examined.get() >= orig.len())?;
         let start = tokens.binary_search_by_key(&a, |&(_, pos, _)| pos).ok()?;
         let end = tokens.binary_search_by_key(&b, |&(_, pos, _)| pos).ok()?;
-        tokens.get(start..end)
+        Some((tokens.get(start..end)?, tokens))
     };
     let encloses = |a: usize, b: usize| {
         let Some(seg) = orig.as_bytes().get(a..b) else { return false };
-        if indexed_slice(a, b).is_some() {
+        if let Some((_, tokens)) = indexed_slice(a, b) {
             let braces = brace_index.get_or_init(|| {
                 let mut braces = Vec::<(usize, usize)>::new();
                 let mut open = vec![];
-                for &(kind, pos, _) in orig_tokens() {
+                for &(kind, pos, _) in tokens {
                     if kind != 1 {
                         continue;
                     }
@@ -12200,7 +12207,7 @@ fn first_env_capture<'a, 't>(
             return Some(vec![]);
         }
         let local_tokens;
-        let (seg, t) = if let Some(tokens) = indexed_slice(a, b) {
+        let (seg, t) = if let Some((tokens, _)) = indexed_slice(a, b) {
             (orig.as_bytes(), tokens)
         } else {
             local_tokens = crate::lexer::tokenize(seg);
