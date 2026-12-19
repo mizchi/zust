@@ -34173,6 +34173,12 @@ fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static st
             _ => no,
         },
         "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => each(1),
+        // (an UnsafeCell, a channel's ends and a JoinHandle format as `UnsafeCell { .. }` whatever they hold; an
+        // UnsafeCell defaults to what it holds, and a Sender clones)
+        "UnsafeCell" if tr == "Default" => each(1),
+        "__Sndr" if tr == "Clone" => free,
+        "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" if tr == "Debug" => free,
+        "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" => no,
         "__RcWeak" | "__ArcWeak" if matches!(tr, "Clone" | "Debug" | "Default") => free,
         "AtomicPtr" if matches!(tr, "Debug" | "Default") => free,
         "Mutex" | "RwLock" | "__RcWeak" | "__ArcWeak" | "AtomicPtr" => no,
@@ -34180,7 +34186,7 @@ fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static st
         "RangeInclusive" if matches!(tr, "PartialOrd" | "Ord" | "Default") => no,
         "Range" | "RangeInclusive" => each(1),
         "Result" if tr == "Default" => no,
-        "NonZero" if tr == "Default" => no,
+        "NonZero" | "NonNull" if tr == "Default" => no,
         "NonZero" | "PhantomData" => free,
         _ => None,
     }
@@ -34276,6 +34282,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 if let Some(base) = def.base {
                     let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
                     let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
+                    // (core's impls for tuples stop at 12 elements: a tuple of 13 is Clone and Copy alone)
+                    if p.is_tuple(base) && def.args.len() > 12 && tr != "Clone" {
+                        return Some((t, None));
+                    }
                     if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
                         return def.args.iter().find_map(|&arg| std_arg_missing(p, arg, tr, tr, user, cmp, depth + 1));
                     }
@@ -34320,9 +34330,18 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 None
             }
             Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, cmp, depth + 1),
+            // (core's Default is for arrays of up to 32 elements: `[u8; 33]` has none. Lengths just under CONST_LEN_BASE
+            // stand for const parameters, PARAM_CONST_LEN)
+            Ty::Array(_, n) if n > 32 && n < crate::types::CONST_LEN_BASE - 256 => Some((t, None)),
             // (a Box derives as what it holds does, `Box<Cell<u8>>` is no Hash; a fn pointer has no default)
             Ty::Box(_) => std_arg_missing(p, t, tr, tr, user, cmp, depth),
             Ty::Fn(_) if tr == "Default" => Some((t, None)),
+            // (a reference compares, hashes and formats as what it points to: a `&'static dyn Fn()` is no Debug; and
+            // only `&str`, `&[T]`, their `&mut` and `&CStr` have a default, besides the program's own impls for a
+            // reference: icu_provider's `impl Default for &DataMarkerAttributes`)
+            Ty::Ref(_, i) if tr == "Default" => (!matches!(*i, Ty::Str | Ty::Slice(_)) && !p.has_param(*i) && !p.implements(t, tr)
+                && !matches!(*i, Ty::Struct(s) if crate::prelude::unrenamed(&p.structs[s as usize].name) == "CStr")).then_some((t, None)),
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => missing_in_field(p, *i, tr, user, cmp, depth + 1),
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
