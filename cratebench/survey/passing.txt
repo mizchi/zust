@@ -32,8 +32,8 @@ chrono
 cipher
 clap
 clap[derive]
-clap_derive
 clap_builder
+clap_derive
 clap_lex
 colorchoice
 const-oid

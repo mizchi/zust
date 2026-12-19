@@ -2109,7 +2109,8 @@ impl Parser<'_> {
         // (`::name::..` names the extern crate `name` (2018 and later): the crate's items are reached as `name::..`
         // is. Kept for `::crate` / `::self` / `::super`, which are errors (E0433). One name, `::f()` (2015: the crate
         // root's), is the item `f`, which is where the flattened program has it)
-        let global = self.eat_punct("::") && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "crate" | "self" | "super" | "Self"));
+        let leading_colon = self.eat_punct("::");
+        let global = leading_colon && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "crate" | "self" | "super" | "Self"));
         let mut segs = Vec::new();
         loop {
             let st = self.i;
@@ -2162,6 +2163,13 @@ impl Parser<'_> {
             if !global && segs.len() >= 3 && segs[0].name == "crate" && segs[0].args.is_empty() && matches!(segs[1].name.as_str(), "std" | "core" | "alloc") {
                 segs.remove(0);
             }
+            // An absolute primitive bound path can bypass a local module named `core` or `std`.
+            let global = global || leading_colon && !in_ty
+                && matches!(segs.as_slice(), [root, module, owner, method]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "primitive"
+                        && crate::types::Ty::from_suffix(&owner.name).is_some()
+                        && matches!(method.name.as_str(), "min_value" | "max_value")
+                        && segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()));
             return Ok(Path { call_origin: None, global: global, segs: segs, pos });
         }
     }

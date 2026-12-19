@@ -26778,7 +26778,35 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
-        if let Some(r) = self.fn_by_p_inner(p, self_sid) {
+        let resolved = self.fn_by_p_inner(p, self_sid);
+        if let [prefix @ .., owner, method] = p.segs.as_slice()
+            && matches!(method.name.as_str(), "min_value" | "max_value")
+            && !owner.args && !method.args
+        {
+            let ty = match prefix {
+                [] if !p.global && !self.struct_index.contains_key(&owner.name) => {
+                    if self.aliases.contains_key(&owner.name) {
+                        self.resolve(&TySyn::Named(owner.name.clone())).ok()
+                    } else if resolved.is_none() {
+                        Ty::from_suffix(&owner.name)
+                    } else {
+                        None
+                    }
+                }
+                // Relative paths (and crate-root paths in Rust 2015) can name a user's module.
+                [root, module] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "primitive" && !root.args && !module.args
+                    && (p.global && self.edition >= 2018 || resolved.is_none()) => Ty::from_suffix(&owner.name),
+                _ => None,
+            };
+            if let Some(ty) = ty
+                && ty.is_int()
+                && let Some(&id) = self.index.get(&format!("__exr_{}_{}", self.tn(ty), method.name))
+            {
+                return Some(id);
+            }
+        }
+        if let Some(r) = resolved {
             return Some(r);
         }
         // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
