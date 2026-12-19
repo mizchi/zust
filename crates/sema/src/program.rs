@@ -2870,7 +2870,7 @@ impl Insts {
                         // each goal once, decides, for a bound without arguments (it does not read lifetimes:
                         // `for<'a> Yokeable<'a>` would be a false no))
                         crate::traits::Ans::Overflow if !tr.contains('<') && prog.evaluate(t, tr) == Certainty::No => {
-                            return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", crate::traits::hide_default_hasher(&prog.tn(t)), crate::traits::bound_text(tr)));
+                            return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`)", crate::traits::hide_default_hasher(&crate::traits::unrenamed_prelude_names(&prog.tn(t))), crate::traits::bound_text(tr)));
                         }
                         _ => {}
                     }
@@ -3010,8 +3010,9 @@ impl Insts {
                 if std_no || borrow_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",
-                        // (without zustc's mark of std's types: `String`, not `__u_String`)
-                        crate::traits::hide_default_hasher(&prog.tn(t).replace("__u_", "")),
+                        // (without zustc's marks of std's types: `String`, not `__u_String`; `LinkedList`, not the
+                        // `__p_LinkedList` of a program with a LinkedList of its own)
+                        crate::traits::hide_default_hasher(&crate::traits::unrenamed_prelude_names(&prog.tn(t).replace("__u_", ""))),
                         crate::traits::bound_text(tr)
                     ));
                 }
@@ -8132,6 +8133,13 @@ impl Program {
             {
                 Some(true)
             }
+            // (and `ManuallyDrop<T>` when T is, as std's `impl<T: Copy + ?Sized> Copy for ManuallyDrop<T>`: the prelude's
+            // has no impl, a ManuallyDrop being moved bitwise as any value is)
+            (Ty::Struct(sid), "Copy")
+                if base_name(t) == Some("ManuallyDrop") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.std_items_from) =>
+            {
+                Some(self.structs[sid as usize].args.iter().all(|&a| self.implements(a, "Copy")))
+            }
             // (a derived Copy of a generic type holds when its arguments are Copy, as `#[derive(Copy)]` bounds them:
             // `Option<String>` is not Copy; PhantomData<T> always is)
             (Ty::Struct(sid), "Copy")
@@ -8809,7 +8817,9 @@ impl Program {
         let args = &self.structs[sid as usize].args;
         let first = |tr: &str| args.first().is_some_and(|&a| self.implements(a, tr));
         let cmp = matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord");
-        let holds = match self.structs[base as usize].name.as_str() {
+        // (by the name before renaming: the prelude's LinkedList is `__p_LinkedList` in a program with a LinkedList of
+        // its own)
+        let holds = match crate::prelude::unrenamed(self.structs[base as usize].name.as_str()) {
             "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList" if cmp || tr == "Hash" => args.iter().all(|&a| self.implements(a, tr)),
             // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq +
             // Hash)
@@ -8819,13 +8829,24 @@ impl Program {
             "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash"),
             "Range" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug" | "Default") => first(tr),
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
-            "Pin" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
+            "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
+            "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
             "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
             // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
             "Cell" if cmp => first(tr) && first("Copy"),
-            "Reverse" if tr == "Default" => first(tr),
+            // (Reverse orders as what it holds does, the reverse way: the prelude's impls ask nothing of it. A fn or raw
+            // pointer orders, though implements does not know it: holds_pointer)
+            "Reverse" if cmp || tr == "Default" => first(tr) || cmp && args.first().is_some_and(|&a| self.holds_pointer(a, 0)),
+            // (std's locks default to what they hold, a OnceCell to an empty one, a Weak to a dangling one and an atomic
+            // to 0; a OnceCell compares what it holds. The prelude keeps their impls only for a program that asks a
+            // default or a comparison, and has none for OnceCell's or the atomics')
+            "Mutex" | "RwLock" if tr == "Default" => first(tr),
+            "OnceCell" | "OnceLock" if tr == "Default" => true,
+            "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
+            "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
+            n if tr == "Default" && n.starts_with("Atomic") => true,
             // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default)
             "Rc" | "Arc" if tr == "Default" => first(tr),
             "__CowStr" | "CString" if tr == "Default" => true,
@@ -8834,6 +8855,18 @@ impl Program {
         // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
         // A range and fmt::Error have none: hashes_by_fields)
         Some(holds && (tr != "Hash" || self.hashes_by_fields(sid) || self.impls.contains(&(base, tr.to_string()))))
+    }
+
+    /// Whether t is or holds (in a tuple, array, slice, Box or reference) a fn pointer, raw pointer, `!` or trait
+    /// object: types whose impls of the comparison, Hash and Debug traits implements does not fully know
+    fn holds_pointer(&self, t: Ty, depth: u32) -> bool {
+        match t {
+            _ if depth > 8 => true,
+            Ty::Fn(_) | Ty::Ptr(..) | Ty::Never | Ty::Dyn(_) => true,
+            Ty::Array(e, _) | Ty::Slice(e) | Ty::Box(e) | Ty::Ref(_, e) => self.holds_pointer(*e, depth + 1),
+            Ty::Struct(sid) if self.is_tuple(sid) => self.structs[sid as usize].fields.iter().any(|f| self.holds_pointer(f.1, depth + 1)),
+            _ => false,
+        }
     }
 
     /// Whether the struct is one of the prelude's std types whose Hash std derives and the prelude has no impl for:
@@ -8932,8 +8965,16 @@ impl Program {
         if let Ty::Struct(sid) = t {
             let b = self.base_of(sid);
             // (`#[derive(Default)]` on an enum takes its `#[default]` unit variant: no bound on the arguments)
-            if b != sid && !(tr == "Default" && self.structs[b as usize].is_enum) && self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr)) && self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from) {
-                return self.structs[sid as usize].args.iter().all(|&a| matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || self.implements(a, tr));
+            // (and std's value wrappers, whose derives std's are too: `Option<f64>` is no Eq, `Reverse<f64>` no Hash)
+            // (an argument holding a fn or raw pointer, whose impls of these traits implements does not know all of,
+            // is taken to have it there: `Option<fn()>` is Debug and Hash)
+            let ours = || self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from);
+            let std_wrap = || matches!(self.structs[b as usize].name.as_str(), "Option" | "Result" | "Reverse" | "Wrapping" | "Saturating" | "Bound") && self.is_prelude_struct(b);
+            if b != sid && !(tr == "Default" && self.structs[b as usize].is_enum) && self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr)) && (ours() || std_wrap()) {
+                let loose = !ours();
+                return self.structs[sid as usize].args.iter().all(|&a| {
+                    matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && self.holds_pointer(a, 0)) || self.implements(a, tr)
+                });
             }
         }
         // Const arguments are encoded as array lengths when they fit.
@@ -9348,8 +9389,9 @@ impl Program {
                 None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
             },
             // (arrays / slices: comparison, Debug and Hash when the element implements them)
-            Ty::Array(e, _) => {
+            Ty::Array(e, len) => {
                 tr == "Sized"
+                    || (tr == "Default" && len == 0)
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
                     || self.slice_impl_fits(t, tr)
@@ -9396,7 +9438,7 @@ impl Program {
             Ty::Fn(f) => match parse_fn_bound(tr) {
                 Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
-                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq"),
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "Hash"),
             },
             // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
             Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
@@ -9423,7 +9465,8 @@ impl Program {
             // (the operators core implements for integers: `T: Add<Output = T>` with T = i32)
             t if t.is_int() && (NUM_OPS.contains(&tr) || INT_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString")) => true,
             Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor")) => true,
-            Ty::Unit if tr == "Debug" => true,
+            // (`()` compares, orders, hashes, defaults and formats as core's impls for it do)
+            Ty::Unit if matches!(tr, "Debug" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default") => true,
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
                 matches!(
                     tr,
@@ -21208,6 +21251,20 @@ impl Program {
     pub fn is_prelude_pin(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
         self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
+    /// The pointee of a reference or an implementation of std's `Deref`.
+    pub fn std_deref_target(&self, pointer: Ty) -> Option<Ty> {
+        if let Ty::Ref(_, target) | Ty::Box(target) = pointer {
+            return Some(*target);
+        }
+        if let Some((_, target)) = self.rc_receiver(pointer) {
+            return Some(target);
+        }
+        if self.user_traits.contains("Deref") {
+            return None;
+        }
+        self.normalize(pointer, "Deref", "Target")
     }
 
     /// The prelude's `__AsyncFut<T>`: the future an `async fn` / block / closure gives (its body run at the first poll)

@@ -945,7 +945,9 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                     traits.iter().any(|tr| tr == "Copy") && traits.iter().any(|tr| tr == "Clone")
                 }) && sd.args.iter().copied().all(part)
             } else {
+                // (std's ManuallyDrop<T> is Copy when T is, and the prelude's has no impl: its field says)
                 prog.impls.contains(&(base, "Copy".to_string()))
+                    || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
                 && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))
