@@ -48,7 +48,7 @@ impl PEnc for CallableImplBounds {
 
 impl PEnc for ClosureDef {
     fn penc(&self, w: &mut Vec<u8>) {
-        let ClosureDef { parent, k, sid, captures, owning_fields, by_move, moved, consumed_params, mutated, n_parent, ret_ann, fake_reads, param_caps } = self;
+        let ClosureDef { parent, k, sid, captures, owning_fields, by_move, moved, consumed_params, mutated, n_parent, ret_ann, fake_reads, param_caps, ignored_inputs } = self;
         PEnc::penc(parent, w);
         PEnc::penc(k, w);
         PEnc::penc(sid, w);
@@ -62,9 +62,10 @@ impl PEnc for ClosureDef {
         PEnc::penc(ret_ann, w);
         PEnc::penc(fake_reads, w);
         PEnc::penc(param_caps, w);
+        PEnc::penc(ignored_inputs, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(ClosureDef { parent: PEnc::pdec(r)?, k: PEnc::pdec(r)?, sid: PEnc::pdec(r)?, captures: PEnc::pdec(r)?, owning_fields: PEnc::pdec(r)?, by_move: PEnc::pdec(r)?, moved: PEnc::pdec(r)?, consumed_params: PEnc::pdec(r)?, mutated: PEnc::pdec(r)?, n_parent: PEnc::pdec(r)?, ret_ann: PEnc::pdec(r)?, fake_reads: PEnc::pdec(r)?, param_caps: PEnc::pdec(r)? })
+        Some(ClosureDef { parent: PEnc::pdec(r)?, k: PEnc::pdec(r)?, sid: PEnc::pdec(r)?, captures: PEnc::pdec(r)?, owning_fields: PEnc::pdec(r)?, by_move: PEnc::pdec(r)?, moved: PEnc::pdec(r)?, consumed_params: PEnc::pdec(r)?, mutated: PEnc::pdec(r)?, n_parent: PEnc::pdec(r)?, ret_ann: PEnc::pdec(r)?, fake_reads: PEnc::pdec(r)?, param_caps: PEnc::pdec(r)?, ignored_inputs: PEnc::pdec(r)? })
     }
 }
 
