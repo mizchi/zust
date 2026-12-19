@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797656291541,
+  "lastUpdate": 1797656299362,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -549211,6 +549211,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a6ae0109fc045285d2a4e74559f4ac9d689ebf9d"
         },
         "date": 1797654612957,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0c7b50312f1ab4653039b522e7d1b9c710e64849",
+          "message": "Build and protect redox_syscall on x86-64 Linux (#2115)\n\n* Respect a textual macro that shares a dependency's name\n\n* Lower shared array references without moving elements\n\n* Support tied syscall results and extra x86 clobbers\n\n* Lower x86 memory and port transfer assembly\n\n* Protect the default redox_syscall Linux consumer\n\n* Preserve scopes, temporary drops, and asm operand order\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T13:23:23+09:00",
+          "tree_id": "c2ffb1f746daa417bb4d3b549ef3dfb9b7bfc443",
+          "url": "https://github.com/mizchi/zust/commit/0c7b50312f1ab4653039b522e7d1b9c710e64849"
+        },
+        "date": 1797656298373,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
