@@ -20,6 +20,18 @@ fn main() {
     }
     assert_eq!(pid(process), unsafe { getpid() });
 
+    let mut numbers = [39usize];
+    let mut evaluations = 0;
+    unsafe {
+        asm!(
+            "syscall", inout("rax") numbers[{ evaluations += 1; 0 }],
+            out("rcx") _, out("r11") _, out("r9") _,
+            out("xmm0") _, out("xmm15") _, options(nostack),
+        );
+    }
+    assert_eq!(numbers[0] as i32, unsafe { getpid() });
+    assert_eq!(evaluations, 1);
+
     let bad_fd: isize;
     unsafe {
         asm!(

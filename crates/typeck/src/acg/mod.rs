@@ -1891,14 +1891,26 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                         return;
                     }
                     if let Some((effect, operands)) = p5_loops_macros::parse_asm(g, span.at) {
-                        for operand in operands {
+                        for operand in &operands {
                             visit(&operand.value, out, mm);
                         }
-                        if let p5_loops_macros::AsmEffect::LinuxSyscall { output: Some(place), .. } = effect {
-                            if let Some(name) = root(&place) {
+                        if let p5_loops_macros::AsmEffect::X86Transfer { transfer, .. } = &effect
+                            && transfer.has_output() && let Some(name) = root(&operands[1].value)
+                        {
+                            out.insert(name);
+                        }
+                        if let p5_loops_macros::AsmEffect::LinuxSyscall { registers, output: Some(output) } = effect {
+                            let place = match &output {
+                                p5_loops_macros::SyscallOutput::Split(place) => &**place,
+                                p5_loops_macros::SyscallOutput::Tied => {
+                                    let register = registers.iter().position(|&register| register == 0).expect("syscall rax");
+                                    &operands[register].value
+                                }
+                            };
+                            if let Some(name) = root(place) {
                                 out.insert(name);
                             }
-                            visit(&place, out, mm);
+                            visit(place, out, mm);
                         }
                     }
                     return;

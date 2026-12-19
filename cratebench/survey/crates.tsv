@@ -225,7 +225,7 @@
 224	strum	0.28.0	209301275	lib	helpers	
 225	wasi	0.14.7+wasi-0.2.4	206451035	other-platform	helpers	
 226	portable-atomic	1.15.0	206327608	lib	async	
-227	redox_syscall	0.10.0	205599309	other-platform	other	
+227	redox_syscall	0.10.0	205599309	lib	other	
 228	rustls-native-certs	0.8.5	204402299	lib	crypto-hash	
 229	httpdate	1.0.3	204138546	lib	network	
 230	serde_urlencoded	0.7.1	202405726	lib	network	
