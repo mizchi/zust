@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797652893082,
+  "lastUpdate": 1797652901929,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -337372,6 +337372,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 410.992,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9db5cde91a7cd35b6874df46a535830e4c27439f",
+          "message": "Survey: write #2087 as closed in issues.tsv (#2243)\n\n#2087 (std's BorrowMut impls, which tokio-util's FramedRead needs) is\nfixed on main 5e1fd4c and closed: its eight programs give rustc's\nresults in editions 2021 and 2024 (#2131), and tokio-util's codecs read\nand write (#2123, #2133). Its row says (2087), as the file's header asks\nonce an issue closes, and test_ratchet.py maps the three messages to the\nclosed issue.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-19T03:34:25Z",
+          "tree_id": "c35089e6d6e36174b67a4e2ab351189e791b694f",
+          "url": "https://github.com/mizchi/zust/commit/9db5cde91a7cd35b6874df46a535830e4c27439f"
+        },
+        "date": 1797652900585,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.923,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.209,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.021,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.805,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 7.46,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.679,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 29.04,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 609.017,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.43,
             "unit": "MiB"
           }
         ]
