@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797654605104,
+  "lastUpdate": 1797654614480,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -548840,6 +548840,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9db5cde91a7cd35b6874df46a535830e4c27439f"
         },
         "date": 1797652917348,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a6ae0109fc045285d2a4e74559f4ac9d689ebf9d",
+          "message": "Remove resolved inference workarounds from realworld benchmarks (#2149)",
+          "timestamp": "2026-12-19T13:00:58+09:00",
+          "tree_id": "76123a7f101ed2419b5233752b5e6684dd94869b",
+          "url": "https://github.com/mizchi/zust/commit/a6ae0109fc045285d2a4e74559f4ac9d689ebf9d"
+        },
+        "date": 1797654612957,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
