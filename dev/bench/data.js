@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797683154315,
+  "lastUpdate": 1797683163323,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -340792,6 +340792,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 391.051,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "444c8d653cdde21bf1cc0b41cd74d42893a30ce2",
+          "message": "Honor standard Borrow bounds during pinned method lookup (#2157)\n\n* Honor standard Borrow bounds during pinned method lookup\n\n* Print the recorded cause of rust-ui regressions\n\n* Limit Borrow UFCS lowering to the standard trait\n\n* Preserve inferred standard Borrow calls\n\n* Require a named Borrow import for explicit standard calls\n\n* Skip Borrow scope resolution without explicit trait calls\n\n* Resolve raw module and alias names in Borrow scopes\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T21:05:03+09:00",
+          "tree_id": "e4100ae6a2dd63fe616b1a1a70fdbdbc21da73f0",
+          "url": "https://github.com/mizchi/zust/commit/444c8d653cdde21bf1cc0b41cd74d42893a30ce2"
+        },
+        "date": 1797683161977,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.917,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.167,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.26,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 53.303,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.617,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 3.127,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.709,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 748.431,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 393.488,
             "unit": "MiB"
           }
         ]
