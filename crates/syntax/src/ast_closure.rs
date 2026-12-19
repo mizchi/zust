@@ -2721,18 +2721,23 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
 }
 
 /// Every `let` binding of a body (nested blocks too) with its `let`'s position, in order (the naming lint)
+/// (in a `let .. else`, whose pattern is refutable, a bare capitalized name is a path, as `pat_idents` reads one:
+/// `let Ty::Path(None, p) = t else { .. }` binds `p`, not `None`. Without `else`, `let T0 = ..` binds `T0`)
 pub fn let_bindings(body: &Block) -> Vec<(Pos, String)> {
-    fn names(p: &Pat, out: &mut Vec<String>) {
+    fn names(p: &Pat, refutable: bool, out: &mut Vec<String>) {
         match p {
-            Pat::Ident(_, _, n, sub) => {
-                out.push(n.clone());
+            Pat::Ident(r, m, n, sub) => {
+                let path_like = refutable && n.starts_with(|c: char| c.is_ascii_uppercase()) && sub.is_none() && !*r && !*m;
+                if !path_like {
+                    out.push(n.clone());
+                }
                 if let Some(s) = sub {
-                    names(s, out);
+                    names(s, refutable, out);
                 }
             }
-            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) => ps.iter().for_each(|q| names(q, out)),
-            Pat::Ref(_, q) => names(q, out),
-            Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| names(q, out)),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) => ps.iter().for_each(|q| names(q, refutable, out)),
+            Pat::Ref(_, q) => names(q, refutable, out),
+            Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| names(q, refutable, out)),
             _ => {}
         }
     }
@@ -2741,7 +2746,7 @@ pub fn let_bindings(body: &Block) -> Vec<(Pos, String)> {
             match s {
                 Stmt::Let(p, _, init, els, pos) => {
                     let mut ns = vec![];
-                    names(p, &mut ns);
+                    names(p, els.is_some(), &mut ns);
                     out.extend(ns.into_iter().map(|n| (*pos, n)));
                     if let Some(e) = init {
                         expr(e, out);

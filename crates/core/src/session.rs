@@ -11754,6 +11754,35 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     if marks.is_empty() {
         return None;
     }
+    // (where a head the flattening rewrote is in the line it was written on: `fn f(p: &a__P) -> key__Key` for
+    // `fn f(p: &P) -> Key`, a hoisted `fn names__h59` for `fn names`. Its keyword and name, the one on the line)
+    fn renamed_head_at(head: &str, l: &str) -> Option<usize> {
+        let words: Vec<&str> = crate::lexer::tokenize(head.as_bytes()).iter().filter(|t| t.0 == 0).map(|&(_, a, b)| &head[a..b]).collect();
+        let at = words.windows(2).position(|w| KEYWORDS.contains(&w[0]) && !KEYWORDS.contains(&w[1]))?;
+        let keyword = words[at];
+        let name = match words[at + 1] {
+            "mut" => *words.get(at + 2)?,
+            n => n,
+        };
+        let name = match name.rsplit_once("__h") {
+            Some((n, h)) if !n.is_empty() && !h.trim_end_matches('_').is_empty() && h.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) => n,
+            _ => name,
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut found = l.match_indices(name).filter_map(|(p, _)| {
+            if l[..p].ends_with(word) || l[p + name.len()..].starts_with(word) {
+                return None;
+            }
+            let before = l[..p].trim_end();
+            let before = if keyword == "static" { before.strip_suffix("mut").map_or(before, str::trim_end) } else { before };
+            let k = before.strip_suffix(keyword)?;
+            (!k.ends_with(word)).then_some(k.len())
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+    // (the keywords an item's name follows)
+    const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
     let text_of = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     let hoisted: Vec<usize> = (0..items.len())
         .filter(|&i| {
@@ -11773,7 +11802,6 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         })
     }).collect();
     // (the program's item names)
-    const KEYWORDS: &[&str] = &["fn", "const", "static", "struct", "enum", "union", "type", "mod", "trait"];
     // (the identifier after the first keyword among an item's first eight; made when a fn is looked at)
     let item_names_cell: std::cell::OnceCell<crate::fxhash::FxSet<&str>> = std::cell::OnceCell::new();
     let item_names = || item_names_cell.get_or_init(|| {
@@ -11867,7 +11895,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                 let &(_, a, b) = if &l[a..b] == "mut" { tokens.get(i + 2)? } else { &tokens[i + 1] };
                 (&l[a..b] == name).then_some(start)
             })
-        })?;
+        }).or_else(|| renamed_head_at(head, l))?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
     // Index matching braces once the enclosure checks would otherwise

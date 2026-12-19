@@ -4870,6 +4870,30 @@ fn review100_fourth_round() {
 }
 
 #[test]
+fn e0434_with_renamed_heads() {
+    // (each expected line, column and message is rustc's on the same source; None where rustc accepts it)
+    // (two modules with a `P` each: flattening writes the outer fn's `&a::P` as `&a__P`, which its line as written does
+    // not have. Two nested fns named `inner`: one is hoisted as `inner__h0`)
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let at = |l: usize, c: usize, m: &str| Some((l, c, m.to_string()));
+    let cap = "can't capture dynamic environment in a fn item (E0434)";
+    let two = "mod a { pub struct P; }\nmod b { pub struct P; }\n";
+    // (a `let .. else`'s bare capitalized name is a path: `None` binds nothing)
+    let src = format!("{two}fn f(_: &a::P, o: Option<u8>) -> u8 {{\n    let None = o else {{ return 0 }};\n    fn g() -> Option<u8> {{ None }}\n    g().unwrap_or(1)\n}}\nfn main() {{ let _ = b::P; f(&a::P, None); }}\n");
+    assert_eq!(first(&src), None, "let_else_path");
+    let src = format!("{two}fn f(_: &a::P, o: Option<u8>) -> u8 {{\n    let Some(v) = o else {{ return 0 }};\n    fn g() -> u8 {{ v }}\n    g()\n}}\nfn main() {{ let _ = b::P; f(&a::P, None); }}\n");
+    assert_eq!(first(&src), at(5, 20, cap), "let_else_binding");
+    // (a sibling block's `let` is not in scope at the nested fn)
+    let src = format!("{two}fn f(_: &a::P) {{\n    {{ let drop = 1u8; let _ = drop; }}\n    fn inner() {{ drop(0u8); }}\n    inner();\n}}\nfn main() {{ let _ = b::P; f(&a::P); }}\n");
+    assert_eq!(first(&src), None, "sibling_block_let_renamed_outer");
+    let src = "fn f() {\n    { let drop = 1u8; let _ = drop; }\n    fn inner() { drop(0u8); }\n    inner();\n}\nfn g() {\n    fn inner() {}\n    inner();\n}\nfn main() { f(); g(); }\n";
+    assert_eq!(first(src), None, "sibling_block_let_renamed_inner");
+    let src = "fn f() {\n    let y = 1u8;\n    fn inner() -> u8 { y }\n    inner();\n}\nfn g() {\n    fn inner() {}\n    inner();\n}\nfn main() { f(); g(); }\n";
+    assert_eq!(first(src), at(3, 24, cap), "enclosing_let_renamed_inner");
+}
+
+#[test]
 fn attributes_at_crate_level_and_misplaced() {
     // (as rustc 1.100 reports them: an attribute macro an item takes, written at the crate; an attribute on an item
     // of a kind it does not apply to, an error or, for those rustc only warns about, an error where the lint is denied)
