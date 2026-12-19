@@ -3874,7 +3874,7 @@ impl Cx<'_> {
                 Some(GArg::Ty(t)) => Some(self.parse_ty(t)?),
                 _ => None,
             };
-            if let Some(ne) = self.vec_from(p.pos, &cargs[0], written)? {
+            if let Some(ne) = self.vec_from(p.pos, &cargs[0], written, expected)? {
                 let r = self.expr(ne, expected)?;
                 if let (Some(want), Ty::Struct(sid)) = (targ, r.1) {
                     let el = self.prog.structs[sid as usize].args.first().copied();
@@ -4575,7 +4575,7 @@ impl Cx<'_> {
     /// literal one), a copy of a `&[T]` / `&[T; N]` (`x.to_vec()`), the bytes of a `&str` or a String, or a Vec itself
     #[cold]
     #[inline(never)]
-    pub(crate) fn vec_from(&mut self, pos: crate::parse::Pos, x: &Expr, written: Option<Ty>) -> R<Option<&'static Expr>> {
+    pub(crate) fn vec_from(&mut self, pos: crate::parse::Pos, x: &Expr, written: Option<Ty>, want: Option<Ty>) -> R<Option<&'static Expr>> {
         let sp = crate::parse::Span { start: pos, at: pos };
         let m = |r: Expr, name: &str| Expr::MethodCall(Box::new(r), name.into(), vec![], vec![], sp);
         let x0 = crate::acg::strip_paren(x);
@@ -4603,7 +4603,21 @@ impl Cx<'_> {
                 let t = crate::traits::display_ty(self.prog, written.unwrap());
                 return err(pos, format!("the trait bound `{t}: From<[fn item; {}]>` is not satisfied (E0277): a fn item in the array is not coerced to a fn pointer", es.len()));
             }
-            return Ok(Some(self.keep_expr(crate::acg::p2_call::vec_of(es))));
+            let ne = self.keep_expr(crate::acg::p2_call::vec_of(es));
+            // (each element's let, where one element is not simple, of the element type the Vec is wanted with:
+            // `("x".to_string(), 1)` into a `Vec<(String, u8)>` has a u8 for its 1, which the let alone makes an i32)
+            let want_el = match want.or(written) {
+                Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec" => self.prog.structs[sid as usize].args.first().copied(),
+                _ => None,
+            };
+            if let (Some(el), Expr::Block(_, _, b)) = (want_el.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)), ne) {
+                for st in &b.stmts {
+                    if let Stmt::Let(..) = st {
+                        self.lets.insert(crate::ast_infer::stmt_key(st), el);
+                    }
+                }
+            }
+            return Ok(Some(ne));
         }
         let named = |t: Ty, n: &str| matches!(t, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == n);
         let x = Expr::Paren(Box::new(x.clone()));

@@ -3220,6 +3220,11 @@ impl Cx<'_> {
                 let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
                 let c = Expr::Call(Box::new(Expr::Path(None, bn)), vec![(**recv).clone()]);
                 let c = self.keep_expr(c);
+                // (an array literal into a `Box<[u8]>`: the box of a `[u8; N]`, unsized where it is taken. Its literals
+                // are u8s, which inference, not knowing the `into`, made i32s)
+                if let (Ty::Box(Ty::Slice(el)), Some(Ty::Array(_, n)), Expr::Array(_) | Expr::Repeat(..)) = (target, rt, strip_paren(recv)) {
+                    return self.expr(c, Some(Ty::Box(intern(Ty::Array(el, n)))));
+                }
                 return self.expr(c, expected);
             }
         }
@@ -3358,6 +3363,14 @@ impl Cx<'_> {
                 self.keep_overload.set(Some(chosen));
                 return self.call_fn(chosen, None, &[&*recv], None, Some(target), msp.at);
             }
+        }
+        // (`it.sum::<Duration>()`, and `sum` / `product` into an Option or a Result of numbers: std's Sum / Product
+        // impls of them, which the prelude's numeric sum is not: its helpers, `__exr_sum_duration(it)`)
+        if matches!(method, "sum" | "product") && margs.is_empty()
+            && let Some(helper) = self.std_sum_helper(e, recv, gargs, expected, method)
+        {
+            let ne = self.keep_expr(Expr::Call(Box::new(path_expr(helper)), vec![recv.clone()]));
+            return self.expr(ne, expected);
         }
         // `x.borrow()` (std's Borrow impls): the target by the function's bound `K: Borrow<Q>` or the expected type
         if method == "borrow" && margs.is_empty() {
@@ -4127,6 +4140,16 @@ impl Cx<'_> {
                         {
                             return result;
                         }
+                        // (an array into one of std's collections, `let s: HashSet<u8> = [1, 2].into()`: std's
+                        // `From<[T; N]>` of it, the prelude's `from(Vec<T>)` of the array moved into a Vec)
+                        if let Some(Ty::Array(..)) = rt
+                            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                            && matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
+                            && let Some(id) = self.prog.method(sid, "from")
+                        {
+                            let v = self.keep_expr(crate::acg::vec_from(recv.clone()));
+                            return self.call_fn(id, None, &[v], None, Some(Ty::Struct(sid)), SP);
+                        }
                         let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
                         let rt = rt.or_else(|| self.from_call_ty(recv));
@@ -4144,7 +4167,7 @@ impl Cx<'_> {
                         // (into a Vec: `Vec::from(x)`, by std's impls for x's type)
                         if is_vec && self.std_vec_from(rt) {
                             let written = if self.ann_init == e as *const Expr as usize { target } else { None };
-                            if let Some(ne) = self.vec_from(SP, recv, written)? {
+                            if let Some(ne) = self.vec_from(SP, recv, written, target)? {
                                 return self.expr(ne, target);
                             }
                         }
@@ -7609,6 +7632,44 @@ impl Cx<'_> {
             None => Some(first).filter(|&c| fits(c))?,
         };
         (!self.own_collect(recv, m)).then_some((id, target))
+    }
+
+    /// The prelude's helper for `it.sum()` / `it.product()` (`m`) into std's Duration (by value or by reference), or
+    /// into an Option or a Result of a number of an iterator of them: std's Sum / Product impls, which the Iterator's
+    /// numeric sum is not
+    fn std_sum_helper(&self, e: &Expr, recv: &Expr, gargs: &[GArg], expected: Option<Ty>, m: &str) -> Option<&'static str> {
+        let prog = self.prog;
+        let written = match gargs {
+            [GArg::Ty(t)] => self.parse_ty(t).ok(),
+            [] => expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()),
+            _ => None,
+        }?;
+        let Ty::Struct(sid) = written else { return None };
+        let std_named = |sid: u32, name: &str| {
+            let base = prog.base_of(sid);
+            prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from) && prog.structs[base as usize].name == name
+        };
+        let item = self.peek(recv).and_then(|r| prog.assoc_of(r, "Item"))?;
+        if m == "sum" && std_named(sid, "Duration") {
+            let helper = match item {
+                Ty::Ref(_, Ty::Struct(d)) if std_named(*d, "Duration") => "__exr_sum_duration_ref",
+                Ty::Struct(d) if std_named(d, "Duration") => "__exr_sum_duration",
+                _ => return None,
+            };
+            return prog.index.contains_key(helper).then_some(helper);
+        }
+        let (Ty::Struct(is), [value, ..]) = (item, prog.structs[sid as usize].args.as_slice()) else { return None };
+        if !(value.is_int() || value.is_float()) || prog.structs[is as usize].args.first() != Some(value) {
+            return None;
+        }
+        let helper = match (m, std_named(sid, "Option") && std_named(is, "Option"), std_named(sid, "Result") && std_named(is, "Result")) {
+            ("sum", true, _) => "__exr_sum_option",
+            ("product", true, _) => "__exr_product_option",
+            ("sum", _, true) => "__exr_sum_result",
+            ("product", _, true) => "__exr_product_result",
+            _ => return None,
+        };
+        prog.index.contains_key(helper).then_some(helper)
     }
 
     /// Fill a written collect target's holes using its FromIterator impls, e.g. `Punctuated<_, Comma>`.
@@ -14436,6 +14497,27 @@ impl Cx<'_> {
                     t = want;
                 }
             }
+            // (keyed by `Box<str>` / `Box<[T]>`, looked up by `&str` / `&[T]`: std's `Box<T>: Borrow<T>`. A `&Box<str>`
+            // points to the box's pointer and length, which a `&str` points to too)
+            if let (Ty::Ref(_, Ty::Box(wb)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
+                if *wb == gi && lookup() {
+                    t = want;
+                }
+            }
+            // (keyed by PathBuf, looked up by a `&Path`, which is a `&str` here: std's `PathBuf: Borrow<Path>`. A PathBuf is
+            // its String: the text as a String to look up with, dropped after the call)
+            if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, Ty::Str), Some(val)) = (want, t, v)
+                && self.std_struct_name(*ws) == "PathBuf"
+                && matches!(self.prog.structs[*ws as usize].fields.as_slice(), [(_, Ty::Struct(s), 0)] if self.std_struct_name(*s) == "String")
+                && lookup()
+            {
+                let (sv, st) = self.string_from_str(val, SP)?;
+                if let Some(sv) = sv {
+                    self.own_temp(sv, st);
+                    v = Some(sv);
+                    t = want;
+                }
+            }
             // `set.get(&t)` (要素が `&T` の HashSet / HashMap: std の Borrow 相当): `&T` を `&&T` にする
             if let (Ty::Ref(_, Ty::Ref(wm, wx)), Ty::Ref(tm, tx), Some(val)) = (want, t, v) {
                 if **wx == *tx && !tx.is_fat() && !self.prog.has_param(want) && (!*wm || tm) {
@@ -17716,16 +17798,18 @@ impl Cx<'_> {
                 }
             }
         }
-        // `HashMap::from([(1, 2), ..])`: 配列を vec![..] にして `from(Vec)` を呼ぶ
-        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
+        // `HashMap::from([(1, 2), ..])`: 配列を Vec にして `from(Vec)` を呼ぶ
+        // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type. The array as it is,
+        // moved into a Vec (vec_from), not its elements let-bound first: `BTreeMap::from([("x".to_string(), 1)])`
+        // where a `BTreeMap<String, u8>` is expected has a u8 for its 1, which a let of the pair would make an i32)
         if let [prefix @ .., owner, m] = p.segs.as_slice()
             && m.name == "from"
-            && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+            && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
             && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
             && cargs.len() == 1
         {
-            if let Expr::Array(es) = &cargs[0] {
-                return Some(Expr::Call(func.clone(), vec![vec_of(es)]));
+            if let Expr::Array(_) = &cargs[0] {
+                return Some(Expr::Call(func.clone(), vec![crate::acg::vec_from(cargs[0].clone())]));
             }
         }
         if p.segs.len() != 2 {

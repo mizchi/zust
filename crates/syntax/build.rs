@@ -350,6 +350,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "ToSocketAddrs", "for", ..] | ["impl", "T", "ToSocketAddrs", "Sized", "ToSocketAddrs", "for", ..] => Some("ToSocketAddrs"),
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
+        ["impl", "W", "Write", "Sized", "Write", "for", "Box", "W"] => Some("__boxed_write"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
         // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
         ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),

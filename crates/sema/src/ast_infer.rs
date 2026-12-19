@@ -2132,6 +2132,24 @@ impl Inf<'_> {
     /// return type (`(0..n).try_for_each(|_| write!(self, "{}", c))?` in codespan-reporting)
     /// (v: the destination's variable, from fmt_width_vars' one pass over the arguments)
     fn write_dest_result(&mut self, v: u32) -> Option<Ty> {
+        // (`write!(v, ..)` of a `let mut v = Vec::new()` whose elements nothing else gives: the one impl of io::Write for a
+        // Vec, std's `Vec<u8>`'s, gives them, as a call of `v.write_all(..)` does by the impl's self type)
+        if self.resolve(v).is_none() {
+            let d = self.deref_expr(v);
+            let r = self.find(d);
+            if matches!(self.shape[r as usize], Some(Shape::Adt(b, _, 1)) if self.is_vec(b)) {
+                let p = self.prog;
+                let mut impls: Vec<Ty> = p.index.get("Vec::write").into_iter().chain(p.overloads.get("Vec::write").into_iter().flatten())
+                    .filter(|&&c| p.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| t.trim() == "Write"))
+                    .filter_map(|&c| p.sigs[c as usize].self_ty)
+                    .collect();
+                impls.dedup();
+                if let [st] = impls[..] && !p.has_param(st) && self.fits(d, st, 0) {
+                    let k = self.known(st);
+                    self.unify(d, k);
+                }
+            }
+        }
         let mut t = self.resolve(v)?;
         while let Ty::Ref(_, inner) = t {
             t = *inner;
@@ -6123,7 +6141,7 @@ impl Inf<'_> {
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
             if let [prefix @ .., owner, m] = p.segs.as_slice()
                 && m.name == "from"
-                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
                 && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
                 && self.prog.struct_index.contains_key("Vec")
             {

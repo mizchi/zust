@@ -9593,7 +9593,7 @@ impl Cx<'_> {
                 // (into a Vec: std's impls by the argument's type, as `Vec::from(x)`; `From::from(cow)` as a
                 // `Vec<u8>`)
                 if is_vec && self.std_vec_from(source) {
-                    if let Some(ne) = self.vec_from(p.pos, arg, Some(want))? {
+                    if let Some(ne) = self.vec_from(p.pos, arg, Some(want), Some(want))? {
                         return self.expr(ne, expected);
                     }
                 }

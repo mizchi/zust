@@ -226,6 +226,84 @@ fn entry_key_use(src: &str) -> bool {
     })
 }
 
+/// Whether the `sum` / `product` (len bytes) at i of src is a method call wanted as an Option or a Result, which
+/// std's `impl Sum<Option<U>> for Option<T>` (and Product's, and the Result ones) sum: by its turbofish
+/// (`it.sum::<Option<i32>>()`), by its statement (`let x: Option<i32> = it.sum();`), or, as a block's tail, by the
+/// text before the block (`fn f() -> Option<i32> { it.sum() }`). Most sums are of numbers, in programs with Options
+/// elsewhere: those take none of the helpers
+fn sum_into_option_at(src: &str, i: usize, len: usize) -> bool {
+    let b = src.as_bytes();
+    if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') || !src[..i].trim_end().ends_with('.') {
+        return false;
+    }
+    // (a statement's few bytes: their O and R looked at, not a searcher built for each)
+    let typed = |s: &[u8]| memchr::memchr2_iter(b'O', b'R', s).any(|k| s[k..].starts_with(b"Option") || s[k..].starts_with(b"Result"));
+    let rest = src[i + len..].trim_start();
+    if let Some(t) = rest.strip_prefix("::") {
+        return t.trim_start().strip_prefix('<').is_some_and(|t| {
+            let t = t.trim_start();
+            t.starts_with("Option") || t.starts_with("Result")
+        });
+    }
+    if !rest.starts_with('(') {
+        return false;
+    }
+    // (back to the statement's start, over the brackets the call's receiver closes: a `;`, or a brace outside them)
+    let lim = i.saturating_sub(1024);
+    let (mut depth, mut j, mut open) = (0usize, i, None);
+    while j > lim {
+        j -= 1;
+        match b[j] {
+            b')' | b']' | b'}' if depth > 0 || b[j] != b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'{' => {
+                open = Some(j);
+                break;
+            }
+            b';' | b'}' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    if typed(&b[j..i]) {
+        return true;
+    }
+    // (a block's tail: the call's `)` then the block's `}`)
+    let p = src.len() - rest.len();
+    let (mut depth, mut q, mut closed) = (0usize, p, false);
+    while q < b.len() && q < p + 1024 {
+        match b[q] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        q += 1;
+    }
+    if !closed || !src[q + 1..].trim_start().starts_with('}') {
+        return false;
+    }
+    // (the block's `{`: back over the statements before the tail)
+    let open = open.or_else(|| {
+        let mut depth = usize::from(b[j] == b'}');
+        while j > lim {
+            j -= 1;
+            match b[j] {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+                b'{' => return Some(j),
+                _ => {}
+            }
+        }
+        None
+    });
+    open.is_some_and(|o| typed(&b[o.saturating_sub(120)..o]))
+}
+
 /// Whether the `Box` at i of src starts a `Box<[`, with any spacing (`Box< [u8]>`, a macro expansion's `Box < [u8] >`)
 fn boxed_slice_at(src: &str, i: usize) -> bool {
     let b = src.as_bytes();
@@ -3600,6 +3678,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("format_args") {
         need.extend(["__exr_fmt_arguments", "__exr_fmt_literal_arguments"]);
     }
+    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names. The word first:
+    // a path that is not there reads the whole source for a spaced one, `io  ::  prelude`. Before what asks for Write:
+    // a `write!` into a writer takes its write_fmt and write_all. `use std::io::{self, prelude::*}` too)
+    if sc.has_text("prelude") && (sc.has("io::prelude") || (sc.has_text("prelude::*") && sc.has("io::{"))) {
+        need.extend(["Read", "Write", "BufRead", "Seek"]);
+    }
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {
             need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
@@ -4506,6 +4590,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__exr_rt_init", "__exr_on_trap", "__exr_sigaction", "__EXR_TRAP_TABLE", "__EXR_KIND_MSG", "__EXR_KIND_OFF", "__EXR_SA", "__exr_err_num", "__exr_panic_index", "__exr_tab_uv", "__EXR_CALLER", "__EXR_CALLER_TAB", "__exr_tab_file", "__exr_panic_head_at", "__exr_trap_search"]);
 
     }
+    // (`it.sum()` into a Duration, an Option or a Result: acg's helpers for std's Sum / Product impls of them. Only for
+    // a method call of the name: a `sum` is often a variable's)
+    if (need.contains("sum") || need.contains("product")) && (sc.has_text(".sum") || sc.has_text(".product")) {
+        if need.contains("Duration") && need.contains("sum") {
+            need.extend(["__exr_sum_duration", "__exr_sum_duration_ref"]);
+        }
+        // (into an Option or a Result: by the call's turbofish, statement or block, see sum_into_option_at)
+        let src = sc.src;
+        let wanted = need.contains("sum") && sc.any_text_match("sum", |at| sum_into_option_at(src, at, 3))
+            || need.contains("product") && sc.any_text_match("product", |at| sum_into_option_at(src, at, 7));
+        if wanted && sc.has("Option") {
+            need.extend(["__exr_sum_option", "__exr_product_option"]);
+        }
+        if wanted && sc.has("Result") {
+            need.extend(["__exr_sum_result", "__exr_product_result"]);
+        }
+    }
     // (Duration's as_millis / as_micros / as_nanos return u128)
     if need.contains("Duration") && (need.contains("as_millis") || need.contains("as_micros") || need.contains("as_nanos")) {
         need.insert("u128");
@@ -4653,11 +4754,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("BufReader") && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
-    // (`use std::io::prelude::*`: Read, Write, BufRead and Seek, which no word of the source names. The word first:
-    // a path that is not there reads the whole source for a spaced one, `io  ::  prelude`)
-    if sc.has_text("prelude") && sc.has("io::prelude") {
-        need.extend(["Read", "Write", "BufRead", "Seek"]);
-    }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
@@ -4710,6 +4806,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("stdout") || need.contains("BufWriter") {
         need.extend(["Stdout", "StdoutLock", "__core_stdout", "IoError", "Result", "write_str", "flush", "as_str"]);
+    }
+    // (a BufWriter writes into its writer by io::Write: its own write_str and impl, whatever writer it wraps)
+    if need.contains("BufWriter") {
+        need.extend(["Write", "write", "write_all", "as_bytes"]);
     }
     // (`io::stderr()` / the type: not "stderr" alone, which an `eprintln!`'s text often has)
     if sc.has("stderr(") || sc.has("Stderr") {
@@ -5049,6 +5149,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (the prelude's PathBuf impls Deref and From)
     if need.contains("PathBuf") {
         op_impls.extend(["Deref", "From", "IntoIterator"]);
+        // (a BTreeMap / BTreeSet of PathBuf keys looked up by a Path: acg writes the key's `Borrow<Path>` as
+        // `k.as_path()`)
+        if need.contains("BTreeMap") || need.contains("BTreeSet") {
+            need.insert("as_path");
+        }
     }
     // (std::net's addresses impl From: `Ipv4Addr::from([a, b, c, d])`, `IpAddr::from(v4)`)
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
@@ -5293,6 +5398,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
+    let mut dyn_write: Option<bool> = None;
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5319,6 +5425,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         if need.contains("Box") && need.contains("Iterator") {
             changed |= need.insert("__boxed_iterator");
+        }
+        // (a `Box<dyn Write>` written into, or given for a `W: Write`, as a BufWriter's writer: where the source writes
+        // the object type, not a `Write` alone, which an enum's variant or fmt's trait may be)
+        if need.contains("Box") && need.contains("Write") && !need.contains("__boxed_write")
+            && *dyn_write.get_or_insert_with(|| sc.has_text("dyn Write") || sc.has_text("dyn io::Write") || sc.has_text("dyn std::io::Write"))
+        {
+            changed |= need.insert("__boxed_write");
         }
         let option_from = need.contains("Option") && (need.contains("into") || need.contains("From") || written_option_from);
         if option_from {
