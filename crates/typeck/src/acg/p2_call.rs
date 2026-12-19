@@ -9105,7 +9105,20 @@ impl Cx<'_> {
             let mut sol = vec![None; self.prog.sigs[id as usize].generics.len()];
             // (or a default method of a trait the program implements for this Box type, `impl Tr for Box<u8> {}`)
             let dflt = || self.prog.sigs[id as usize].has_body && self.prog.prim_impls.iter().any(|(pt, tr)| *pt == t && self.prog.traits.get(tr).is_some_and(|v| v.contains(&id)));
-            if !st.is_some_and(|st| matches!(st, Ty::Box(_)) && self.prog.match_ty(st, t, &mut sol)) && !dflt() {
+            // (nor an impl for every Box whose bound the Box's value surely fails: the prelude's `impl<W: Write +
+            // ?Sized> Write for Box<W>` is not quinn-proto's `Box<Send>`'s, whose `stream.write(source, limit)` is
+            // Send's own, through the deref)
+            let bounds_fail = |sol: &[Option<Ty>]| {
+                let sig = &self.prog.sigs[id as usize];
+                let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+                let types: Vec<Ty> = sol.iter().map(|t| t.unwrap_or(Ty::Unit)).collect();
+                sig.impl_trait.is_some() && sig.generics.iter().zip(sol).any(|((_, bounds), ty)| {
+                    ty.is_some_and(|ty| !self.prog.has_param(ty) && bounds.iter().any(|b| {
+                        !b.trim_start().starts_with('?') && self.prog.tdb.holds_in(self.prog, ty, b, &names, &types) == crate::traits::Ans::No
+                    }))
+                })
+            };
+            if !st.is_some_and(|st| matches!(st, Ty::Box(_)) && self.prog.match_ty(st, t, &mut sol) && !bounds_fail(&sol)) && !dflt() {
                 // (a blanket impl's method on `Box<i32>`: the number's, through the deref (`(*b).m()`))
                 // (the Box's value is the address of the number: it is the `&self` / `&mut self` receiver itself)
                 if let Ty::Box(mut inner) = t {
