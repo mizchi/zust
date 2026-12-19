@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797656299362,
+  "lastUpdate": 1797657592321,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -235637,6 +235637,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.371,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a2d86ec283ad3be71db83165cc580e5bff8c65bc",
+          "message": "Test the check of #2146's and #2172's programs, fixed by part 203 (#2244)\n\nBoth were fixed on main by trait checking part 203 (#2224) without a\ntest of their own:\n\n- #2146 (ff 0.14): a supertrait method's `Self` result times `&F` with\n  `Field: for<'a> Mul<&'a Self, Output = Self>`, in a generic fn that is\n  not instantiated. `check` gave E0369 \"cannot multiply `&F` by `&F`\".\n  The test checks four bodies, in editions 2021 and 2024: three from\n  the issue's table (`div.invert() * num`, `(*div).invert() * num`,\n  `div.invert() + num`) and a chained `div.invert().invert() * num`.\n- #2172 (sec1 0.8.1): a user method named like a built-in scalar method\n  (`as_bytes`) on a closure parameter that a turbofish types. `check`\n  gave the built-in's result type. The test checks the six names of the\n  issue, with and without a call of the generic fn, in both editions.\n\nEach program fails `zustc check` on ff8cb60, before part 203, and rustc\naccepts it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-19T04:49:44Z",
+          "tree_id": "aee3786b34dcb4e6df8e58381127d2b20c25c711",
+          "url": "https://github.com/mizchi/zust/commit/a2d86ec283ad3be71db83165cc580e5bff8c65bc"
+        },
+        "date": 1797657588820,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 176.667,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.68,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.98,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 49.181,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 39.211,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1607.812,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 787.218,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 645.839,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.693,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 78.372,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 225.708,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 80.109,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.571,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 596.701,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3878.212,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 56.885,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 93.227,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 43.378,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 48.072,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.414,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 154.212,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 33.385,
             "unit": "ms"
           }
         ]
