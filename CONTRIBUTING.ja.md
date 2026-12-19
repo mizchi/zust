@@ -108,7 +108,9 @@ cargo nextest run --release --workspace
 
 設定は `.config/nextest.toml` にある (`ci` プロファイル: 最初の失敗で止めない、止まったテストは 5 分で打ち切る)。
 多くのプログラムをビルドして動かすテストは、自分でそれをコアに分けて回す (`tests/common/par.rs`) ので、`cargo test` でも
-遅くはない。
+遅くはない。そのプログラムが全部のコアで何分もかかるテストは、いくつかの部分に分けて、それぞれを 1 つのテストにしてある
+(`par::shards!`: `cranelift_backend_matches_minclif::part_1` から `part_8`)。`cargo test NAME` は今もその全部を動かす。
+nextest は、その部分と、ほかの最も長いテストから先に始める。
 
 テストには次のものが入っている。
 
@@ -308,7 +310,11 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
 
 - `.github/workflows/ci.yml`: push と pull request ごとに、release ビルド、テスト
   (`cargo nextest run --release --workspace --profile ci` と doc テスト)、`tests/compare.sh`、tests/ui の一覧との比較を
-  走らせる。test ジョブはクレート内の ThinLTO なしでビルドし (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが
+  走らせる。test ジョブは 2 つのランナーで同時に走る: どちらもワークスペースをビルドして、テストの半分
+  (`--partition slice:1/2` と `slice:2/2`、1 つおきのテスト) を動かし、その後、1 つ目は doc テスト・`tests/compare.sh`・
+  cratebench・formal/connect・tests/ui の比較を、2 つ目は qemu での AArch64 を動かす (任意: そこでの失敗は警告になる)。
+  部分に分けたテスト (`par::shards!`) は、部分の数が偶数なら、どちらの半分にも同じ数の部分が入る。test ジョブは
+  クレート内の ThinLTO なしでビルドし (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが
   2/3 ほどの時間になる)、ビルドの間に、キャッシュしたパッケージから valgrind を入れる。サイズ予算はリンカで変わるので、CI は wild 0.11.0 を入れて `ZUSTC_BENCH_LINKER=wild` で測る
   (`bench/budget.txt` も wild の大きさ)。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
