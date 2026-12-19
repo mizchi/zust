@@ -9001,16 +9001,25 @@ impl Program {
         // its own)
         let holds = match crate::prelude::unrenamed(self.structs[base as usize].name.as_str()) {
             "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList" if cmp || tr == "Hash" => args.iter().all(|&a| self.implements(a, tr)),
-            // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq +
-            // Hash)
+            // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq + Hash
+            // and S: BuildHasher: a hasher of the program's that is no BuildHasher compares by none)
             "HashMap" if matches!(tr, "PartialEq" | "Eq") => {
                 first("Eq") && first("Hash") && args.get(1).is_some_and(|&v| self.implements(v, tr))
+                    && !args.get(2).is_some_and(|&s| self.own_non_hasher(s))
             }
-            "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash"),
+            "HashSet" if matches!(tr, "PartialEq" | "Eq") => first("Eq") && first("Hash") && !args.get(1).is_some_and(|&s| self.own_non_hasher(s)),
             "Range" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug" | "Default") => first(tr),
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
-            "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
-            "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
+            // (`impl<Ptr: Deref<Target: Hash>> Hash for Pin<Ptr>`: by the target of its pointer, a pointer type of the
+            // program's or one of std's)
+            "Pin" if cmp || tr == "Hash" => {
+                let ptr = *args.first()?;
+                self.implements(self.own_deref_target(ptr).or_else(|| self.std_deref_target(ptr))?, tr)
+            }
+            "Pin" if tr == "Debug" => first(tr),
+            // (std's one Default of a Pin is `Pin<Box<T>>`'s, where `Box<T>` is: a `Pin<Q>` of the program's `Q: Default`
+            // has none)
+            "Pin" if tr == "Default" => matches!(args.first(), Some(Ty::Box(_))) && first(tr),
             "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
@@ -9562,9 +9571,10 @@ impl Program {
                     || self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
-            // the trait: an inherent `fn clone` alone is no Clone)
+            // the trait: an inherent `fn clone` alone is no Clone. The prelude's maps, sets and wrappers compare as std
+            // bounds them, below: its `eq` of a `HashSet<u8, NoHasher>` or a `BTreeMap<u8, N>` asks nothing)
             Ty::Struct(sid)
-                if ((tr == "PartialEq" && self.method(sid, "eq").is_some())
+                if ((tr == "PartialEq" && self.method(sid, "eq").is_some() && self.std_holder_impl(sid, tr).is_none())
                     || (tr == "Clone" && self.method(sid, "clone").is_some()))
                     && {
                         let b = self.base_of(sid);
@@ -9658,8 +9668,9 @@ impl Program {
             // (and `&T: PartialEq` / `Eq`, as core's `impl<A: PartialEq<B>, B> PartialEq<&B> for &A`: `&f64` is no Eq,
             // `&dyn Fn()` no PartialEq. A reference to a type with parameters, or to `!`, as before)
             Ty::Ref(_, i) if matches!(tr, "PartialEq" | "Eq") && !self.has_param(*i) && *i != Ty::Never => self.implements(*i, tr),
-            // (raw pointers order, hash and format by their address, and a thin one defaults to null)
-            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Hash" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
+            // (raw pointers order, hash and format by their address, and a thin one defaults to null: not one to a
+            // struct with an unsized tail, `*const Tail` of `struct Tail([u8])`)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Hash" | "Debug") || (tr == "Default" && !p.is_unsized()) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
@@ -23823,6 +23834,26 @@ impl Program {
             return None;
         }
         self.structs[id as usize].args.first().copied().map(|inner| (base, inner))
+    }
+
+    /// The Deref target of a pointer type of the program's (u8 of `impl Deref for P { type Target = u8; .. }`), which a
+    /// `Pin<P>` compares and hashes by
+    pub fn own_deref_target(&self, t: Ty) -> Option<Ty> {
+        let Ty::Struct(s) = t else { return None };
+        if !self.struct_item.get(self.base_of(s) as usize).is_some_and(|&i| i < self.prelude_from) || !self.has_deref(s) {
+            return None;
+        }
+        self.assoc_of(t, "Target")
+    }
+
+    /// Whether t is a type of the program's, without parameters, that is no BuildHasher: the hasher argument of a
+    /// `HashMap<u8, u8, NoHasher>`, which std's comparisons of maps and sets ask to be one
+    pub fn own_non_hasher(&self, t: Ty) -> bool {
+        let Ty::Struct(s) = t else { return false };
+        self.struct_item.get(self.base_of(s) as usize).is_some_and(|&i| i < self.prelude_from)
+            && self.structs[s as usize].placeholder.is_none()
+            && !self.has_param(t)
+            && !self.implements(t, "BuildHasher")
     }
 
     /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key

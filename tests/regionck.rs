@@ -24671,3 +24671,63 @@ fn part231_receiver_order_of_type_parameters_methods() {
         ("trait A { fn m(&mut self); }\ntrait B: A {}\nfn f<T: B>(t: &mut T) { t.m(); t.m(); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part233_pin_by_target_and_names_of_shadowed_std_types() {
+    // (a Pin compares and hashes what its pointer points to, `impl<Ptr: Deref<Target: Hash>> Hash for Pin<Ptr>`: a
+    // `Pin<P>` of the program's `P: Deref<Target = u8>` is Hash and Ord without P, through a derive or a bound. It
+    // formats and clones as its pointer does, and defaults only as a `Pin<Box<T>>`. A type of the program's named as
+    // a std one the prelude has (`IoError`) keeps its name in a derive's message; fn pointers are Hash in nested std
+    // types, and a zero-length array defaults whatever it holds inside Wrapping and Saturating (#2242's review). A
+    // map or set compares only with a hasher that is a BuildHasher, and a raw pointer defaults (to null) only to a
+    // sized type. Each as rustc 1.97)
+    const P: &str = "use std::hash::Hash;\nuse std::ops::Deref;\nuse std::pin::Pin;\n";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let (p1, p2, p3, p4, p5) = (
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Hash, PartialEq, Eq, PartialOrd, Ord)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Debug)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(f64);\nimpl Deref for Q { type Target = f64; fn deref(&self) -> &f64 { &self.0 } }\n#[derive(PartialEq, Eq)]\nstruct S(Pin<Q>);\n"),
+        c(P, "#[derive(Clone)]\nstruct N;\nstruct Q(N);\nimpl Deref for Q { type Target = N; fn deref(&self) -> &N { &self.0 } }\n#[derive(Hash)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\nfn need<T: Hash + Ord>(_: &T) {}\nfn run() { need(&Pin::new(Q(3))); }\n"),
+    );
+    let (p6, p7, p8) = (
+        c(P, "#[derive(Default)]\nstruct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Default)]\nstruct S(Pin<Q>);\n"),
+        c(P, "#[derive(Default)]\nstruct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\nfn need<T: Default>() {}\nfn run() { need::<Pin<Q>>(); }\n"),
+        c(P, "#[derive(Default)]\nstruct S(Pin<Box<u8>>, Option<Pin<Box<String>>>);\nfn need<T: Default>() {}\nfn run() { need::<Pin<Box<Vec<u8>>>>(); }\n"),
+    );
+    part118_cases(&[
+        // (p1, p5: by the target; p2: Debug by the pointer; p3, p4: a target that lacks the trait)
+        (&p1, None, None),
+        (&p2, Some((7, "`Q` doesn't implement `Debug` (E0277)")), Some((7, "`Q` doesn't implement `Debug` (E0277)"))),
+        (&p3, Some((7, "the trait bound `f64: Eq` is not satisfied (E0277)")), Some((7, "the trait bound `f64: Eq` is not satisfied (E0277)"))),
+        (&p4, Some((9, "the trait bound `N: Hash` is not satisfied (E0277)")), Some((9, "the trait bound `N: Hash` is not satisfied (E0277)"))),
+        (&p5, None, None),
+        // (p6, p7: a Pin of the program's `Q: Default` has no Default, std's one is `Pin<Box<T>>`'s, p8)
+        (&p6, Some((8, "the trait bound `Pin<Q>: Default` is not satisfied (E0277)")), Some((8, "the trait bound `Pin<Q>: Default` is not satisfied (E0277)"))),
+        (&p7, Some((8, "`Pin<Q>: Default` is not satisfied")), Some((8, "`Pin<Q>: Default` is not satisfied"))),
+        (&p8, None, None),
+        // (n1: the program's `IoError`, not std::io::Error, in the message)
+        ("struct IoError;\n#[derive(Debug)]\nstruct S(IoError);\n", Some((3, "`IoError` doesn't implement `Debug` (E0277)")), Some((3, "`IoError` doesn't implement `Debug` (E0277)"))),
+        // (h1, h2: fn pointers in nested std types, beside a LinkedList of the program's)
+        ("use std::hash::Hash;\nfn need<T: Hash>() {}\nfn run() { need::<Vec<Vec<fn()>>>(); need::<std::collections::LinkedList<fn()>>(); }\n", None, None),
+        ("use std::hash::Hash;\nstruct LinkedList;\nfn need<T: Hash>() {}\nfn run() { let _ = LinkedList; need::<std::collections::LinkedList<fn()>>(); }\n", None, None),
+        // (z1, z2: zero-length arrays inside Wrapping and Saturating, by a bound and in a derive's fields)
+        ("use std::num::{Saturating, Wrapping};\nstruct NoDefault;\nfn need<T: Default>() -> T { T::default() }\nfn run() { let _a: Wrapping<[NoDefault; 0]> = need(); let _b: Saturating<[NoDefault; 0]> = need(); }\n", None, None),
+        ("use std::collections::HashMap;\nuse std::num::Wrapping;\nstruct NoDefault;\n#[derive(Default)]\nstruct S { a: Option<Wrapping<[NoDefault; 0]>>, b: HashMap<u8, Wrapping<[NoDefault; 0]>>, c: Box<Wrapping<[NoDefault; 0]>>, d: (Wrapping<[NoDefault; 0]>, u8) }\n", None, None),
+        // (m1–m3: a map or set whose hasher is a type of the program's that is no BuildHasher compares by none (rustc:
+        // "the trait bound `NoHasher: BuildHasher` is not satisfied"), and a BTreeMap's PartialEq asks its values' ("can't
+        // compare `N` with `N`"); m4: std's hashers and one of the program's)
+        ("use std::collections::HashMap;\nstruct NoHasher;\nfn need<T: Eq>() {}\nfn run() { need::<HashMap<u8, u8, NoHasher>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::HashSet;\nstruct NoHasher;\nfn need<T: PartialEq>() {}\nfn run() { need::<HashSet<u8, NoHasher>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::BTreeMap;\nstruct N;\nfn need<T: PartialEq>() {}\nfn run() { need::<BTreeMap<u8, N>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::{hash_map::{DefaultHasher, RandomState}, HashMap, HashSet};\nuse std::hash::{BuildHasher, BuildHasherDefault};\n#[derive(Clone)]\nstruct MyB;\nimpl BuildHasher for MyB { type Hasher = DefaultHasher; fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() } }\nfn need<T: Eq>() {}\nfn run() { need::<HashMap<u8, u8, BuildHasherDefault<DefaultHasher>>>(); need::<HashMap<u8, u8, RandomState>>(); need::<HashSet<u8, MyB>>(); }\n", None, None),
+        // (m5, m6: the same in a derive's fields)
+        ("use std::collections::HashMap;\nstruct NoHasher;\n#[derive(PartialEq)]\nstruct S(HashMap<u8, u8, NoHasher>);\n", Some((4, "binary operation `==` cannot be applied to type `HashMap<u8, u8, NoHasher>` (E0369)")), Some((4, "binary operation `==` cannot be applied to type `HashMap<u8, u8, NoHasher>` (E0369)"))),
+        ("use std::collections::HashSet;\nstruct NoHasher;\n#[derive(PartialEq, Eq)]\nstruct T(HashSet<u8, NoHasher>);\n", Some((4, "binary operation `==` cannot be applied to type `HashSet<u8, NoHasher>` (E0369)")), Some((4, "binary operation `==` cannot be applied to type `HashSet<u8, NoHasher>` (E0369)"))),
+        // (r1, r2: a raw pointer to a type with an unsized tail has no Default (rustc: "type mismatch resolving `<Tail as
+        // Pointee>::Metadata == ()`" at both); r3: pointers to sized types default to null, by a bound and in a derive)
+        ("struct Tail([u8]);\n#[derive(Default)]\nstruct S(*mut Tail);\n", Some((3, "type mismatch resolving `<Tail as Pointee>::Metadata == ()` (E0271)")), Some((3, "type mismatch resolving `<Tail as Pointee>::Metadata == ()` (E0271)"))),
+        ("struct Tail([u8]);\nfn need<T: Default>() {}\nfn run() { need::<*const Tail>(); }\n", Some((3, "`*const Tail: Default`")), Some((3, "`*const Tail: Default`"))),
+        ("struct Gen<T: ?Sized>(u8, T);\nstruct Thin(u8);\nfn need<T: Default>() {}\nfn run() { need::<*const Thin>(); need::<*mut Gen<u8>>(); need::<*const [u8; 2]>(); }\n#[derive(Default)]\nstruct S(*const Thin, *mut Gen<u8>);\n", None, None),
+    ]);
+}

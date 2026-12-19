@@ -27931,9 +27931,10 @@ impl<T: Hash> Hash for BTreeSet<T> {
 }
 // (and of a wrapper's value. A range's and fmt::Error's, which std derives, have no impl here: their fields are
 // hashed in order, as a tuple's are)
-impl<P: Hash> Hash for Pin<P> {
+// (a Pin hashes what its pointer points to: `Pin<P>` of a program's `P: Deref<Target = u8>` is Hash without P)
+impl<P: Deref> Hash for Pin<P> where P::Target: Hash {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.pointer.hash(state);
+        (*self.pointer).hash(state);
     }
 }
 impl<T: Hash> Hash for ManuallyDrop<T> {
