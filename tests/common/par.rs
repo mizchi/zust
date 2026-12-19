@@ -33,6 +33,13 @@ pub fn part<T>(items: Vec<T>, k: usize, n: usize) -> Vec<T> {
     items.into_iter().enumerate().filter(|(i, _)| i % n == k).map(|(_, t)| t).collect()
 }
 
+/// Part `k` (from 0)'s share of a least count `total` for all `n` parts: the shares add up to `total` (the first
+/// `total % n` parts take one more), so that every part reaching its share is all of them reaching `total`
+#[allow(dead_code)]
+pub fn share(total: usize, k: usize, n: usize) -> usize {
+    total / n + usize::from(k < total % n)
+}
+
 /// `shards!(run; part_1, part_2, ...)`: one test for each name, the k-th of n calling `run(k, n)` (k from 0).
 ///
 /// A test whose cases take minutes on every core is split into parts (`par::part`), each a test of its own: they run

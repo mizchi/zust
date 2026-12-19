@@ -66,5 +66,5 @@ fn cranelift_backend_matches_minclif(part: usize, parts: usize) {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     // (at least 260 cases compared in all: a share of them in each part)
-    assert!(ok >= 260 / parts, "{ok}");
+    assert!(ok >= par::share(260, part, parts), "{ok}");
 }

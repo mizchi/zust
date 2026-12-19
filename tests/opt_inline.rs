@@ -81,5 +81,5 @@ fn inline_keeps_behavior(part: usize, parts: usize) {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     // (at least 130 programs compared in all: a share of them in each part)
-    assert!(ok >= 130 / parts, "{ok}");
+    assert!(ok >= par::share(130, part, parts), "{ok}");
 }

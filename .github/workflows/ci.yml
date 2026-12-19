@@ -113,22 +113,30 @@ jobs:
       - name: Implementation against the models
         if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: cargo test --release --manifest-path formal/connect/Cargo.toml
-      # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes)
+      # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes. It needs zustc
+      # alone, as when it was a job of its own: if the build of the workspace failed, zustc is built by itself for it)
+      - name: Build zustc alone (the workspace's build failed)
+        id: zustc
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'failure'
+        run: cargo build --release --bin zustc
       - name: Fetch rust-lang/rust tests/ui
-        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
+        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
         run: python3 bench/rust_ui.py --fetch
       - name: Run tests/ui against the baseline
-        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
+        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
         run: python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check
 
       # The second half's checks: `--target aarch64-unknown-linux-gnu`, the example programs built for AArch64 run under
       # qemu as tests/expected says (tests/compare_aarch64.sh), and tests/aarch64.rs with its tools. Optional while the
       # port is new: a failure here does not fail the job, and gives a warning (the last step). The test run above checks
-      # the AArch64 objects without qemu (it runs before qemu is installed)
+      # the AArch64 objects without qemu (it runs before qemu is installed). Each step has a deadline of its own (35
+      # minutes in all, as the AArch64 job had 30): one that hangs ends there, not at the job's deadline, which would
+      # take the test run's result with it
       - name: Install qemu and an AArch64 C compiler
         id: qemu
         if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
@@ -136,6 +144,7 @@ jobs:
         id: aarch64-tests
         if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 10
         # (the workspace's test binaries as the test run built them, the one of tests/aarch64.rs run again: a build of
         # the zustc package alone could choose its dependencies' features differently and build them again)
         run: cargo nextest run --release --workspace --profile ci -E 'binary_id(zustc::aarch64)'
@@ -143,9 +152,11 @@ jobs:
         id: aarch64-examples
         if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 15
         run: tests/compare_aarch64.sh
       - name: AArch64 (optional)
-        if: matrix.part == 2 && !cancelled() && (steps.qemu.outcome == 'failure' || steps.aarch64-tests.outcome == 'failure' || steps.aarch64-examples.outcome == 'failure')
+        # (not success: failed, or past its deadline)
+        if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success' && (steps.qemu.outcome != 'success' || steps.aarch64-tests.outcome != 'success' || steps.aarch64-examples.outcome != 'success')
         run: |
           echo "::warning title=AArch64 (optional)::AArch64 under qemu failed (qemu ${{ steps.qemu.outcome }}, tests/aarch64.rs ${{ steps.aarch64-tests.outcome }}, examples ${{ steps.aarch64-examples.outcome }}): see those steps"
 
