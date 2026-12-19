@@ -737,6 +737,7 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)
 pub fn display_name(s: &str) -> String {
     let s = s.replace("__u_", "").replace('#', "");
+    let s = unrenamed_prelude_names(&s);
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -761,6 +762,26 @@ pub fn display_name(s: &str) -> String {
         i += 1;
     }
     hide_default_hasher(&out)
+}
+
+/// The prelude's types renamed beside a program's own of the name shown as std names them: `__p_LinkedList<f64>` as
+/// `LinkedList<f64>` (a word that starts with `__p_` and names no such type is kept)
+pub fn unrenamed_prelude_names(s: &str) -> String {
+    if !s.contains("__p_") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find("__p_") {
+        let (head, tail) = rest.split_at(k);
+        out.push_str(head);
+        let end = tail[4..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(tail.len(), |e| e + 4);
+        let word_start = !head.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        out.push_str(if word_start { crate::prelude::unrenamed(&tail[..end]) } else { &tail[..end] });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A collection's default hasher left out, as rustc prints it: `HashMap<u8, String>`, not
@@ -2753,16 +2774,12 @@ impl TraitDb {
     /// Whether neither the standard impls nor a program's Borrow impl can supply this view.
     #[cold]
     pub fn excludes_standard_borrow(&self, p: &Program, key: Ty, query: Ty) -> bool {
-        if self.user.contains("Borrow") {
-            return false;
-        }
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
+        !self.user.contains("Borrow") && self.holds_borrow(p, key, "Borrow", query) == Ans::No
     }
 
-    pub(crate) fn holds_borrow_mut(&self, p: &Program, receiver: Ty, target: Ty) -> Ans {
+    pub(crate) fn holds_borrow(&self, p: &Program, receiver: Ty, borrow: &str, target: Ty) -> Ans {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, receiver, "BorrowMut", "BorrowMut", Some(&[target]))
+        cx.solve(FUEL, receiver, borrow, borrow, Some(&[target]))
     }
 
     /// A default method still requires an impl of the trait with its inferred arguments.

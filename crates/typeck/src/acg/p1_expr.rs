@@ -5017,7 +5017,7 @@ impl Cx<'_> {
                 let (marker, (_, field)) = projected.next().unwrap();
                 let field_call = n == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                 let capture = if !field_call || consumes_receiver {
-                    prog.closure_capture_field(c, n, t, field, *by_move || consumes_receiver && field_call)
+                    prog.closure_capture_field(c, n, t, field, *by_move || consumes_receiver && field_call, self.edition())
                         .map(|ty| (field.as_str(), ty))
                 } else {
                     None
@@ -10175,6 +10175,30 @@ impl Cx<'_> {
             && owner.name == "Borrow" && method.name == "borrow" && owner.args.is_empty() && method.args.is_empty()
             && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
             && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true)
+        {
+            let lowered = self.keep_expr(lowered);
+            return self.lower_borrow(lowered, c, expected);
+        }
+        if let (Expr::Path(None, path), [receiver]) = (&**func, cargs.as_slice())
+            && let [prefix @ .., owner, method] = path.segs.as_slice()
+            && owner.name == "Borrow" && method.name == "borrow" && method.args.is_empty()
+            && let [GArg::Ty(target)] = owner.args.as_slice()
+            && match prefix {
+                [] => {
+                    let (line, column) = self.origin.diagnostic_pos(path.pos);
+                    let at = self.prog.trait_import_position(line, column.saturating_sub(1));
+                    !path.global && self.prog.borrow_name_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                        .is_some_and(|(_, _, imports)| !imports.is_empty())
+                        && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
+                }
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && root.args.is_empty()
+                    && module.name == "borrow" && module.args.is_empty(),
+                _ => false,
+            }
+            && self.callee(func).is_none_or(|(id, _)| {
+                self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
+            })
+            && let Some((lowered, _)) = self.borrow_std_ufcs(receiver, self.parse_ty(target)?)
         {
             let lowered = self.keep_expr(lowered);
             return self.lower_borrow(lowered, c, expected);

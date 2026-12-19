@@ -8285,6 +8285,40 @@ pub fn get_cstr<'a>(map: &'a BTreeMap<CString, i32>, key: &CStr) -> Option<&'a i
 }
 
 #[test]
+fn standard_borrow_ufcs_needs_an_import_or_a_qualified_path() {
+    let unimported = r#"fn main() { let _ = Borrow::<u32>::borrow(&7u32); }"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    session.keep_for_edits();
+    let mut check = |src: &str| session.check(src);
+    for import in [
+        "use std::borrow::Borrow;",
+        "use core::borrow::{self, Borrow};",
+        "use std::borrow::*;",
+        "use std::borrow::Borrow as r#Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::Borrow;",
+        "mod traits { pub use core::borrow::Borrow; } use traits::*;",
+        "mod traits { pub use core::borrow::Borrow as r#temporary; } use traits::r#temporary as Borrow;",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.is_empty(), "{import}: {diagnostics:?}");
+    }
+    for import in ["", "use std::borrow::Borrow as _;", "use std::borrow::Borrow as Alias;",
+        "fn elsewhere() { use std::borrow::Borrow; }",
+    ] {
+        let diagnostics = check(&format!("{import}\n{unimported}"));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find")), "{import}: {diagnostics:?}");
+    }
+
+    let method = r#"use std::borrow::Borrow as _; fn main() { let _: &u32 = 7u32.borrow(); }"#;
+    let diagnostics = check(method);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let qualified = unimported.replace("Borrow", "std::borrow::Borrow");
+    let diagnostics = check(&qualified);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn std_function_and_macro_reexports_in_check_and_build() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_macro_reexports");
     std::fs::create_dir_all(&dir).unwrap();
@@ -12420,4 +12454,86 @@ fn main() {}
 "#;
     let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
+fn pin_comparison_and_hash_bounds_follow_the_deref_target() {
+    let source = r#"
+use std::{hash::Hash, ops::Deref, pin::Pin};
+struct Pointer(u8);
+impl Deref for Pointer {
+    type Target = u8;
+    fn deref(&self) -> &u8 { &self.0 }
+}
+#[derive(Hash, PartialEq, Eq, PartialOrd, Ord)]
+struct Wrapper(Pin<Pointer>);
+
+fn requires<T: Hash + Ord>() {}
+fn main() { requires::<Pin<Pointer>>(); }
+"#;
+    let check = |source: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let without_hash = source
+        .replace("struct Pointer(u8);", "struct NoHash; struct Pointer(NoHash);")
+        .replace("Target = u8", "Target = NoHash")
+        .replace("-> &u8", "-> &NoHash");
+    let diagnostics = check(&without_hash);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("NoHash") && d.msg.contains("Hash")), "{diagnostics:?}");
+}
+
+#[test]
+fn derives_keep_user_type_names_in_diagnostics() {
+    let source = r#"
+struct IoError;
+#[derive(Debug)]
+struct Wrapper(IoError);
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`IoError`") && d.msg.contains("Debug")), "{diagnostics:?}");
+    assert!(!diagnostics.iter().any(|d| d.msg.contains("std::io::Error")), "{diagnostics:?}");
+}
+
+#[test]
+fn standard_collections_check_nested_function_pointer_hash_bounds() {
+    for source in [
+        r#"
+use std::hash::Hash;
+fn require_hash<T: Hash>() {}
+fn main() { require_hash::<Option<Vec<fn()>>>(); }
+"#,
+        r#"
+use std::hash::Hash;
+struct LinkedList;
+fn require_hash<T: Hash>() {}
+fn main() { require_hash::<std::collections::LinkedList<fn()>>(); }
+"#,
+    ] {
+        let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn standard_wrappers_default_empty_arrays_without_default_elements() {
+    let source = r#"
+use std::num::{Saturating, Wrapping};
+struct NoDefault;
+#[derive(Default)]
+struct Wrappers(Wrapping<[NoDefault; 0]>, Saturating<[NoDefault; 0]>);
+fn require_default<T: Default>() {}
+fn main() {
+    require_default::<Wrapping<[NoDefault; 0]>>();
+    require_default::<Saturating<[NoDefault; 0]>>();
+}
+"#;
+    let check = |source: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let nonempty = source.replace("[NoDefault; 0]", "[NoDefault; 1]");
+    let diagnostics = check(&nonempty);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("NoDefault") && d.msg.contains("Default")), "{diagnostics:?}");
 }

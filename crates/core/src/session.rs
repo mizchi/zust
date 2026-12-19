@@ -936,14 +936,25 @@ impl Analysis {
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
         h.add(&base);
-        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+        let relative = |lo: (u32, u32), hi: (u32, u32)| {
             if hi.0 < line_base || lo.0 > last {
-                continue;
+                return None;
             }
             let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
-            h.add(&(lo, hi));
-            h.add(visible);
+            Some((lo, hi))
+        };
+        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(visible);
+            }
+        }
+        for (lo, hi, named) in &self.prog.borrow_name_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(named);
+            }
         }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
@@ -4642,13 +4653,19 @@ impl Session {
         // `use` keyword's to its `;`)
         // (one search of the source first: most programs have no `use`)
         let sb = src.as_bytes();
-        // (only `zustc check` has the placeholders' round that reads them)
+        // Most names are only used by the placeholder check. Before edition
+        // 2021, closure capture inference also needs explicit TryInto imports.
         // (the keyword and any space after it: `use` then a newline is one too)
         // (the SIMD `contains` first: a source with no "use" at all costs one fast scan, not a byte-by-byte search)
         // (and, for `f32::consts::PI` (E0223 without `use std::f32;`), whether a `use` names a float module: in every
         // mode, only where the source has the word (a macro's expansion spaces the path: `f64 :: consts :: PI`))
         let float_paths = memchr::memmem::find(sb, b"consts").is_some();
-        let any_use = (self.checking || float_paths) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
+        let legacy_edition = edition < 2021 || source_editions.iter().any(|&(_, _, edition)| edition < 2021);
+        if legacy_edition {
+            prog.use_names.remove("TryInto");
+        }
+        let legacy_try_into = legacy_edition && src.contains("TryInto");
+        let any_use = (self.checking || float_paths || legacy_try_into) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
         for it in items[..user].iter().filter(|_| any_use) {
             for &(a, b) in &it.idents {
                 let (a, b) = (a as usize, b as usize);
@@ -4660,6 +4677,8 @@ impl Session {
                 let words = it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y));
                 if self.checking {
                     prog.use_names.extend(words.clone().map(str::to_string));
+                } else if legacy_try_into && !prog.use_names.contains("TryInto") && words.clone().any(|word| word == "TryInto") {
+                    prog.use_names.insert("TryInto".to_string());
                 }
                 if float_paths {
                     for w in words {
@@ -4695,6 +4714,18 @@ impl Session {
             if imports & 2 != 0 && src[..user_end].contains("borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
+            }
+            // Only an explicit `Borrow::<T>::borrow` needs the lexical name scopes.
+            if prog.borrow_imported && src[..user_end].match_indices("Borrow").any(|(start, name)| {
+                let source = &src.as_bytes()[..user_end];
+                let after_name = skip_space(source, start + name.len());
+                source[after_name..].starts_with(b"::")
+                    && source.get(skip_space(source, after_name + 2)) == Some(&b'<')
+            }) {
+                prog.borrow_name_scopes = lexer::borrow_name_scopes(src0, src0_toks.as_deref());
+                if !prog.borrow_name_scopes.is_empty() {
+                    prog.trait_import_hoists.clone_from(&marks);
+                }
             }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
@@ -5835,13 +5866,18 @@ impl Session {
             }
             hash.finish()
         });
+        let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some()).then(|| {
+            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_name_scopes.is_empty() {
+                hash.add(&prog.borrow_name_scopes);
             }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
@@ -5851,6 +5887,9 @@ impl Session {
             prog.io_scope_key(None, &mut hash);
             if let Some(key) = blanket_check_key {
                 hash.add(&key);
+            }
+            if imported_try_into {
+                hash.add("TryInto");
             }
             hash.add(&prog.trait_import_hoists);
             hash.finish()
@@ -20373,7 +20412,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_mut_scopes = !a.prog.borrow_mut_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -20387,7 +20426,7 @@ impl Session {
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
-                    || borrow_mut_scopes && source.contains("borrow_mut")
+                    || borrow_scopes && source.contains("borrow")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),
@@ -20702,7 +20741,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -20720,14 +20759,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
@@ -34086,6 +34125,127 @@ fn is_std_range(name: &str) -> bool {
     matches!(name, "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive")
 }
 
+/// What std's impl of derivable trait tr (not Copy) for the prelude's generic std type of the name asks of its type
+/// arguments, by index and trait: Some(None) where std has no such impl (a Cell's Hash, a HashMap's Ord), None for a
+/// type or trait this does not know. The arguments of Rc / Arc's Default are the caller's (`Rc<str>` defaults)
+fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static str)>>> {
+    let tr = derivable(tr).filter(|&t| t != "Copy")?;
+    let each = |n: usize| Some(Some((0..n).map(|i| (i, tr)).collect()));
+    let free = Some(Some(vec![]));
+    let no = Some(None);
+    match name {
+        "VecDeque" | "LinkedList" | "BTreeSet" if tr == "Default" => free,
+        "VecDeque" | "LinkedList" | "BTreeSet" => each(1),
+        "BTreeMap" if tr == "Default" => free,
+        "BTreeMap" => each(2),
+        // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`)
+        "HashMap" => match tr {
+            "Clone" | "Debug" => each(2),
+            "Default" => free,
+            "PartialEq" | "Eq" => Some(Some(vec![(0, "Eq"), (0, "Hash"), (1, tr)])),
+            _ => no,
+        },
+        "HashSet" => match tr {
+            "Clone" | "Debug" => each(1),
+            "Default" => free,
+            "PartialEq" | "Eq" => Some(Some(vec![(0, "Eq"), (0, "Hash")])),
+            _ => no,
+        },
+        "BinaryHeap" => match tr {
+            "Clone" | "Debug" => each(1),
+            "Default" => Some(Some(vec![(0, "Ord")])),
+            _ => no,
+        },
+        // (Cell clones, formats and compares the copies it gets: `impl<T: Copy> Clone for Cell<T>`)
+        "Cell" => match tr {
+            "Hash" => no,
+            "Default" => each(1),
+            "Clone" => Some(Some(vec![(0, "Copy")])),
+            "Debug" => Some(Some(vec![(0, "Copy"), (0, "Debug")])),
+            _ => Some(Some(vec![(0, tr), (0, "Copy")])),
+        },
+        "RefCell" if tr == "Hash" => no,
+        "Rc" | "Arc" if tr == "Clone" => free,
+        "RefCell" | "ManuallyDrop" | "Reverse" | "Wrapping" | "Saturating" | "Pin" | "Rc" | "Arc" => each(1),
+        "OnceCell" | "OnceLock" => match tr {
+            "Clone" | "Debug" | "PartialEq" | "Eq" => each(1),
+            "Default" => free,
+            _ => no,
+        },
+        "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => each(1),
+        "__RcWeak" | "__ArcWeak" if matches!(tr, "Clone" | "Debug" | "Default") => free,
+        "AtomicPtr" if matches!(tr, "Debug" | "Default") => free,
+        "Mutex" | "RwLock" | "__RcWeak" | "__ArcWeak" | "AtomicPtr" => no,
+        "Range" if matches!(tr, "PartialOrd" | "Ord") => no,
+        "RangeInclusive" if matches!(tr, "PartialOrd" | "Ord" | "Default") => no,
+        "Range" | "RangeInclusive" => each(1),
+        "Result" if tr == "Default" => no,
+        "NonZero" if tr == "Default" => no,
+        "NonZero" | "PhantomData" => free,
+        _ => None,
+    }
+}
+
+/// The derivable std trait of the name, as a static text
+fn derivable(tr: &str) -> Option<&'static str> {
+    Some(match tr {
+        "Clone" => "Clone",
+        "Copy" => "Copy",
+        "Debug" => "Debug",
+        "Default" => "Default",
+        "Hash" => "Hash",
+        "PartialEq" => "PartialEq",
+        "Eq" => "Eq",
+        "PartialOrd" => "PartialOrd",
+        "Ord" => "Ord",
+        _ => return None,
+    })
+}
+
+/// A type's text with std's paths for the prelude's own names of std types (`std::io::Error`, not `IoError`)
+fn std_shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(k) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.push_str(&rest[..k]);
+        let word_end = rest[k..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(rest.len(), |e| k + e);
+        let word = &rest[k..word_end];
+        // (a path's segment is left as written: `io::IoError` is no prelude name)
+        let in_path = out.ends_with("::");
+        out.push_str(match word {
+            "IoError" if !in_path => "std::io::Error",
+            "__FmtError" if !in_path => "std::fmt::Error",
+            "__RcWeak" if !in_path => "std::rc::Weak",
+            "__ArcWeak" if !in_path => "std::sync::Weak",
+            _ => word,
+        });
+        rest = &rest[word_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether std's type without arguments of the name (the prelude's) has derivable trait tr, None for one this does
+/// not know
+fn std_plain_has(name: &str, tr: &str) -> Option<bool> {
+    let has = match name {
+        "File" | "IoError" => tr == "Debug",
+        "AtomicBool" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize" | "AtomicI8" | "AtomicI16" | "AtomicI32"
+        | "AtomicI64" | "AtomicIsize" => matches!(tr, "Debug" | "Default"),
+        "Instant" | "SystemTime" => tr != "Default",
+        "ThreadId" => !matches!(tr, "PartialOrd" | "Ord" | "Default"),
+        "Duration" | "__FmtError" => true,
+        // (cmp's Ordering and atomic's, the prelude's `__AtOrd_`)
+        "Ordering" => tr != "Default",
+        "__AtOrd_" => matches!(tr, "Clone" | "Copy" | "Debug" | "Hash" | "PartialEq" | "Eq"),
+        "FromUtf8Error" | "ParseIntError" | "ParseFloatError" => matches!(tr, "Clone" | "Debug" | "PartialEq" | "Eq"),
+        "Utf8Error" | "TryFromIntError" => matches!(tr, "Clone" | "Copy" | "Debug" | "PartialEq" | "Eq"),
+        "String" | "PathBuf" | "CString" => tr != "Copy",
+        _ => return None,
+    };
+    Some(has)
+}
+
 /// A derive of the program's whose field does not have the derived trait: `line:col: ..` of the first such field
 /// (`#[derive(Hash)] struct S { x: Error }`, `#[derive(Eq)]` of an f64).
 /// Follow built-in containers whose implementation requires the trait of their contents.
@@ -34104,7 +34264,9 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             _ => None,
         }
     }
-    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<Ty> {
+    /// The type in field type t that lacks derivable trait tr, and the trait it lacks where that is another (`String:
+    /// Copy` of a `Cell<String>`'s Clone)
+    fn missing_in_field(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<(Ty, Option<&'static str>)> {
         if depth > 8 {
             return None;
         }
@@ -34115,37 +34277,74 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
                     let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
                     if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
-                        return def.args.iter().find_map(|&arg| missing_in_field(p, arg, tr, user, cmp, depth + 1));
+                        return def.args.iter().find_map(|&arg| std_arg_missing(p, arg, tr, tr, user, cmp, depth + 1));
                     }
                     if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && p.is_prelude_rc(base) {
-                        return missing_in_field(p, *def.args.first()?, tr, user, cmp, depth + 1);
+                        return std_arg_missing(p, *def.args.first()?, tr, tr, user, cmp, depth + 1);
                     }
                     // (std's ranges are not ordered: `#[derive(PartialOrd, Ord)]` of a `Range<usize>` field)
                     if builtin && matches!(tr, "PartialOrd" | "Ord") && is_std_range(name) {
-                        return Some(t);
+                        return Some((t, None));
+                    }
+                    if builtin && name == "Pin" && matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
+                        let target = p.std_deref_target(*def.args.first()?)?;
+                        return std_arg_missing(p, target, tr, tr, user, cmp, depth + 1);
+                    }
+                    // (std's collections, cells, locks and wrappers, by what std's impl asks of their arguments: a
+                    // `VecDeque<f64>` is no Eq for its `f64`, a `Cell<u8>` no Hash at all)
+                    if builtin && let Some(needs) = std_impl_needs(name, tr) {
+                        let Some(needs) = needs else { return Some((t, None)) };
+                        // (`impl Default for Rc<str>` and `Rc<[T]>`)
+                        if tr == "Default" && matches!(def.args.first(), Some(Ty::Str | Ty::Slice(_))) && matches!(name, "Rc" | "Arc") {
+                            return None;
+                        }
+                        return needs.iter().find_map(|&(i, r)| std_arg_missing(p, *def.args.get(i)?, r, tr, user, cmp, depth + 1));
                     }
                     // (an instance of a generic type of the program's, `I<u16>` with only `impl Clone for I<u8>`)
                     // (not one an impl's bound on an argument rules out, which rustc words by the bound)
                     if !p.has_param(t) {
-                        return unmet_in_instance(p, t, tr, user, cmp, &|_, _| None).filter(|(_, bound)| bound.is_none()).map(|(ty, _)| ty);
+                        return unmet_in_instance(p, t, tr, user, cmp, &|_, _| None).filter(|(_, bound)| bound.is_none()).map(|(ty, _)| (ty, None));
                     }
                 } else if def.placeholder.is_none() && !p.is_tuple(s)
                     && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
                     && !p.implements(t, tr)
                 {
-                    return Some(t);
-                } else if matches!(tr, "PartialOrd" | "Ord")
-                    && p.struct_item.get(s as usize).is_some_and(|&item| item >= p.prelude_from)
-                    && crate::prelude::unrenamed(&def.name) == "RangeFull"
-                {
-                    return Some(t);
+                    return Some((t, None));
+                } else if p.struct_item.get(s as usize).is_some_and(|&item| item >= p.prelude_from) {
+                    let name = crate::prelude::unrenamed(&def.name);
+                    // (std's types without arguments, by the derivable traits std gives them: a `File` is only Debug)
+                    if matches!(tr, "PartialOrd" | "Ord") && name == "RangeFull" || std_plain_has(name, tr) == Some(false) {
+                        return Some((t, None));
+                    }
                 }
                 None
             }
             Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, cmp, depth + 1),
+            // (a Box derives as what it holds does, `Box<Cell<u8>>` is no Hash; a fn pointer has no default)
+            Ty::Box(_) => std_arg_missing(p, t, tr, tr, user, cmp, depth),
+            Ty::Fn(_) if tr == "Default" => Some((t, None)),
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
-                && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some(t),
+                && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
+            _ => None,
+        }
+    }
+    /// Type argument a of a std type whose impl of derive d asks trait r of it: the type that lacks r (a float for
+    /// Eq / Ord / Hash, through Box and the types missing_in_field follows, a `String` for Copy), with r where it is not d
+    fn std_arg_missing(p: &Program, a: Ty, r: &str, d: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<(Ty, Option<&'static str>)> {
+        let other = if r != d { derivable(r) } else { None };
+        if depth > 8 {
+            return None;
+        }
+        // (Copy as the moves know it: no collection, Box nor String is)
+        if r == "Copy" {
+            return (!p.has_param(a) && !p.implements(a, "Copy")).then_some((a, other));
+        }
+        match a {
+            Ty::F32 | Ty::F64 if matches!(r, "Eq" | "Ord" | "Hash") => Some((a, other)),
+            Ty::Box(e) => std_arg_missing(p, *e, r, d, user, cmp, depth + 1),
+            Ty::Fn(_) if r == "Default" => Some((a, other)),
+            Ty::Struct(_) | Ty::Array(..) | Ty::Dyn(_) => missing_in_field(p, a, r, user, cmp, depth).map(|(ty, lacks)| (ty, lacks.or(other))),
             _ => None,
         }
     }
@@ -34217,21 +34416,24 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
                     let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
                         .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();
+                    // (the trait the type lacks, where it is not the derive's: a `Cell<String>`'s Clone needs `String: Copy`)
+                    let mut lacks = None;
                     if let Some(n) = float.map(str::to_string).or_else(|| {
-                        field.map(|field| {
-                            let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { field };
+                        field.map(|(field, other)| {
+                            let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { lacks = other; field };
                             // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
                             if symbolic {
                                 return crate::traits::display_ty(prog, prog.subst(ty, &derive_placeholders(prog, sid)));
                             }
-                            prog.tn(ty).replace("__u_", "")
+                            std_shown(&prog.tn(ty)).replace("__u_", "")
                         })
                     }) {
                         // (the name as written: not the renamer's `__u_Error`)
-                        let msg = match d {
-                            "PartialEq" => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
-                            "PartialOrd" => format!("can't compare `{n}` with `{n}` (E0277)"),
-                            "Debug" => format!("`{n}` doesn't implement `Debug` (E0277)"),
+                        let msg = match (d, lacks) {
+                            (_, Some(other)) => format!("the trait bound `{n}: {other}` is not satisfied (E0277)"),
+                            ("PartialEq", _) => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
+                            ("PartialOrd", _) => format!("can't compare `{n}` with `{n}` (E0277)"),
+                            ("Debug", _) => format!("`{n}` doesn't implement `Debug` (E0277)"),
                             _ => format!("the trait bound `{n}: {d}` is not satisfied (E0277)"),
                         };
                         bad = Some((vi, fi, msg));
