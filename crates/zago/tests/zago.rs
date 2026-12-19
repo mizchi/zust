@@ -208,6 +208,49 @@ fn main() {
 }
 
 #[test]
+fn futures_lazy_outputs_type_subsequent_callbacks() {
+    let project = Scratch::new("futures-lazy-output");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-lazy-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::future::{self, FutureExt, TryFutureExt};
+
+fn main() {
+    let value = future::lazy(|_| 2u8).map(|value| value * 10);
+    println!("{}", block_on(value));
+
+    let error = future::lazy(|_| Err::<u8, String>("bad".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(error);
+    println!("done");
+
+    let annotated = future::lazy(|_: &mut std::task::Context<'_>| Err::<u8, String>("annotated".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(annotated);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "20\nerror: bad\ndone\nerror: annotated\n");
+}
+
+#[test]
 fn tokio_framed_read_polls_with_a_discarded_ready_value() {
     let project = Scratch::new("tokio-framed-read");
     project.write(&[
@@ -340,7 +383,8 @@ fn package_flag_selects_members_like_cargo() {
     assert!(ok, "test -p a (a's extra off): {err}");
     let (ok, _, _) = zago(&["test"], &m, &t);
     assert!(!ok, "test of the whole workspace: b turns on a's extra, and a's test fails then");
-    for args in [&["test", "-p", "c@0.2.0"][..], &["test", "--package=c"], &["test", "-pc"]] {
+    // (`c@0.2` is a partial version, as cargo takes it: the first components of c's 0.2.0)
+    for args in [&["test", "-p", "c@0.2.0"][..], &["test", "-p", "c@0.2"], &["test", "--package=c"], &["test", "-pc"]] {
         let (ok, _, err) = zago(args, &m, &t);
         assert!(ok, "{args:?}: {err}");
     }
@@ -354,6 +398,31 @@ fn package_flag_selects_members_like_cargo() {
     assert!(!ok && err.contains("package ID specification `c@9.9.9` did not match any packages"), "{err}");
     let (ok, _, err) = zago(&["build", "--workspace"], &m, &t);
     assert!(ok, "build --workspace: {err}");
+}
+
+/// A member's dev-dependencies count only when that member is tested: x depends on y, and y's dev-dependency on x
+/// turns on x's `extra`. `test -p x` builds y as x's dependency, not y's tests, so x's `extra` stays off, as in cargo
+#[test]
+fn package_flag_leaves_other_members_dev_dependencies_off() {
+    let ws = Scratch::new("package-flag-dev");
+    ws.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"x\", \"y\"]\nresolver = \"2\"\n"),
+        ("x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ny = { path = \"../y\" }\n\n[features]\nextra = []\n"),
+        ("x/src/lib.rs", "pub fn mode() -> &'static str {\n    if cfg!(feature = \"extra\") { \"extra\" } else { y::name() }\n}\n\n#[test]\nfn extra_off() {\n    assert_eq!(mode(), \"y\");\n}\n"),
+        ("y/Cargo.toml", "[package]\nname = \"y\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nx = { path = \"../x\", features = [\"extra\"] }\n"),
+        ("y/src/lib.rs", "pub fn name() -> &'static str {\n    \"y\"\n}\n"),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"x\"\nversion = \"0.1.0\"\ndependencies = [\n \"y\",\n]\n\n[[package]]\nname = \"y\"\nversion = \"0.1.0\"\ndependencies = [\n \"x\",\n]\n",
+        ),
+    ]);
+    let m = ws.0.join("Cargo.toml");
+    let t = ws.0.join("target");
+    let (ok, _, err) = zago(&["test", "-p", "x"], &m, &t);
+    assert!(ok, "test -p x (x's extra off): {err}");
+    // (testing y too turns it on, and x's test fails then, as cargo's does)
+    let (ok, _, _) = zago(&["test", "--workspace"], &m, &t);
+    assert!(!ok, "test --workspace: y's dev-dependency turns on x's extra");
 }
 
 /// A dependency just added to a manifest that Cargo.lock has a package for: zago takes the locked package and adds
@@ -394,6 +463,14 @@ fn new_dependency_the_lock_has_a_package_for() {
     ws.write(&[(
         "b/Cargo.toml",
         "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = \"0.2\"\n",
+    )]);
+    let (ok, _, err) = zago(&["build"], &m, &t);
+    assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");
+    assert_eq!(read(), want);
+    // (nor is a path whose manifest does not load: the locked member of its name is not taken in its place)
+    ws.write(&[(
+        "b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = { path = \"../nope\" }\n",
     )]);
     let (ok, _, err) = zago(&["build"], &m, &t);
     assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");

@@ -1321,6 +1321,8 @@ pub struct Program {
     pub borrow_imported: bool,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
+    /// Source scopes that bind the standard trait under the name `Borrow`.
+    pub borrow_name_scopes: Vec<crate::lexer::TraitScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
     /// without, only an uppercase one is looked up
     pub lower_consts: bool,
@@ -2344,6 +2346,8 @@ pub struct ClosureDef {
     pub fake_reads: Vec<String>,
     /// ClosureSyn::param_caps
     pub param_caps: Vec<u64>,
+    /// ClosureSyn::ignored_inputs
+    pub ignored_inputs: u64,
 }
 
 impl ClosureDef {
@@ -4289,6 +4293,7 @@ impl Program {
             op_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
+            borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
             impld_traits: FxSet::default(),
@@ -6252,6 +6257,18 @@ impl Program {
                     ),
                     None => None,
                 };
+                let mut ignored_inputs = c.ignored_inputs;
+                if ignored_inputs != 0 {
+                    for (index, ty) in c.sig.params.iter().skip(1).take(u64::BITS as usize).enumerate() {
+                        let bit = 1 << index;
+                        if ignored_inputs & bit != 0
+                            && let TySyn::Ref(_, referent) = ty
+                            && !p.closure_annotation_regions_are_elided(referent, &gnames, 0)
+                        {
+                            ignored_inputs &= !bit;
+                        }
+                    }
+                }
                 p.closures.insert(
                     fid,
                     ClosureDef {
@@ -6269,6 +6286,7 @@ impl Program {
                         fake_reads: c.fake_reads.clone(),
                         mutated: c.mutated.clone(),
                         param_caps: c.param_caps.clone(),
+                        ignored_inputs,
                     },
                 );
                 p.closure_by.insert((first, k as u32), fid);
@@ -8828,7 +8846,7 @@ impl Program {
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
             "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
             "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
-            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
+            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
             // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
@@ -8839,8 +8857,13 @@ impl Program {
             // (std's locks default to what they hold, a OnceCell to an empty one, a Weak to a dangling one and an atomic
             // to 0; a OnceCell compares what it holds. The prelude keeps their impls only for a program that asks a
             // default or a comparison, and has none for OnceCell's or the atomics')
-            "Mutex" | "RwLock" if tr == "Default" => first(tr),
+            "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => first(tr),
             "OnceCell" | "OnceLock" if tr == "Default" => true,
+            "OnceCell" | "OnceLock" if tr == "Debug" => first(tr),
+            // (an UnsafeCell, a channel's ends and a JoinHandle format as `UnsafeCell { .. }` whatever they hold, and an
+            // UnsafeCell defaults to what it holds)
+            "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" if tr == "Debug" => true,
+            "UnsafeCell" if tr == "Default" => first(tr),
             "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
             "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
             n if tr == "Default" && n.starts_with("Atomic") => true,
@@ -8972,6 +8995,12 @@ impl Program {
                 return self.structs[sid as usize].args.iter().all(|&a| {
                     matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && self.holds_pointer(a, 0)) || self.implements(a, tr)
                 });
+            }
+            // (std's NonNull orders and hashes its address, whatever it points to: the prelude's impls of the comparisons
+            // are not selected where the program names the trait in a bound only, `need::<NonNull<u8>>()` of `fn
+            // need<T: Ord>()`)
+            if b != sid && matches!(tr, "PartialOrd" | "Ord" | "Hash") && self.structs[b as usize].name == "NonNull" && self.is_prelude_struct(b) {
+                return true;
             }
         }
         // Const arguments are encoded as array lengths when they fit.
@@ -9272,14 +9301,8 @@ impl Program {
                 }
             }
         }
-        if tr.strip_prefix("BorrowMut").is_some_and(|args| args.trim_start().starts_with('<'))
-            && !self.tdb.user.contains("BorrowMut")
-            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
-            && let [target] = args.as_slice()
-            && let Ok(target) = self.resolve(target)
-            && !self.has_param(target)
-        {
-            return self.tdb.holds_borrow_mut(self, t, target) != crate::traits::Ans::No;
+        if let Some(holds) = self.standard_borrow_bound(t, tr, &[], &[]) {
+            return holds;
         }
         // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
         // impls over the Fn traits: `async || ..`, `|| async {}`, an `async fn`). As for an Fn bound, the signature
@@ -9321,13 +9344,15 @@ impl Program {
             Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
                 || self.implements(t, "Iterator")
                 || self.flat_into_iter(t).is_some(),
-            // Tuples: when every element implements it (as core's impls do)
+            // Tuples: when every element implements it (as core's impls do). core has those of the comparisons, Hash,
+            // Debug and Default for tuples of up to 12 elements only: `(u8, .., u8)` of 13 is Copy and Clone alone
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
                     tr,
                     "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default"
                 ) {
-                    self.structs[sid as usize].fields.iter().all(|f| self.implements(f.1, tr))
+                    let fields = &self.structs[sid as usize].fields;
+                    (fields.len() <= 12 || matches!(tr, "Copy" | "Clone" | "Sized")) && fields.iter().all(|f| self.implements(f.1, tr))
                 } else {
                     // The user's `impl<A, B> Tr for (A, B)`: its self type matches t, and its bounds hold (as a struct's)
                     self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr)
@@ -9391,10 +9416,13 @@ impl Program {
                 Some(holds) => holds,
                 None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
             },
-            // (arrays / slices: comparison, Debug and Hash when the element implements them)
-            Ty::Array(e, len) => {
+            // (arrays / slices: comparison, Debug and Hash when the element implements them. core's Default is for
+            // arrays of up to 32 elements, `[T; 0]` whatever T is: `[u8; 33]` has none. Lengths just under
+            // CONST_LEN_BASE stand for const parameters)
+            Ty::Array(_, 0) if tr == "Default" => true,
+            Ty::Array(_, n) if tr == "Default" && n > 32 && n < CONST_LEN_BASE - 256 => false,
+            Ty::Array(e, _) => {
                 tr == "Sized"
-                    || (tr == "Default" && len == 0)
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
                     || self.slice_impl_fits(t, tr)
@@ -9441,7 +9469,9 @@ impl Program {
             Ty::Fn(f) => match parse_fn_bound(tr) {
                 Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
-                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "Hash"),
+                // (core's impls for fn pointers compare, order, hash and format them by their address; a fn item's own
+                // type has none of these, which the call and the format check tell apart by the argument)
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug"),
             },
             // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
             Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
@@ -9456,8 +9486,11 @@ impl Program {
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
             }
-            // (raw pointers order and format by their address, and a thin one defaults to null)
-            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
+            // (and `&T: PartialEq` / `Eq`, as core's `impl<A: PartialEq<B>, B> PartialEq<&B> for &A`: `&f64` is no Eq,
+            // `&dyn Fn()` no PartialEq. A reference to a type with parameters, or to `!`, as before)
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "Eq") && !self.has_param(*i) && *i != Ty::Never => self.implements(*i, tr),
+            // (raw pointers order, hash and format by their address, and a thin one defaults to null)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Hash" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
@@ -10036,7 +10069,9 @@ impl Program {
                 match name {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
-                    "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
+                    "LocalKey" | "__p_LocalKey" if ours => return true,
+                    // (and NonNull, which is the raw pointer it holds)
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
@@ -15283,6 +15318,27 @@ impl Program {
         }).then_some(ret)
     }
 
+    /// Check that an annotation exposes every region in its written type.
+    /// The summary has already checked that the exposed regions are elided.
+    fn closure_annotation_regions_are_elided(&self, ty: &TySyn, generics: &[&str], depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let recurse = |ty: &TySyn| self.closure_annotation_regions_are_elided(ty, generics, depth + 1);
+        let nominal = |name: &str, arity| {
+            !generics.contains(&name) && !self.aliases.contains_key(name)
+                && self.struct_index.get(name).is_some_and(|&id| self.structs[id as usize].generics.len() == arity)
+        };
+        match ty {
+            TySyn::Prim(_) | TySyn::Str | TySyn::ConstExpr(_) => true,
+            TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Array(inner, _) | TySyn::Slice(inner) => recurse(inner),
+            TySyn::Tuple(elements) => elements.iter().all(recurse),
+            TySyn::Named(name) => nominal(name, 0),
+            TySyn::App(name, args) => nominal(name, args.len()) && args.iter().all(recurse),
+            _ => false,
+        }
+    }
+
     pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
         if depth > 24 {
             return false;
@@ -18619,6 +18675,26 @@ impl Program {
         None
     }
 
+    /// Check a standard Borrow bound once its target is known, even when
+    /// some of the method's other type arguments are still being inferred.
+    #[inline]
+    fn standard_borrow_bound(&self, source: Ty, bound: &str, names: &[&str], solved: &[Option<Ty>]) -> Option<bool> {
+        let suffix = bound.strip_prefix("Borrow")?;
+        if !suffix.strip_prefix("Mut").unwrap_or(suffix).trim_start().starts_with('<') {
+            return None;
+        }
+        let (borrow, args) = crate::ast_summary::bound_args(bound)?;
+        if self.tdb.user.contains(&borrow) {
+            return None;
+        }
+        let [target] = args.as_slice() else { return None };
+        let target = self.partial_subst(self.resolve_g(target, names).ok()?, solved);
+        if self.has_param(target) {
+            return None;
+        }
+        Some(self.tdb.holds_borrow(self, source, &borrow, target) != crate::traits::Ans::No)
+    }
+
     /// The impl of method i is for t with its parameters' bounds holding of what they match: of `impl Parse for
     /// Option<Label>` and `impl<T: Parse + Token> Parse for Option<T>` (syn), only the first is Option<Label>'s
     pub fn impl_bounds_hold(&self, i: u32, t: Ty) -> bool {
@@ -18648,8 +18724,16 @@ impl Program {
             let args: Vec<Ty> = sol.iter().take(sg.generics.len()).map(|a| a.filter(|&a| !self.has_param(a))).collect::<Option<_>>()?;
             Some((sg.generics.iter().map(|g| g.0.as_str()).collect(), args))
         };
+        let names = std::cell::OnceCell::new();
         sg.generics.iter().zip(&sol).all(|(g, a)| match a {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                if b.starts_with("Borrow")
+                    && let Some(holds) = self.standard_borrow_bound(*a, b, names.get_or_init(|| {
+                        sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()
+                    }), &sol)
+                {
+                    return holds;
+                }
                 relaxed_bound(b)
                     || self.implements(*a, b)
                     || inst().and_then(|(gn, args)| {

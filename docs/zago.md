@@ -33,9 +33,10 @@ Options:
   - `zago run` runs it as cargo does: with the program in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER`, split on
     white space, then the module and the arguments. In this repository the runner is `node tests/wasm/run.mjs`.
   - Build scripts are still built for the host and run on it.
-- `-p` / `--package <name>` (also `<name>@<version>`, repeatable): the workspace members a command works on, in
-  place of the default selection (below), with the features that they turn on, as cargo's `-p`. `--workspace`
-  (`--all`) selects every member. A name that only a dependency has is an error: zago builds members only.
+- `-p` / `--package <name>` (also `<name>@<version>`, with a partial version such as `0.2` too, repeatable): the
+  workspace members a command works on, in place of the default selection (below), with the features that they turn
+  on, as cargo's `-p`. `zago test` takes the dev-dependencies of the selected members alone. `--workspace` (`--all`)
+  selects every member. A name that only a dependency has is an error: zago builds members only.
 - `--bin <name>`, `-j <n>`, `--time` (zustc's timings), `--no-cache`.
 - `--build-script-compiler auto|zustc|rustc`: what compiles build scripts (below). `auto`, the default, tries zustc
   and falls back to rustc.

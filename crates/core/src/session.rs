@@ -936,14 +936,25 @@ impl Analysis {
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
         h.add(&base);
-        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+        let relative = |lo: (u32, u32), hi: (u32, u32)| {
             if hi.0 < line_base || lo.0 > last {
-                continue;
+                return None;
             }
             let lo = if lo.0 < line_base { (0, 0) } else { (lo.0 - line_base + 1, lo.1) };
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
-            h.add(&(lo, hi));
-            h.add(visible);
+            Some((lo, hi))
+        };
+        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(visible);
+            }
+        }
+        for (lo, hi, named) in &self.prog.borrow_name_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(named);
+            }
         }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
@@ -1321,7 +1332,7 @@ pub fn cpu_count() -> usize { 1 }
 /// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
 fn compiler_id() -> Key {
     let mut h = KeyHasher::new();
-    h.add("session-6");
+    h.add("session-8");
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut buf = [0u8; 256];
@@ -4704,6 +4715,18 @@ impl Session {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
+            // Only an explicit `Borrow::<T>::borrow` needs the lexical name scopes.
+            if prog.borrow_imported && src[..user_end].match_indices("Borrow").any(|(start, name)| {
+                let source = &src.as_bytes()[..user_end];
+                let after_name = skip_space(source, start + name.len());
+                source[after_name..].starts_with(b"::")
+                    && source.get(skip_space(source, after_name + 2)) == Some(&b'<')
+            }) {
+                prog.borrow_name_scopes = lexer::borrow_name_scopes(src0, src0_toks.as_deref());
+                if !prog.borrow_name_scopes.is_empty() {
+                    prog.trait_import_hoists.clone_from(&marks);
+                }
+            }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
@@ -5845,12 +5868,16 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || deferred_trait_import_key.is_some() || scoped_io_methods || blanket_check_key.is_some() || imported_try_into).then(|| {
+            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_name_scopes.is_empty() {
+                hash.add(&prog.borrow_name_scopes);
             }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
@@ -20385,7 +20412,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_mut_scopes = !a.prog.borrow_mut_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -20399,7 +20426,7 @@ impl Session {
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
-                    || borrow_mut_scopes && source.contains("borrow_mut")
+                    || borrow_scopes && source.contains("borrow")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),
@@ -20714,7 +20741,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -20732,14 +20759,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_mut_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
@@ -34146,6 +34173,12 @@ fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static st
             _ => no,
         },
         "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => each(1),
+        // (an UnsafeCell, a channel's ends and a JoinHandle format as `UnsafeCell { .. }` whatever they hold; an
+        // UnsafeCell defaults to what it holds, and a Sender clones)
+        "UnsafeCell" if tr == "Default" => each(1),
+        "__Sndr" if tr == "Clone" => free,
+        "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" if tr == "Debug" => free,
+        "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" => no,
         "__RcWeak" | "__ArcWeak" if matches!(tr, "Clone" | "Debug" | "Default") => free,
         "AtomicPtr" if matches!(tr, "Debug" | "Default") => free,
         "Mutex" | "RwLock" | "__RcWeak" | "__ArcWeak" | "AtomicPtr" => no,
@@ -34153,8 +34186,9 @@ fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static st
         "RangeInclusive" if matches!(tr, "PartialOrd" | "Ord" | "Default") => no,
         "Range" | "RangeInclusive" => each(1),
         "Result" if tr == "Default" => no,
-        "NonZero" if tr == "Default" => no,
-        "NonZero" | "PhantomData" => free,
+        "NonZero" | "NonNull" if tr == "Default" => no,
+        // (a NonNull compares, orders, hashes and formats its address, whatever it points to)
+        "NonZero" | "PhantomData" | "NonNull" => free,
         _ => None,
     }
 }
@@ -34249,6 +34283,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 if let Some(base) = def.base {
                     let builtin = p.struct_item.get(base as usize).is_some_and(|&item| item >= p.prelude_from);
                     let name = crate::prelude::unrenamed(&p.structs[base as usize].name);
+                    // (core's impls for tuples stop at 12 elements: a tuple of 13 is Clone and Copy alone)
+                    if p.is_tuple(base) && def.args.len() > 12 && tr != "Clone" {
+                        return Some((t, None));
+                    }
                     if p.is_tuple(base) || tr != "Default" && builtin && matches!(name, "Option" | "Vec" | "Result") {
                         return def.args.iter().find_map(|&arg| std_arg_missing(p, arg, tr, tr, user, cmp, depth + 1));
                     }
@@ -34293,9 +34331,22 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 None
             }
             Ty::Array(element, _) if tr != "Default" => missing_in_field(p, *element, tr, user, cmp, depth + 1),
+            // (core's Default is for arrays of up to 32 elements: `[u8; 33]` has none. Lengths just under CONST_LEN_BASE
+            // stand for const parameters, PARAM_CONST_LEN)
+            Ty::Array(_, n) if n > 32 && n < crate::types::CONST_LEN_BASE - 256 => Some((t, None)),
+            // (and one of up to 32 is by its element's: `[fn(); 2]` has none)
+            Ty::Array(element, n) if n > 0 && n <= 32 => missing_in_field(p, *element, tr, user, cmp, depth + 1),
+            // (a raw pointer defaults to null where it is thin: core's `impl<T: ?Sized + Thin> Default for *const T`)
+            Ty::Ptr(_, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) if tr == "Default" => Some((t, None)),
             // (a Box derives as what it holds does, `Box<Cell<u8>>` is no Hash; a fn pointer has no default)
             Ty::Box(_) => std_arg_missing(p, t, tr, tr, user, cmp, depth),
             Ty::Fn(_) if tr == "Default" => Some((t, None)),
+            // (a reference compares, hashes and formats as what it points to: a `&'static dyn Fn()` is no Debug; and
+            // only `&str`, `&[T]`, their `&mut` and `&CStr` have a default, besides the program's own impls for a
+            // reference: icu_provider's `impl Default for &DataMarkerAttributes`)
+            Ty::Ref(_, i) if tr == "Default" => (!matches!(*i, Ty::Str | Ty::Slice(_)) && !p.has_param(*i) && !p.implements(t, tr)
+                && !matches!(*i, Ty::Struct(s) if crate::prelude::unrenamed(&p.structs[s as usize].name) == "CStr")).then_some((t, None)),
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") => missing_in_field(p, *i, tr, user, cmp, depth + 1),
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
@@ -34391,8 +34442,12 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                         .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();
                     // (the trait the type lacks, where it is not the derive's: a `Cell<String>`'s Clone needs `String: Copy`)
                     let mut lacks = None;
+                    let mut fat = None;
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|(field, other)| {
+                            if let Ty::Ptr(_, pointee) = field && d == "Default" {
+                                fat = Some(std_shown(&prog.tn(*pointee).replace("__u_", "")));
+                            }
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { lacks = other; field };
                             // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
                             if symbolic {
@@ -34403,6 +34458,8 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     }) {
                         // (the name as written: not the renamer's `__u_Error`)
                         let msg = match (d, lacks) {
+                            // (rustc's word for a fat one's, by its metadata)
+                            _ if let Some(pointee) = &fat => format!("type mismatch resolving `<{pointee} as Pointee>::Metadata == ()` (E0271)"),
                             (_, Some(other)) => format!("the trait bound `{n}: {other}` is not satisfied (E0277)"),
                             ("PartialEq", _) => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
                             ("PartialOrd", _) => format!("can't compare `{n}` with `{n}` (E0277)"),

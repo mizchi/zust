@@ -6412,6 +6412,18 @@ impl DebugStruct {
     }
 }
 
+// (a text a Debug writes as it is, unquoted: OnceCell's `<uninit>`)
+struct __DbgText {
+    t: &'static str,
+}
+
+impl Debug for __DbgText {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str(self.t);
+        Ok(())
+    }
+}
+
 // debug_tuple / debug_list / debug_set (名前のない要素)
 pub struct DebugTuple {
     f: *mut Formatter,
@@ -16479,9 +16491,6 @@ impl Display for AccessError {
     }
 }
 
-// (the name thread_local!'s expansion uses: a program's own `AccessError` renames the prelude's, not this)
-pub type __TlsAccessError = AccessError;
-
 pub fn __exr_access_error() -> AccessError {
     AccessError { __ae: 0 }
 }
@@ -16695,6 +16704,14 @@ pub struct JoinHandle<T> {
     // (the pthread_t)
     pt: u64,
     th: Thread,
+}
+
+// (as std's: no contents)
+impl<T> Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("JoinHandle { .. }");
+        Ok(())
+    }
 }
 
 impl<T> JoinHandle<T> {
@@ -17768,6 +17785,14 @@ pub struct __Sndr<T> {
     c: Arc<__Chan<T>>,
 }
 
+// (as std's Sender: no contents)
+impl<T> Debug for __Sndr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("Sender { .. }");
+        Ok(())
+    }
+}
+
 // std's errors of the channels: a send's to a receiver that is gone (the value comes back; its Debug does not need
 // T's), a recv's when every sender is gone, a try_recv's
 pub struct SendError<T>(pub T);
@@ -17830,6 +17855,14 @@ pub struct __SyncSndr<T> {
 
 pub struct __Rcvr__<T> {
     c: Arc<__Chan<T>>,
+}
+
+// (as std's Receiver: no contents)
+impl<T> Debug for __Rcvr__<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("Receiver { .. }");
+        Ok(())
+    }
 }
 
 fn __exr_chan<T>(cap: usize) -> Arc<__Chan<T>> {
@@ -18149,6 +18182,13 @@ impl<T> Iterator for __RecvIter<T> {
 pub struct ManuallyDrop<T: ?Sized> {
     // (not `value`: a field of the type it derefs to may have that name, and std's field is private)
     __md_value: T,
+}
+
+// (as std's derived Debug: `ManuallyDrop { value: 7 }`)
+impl<T: Debug> Debug for ManuallyDrop<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4danuallyDrop").field("value", &self.__md_value).finish()
+    }
 }
 
 impl<T> ManuallyDrop<T> {
@@ -18947,6 +18987,33 @@ impl<T: ?Sized> Pointer for NonNull<T> {
     }
 }
 
+// (a raw or fn pointer's Hash, as std's: its address by `write_usize`, and a fat one's metadata after it. acg calls them
+// for `p.hash(state)`)
+fn __exr_addr_hash<H: Hasher>(a: usize, state: &mut H) {
+    state.write_usize(a);
+}
+fn __exr_addr_meta_hash<H: Hasher>(a: usize, m: usize, state: &mut H) {
+    state.write_usize(a);
+    state.write_usize(m);
+}
+
+// (it orders and hashes its address, as std's, whatever T is)
+impl<T: ?Sized> PartialOrd for NonNull<T> {
+    fn partial_cmp(&self, other: &NonNull<T>) -> Option<Ordering> {
+        Some((self.p as *mut u8 as usize).cmp(&(other.p as *mut u8 as usize)))
+    }
+}
+impl<T: ?Sized> Ord for NonNull<T> {
+    fn cmp(&self, other: &NonNull<T>) -> Ordering {
+        (self.p as *mut u8 as usize).cmp(&(other.p as *mut u8 as usize))
+    }
+}
+impl<T: ?Sized> Hash for NonNull<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.p as *mut u8 as usize);
+    }
+}
+
 // (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
 impl<T: ?Sized> Debug for NonNull<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -19010,6 +19077,20 @@ impl<T> NonNull<[T]> {
 /// `std::cell::UnsafeCell`
 pub struct UnsafeCell<T> {
     value: T,
+}
+
+// (as std's: no contents, which another may be writing; and the default of what it holds)
+impl<T> Debug for UnsafeCell<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str("UnsafeCell { .. }");
+        Ok(())
+    }
+}
+
+impl<T: Default> Default for UnsafeCell<T> {
+    fn default() -> Self {
+        UnsafeCell { value: T::default() }
+    }
 }
 
 impl<T> UnsafeCell<T> {
@@ -19351,6 +19432,22 @@ fn __exr_unlock(m: *mut u32) {
 impl<T: Default> Default for Mutex<T> {
     fn default() -> Self {
         Mutex::new(T::default())
+    }
+}
+
+// (as std's: the data, under the lock taken without waiting, or the text `"<locked>"` while another holds it)
+impl<T: Debug> Debug for Mutex<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let m = self.__m();
+        let mut d = f.debug_struct("\x4dutex");
+        if __exr_atomic_cas(m, 0, 1) == 0 {
+            d.field("data", &self.val);
+            __exr_unlock(m);
+        } else {
+            d.field("data", &"<locked>");
+        }
+        d.field("poisoned", &false);
+        d.finish_non_exhaustive()
     }
 }
 
@@ -19724,6 +19821,18 @@ pub struct OnceLock<T> {
     __ol_once: Once,
 }
 
+// (as std's: `OnceLock(3)`, or `OnceLock(<uninit>)` before it is set)
+impl<T: Debug> Debug for OnceLock<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4fnceLock");
+        match &self.val {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
+}
+
 // `std::sync::Once`: std's futex Once. The state is 0 not run, 1 running, 3 running with waiters, 2 done, 4 poisoned:
 // the thread that takes it 0 -> 1 runs the closure, the others wait on the futex until it is done. A panic does not
 // unwind, but a spawned thread that panics in the closure poisons it (its waiters wake): `call_once` then panics, as
@@ -19818,6 +19927,18 @@ impl Debug for Once {
 // `std::cell::OnceCell`: whether it is set, and the value (OnceLock's, for one thread)
 pub struct OnceCell<T> {
     val: Option<T>,
+}
+
+// (as std's: `OnceCell(3)`, or `OnceCell(<uninit>)` before it is set)
+impl<T: Debug> Debug for OnceCell<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4fnceCell");
+        match &self.val {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
 }
 
 impl<T> OnceCell<T> {
@@ -21098,20 +21219,82 @@ impl TryFrom<u64> for NonZeroU64 {
     }
 }
 
-/// `std::thread::LocalKey` as a type (`&'static LocalKey<T>` in a struct, `.with(|v| ..)` on it): the value comes from
-/// a function. A `thread_local!` is not one yet: each has a key type of its own (lexer::expand_thread_local)
+/// A key looks up its value on the calling thread.
 pub struct LocalKey<T: 'static> {
-    pub __get: fn() -> &'static T,
+    __get: fn(Option<&mut Option<T>>) -> *const T,
 }
 
+// The function pointer is shared. Values are accessed only on the calling thread.
+unsafe impl<T: 'static> Sync for LocalKey<T> {}
+
 impl<T: 'static> LocalKey<T> {
-    pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
-        f((self.__get)())
+    /// A setter supplies a value the getter may take to initialize an empty slot.
+    ///
+    /// # Safety
+    ///
+    /// The getter must return null or a pointer valid for shared access until the calling thread destroys the value.
+    pub const unsafe fn __new(get: fn(Option<&mut Option<T>>) -> *const T) -> Self {
+        LocalKey { __get: get }
     }
-    /// (std's Err, `AccessError`, not `()`: tokio's `self.inner.try_with(..)??` in `LocalKey::scope_inner` converts it
-    /// with `From<AccessError>`, #743)
+
+    pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        let value = (self.__get)(None);
+        if value.is_null() {
+            __exr_tls_destroyed();
+        }
+        unsafe { f(&*value) }
+    }
+
     pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, AccessError> {
-        Ok(f((self.__get)()))
+        let value = (self.__get)(None);
+        if value.is_null() {
+            return Err(__exr_access_error());
+        }
+        unsafe { Ok(f(&*value)) }
+    }
+
+    fn __set<F: FnOnce(&T, T)>(&'static self, value: T, replace: F) {
+        let mut init = Some(value);
+        let ptr = (self.__get)(Some(&mut init));
+        if ptr.is_null() {
+            __exr_tls_destroyed();
+        }
+        if let Some(value) = init {
+            unsafe { replace(&*ptr, value); }
+        }
+    }
+}
+
+impl<T: 'static> LocalKey<Cell<T>> {
+    pub fn get(&'static self) -> T where T: Copy {
+        self.with(|cell| cell.get())
+    }
+    pub fn set(&'static self, value: T) {
+        self.__set(Cell::new(value), |cell, value| drop(cell.replace(value.into_inner())));
+    }
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+}
+
+impl<T: 'static> LocalKey<RefCell<T>> {
+    pub fn set(&'static self, value: T) {
+        self.__set(RefCell::new(value), |cell, value| drop(cell.replace(value.into_inner())));
+    }
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+    pub fn with_borrow<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        self.with(|cell| f(&*cell.borrow()))
+    }
+    pub fn with_borrow_mut<R, F: FnOnce(&mut T) -> R>(&'static self, f: F) -> R {
+        self.with(|cell| f(&mut *cell.borrow_mut()))
     }
 }
 

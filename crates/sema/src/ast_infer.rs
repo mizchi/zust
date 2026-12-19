@@ -389,10 +389,18 @@ enum IntoSource {
     IteratorItem(u32),
 }
 
+struct PendingClosure {
+    site: *const Expr,
+    parameters: Vec<u32>,
+    result: u32,
+    adt_start: u32,
+    captures: Box<[(String, u32)]>,
+}
+
 struct Inf<'p> {
     edition: u16,
     s: Solver<'p>,
-    pending: Vec<(*const Expr, Vec<u32>, u32)>,
+    pending: Vec<PendingClosure>,
     /// The tail expression required to satisfy this function's opaque bounds.
     opaque_tail: Option<(*const Expr, u32)>,
     opaque_receiver: Option<Box<OpaqueReceiver>>,
@@ -2584,12 +2592,28 @@ impl Inf<'_> {
 
     fn finish_closures(&mut self, mark: usize) {
         while self.pending.len() > mark {
-            let (c, vs, rv) = self.pending.remove(mark);
+            let pending = self.pending.remove(mark);
+            // A block argument can leave its scope before an enclosing call
+            // supplies the closure's parameter types.
+            let captures = if let Some((id, variables, _, _)) = self.clo_info.get(&pending.adt_start) {
+                self.prog.closures[id].captures.iter().zip(variables).filter_map(|(name, &variable)| {
+                    (self.lookup(name) != Some(variable)).then(|| (name.clone(), variable))
+                }).collect()
+            } else {
+                pending.captures.into_vec()
+            };
+            let restore_scope = !captures.is_empty();
+            if restore_scope {
+                self.scopes.push(captures);
+            }
             let saved = std::mem::take(&mut self.defer);
-            // SAFETY: c は推論の間生きている構文木の中を指す
-            let c = unsafe { &*c };
-            self.closure_body(c, &vs, rv);
+            // SAFETY: the inference owns or borrows the expression until pending work is done.
+            let closure = unsafe { &*pending.site };
+            self.closure_body(closure, &pending.parameters, pending.result);
             self.defer = saved;
+            if restore_scope {
+                self.scopes.pop();
+            }
         }
     }
 
@@ -6634,6 +6658,7 @@ impl Inf<'_> {
                 self.clo_ctx = Some((r, m));
             }
         }
+        let mut captures_registered = false;
         let k = self.clo_keys.as_ref().and_then(|ks| ks.get(&format!("@{}", c as *const Expr as usize)).or_else(|| ks.get(&ast_closure::closure_key(c))).copied());
         if let (Some((root, _)), Some(k)) = (&self.clo_ctx, k) {
             if let Some(&fid) = self.prog.closure_by.get(&(*root, k)) {
@@ -6642,6 +6667,7 @@ impl Inf<'_> {
                     let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
+                        captures_registered = true;
                     }
                 }
             }
@@ -6653,7 +6679,15 @@ impl Inf<'_> {
             self.lets.push((c as *const Expr as usize, rv));
         }
         if self.defer > 0 {
-            self.pending.push((c as *const Expr, vs, rv));
+            let captures = if captures_registered {
+                Box::default()
+            } else {
+                ast_closure::free_vars(c).into_iter().filter_map(|name| {
+                    let variable = self.lookup(&name)?;
+                    Some((name, variable))
+                }).collect()
+            };
+            self.pending.push(PendingClosure { site: c, parameters: vs, result: rv, adt_start: st, captures });
         } else {
             self.closure_body(c, &vs, rv);
         }
