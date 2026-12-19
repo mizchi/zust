@@ -18187,20 +18187,10 @@ pub struct ManuallyDrop<T: ?Sized> {
     __md_value: T,
 }
 
-// (as std's derived Debug, whose value is held in a MaybeDangling: `ManuallyDrop { value: MaybeDangling(7) }`)
+// (as std's derived Debug: `ManuallyDrop { value: 7 }`)
 impl<T: Debug> Debug for ManuallyDrop<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_struct("\x4danuallyDrop").field("value", &__MdShow { p: &self.__md_value as *const T }).finish()
-    }
-}
-
-struct __MdShow<T> {
-    p: *const T,
-}
-
-impl<T: Debug> Debug for __MdShow<T> {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_tuple("\x4daybeDangling").field(unsafe { &*self.p }).finish()
+        f.debug_struct("\x4danuallyDrop").field("value", &self.__md_value).finish()
     }
 }
 

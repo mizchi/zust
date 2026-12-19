@@ -6160,13 +6160,13 @@ fn process_child_types_come_only_by_use() {
 fn selects_debug_of_cells_and_handles_only_for_programs_that_name_them() {
     let picked = |source: &str| select(source, &crate::lexer::split(source).unwrap());
     // (a transmute holds its value in a ManuallyDrop and a program that formats takes `fmt`: neither is a reason for
-    // ManuallyDrop's Debug and its helper)
+    // ManuallyDrop's Debug or the cells' helper)
     let out = picked("struct S; impl std::fmt::Display for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"s\") } }\nfn main() { let x: u32 = unsafe { std::mem::transmute(1i32) }; println!(\"{} {}\", S, x); }");
-    assert!(!out.contains("struct __MdShow") && !out.contains("struct __DbgText") && !out.contains("Debug for ManuallyDrop"));
+    assert!(!out.contains("struct __DbgText") && !out.contains("Debug for ManuallyDrop"));
     let out = picked("use std::cell::OnceCell; fn main() { let c: OnceCell<u8> = OnceCell::new(); println!(\"{:?}\", c); }");
     assert!(out.contains("impl<T: Debug> Debug for OnceCell<T>") && out.contains("struct __DbgText"));
     let out = picked("use std::mem::ManuallyDrop; fn main() { println!(\"{:?}\", ManuallyDrop::new(7)); }");
-    assert!(out.contains("Debug for ManuallyDrop") && out.contains("struct __MdShow"));
+    assert!(out.contains("Debug for ManuallyDrop"));
     let out = picked("fn main() { let (tx, rx) = std::sync::mpsc::channel::<u8>(); println!(\"{:?} {:?}\", tx, rx); }");
     assert!(out.contains("Debug for __Sndr") && out.contains("Debug for __Rcvr__"));
 }

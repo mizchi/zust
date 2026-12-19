@@ -4,12 +4,12 @@ OnceCell(<uninit>)
 OnceCell(4)
 OnceLock(<uninit>)
 OnceLock("x")
-ManuallyDrop { value: MaybeDangling(7) }
+ManuallyDrop { value: 7 }
 UnsafeCell { .. }
 Sender { .. } Receiver { .. }
 JoinHandle { .. }
 Mutex { data: Some(2), poisoned: false, .. }
-S { m: Mutex { data: 1, poisoned: false, .. }, o: OnceCell(<uninit>), d: ManuallyDrop { value: MaybeDangling("q") } }
+S { m: Mutex { data: 1, poisoned: false, .. }, o: OnceCell(<uninit>), d: ManuallyDrop { value: "q" } }
 Mutex {
     data: 3,
     poisoned: false,
@@ -19,7 +19,5 @@ Mutex {
 OnceCell(
     9,
 ) ManuallyDrop {
-    value: MaybeDangling(
-        1,
-    ),
+    value: 1,
 }
