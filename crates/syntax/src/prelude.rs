@@ -4994,6 +4994,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
+    // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
+    // the prelude holds it: an impl of Default of the prelude's own needs it)
+    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default;
+    let default_decl = cmp_impl || default_exc;
     let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
     for &(tr, method) in crate::prelude_names::VALUE_OPERATOR_METHODS {
@@ -5256,6 +5260,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Whether a program names an entry kind or refers to its `key` method. These checks run once for a program
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
+    let mut fmt_text: [Option<bool>; 7] = [None; 7];
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5455,6 +5460,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if !by_more_than_name(i) && !hint_declaration && !name.as_deref().is_some_and(|n| need.contains(n)) {
                 continue;
             }
+            // (nor is an impl's member whose owner the program does not use, whatever the gates below say: asked next,
+            // as many members of common names (`fmt`, `eq`, `default`) belong to types few programs use)
+            if let ItemKind::ImplMember(h) = it.kind && owner(h as usize).is_some_and(|o| !need.contains(o)) {
+                continue;
+            }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,
             // `alloc::alloc(layout)` and the rest, which take a Layout, only with `Layout` written. Here, as the name can
             // come from another prelude item too: HashMap's own `alloc`)
@@ -5496,7 +5506,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 if !cmp_impl && is_cmp_trait(h as usize)
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
-                    && !(name.as_deref() == Some("default") && (refcell_default || random_state_default || rc_default || repeat_n_default || need.contains("__range_default")))
+                    && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
                 {
                     continue;
                 }
@@ -5634,6 +5644,33 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     }
                     if o == "RandomState" && name.as_deref() == Some("default") && !random_state_default {
                         continue;
+                    }
+                    // (the Debug impls of std's cells, locks, handles and channels, and UnsafeCell's Default: only for a
+                    // program that names the type (or makes the handle or channel), not for every program whose prelude
+                    // holds one, as a transmute's ManuallyDrop or a thread's JoinHandle)
+                    if matches!(name.as_deref(), Some("fmt" | "default")) {
+                        let (k, words): (usize, &[&str]) = match o {
+                            "ManuallyDrop" => (0, &["ManuallyDrop"]),
+                            "Mutex" => (1, &["Mutex"]),
+                            "OnceLock" => (2, &["OnceLock"]),
+                            "OnceCell" => (3, &["OnceCell"]),
+                            "UnsafeCell" => (4, &["UnsafeCell"]),
+                            "JoinHandle" => (5, &["JoinHandle", "spawn"]),
+                            "__Sndr" | "__Rcvr__" => (6, &["channel", "Sender", "Receiver"]),
+                            _ => (usize::MAX, &[]),
+                        };
+                        let fmt_impl = name.as_deref() == Some("fmt") || o == "UnsafeCell";
+                        if k != usize::MAX && fmt_impl && !*fmt_text[k].get_or_insert_with(|| words.iter().any(|w| sc.has(w))) {
+                            continue;
+                        }
+                        // (and UnsafeCell's Default only with the trait's declaration, as RefCell's: a crate that names
+                        // UnsafeCell and never Default (heapless, regex), or names Default but impls none of the
+                        // comparison traits (crossbeam-utils, tokio), has no `trait Default` in its prelude)
+                        if o == "UnsafeCell" && name.as_deref() == Some("default")
+                            && !(need.contains("Default") && (default_decl || need.contains("__range_default")))
+                        {
+                            continue;
+                        }
                     }
                     // (Rc / Arc's Default impl only with the trait's declaration (rc_default): a `default` other prelude
                     // items name, HashMap's `with_hasher(__exr_default())`, does not bring the trait)
@@ -6116,6 +6153,22 @@ fn process_child_types_come_only_by_use() {
     }
     let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
     assert!(out.contains("fn __core_set_current_dir") && out.contains("fn __core_current_dir") && !out.contains("pub struct __Child "));
+}
+
+#[cfg(test)]
+#[test]
+fn selects_debug_of_cells_and_handles_only_for_programs_that_name_them() {
+    let picked = |source: &str| select(source, &crate::lexer::split(source).unwrap());
+    // (a transmute holds its value in a ManuallyDrop and a program that formats takes `fmt`: neither is a reason for
+    // ManuallyDrop's Debug or the cells' helper)
+    let out = picked("struct S; impl std::fmt::Display for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"s\") } }\nfn main() { let x: u32 = unsafe { std::mem::transmute(1i32) }; println!(\"{} {}\", S, x); }");
+    assert!(!out.contains("struct __DbgText") && !out.contains("Debug for ManuallyDrop"));
+    let out = picked("use std::cell::OnceCell; fn main() { let c: OnceCell<u8> = OnceCell::new(); println!(\"{:?}\", c); }");
+    assert!(out.contains("impl<T: Debug> Debug for OnceCell<T>") && out.contains("struct __DbgText"));
+    let out = picked("use std::mem::ManuallyDrop; fn main() { println!(\"{:?}\", ManuallyDrop::new(7)); }");
+    assert!(out.contains("Debug for ManuallyDrop"));
+    let out = picked("fn main() { let (tx, rx) = std::sync::mpsc::channel::<u8>(); println!(\"{:?} {:?}\", tx, rx); }");
+    assert!(out.contains("Debug for __Sndr") && out.contains("Debug for __Rcvr__"));
 }
 
 #[cfg(test)]

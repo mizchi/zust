@@ -3412,9 +3412,12 @@ impl Cx<'_> {
                             true => self.prog.structs[sid as usize].fields.iter().map(|f| f.0.clone()).collect(),
                             false => (0..self.prog.structs[sid as usize].fields.len()).map(|i| i.to_string()).collect(),
                         };
-                        // (the receiver first, as rustc evaluates it, so that it cannot name the state's binding;
-                        // each field through Hash, not through a method of its type's own that is named `hash`)
-                        let mut stmts = vec![let_stmt("__hv", rv), let_stmt("__hs", st.clone())];
+                        // (the receiver and the state in one tuple, the receiver first as rustc evaluates them, so that
+                        // neither can name the other's binding; each field through Hash, not through a method of its
+                        // type's own that is named `hash`)
+                        let bind = |n: &str| Pat::Ident(false, false, n.to_string(), None);
+                        let both = Expr::Tuple(vec![rv, st.clone()]);
+                        let mut stmts = vec![Stmt::Let(Pat::Tuple(vec![bind("__hv"), bind("__hs")]), None, Some(both), None, Default::default())];
                         let hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
                         for n in names {
                             let f = Expr::Ref(false, Box::new(paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()))));
