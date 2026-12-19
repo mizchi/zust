@@ -12,6 +12,12 @@ impl Deref for Payload {
 
 struct Decoded(usize);
 
+impl Decoded {
+    fn try_from(payload: Payload) -> Result<Self, ()> {
+        Ok(Self(200 + payload.len()))
+    }
+}
+
 impl TryFrom<Payload> for Decoded {
     type Error = ();
 
@@ -40,6 +46,23 @@ fn decode_with_question_mark(payload: Payload) -> Result<Decoded, ()> {
     Ok(decoded)
 }
 
+struct Plain(u8);
+struct PlainDecoded(u8);
+
+impl PlainDecoded {
+    fn try_from(value: Plain) -> Result<Self, ()> {
+        Ok(Self(value.0 + 100))
+    }
+}
+
+impl TryFrom<Plain> for PlainDecoded {
+    type Error = ();
+
+    fn try_from(value: Plain) -> Result<Self, Self::Error> {
+        Ok(Self(value.0))
+    }
+}
+
 fn main() {
     let payload = Payload(vec![1, 2, 3]);
     let view: &[u8] = &payload;
@@ -47,4 +70,8 @@ fn main() {
     println!("{} {}", borrowed.0, decode(payload).unwrap().0);
     println!("{}", decode_with_question_mark(Payload(vec![0])).unwrap().0);
     println!("{}", decode(Payload(Vec::new())).is_err());
+    println!("{}", Decoded::try_from(Payload(vec![1, 2, 3])).unwrap().0);
+
+    let plain: Result<PlainDecoded, ()> = Plain(7).try_into();
+    println!("{} {}", plain.unwrap().0, PlainDecoded::try_from(Plain(7)).unwrap().0);
 }

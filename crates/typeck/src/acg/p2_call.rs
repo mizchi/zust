@@ -2734,7 +2734,10 @@ impl Cx<'_> {
                         && let Some((id, result, _)) = self.prog.std_try_into_via_try_from(receiver_ty, destination)
                     {
                         self.try_into_hint = None;
-                        return self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                        let overload = self.keep_overload.replace(Some(id));
+                        let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                        self.keep_overload.set(overload);
+                        return converted;
                     }
                 }
                 if let Some(did) = self.prog.method(sid, "deref") {
@@ -4064,7 +4067,10 @@ impl Cx<'_> {
                 if let Some(destination) = destination
                     && let Some((id, result, _)) = self.prog.std_try_into_via_try_from(source, destination)
                 {
-                    return self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                    let overload = self.keep_overload.replace(Some(id));
+                    let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                    self.keep_overload.set(overload);
+                    return converted;
                 }
             }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)
