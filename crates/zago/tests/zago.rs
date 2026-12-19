@@ -407,6 +407,46 @@ fn path_workspace() {
     assert!(err.contains("fresh") && !err.contains("fns compiled") && !err.contains("link "), "a no-op build did work:\n{err}");
 }
 
+#[test]
+fn futures_executor_returns_tokio_lock_guards() {
+    let project = Scratch::new("futures-executor-tokio-rwlock");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-rwlock-probe"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["sync"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use tokio::sync::RwLock;
+
+fn main() {
+    let lock = RwLock::new(5u32);
+    let reader = block_on(lock.read());
+    println!("{}", *reader);
+    drop(reader);
+
+    let mut writer = block_on(lock.write());
+    *writer += 1;
+    println!("{}", *writer);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, expected, err) = cargo(&["run", "--quiet"], &manifest, &cargo_target);
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "5\n6\n");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "zago run: {err}");
+    assert_eq!(actual, expected);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
