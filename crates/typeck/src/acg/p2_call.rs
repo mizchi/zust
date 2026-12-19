@@ -5089,9 +5089,8 @@ impl Cx<'_> {
                     }
                 }
             };
-            // (a type parameter's placeholder: the method its bounds' traits declare, called with the trait's signature
-            // (its instance is not compiled: zustc check's last round follows closures only))
-            if let Some(id) = self.placeholder_method(sid, &name) {
+            // A bound's method must accept the receiver at this step, including any required pin.
+            if let Some(id) = self.placeholder_method(sid, &name).filter(|&id| fits_pin(id, sid)) {
                 break (a, o, sid, id);
             }
             if let Some((target, method)) = pin_target_method && sid == target {
