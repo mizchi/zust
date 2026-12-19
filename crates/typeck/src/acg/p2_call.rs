@@ -2718,6 +2718,28 @@ impl Cx<'_> {
                         return self.call_fn(id, None, &[recv], None, Some(target), msp.start);
                     }
                 }
+                // An applicable by-value TryInto conversion is found before Deref's target.
+                if method == "try_into" && gargs.is_empty() && margs.is_empty()
+                    && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+                    && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
+                {
+                    let result = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+                    let destination = match result {
+                        Some(Ty::Struct(rs)) if self.prog.struct_index.get("Result") == Some(&self.prog.base_of(rs)) => {
+                            self.prog.structs[rs as usize].args.first().copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(destination) = destination.or(self.try_into_hint)
+                        && let Some((id, result, _)) = self.prog.std_try_into_via_try_from(receiver_ty, destination)
+                    {
+                        self.try_into_hint = None;
+                        let overload = self.keep_overload.replace(Some(id));
+                        let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                        self.keep_overload.set(overload);
+                        return converted;
+                    }
+                }
                 if let Some(did) = self.prog.method(sid, "deref") {
                     let target = match self.prog.sigs[did as usize].ret {
                         Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
@@ -4045,7 +4067,10 @@ impl Cx<'_> {
                 if let Some(destination) = destination
                     && let Some((id, result, _)) = self.prog.std_try_into_via_try_from(source, destination)
                 {
-                    return self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                    let overload = self.keep_overload.replace(Some(id));
+                    let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                    self.keep_overload.set(overload);
+                    return converted;
                 }
             }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)
