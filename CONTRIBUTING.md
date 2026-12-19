@@ -327,6 +327,13 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   builds without the crate-local ThinLTO (`CARGO_PROFILE_RELEASE_LTO=off`: the workspace builds in ~2/3 of the time)
   and installs valgrind from cached packages while it builds. The size budget depends on the linker, so CI installs wild 0.11.0 and measures with
   `ZUSTC_BENCH_LINKER=wild` (`bench/budget.txt` also holds wild sizes).
+  What is likely to fail runs first. In a pull request, the step "Test first what is likely to fail" runs, right after
+  the build, the tests of the half that failed in the pull request's last run and the tests the change edits (a test
+  fn with a changed line; `scripts/ci_test_order.py` chooses them, the Actions cache keeps each run's failures). A
+  failure there shows a minute after the build, where the job ends 6 to 8 minutes later: watch the job's steps
+  (`gh api repos/OWNER/REPO/actions/runs/RUN/jobs`). Those tests run again in the half's whole run, which decides as
+  before. The first half runs the tests/ui check before its test run: after the tests, it is the check that failed
+  most often.
 - `.github/workflows/kpi.yml` runs on every push to a pull request. It measures the head and the merge base with
   `bench/kpi_track.py --dry-run --only <sections>` (a zust-analyzer session included), in three parts on runners side
   by side, the base's beside the head's: gen5000; traits, crates and patterns; the LSP session; `rw-errors`;

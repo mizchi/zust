@@ -24,6 +24,13 @@ jobs:
     # each half gets half of it. On one runner the tests took ~10 of the job's ~18 minutes, more than the build, and the
     # longest of them (cranelift_backend_matches_minclif, 7.5 minutes beside the others) ended the run alone. The
     # tests/ui and AArch64 checks were jobs of their own that built zustc again: here they use the build of their half)
+    #
+    # (what is likely to fail runs first, so that a failure shows minutes before the job ends: in a pull request, the
+    # tests of the half that failed in its last run and those the change edits run in a step of their own right after
+    # the build (scripts/ci_test_order.py), and the first half's tests/ui check comes before its test run: it failed
+    # most often after the tests (in 78 jobs of pull requests from 2026-11-20 to 2026-12-19, the tests in 196). The
+    # tests of the first step run again in the half's whole run, which decides as it did before: the first step only
+    # shows early)
     name: test (${{ matrix.part }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -38,6 +45,9 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # (the merge commit's first parent too, main: what the pull request changes is the diff from it)
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
@@ -70,6 +80,23 @@ jobs:
           # (the "Wait for valgrind" step waits for it: the build does not need valgrind. Nothing of the step's stdout or
           # stderr stays open in the background, or the runner waits for it before the next step)
           { scripts/ci_install_valgrind.sh >~/valgrind-install.log 2>&1 </dev/null && echo 0 || echo 1; } >~/valgrind-install.done 2>/dev/null &
+      # (the tests that failed in this pull request's last run, each half's: kept by the step "Keep the failures" at the
+      # end, in the Actions cache of the pull request. A test can move to the other half when tests are added, so each
+      # half reads both)
+      - name: The last run's failures (half 1)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ci-test-failures/p1.txt
+          key: ci-test-failures-${{ github.ref }}-p1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-test-failures-${{ github.ref }}-p1-
+      - name: The last run's failures (half 2)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ci-test-failures/p2.txt
+          key: ci-test-failures-${{ github.ref }}-p2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-test-failures-${{ github.ref }}-p2-
       # (the workspace and the test binaries in one cargo run: the test binaries build beside the longest crate of the
       # workspace (zust-sema), and the test run builds nothing. 4m31s on 4 cores, where a build and then the test run's
       # own build took 5m22s. The same bins as a build of the workspace alone, with the features the tests build them with)
@@ -77,16 +104,49 @@ jobs:
         id: build
         run: cargo build --release --workspace --bins --tests
       - name: Wait for valgrind
+        id: valgrind
         run: |
           while [ ! -s ~/valgrind-install.done ]; do sleep 1; done
           cat ~/valgrind-install.log
           [ "$(cat ~/valgrind-install.done)" = 0 ] || { echo "valgrind's install failed"; exit 1; }
           valgrind --version
+      # (the tests of this half likely to fail, in a step of their own: the last run's failures and the tests the change
+      # edits, as scripts/ci_test_order.py chooses them from the half's list. A failure here shows a minute after the
+      # build; the whole run below runs these tests again and decides)
+      - name: Test first what is likely to fail
+        id: first
+        if: >-
+          github.event_name == 'pull_request' && !cancelled() && steps.build.outcome == 'success' &&
+          steps.valgrind.outcome == 'success'
+        run: |
+          set -o pipefail
+          cargo nextest list --release --workspace --profile ci --partition slice:${{ matrix.part }}/2 --message-format oneline >~/tests.txt
+          python3 scripts/ci_test_order.py first --list ~/tests.txt --base HEAD^1 \
+            --prev ~/ci-test-failures/p1.txt --prev ~/ci-test-failures/p2.txt --out ~/first-tests.filter
+          if [ -s ~/first-tests.filter ]; then
+            cargo nextest run --release --workspace --profile ci -E "$(cat ~/first-tests.filter)" 2>&1 | tee ~/nextest-first.log
+          fi
+      # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes. It needs zustc
+      # alone, as when it was a job of its own: if the build of the workspace failed, zustc is built by itself for it)
+      - name: Build zustc alone (the workspace's build failed)
+        id: zustc
+        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'failure'
+        run: cargo build --release --bin zustc
+      - name: Fetch rust-lang/rust tests/ui
+        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
+        run: python3 bench/rust_ui.py --fetch
+      - name: Run tests/ui against the baseline
+        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
+        run: python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check
       # (nextest runs the test binaries side by side too, where cargo test runs them one after another: 71s -> 50s
       # on 4 cores. `cargo test` runs the same tests. .config/nextest.toml has the ci profile. Each half lists every
-      # test and runs every other one: the two halves together run them all)
+      # test and runs every other one: the two halves together run them all. Its output is kept for the step "Keep the
+      # failures")
       - name: Test (half ${{ matrix.part }} of 2)
-        run: cargo nextest run --release --workspace --profile ci --partition slice:${{ matrix.part }}/2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.valgrind.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo nextest run --release --workspace --profile ci --partition slice:${{ matrix.part }}/2 2>&1 | tee ~/nextest.log
 
       # The first half's checks. (Each one runs once the build is there, whatever the test run and the checks before it
       # found, as when they were jobs of their own)
@@ -113,18 +173,6 @@ jobs:
       - name: Implementation against the models
         if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'success'
         run: cargo test --release --manifest-path formal/connect/Cargo.toml
-      # (rustc's own tests/ui: fail if a test zustc passed (bench/rust_ui_passing.txt) no longer passes. It needs zustc
-      # alone, as when it was a job of its own: if the build of the workspace failed, zustc is built by itself for it)
-      - name: Build zustc alone (the workspace's build failed)
-        id: zustc
-        if: matrix.part == 1 && !cancelled() && steps.build.outcome == 'failure'
-        run: cargo build --release --bin zustc
-      - name: Fetch rust-lang/rust tests/ui
-        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
-        run: python3 bench/rust_ui.py --fetch
-      - name: Run tests/ui against the baseline
-        if: matrix.part == 1 && !cancelled() && (steps.build.outcome == 'success' || steps.zustc.outcome == 'success')
-        run: python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check
 
       # The second half's checks: `--target aarch64-unknown-linux-gnu`, the example programs built for AArch64 run under
       # qemu as tests/expected says (tests/compare_aarch64.sh), and tests/aarch64.rs with its tools. Optional while the
@@ -159,6 +207,24 @@ jobs:
         if: matrix.part == 2 && !cancelled() && steps.build.outcome == 'success' && (steps.qemu.outcome != 'success' || steps.aarch64-tests.outcome != 'success' || steps.aarch64-examples.outcome != 'success')
         run: |
           echo "::warning title=AArch64 (optional)::AArch64 under qemu failed (qemu ${{ steps.qemu.outcome }}, tests/aarch64.rs ${{ steps.aarch64-tests.outcome }}, examples ${{ steps.aarch64-examples.outcome }}): see those steps"
+
+      # (the order script's own tests: what it reads of nextest's output, of a diff and of .config/nextest.toml)
+      - name: The tests of scripts/ci_test_order.py
+        if: matrix.part == 1 && !cancelled()
+        run: python3 -m unittest discover -s scripts -p 'test_ci_test_order.py'
+      # (this half's failures, for the next run's first step: those of this run, and the last run's that this one did
+      # not get to. Also when the run is cancelled, as a new push cancels it, so that what it did not run stays)
+      - name: Keep the failures
+        if: always() && github.event_name == 'pull_request' && steps.build.outcome == 'success'
+        run: |
+          python3 scripts/ci_test_order.py record --list ~/tests.txt --prev ~/ci-test-failures/p${{ matrix.part }}.txt \
+            --log ~/nextest-first.log --log ~/nextest.log --out ~/ci-test-failures/p${{ matrix.part }}.txt
+      - name: Save the failures
+        if: always() && github.event_name == 'pull_request' && steps.build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ci-test-failures/p${{ matrix.part }}.txt
+          key: ci-test-failures-${{ github.ref }}-p${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   docs:
     # (英語の文書と日本語訳: 組がそろっているか・記録した jev-lint の判定が今の文書のものか。API キーは要らない)

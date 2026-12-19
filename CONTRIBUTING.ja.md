@@ -317,6 +317,13 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   クレート内の ThinLTO なしでビルドし (`CARGO_PROFILE_RELEASE_LTO=off`: ワークスペースのビルドが
   2/3 ほどの時間になる)、ビルドの間に、キャッシュしたパッケージから valgrind を入れる。サイズ予算はリンカで変わるので、CI は wild 0.11.0 を入れて `ZUSTC_BENCH_LINKER=wild` で測る
   (`bench/budget.txt` も wild の大きさ)。
+  落ちそうなものから先に走らせる。pull request では、ビルドのすぐ後のステップ "Test first what is likely to fail" が、
+  その半分のテストのうち、pull request の前の実行で落ちたものと、変更が書き換えたテスト (変わった行のあるテスト関数。
+  `scripts/ci_test_order.py` が選び、各実行で落ちたものは Actions のキャッシュに残す) を走らせる。そこでの失敗は
+  ビルドの 1 分ほど後に見え、ジョブが終わるのはその 6〜8 分後になる: ジョブのステップを見る
+  (`gh api repos/OWNER/REPO/actions/runs/RUN/jobs`)。それらのテストは半分の全体の実行でもう一度走り、合否はそちらで
+  決まる (これまでどおり)。1 つ目の半分は、tests/ui の比較をテストの実行の前に走らせる: テストの次によく落ちる
+  チェックだから。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
   `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 3 つに分けて、並んだ
   ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション、
