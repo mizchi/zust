@@ -16479,9 +16479,6 @@ impl Display for AccessError {
     }
 }
 
-// (the name thread_local!'s expansion uses: a program's own `AccessError` renames the prelude's, not this)
-pub type __TlsAccessError = AccessError;
-
 pub fn __exr_access_error() -> AccessError {
     AccessError { __ae: 0 }
 }
@@ -21098,20 +21095,82 @@ impl TryFrom<u64> for NonZeroU64 {
     }
 }
 
-/// `std::thread::LocalKey` as a type (`&'static LocalKey<T>` in a struct, `.with(|v| ..)` on it): the value comes from
-/// a function. A `thread_local!` is not one yet: each has a key type of its own (lexer::expand_thread_local)
+/// A key looks up its value on the calling thread.
 pub struct LocalKey<T: 'static> {
-    pub __get: fn() -> &'static T,
+    __get: fn(Option<&mut Option<T>>) -> *const T,
 }
 
+// The function pointer is shared. Values are accessed only on the calling thread.
+unsafe impl<T: 'static> Sync for LocalKey<T> {}
+
 impl<T: 'static> LocalKey<T> {
-    pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
-        f((self.__get)())
+    /// A setter supplies a value the getter may take to initialize an empty slot.
+    ///
+    /// # Safety
+    ///
+    /// The getter must return null or a pointer valid for shared access until the calling thread destroys the value.
+    pub const unsafe fn __new(get: fn(Option<&mut Option<T>>) -> *const T) -> Self {
+        LocalKey { __get: get }
     }
-    /// (std's Err, `AccessError`, not `()`: tokio's `self.inner.try_with(..)??` in `LocalKey::scope_inner` converts it
-    /// with `From<AccessError>`, #743)
+
+    pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        let value = (self.__get)(None);
+        if value.is_null() {
+            __exr_tls_destroyed();
+        }
+        unsafe { f(&*value) }
+    }
+
     pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, AccessError> {
-        Ok(f((self.__get)()))
+        let value = (self.__get)(None);
+        if value.is_null() {
+            return Err(__exr_access_error());
+        }
+        unsafe { Ok(f(&*value)) }
+    }
+
+    fn __set<F: FnOnce(&T, T)>(&'static self, value: T, replace: F) {
+        let mut init = Some(value);
+        let ptr = (self.__get)(Some(&mut init));
+        if ptr.is_null() {
+            __exr_tls_destroyed();
+        }
+        if let Some(value) = init {
+            unsafe { replace(&*ptr, value); }
+        }
+    }
+}
+
+impl<T: 'static> LocalKey<Cell<T>> {
+    pub fn get(&'static self) -> T where T: Copy {
+        self.with(|cell| cell.get())
+    }
+    pub fn set(&'static self, value: T) {
+        self.__set(Cell::new(value), |cell, value| drop(cell.replace(value.into_inner())));
+    }
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+}
+
+impl<T: 'static> LocalKey<RefCell<T>> {
+    pub fn set(&'static self, value: T) {
+        self.__set(RefCell::new(value), |cell, value| drop(cell.replace(value.into_inner())));
+    }
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|cell| cell.replace(value))
+    }
+    pub fn with_borrow<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        self.with(|cell| f(&*cell.borrow()))
+    }
+    pub fn with_borrow_mut<R, F: FnOnce(&mut T) -> R>(&'static self, f: F) -> R {
+        self.with(|cell| f(&mut *cell.borrow_mut()))
     }
 }
 

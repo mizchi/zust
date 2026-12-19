@@ -5086,9 +5086,8 @@ impl Cx<'_> {
                     }
                 }
             };
-            // (a type parameter's placeholder: the method its bounds' traits declare, called with the trait's signature
-            // (its instance is not compiled: zustc check's last round follows closures only))
-            if let Some(id) = self.placeholder_method(sid, &name) {
+            // A bound's method must accept the receiver at this step, including any required pin.
+            if let Some(id) = self.placeholder_method(sid, &name).filter(|&id| fits_pin(id, sid)) {
                 break (a, o, sid, id);
             }
             if let Some((target, method)) = pin_target_method && sid == target {
@@ -6691,7 +6690,7 @@ impl Cx<'_> {
             && crate::ast_closure::moves_capture_places(closure, std::slice::from_ref(name), &|expr, names, _| {
                 !names.is_empty() && self.call_moves_capture(expr, name)
             })
-            || self.prog.capture_moves_by_value(closure, name, ty)
+            || self.prog.capture_moves_by_value(closure, name, ty, self.edition())
     }
 
     /// std's `AsMut<str>` of `recv.as_mut()`: `recv.as_mut_str()` of a String, `&mut *recv` of a str (through `&mut`
@@ -7197,6 +7196,15 @@ impl Cx<'_> {
             base = next;
         }
         false
+    }
+
+    /// An explicit Borrow target belongs to the trait call's actual Self type.
+    pub(super) fn borrow_std_ufcs(&self, recv: &Expr, target: Ty) -> Option<(Expr, Ty)> {
+        let receiver @ Ty::Ref(_, source) = self.peek(recv)? else { return None };
+        if *source != target && !crate::traits::standard_borrows(self.prog, *source, target) {
+            return None;
+        }
+        self.borrow_as(recv, receiver, self.strip_refs(receiver), target)
     }
 
     /// recv (of type t, base what its references reach) as a `&q` by one of std's Borrow impls (borrow_rewrite)
@@ -17476,7 +17484,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to, as `iter::Empty<T>` is
                     // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
-                    ("__IterEmpty", _) => false,
+                    ("__IterEmpty" | "LocalKey" | "__p_LocalKey", _) => false,
                     ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,
@@ -18006,7 +18014,7 @@ impl Cx<'_> {
             let site = crate::ast_closure::move_site_by(c, &caps, &by).or_else(|| {
                 let Expr::Closure(_, _, _, body, _) = c else { return None };
                 let mut site = None;
-                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m), &mut site);
+                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
                 site
             });
             if let Some((n, at)) = site {
