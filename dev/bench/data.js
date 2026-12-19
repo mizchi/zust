@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797711809855,
+  "lastUpdate": 1797711818870,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -343756,6 +343756,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 419.73,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c7ba98adc24e5e12af867616b78942f0290e5419",
+          "message": "Self-host bundle: inline nested and #[path] modules, add the missing modules, stand-ins for memchr and unicode_ident (#2273)\n\n* Self-host bundle: inline nested and #[path] modules, add the missing modules, stand-ins for memchr and unicode_ident\n\ntests/selfhost/build_compiler.py had fallen behind the sources: the bundle it\nwrote failed at once on `#[path = \"lexer_penc.rs\"] mod penc_impl;`, which it\ndid not inline. Now it:\n\n- inlines every `mod x;` and `#[path = \"..\"] mod x;` recursively, from where\n  rustc reads it, so nested modules cannot fall behind again;\n- adds the 10 top-level modules the sources name and the list lacked (fsw,\n  penc, prep_spec, newlines, target, macro_text, lit, prelude_names, store,\n  const_pointer);\n- replaces memchr and unicode_ident with stand-ins\n  (tests/selfhost/mini_memchr.rs, mini_unicode_ident.rs), rewriting the bare\n  paths to them (and proc_macro2) to `crate::`;\n- fills the proc_macro2 stub's gaps (Span::end, set_span, Literal::string /\n  byte_string / c_string, FromStr for TokenStream and Literal, LexError::span);\n- gives the bundle's main `--keep-obj`, which tests/selfhost_compiler.sh needs\n  to compare the stages' objects.\n\nrustc builds the bundle again (about 278k lines). Stage 1 still stops at the\nfalse E0434 on a bare `None` in a nested fn (#686); TODO.md says so.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Stop false E0434s where flattening renames a fn's head\n\nTwo modules with a type of the same name make the flattened source write\n`fn f(p: &P)` as `fn f(p: &a__P)`, and two nested fns of one name make one\n`fn inner__h0`. first_env_capture finds an item's head in its line as\nwritten, so those heads were not found, and it fell back to all of the\nouter fn's `let`s (locals_of), unscoped and with capitalized names. That\ngave false E0434s:\n\n- `let None = o else { .. }` counted `None` as a local, so a nested fn's\n  `None` was a capture (the self-host bundle stops at\n  const_argument_types.rs:274 on it).\n- a sibling block's `let drop` counted as in scope at the nested fn.\n\n- let_bindings reads a bare capitalized name in a `let .. else` as a path,\n  as pat_idents does: a refutable pattern binds no `None`. Without `else`,\n  `let T0 = ..` still binds `T0` (serde's tuple impls).\n- orig_at, when the head is not in the line, finds the item by its keyword\n  and name (a hoisted `__hN` suffix dropped), when the line has one such\n  item, so the block-scoped `let`s are read for it.\n\ntests/check.rs (e0434_with_renamed_heads) and\ntests/probe/e0434_renamed_heads.rs cover both, with the real captures\nunder renamed heads that are still E0434s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* tests/expected: the e0434_renamed_heads probe's output (rustc's)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Resolve nested module files in the self-host bundle\n\n* Resolve pattern values and streamline nested function capture checks\n\n* Reuse original source tokens in capture validation\n\n* Preserve lexical scope in nested capture and binding checks\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T05:04:04+09:00",
+          "tree_id": "fd052aef5d6b964a60220e866e8eefc6f8976ae5",
+          "url": "https://github.com/mizchi/zust/commit/c7ba98adc24e5e12af867616b78942f0290e5419"
+        },
+        "date": 1797711817506,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.567,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.211,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.201,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 63.604,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 14.928,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 3.104,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 23.387,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 683.368,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 418.242,
             "unit": "MiB"
           }
         ]
