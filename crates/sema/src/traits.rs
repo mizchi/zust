@@ -104,6 +104,8 @@ pub struct Clause {
     /// the regions of the impl's head, where it names some (Summary::impl_head): a goal that selects the impl
     /// relates its own to them (regionck's trait obligations)
     pub head: Option<Box<crate::types::RHeadSyn>>,
+    /// The head's self slots belong directly to the nominal type, without a type alias.
+    pub direct_self_regions: bool,
     /// bit i when the impl's parameter i is declared `?Sized` (the rest are implicitly Sized)
     pub maybe_unsized: u64,
 }
@@ -178,6 +180,8 @@ pub struct TraitDb {
     /// fn pointer type, or one of its where clauses is of such a trait (regionck's trait obligations look only at
     /// bounds of these)
     pub lt_traits: crate::fxhash::FxSet<String>,
+    /// User traits with lifetime parameters whose declaration adds no type-outlives or compound predicates.
+    pub lt_traits_without_type_predicates: FxSet<String>,
     /// An impl's trait arguments carry region information used by trait-object coercions.
     pub has_trait_arg_regions: bool,
     /// the program's traits an impl of which asks 'static of a type parameter, from a where clause under a binder on
@@ -868,6 +872,13 @@ impl TraitDb {
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
+                if s.where_types.is_empty()
+                    && s.hdr_regions.as_deref().is_some_and(|header| {
+                        !header.lts.is_empty() && header.ty_outlives.is_empty()
+                    })
+                {
+                    db.lt_traits_without_type_predicates.insert(tr.clone());
+                }
             }
             for (key, values) in &s.trait_generics {
                 match (key.as_str(), values.as_slice()) {
@@ -1060,8 +1071,14 @@ impl TraitDb {
                 .filter(|(_, g)| s.adt_unsized.iter().any(|u| u == *g))
                 .fold(0u64, |bits, (i, _)| bits | 1 << i);
             // Layout proofs also require the where predicates on projected types.
+            let direct_self_regions = head.is_some() && match (self_ty, s.impl_self_ty.as_ref()) {
+                (Some(Ty::Struct(id)), Some(TySyn::Named(name) | TySyn::App(name, _))) => {
+                    p.structs[p.base_of(id) as usize].name == *name && !p.aliases.contains_key(name)
+                }
+                _ => false,
+            };
             let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose,
-                where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, maybe_unsized };
+                where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, direct_self_regions, maybe_unsized };
             if let Some(static_parameters) = future_static {
                 // These clauses are used only to normalize the shape of Future::Output.
                 // The normalization path proves the standard output equality it reads.
