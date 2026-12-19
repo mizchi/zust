@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797644691398,
+  "lastUpdate": 1797644700906,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -546985,6 +546985,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c0cb10097db99b15a1699678e8687665921f94d4"
         },
         "date": 1797642965766,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f8285ce27a34c13cd63cbee7d239d1cb0167c2d5",
+          "message": "Keep short method borrows out of closure results (#2162)\n\n* Keep short method borrows out of closure results\n\n* Record expected output for the regression example",
+          "timestamp": "2026-12-19T10:14:40+09:00",
+          "tree_id": "3249b8d0dce7ccdc917e3e5614143d08cd8277d9",
+          "url": "https://github.com/mizchi/zust/commit/f8285ce27a34c13cd63cbee7d239d1cb0167c2d5"
+        },
+        "date": 1797644699396,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
