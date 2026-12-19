@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797687537048,
+  "lastUpdate": 1797687544533,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -554776,6 +554776,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7cd546b28c5aa2dd8ad724a24ea56617c95cf4b1"
         },
         "date": 1797685401470,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "afd995bed6c39240ab1a2e2dd78402013c90bf7f",
+          "message": "Provide real LocalKey values for thread_local! (#2156)\n\n* Provide real LocalKey values for thread_local\n\n* Keep thread-local initializer names in their original scope\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T22:21:25+09:00",
+          "tree_id": "741014f70da9ebca78e7e6a1593928394fc3dc46",
+          "url": "https://github.com/mizchi/zust/commit/afd995bed6c39240ab1a2e2dd78402013c90bf7f"
+        },
+        "date": 1797687543532,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
