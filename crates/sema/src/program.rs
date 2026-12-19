@@ -2107,11 +2107,14 @@ fn bound_projection_owner(
     owner
 }
 
-/// Keep a positional supertrait's arguments on an inherited projection.
+/// Keep the supertrait that declares an inherited projection and its arguments.
 fn inherited_trait_projection(p: &Program, trait_name: &str, bound: &str, self_ty: &TySyn, name: &str) -> Option<TySyn> {
     let (owner, arguments) = bound_projection_owner(p, self_ty, bound, name)?;
-    if owner == trait_name || arguments.is_empty() {
+    if owner == trait_name {
         return None;
+    }
+    if arguments.is_empty() {
+        return Some(TySyn::Assoc(Box::new(self_ty.clone()), format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC)));
     }
     let parts = std::iter::once(self_ty.clone()).chain(arguments).collect();
     Some(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX)))
@@ -5970,9 +5973,7 @@ impl Program {
                     let mut inherited_bound = None;
                     for name in names {
                         if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
-                            if !p.trait_super_args.is_empty()
-                                && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
-                            {
+                            if p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name) {
                                 let bound = inherited_bound.get_or_insert_with(|| {
                                     let params: Vec<_> = sums[header as usize].trait_generics.iter()
                                         .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
@@ -22574,6 +22575,19 @@ impl Program {
                 Ty::Param(HOLE) => None,
                 Ty::Param(i) if projection => Some(format!("<{PMARK}{i}_{}>", t.text)),
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
+                // An alias argument such as F::Output can still name a parameter.
+                // Preserve it until the object's enclosing type is instantiated.
+                Ty::Assoc(assoc) if !projection && matches!(assoc.base, Ty::Param(i) if i != HOLE) => {
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    if member.contains([':', '#']) || owner.is_some_and(|name| name.contains([':', '#', '<'])) {
+                        return None;
+                    }
+                    let base = self.dyn_src(assoc.base, "")?;
+                    Some(match owner {
+                        Some(owner) => format!("<{base} as {owner}>::{member}"),
+                        None => format!("<{base}>::{member}"),
+                    })
+                }
                 ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
                 _ if projection => None,
                 ty => self.dyn_src(ty, &t.text),
@@ -22581,7 +22595,7 @@ impl Program {
         })
     }
 
-    /// Normalize the marked receiver of an unqualified projection before substituting the rest of the object.
+    /// Normalize projections with marked receivers before substituting the rest of the object.
     fn subst_dyn_projections(&self, text: &str, args: &[Ty]) -> Option<String> {
         use crate::parse::TokKind;
         if !text.contains("> ::") && !text.contains(">::") {
@@ -22595,18 +22609,30 @@ impl Program {
         let mut output = String::new();
         let mut copied = 0;
         for (position, window) in tokens.windows(6).enumerate() {
-            let [open, base, close, first, second, member] = window else { continue };
-            if open.text != "<" || close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
-                || member.kind != TokKind::Ident || member.is_raw()
-                || tokens.get(position + 6).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
-            {
+            let [open, base, ..] = window else { continue };
+            if open.text != "<" {
                 continue;
             }
             let Some(receiver) = dyn_param_mark(&base.text).and_then(|(index, _)| args.get(index as usize)).copied() else { continue };
-            if self.has_param(receiver) {
+            let (owner, closing) = match &tokens[position + 2..] {
+                [keyword, owner, ..] if keyword.text == "as" && owner.kind == TokKind::Ident => (Some(owner.text.as_str()), position + 4),
+                _ => (None, position + 2),
+            };
+            let Some([close, first, second, member]) = tokens.get(closing..closing + 4) else { continue };
+            if close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
+                || member.kind != TokKind::Ident || member.is_raw()
+                || tokens.get(closing + 4).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
+                || self.has_param(receiver)
+            {
                 continue;
             }
-            let Some(ty) = self.assoc_of(receiver, &member.text).filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            let ty = match owner {
+                Some("Future") if member.text == "Output" && !self.user_traits.contains("Future") =>
+                    self.builtin_future_output(receiver).or_else(|| self.assoc_of(receiver, "#tr:Future:Output")),
+                Some(owner) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
+                None => self.assoc_of(receiver, &member.text),
+            };
+            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
             let Some(ty) = self.dyn_src(ty, "") else { continue };
             output.push_str(&text[copied..open.lo as usize]);
             output.push_str(&ty);
