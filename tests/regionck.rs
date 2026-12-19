@@ -24887,3 +24887,38 @@ fn part237_generic_callable_supertraits_and_fn_objects() {
         ("fn mk<T>(f: Box<dyn Fn() -> T>) -> T { f() }\nfn run() {\n    println!(\"{}\", mk(Box::new(|| 4i64)));\n}\n", None, None),
     ]);
 }
+
+#[test]
+fn part239_std_impls_of_deques_sets_cows_and_writers() {
+    // (std's impls that part 232 left out, of a VecDeque, two sets, a Cow<str>, an Rc / Arc of a slice and a writer by
+    // `&mut`, and an Option's iterator in `chain` and a sum into an Option, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (q1–q4: a VecDeque against a Vec, an array, a slice and a `&mut [u8]` (and a Vec against a `&mut [u8]`), std's
+        // impls; q5, q6: of elements no impl compares, E0277 at the comparison, a VecDeque's as two Vecs')
+        ("use std::collections::VecDeque;\nfn f(d: VecDeque<u8>, v: Vec<u8>) -> bool { d == v }\n", None, None),
+        ("use std::collections::VecDeque;\nfn f(d: VecDeque<u8>) -> bool { d == [1, 2] && d == &[3][..] && d == vec![4] }\n", None, None),
+        ("use std::collections::VecDeque;\nfn f(d: VecDeque<u8>, s: &mut [u8]) -> bool { d == s }\n", None, None),
+        ("fn f(v: Vec<u8>, s: &mut [u8]) -> bool { v == s }\n", None, None),
+        ("use std::collections::VecDeque;\nfn f(d: VecDeque<i32>, v: Vec<&str>) -> bool {\n    d == v\n}\n", Some((3, "can't compare `i32` with `&str`")), Some((3, "can't compare `i32` with `&str`"))),
+        ("fn f(v: Vec<i32>, w: Vec<&str>) -> bool {\n    v == w\n}\n", Some((2, "can't compare `i32` with `&str`")), Some((2, "can't compare `i32` with `&str`"))),
+        // (s1–s3: the set operators of two `&HashSet`s and `&BTreeSet`s, also held in names, and a BTreeSet's set methods;
+        // s4: of elements that are not Clone, std's bound; s5: of two sets by value, no impl)
+        ("use std::collections::HashSet;\nfn f(a: &HashSet<u8>, b: &HashSet<u8>) -> usize { (a & b).len() + (a | b).len() + (a - b).len() + (a ^ b).len() }\n", None, None),
+        ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> { (&(a & b) | &(a ^ b)).into_iter().collect() }\n", None, None),
+        ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<u8>, b: &BTreeSet<u8>) -> Vec<u8> { a.union(b).chain(a.intersection(b)).chain(a.difference(b)).chain(a.symmetric_difference(b)).copied().collect() }\n", None, None),
+        ("use std::collections::HashSet;\n#[derive(PartialEq, Eq, Hash)]\nstruct N(u8);\nfn f(a: HashSet<N>, b: HashSet<N>) -> usize {\n    (&a & &b).len()\n}\n", Some((5, "the trait bound `N: Clone` is not satisfied")), Some((5, "the trait bound `N: Clone` is not satisfied"))),
+        ("use std::collections::BTreeSet;\nfn f(a: BTreeSet<u8>, b: BTreeSet<u8>) -> BTreeSet<u8> {\n    a & b\n}\n", Some((3, "unsupported operator for `BTreeSet<u8>`")), Some((3, "unsupported operator for `BTreeSet<u8>`"))),
+        // (w1, w2: `+` and `+=` of a Cow<str> with a `&str` or another Cow, and a number, no impl)
+        ("use std::borrow::Cow;\nfn f<'a>(c: Cow<'a, str>, d: Cow<'a, str>) -> Cow<'a, str> { let mut e = c + \"x\"; e += \"y\"; e += d; e }\n", None, None),
+        ("use std::borrow::Cow;\nfn f(c: Cow<str>) -> String {\n    let d = c + 5;\n    d.into_owned()\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        // (r1, r2: an Rc<[u8]> or an Arc<[String]> from an array, and of another element; i1: a `Vec::new()` given by
+        // `&mut` for a `W: Write`, a Vec<u8>; i2: `.chain(None)` and `.chain(Some(4))`; i3, i4: a sum or a product into the
+        // Option or the Result a `return` or a later assignment takes)
+        ("use std::rc::Rc;\nuse std::sync::Arc;\nfn f() -> (Rc<[u8]>, Arc<[String]>) { ([1, 2].into(), Arc::from([String::new()])) }\n", None, None),
+        ("use std::rc::Rc;\nfn f() -> Rc<[u8]> {\n    let a = [1u16, 2];\n    a.into()\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("use std::io::Write;\nfn put<W: Write>(mut w: W) { w.write_all(b\"x\").unwrap(); }\nfn f() -> Vec<u8> { let mut out = Vec::new(); put(&mut out); out }\n", None, None),
+        ("fn f(o: Option<u8>) -> Vec<u8> { o.into_iter().chain(None).chain(Some(4)).collect() }\n", None, None),
+        ("fn f(v: &[u32]) -> Option<u32> { return v.iter().map(|&x| x.checked_sub(1)).sum(); }\n", None, None),
+        ("fn f(v: &[&str]) -> Result<u64, std::num::ParseIntError> { let r; r = v.iter().map(|s| s.parse::<u64>()).product(); r }\n", None, None),
+    ]);
+}

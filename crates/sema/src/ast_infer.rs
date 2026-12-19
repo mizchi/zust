@@ -8862,7 +8862,25 @@ impl Inf<'_> {
                 }
                 _ => false,
             };
-            if own {
+            // (an Option whose item is open, `.chain(None)` or `.chain(Some(4))`: its iterator over that same item, the
+            // argument's own variable, so that Item = Self::Item gives the argument its type. A copy of the argument
+            // inferred again would leave the argument's own `None` with an open item, "type annotations needed")
+            let open_item = match self.shape[argument as usize] {
+                // (also an integer literal's, `Some(4)`, which resolve already reads as an i32)
+                Some(Shape::Adt(id, start, 1)) if open_option || Some(id) == opt_id && callee.is_some_and(|id| {
+                    self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+                        && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                }) && self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.std_items_from) => {
+                    self.adt_vars_of(start, 1).first().copied()
+                }
+                _ => None,
+            };
+            let opt_iter = self.prog.struct_index.get("OptIter").copied().filter(|&id| {
+                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            });
+            if let (Some(item), Some(opt_iter)) = (open_item, opt_iter) {
+                avs[0] = self.adt(opt_iter, vec![item]);
+            } else if own {
                 avs[0] = self.expr_kept(mcall(args[0].clone(), "into_iter", vec![]), false);
             } else if seq || syntactic_array {
                 let a = &args[0];

@@ -388,10 +388,12 @@ impl<'p> Solver<'p> {
                 }
                 _ => v,
             };
+            // (and a VecDeque's, which std compares with a Vec, a slice or an array as a Vec is: `d == [1, 2]` of a
+            // `d: VecDeque<u8>`, its literals u8)
             match s.shape[v as usize] {
                 Some(Shape::Arr(x, _)) | Some(Shape::Slc(x)) => Some(x),
-                Some(Shape::Adt(vb, st, 1)) if s.is_vec(vb) => Some(s.adt_args[st as usize]),
-                Some(Shape::Known(Ty::Struct(sid))) if s.is_vec(s.prog.base_of(sid)) => {
+                Some(Shape::Adt(vb, st, 1)) if s.is_vec(vb) || s.is_std_deque(vb) => Some(s.adt_args[st as usize]),
+                Some(Shape::Known(Ty::Struct(sid))) if s.is_vec(s.prog.base_of(sid)) || s.is_std_deque(s.prog.base_of(sid)) => {
                     s.prog.structs[sid as usize].args.first().map(|&t| s.known(t))
                 }
                 Some(Shape::Known(Ty::Array(e, _) | Ty::Slice(e))) => Some(s.known(*e)),
@@ -2768,6 +2770,12 @@ impl<'p> Solver<'p> {
         self.prog.struct_index.get("Vec") == Some(&base)
     }
 
+    /// Whether base is std's VecDeque (the prelude's, not a program's type of the name)
+    fn is_std_deque(&self, base: u32) -> bool {
+        self.prog.struct_index.get("VecDeque") == Some(&base)
+            && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+    }
+
     /// Option<t> の型変数
     pub fn option_of(&mut self, t: u32) -> u32 {
         match self.prog.struct_index.get("Option") {
@@ -3737,8 +3745,19 @@ impl<'p> Solver<'p> {
             return false;
         }
         let r = self.find(v);
-        let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let prog = self.prog;
+        // (`copy_all(src, &mut out)` of a `let mut out = Vec::new()` for a `W: Write`: std's `impl<W: Write + ?Sized>
+        // Write for &mut W` passes the bound on to what the reference points at, where `impl Write for Vec<u8>` is
+        // the one impl that fits)
+        if let Some(Shape::Ref(m, inner)) = self.shape[r as usize] {
+            let passes_on = prog.sigs.iter().any(|sig| {
+                sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr)
+                    && matches!(sig.self_ty, Some(Ty::Ref(mm, Ty::Param(_))) if mm == m)
+                    && matches!(&sig.generics[..], [(_, bounds)] if bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim() == tr))
+            });
+            return passes_on && self.hint_impl(inner, tr, depth + 1);
+        }
+        let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let callable_impl = prog.tdb.nominal_callable_impl(tr, |ty| match ty {
             Ty::Struct(sid) => prog.base_of(sid) == base && self.fits(r, ty, 0),
             Ty::Param(_) | Ty::Assoc(_) => true,

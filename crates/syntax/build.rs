@@ -378,6 +378,12 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
+        // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
+        ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),
+        // (std's `&a & &b`, `|`, `-` and `^` of two HashSets or BTreeSets: only for a program that writes one)
+        ["impl", "T", "Clone", ..]
+            if words.iter().any(|w| matches!(*w, "BitAnd" | "BitOr" | "Sub" | "BitXor"))
+                && matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"HashSet" | &"BTreeSet")) => Some("__set_ops"),
         ["impl", "__BoxPath"]
         | ["impl", "Deref" | "DerefMut" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__BoxPath"]
         | ["impl", "From", "__BoxPath", "for", "PathBuf"] => Some("__BoxPath"),

@@ -13299,7 +13299,15 @@ impl Cx<'_> {
                 Some(match (t, strip_paren(a)) {
                     (Ty::Ref(..), Expr::Ref(_, inner)) => mcall(paren((**inner).clone()), it, vec![]),
                     (Ty::Ref(..), _) => mcall(paren((*a).clone()), it, vec![]),
-                    _ => mcall(paren((*a).clone()), "into_iter", vec![]),
+                    _ => {
+                        // (the copy given the argument's own type, which a literal in it takes: `it.chain(Some(4))` of
+                        // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>)
+                        let receiver = paren((*a).clone());
+                        if is_opt && !self.prog.has_param(t) && let Expr::Paren(copy) = &receiver {
+                            self.lets.insert(&**copy as *const Expr as usize, t);
+                        }
+                        mcall(receiver, "into_iter", vec![])
+                    }
                 })
             })
             .collect();

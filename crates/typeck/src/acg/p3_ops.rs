@@ -1412,6 +1412,30 @@ impl Cx<'_> {
                 rt = pr;
             }
         }
+        // (two sequences whose elements no impl compares, `v == w` of a `Vec<i32>` and a `Vec<&str>` or a VecDeque and a
+        // Vec: std's impls ask `T: PartialEq<U>` of the elements, E0277 at the comparison. Of primitives and `&str`, two
+        // different ones never compare)
+        if matches!(op, "==" | "!=") && lt != rt && self.user_code {
+            let element = |this: &Self, t: Ty| -> Option<Ty> {
+                let t = if let Ty::Ref(_, i) = t { *i } else { t };
+                match t {
+                    Ty::Array(e, _) | Ty::Slice(e) => Some(*e),
+                    Ty::Struct(sid) => {
+                        let base = this.prog.base_of(sid);
+                        let std_seq = this.prog.struct_item.get(base as usize).is_some_and(|&item| item >= this.prog.prelude_from)
+                            && matches!(this.prog.structs[base as usize].name.as_str(), "Vec" | "VecDeque");
+                        std_seq.then(|| this.prog.structs[sid as usize].args.first().copied()).flatten()
+                    }
+                    _ => None,
+                }
+            };
+            let primitive = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Ref(false, Ty::Str));
+            if let (Some(x), Some(y)) = (element(self, lt), element(self, rt))
+                && x != y && primitive(x) && primitive(y)
+            {
+                return Err(self.at(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(x), self.prog.tn(y))));
+            }
+        }
         // Mixed-type `==` / `!=`: calls eq of a PartialEq impl for the right type (`impl PartialEq<[T; N]> for Vec<T>`)
         if matches!(op, "==" | "!=") && lt != rt {
             if let Some(e) = self.trait_eq(l, lt, r, rt, SP)? {
@@ -1678,6 +1702,13 @@ impl Cx<'_> {
                     let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
                         continue;
                     };
+                    // (a reference side of the impl's as written, shared or mut: `v == s` of an `s: &mut [u8]` is
+                    // std's `impl PartialEq<&mut [U]> for Vec<T>`'s, or its `[U]` one through the reference, not the
+                    // `&[U]` one, whose `eq` takes a `&&[U]`)
+                    let mutability_differs = |p: Ty, x: Ty| matches!((p, x), (Ty::Ref(pm, _), Ty::Ref(xm, _)) if pm != xm);
+                    if mutability_differs(*ps, xl) || mutability_differs(*pr, xr) {
+                        continue;
+                    }
                     let mut sol = vec![None; sig.generics.len()];
                     if !(self.prog.match_ty(*ps, xl, &mut sol) && self.prog.match_ty(*pr, xr, &mut sol)) {
                         continue;

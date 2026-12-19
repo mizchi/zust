@@ -267,6 +267,19 @@ fn sum_into_option_at(src: &str, i: usize, len: usize) -> bool {
     if typed(&b[j..i]) {
         return true;
     }
+    // (a `return it.sum();`, or `r = it.sum();` into a `let r;` declared before it: by the signature of the fn it is
+    // in, the text from its `fn` to its body's `{`)
+    let stmt = src[j..i].trim_start_matches([';', '{', '}']).trim_start();
+    let assigned = stmt.split_once('=').is_some_and(|(name, rest)| {
+        !rest.starts_with('=') && !name.trim().is_empty() && name.trim().bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    });
+    if (stmt.starts_with("return") || assigned)
+        && let Some(f) = src[..j].rfind("fn ")
+        && let Some(e) = src[f..j].find('{')
+        && typed(&b[f..f + e])
+    {
+        return true;
+    }
     // (a block's tail: the call's `)` then the block's `}`)
     let p = src.len() - rest.len();
     let (mut depth, mut q, mut closed) = (0usize, p, false);
@@ -5358,8 +5371,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
     // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`)
-    // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`)
-    if (uses_std || sc.has("alloc::")) && sc.has("[")
+    // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`;
+    // and a VecDeque's with a Vec, `d == v`, which writes no bracket)
+    if (uses_std || sc.has("alloc::")) && (sc.has("[") || need.contains("VecDeque"))
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
     {
         need.insert("__exr_seq_eq");
@@ -5373,6 +5387,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut nonnull_from = false;
     let mut vec_deref = false;
     let mut wrap_ops = false;
+    let mut cow_add = false;
+    let mut set_ops = false;
     let mut wrap_xor = false;
     let mut wrap_bits = false;
     let mut fmt_write = false;
@@ -5556,6 +5572,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             changed = true;
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
+        }
+        // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`: Add and AddAssign, for a program with a Cow and a `+`)
+        if !cow_add && need.contains("__CowStr") && sc.has("+") {
+            cow_add = true;
+            changed = true;
+            op_impls.extend(["Add", "AddAssign"]);
+            need.extend(["__cow_str_add", "add", "add_assign"]);
+        }
+        // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, or of two `&HashSet`s
+        // held in names, `a & b`: for a program with a set and one of the four written as a binary operator)
+        if !set_ops && (need.contains("HashSet") || need.contains("BTreeSet"))
+            && [" & ", " | ", " - ", " ^ ", "& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op))
+        {
+            set_ops = true;
+            changed = true;
+            op_impls.extend(["BitAnd", "BitOr", "Sub", "BitXor"]);
+            need.extend(["__set_ops", "bitand", "bitor", "sub", "bitxor"]);
         }
         if !wrap_bits && need.contains("Wrapping") {
             wrap_bits = true;
