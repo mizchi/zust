@@ -5714,6 +5714,16 @@ impl Cx<'_> {
         Ok((Some(a), st))
     }
 
+    /// Test default method obligations before using a method as evidence of a mutable capture.
+    fn capture_method_takes_mut_self(&self, sid: u32, method: &str) -> bool {
+        let prog = self.prog;
+        let id = prog.self_method_of(sid, method).or_else(|| prog.applicable_self_default_method(sid, method));
+        id.is_some_and(|id| {
+            let sig = &prog.sigs[id as usize];
+            sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
+        })
+    }
+
     /// The first assignment to, `&mut` of, or `&mut self` method call of what the capture n itself holds (not through a
     /// reference it holds: `t.0.0 = x` with `t.0: &mut S` mutates no part of t): where, whether an assignment
     fn owned_mutation(&self, e: &Expr, n: &str) -> Option<(Sp, bool)> {
@@ -5750,10 +5760,7 @@ impl Cx<'_> {
             Expr::MethodCall(r, m, ..) => {
                 if owned(r) {
                     let mut_self = match self.bk_rooted_at_pub(strip_paren(r), n) {
-                        Some((_, Some(Ty::Struct(sid)))) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(|id| {
-                            let sg = &self.prog.sigs[id as usize];
-                            sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(true, _)))
-                        }),
+                        Some((_, Some(Ty::Struct(sid)))) => self.capture_method_takes_mut_self(sid, m),
                         _ => false,
                     };
                     if mut_self {
@@ -5850,10 +5857,7 @@ impl Cx<'_> {
                 if let Some(n) = hit(r) {
                     // (of the receiver's own type, as owned_mutation: `w.0.touch()` is the field's `touch`, not w's)
                     let mut_self = match self.peek(strip_paren(r)) {
-                        Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(|id| {
-                            let sg = &self.prog.sigs[id as usize];
-                            sg.has_self && matches!(sg.params.first(), Some(Ty::Ref(true, _)))
-                        }),
+                        Some(Ty::Struct(sid)) => self.capture_method_takes_mut_self(sid, m),
                         _ => false,
                     };
                     if mut_self {
