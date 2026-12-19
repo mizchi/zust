@@ -208,6 +208,49 @@ fn main() {
 }
 
 #[test]
+fn futures_lazy_outputs_type_subsequent_callbacks() {
+    let project = Scratch::new("futures-lazy-output");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "futures-lazy-probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use futures::executor::block_on;
+use futures::future::{self, FutureExt, TryFutureExt};
+
+fn main() {
+    let value = future::lazy(|_| 2u8).map(|value| value * 10);
+    println!("{}", block_on(value));
+
+    let error = future::lazy(|_| Err::<u8, String>("bad".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(error);
+    println!("done");
+
+    let annotated = future::lazy(|_: &mut std::task::Context<'_>| Err::<u8, String>("annotated".into()))
+        .map_err(|err| println!("error: {err}"))
+        .map(|_| ());
+    block_on(annotated);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let cargo_target = project.0.join("cargo");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &cargo_target);
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "20\nerror: bad\ndone\nerror: annotated\n");
+}
+
+#[test]
 fn tokio_framed_read_polls_with_a_discarded_ready_value() {
     let project = Scratch::new("tokio-framed-read");
     project.write(&[

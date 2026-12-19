@@ -7199,6 +7199,15 @@ impl Cx<'_> {
         false
     }
 
+    /// An explicit Borrow target belongs to the trait call's actual Self type.
+    pub(super) fn borrow_std_ufcs(&self, recv: &Expr, target: Ty) -> Option<(Expr, Ty)> {
+        let receiver @ Ty::Ref(_, source) = self.peek(recv)? else { return None };
+        if *source != target && !crate::traits::standard_borrows(self.prog, *source, target) {
+            return None;
+        }
+        self.borrow_as(recv, receiver, self.strip_refs(receiver), target)
+    }
+
     /// recv (of type t, base what its references reach) as a `&q` by one of std's Borrow impls (borrow_rewrite)
     fn borrow_as(&self, recv: &Expr, t: Ty, base: Ty, q: Ty) -> Option<(Expr, Ty)> {
         let r = paren(recv.clone());
@@ -17476,7 +17485,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to, as `iter::Empty<T>` is
                     // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
-                    ("__IterEmpty", _) => false,
+                    ("__IterEmpty" | "LocalKey" | "__p_LocalKey", _) => false,
                     ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,

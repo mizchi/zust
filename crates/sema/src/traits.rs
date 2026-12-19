@@ -737,6 +737,7 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)
 pub fn display_name(s: &str) -> String {
     let s = s.replace("__u_", "").replace('#', "");
+    let s = unrenamed_prelude_names(&s);
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -761,6 +762,26 @@ pub fn display_name(s: &str) -> String {
         i += 1;
     }
     hide_default_hasher(&out)
+}
+
+/// The prelude's types renamed beside a program's own of the name shown as std names them: `__p_LinkedList<f64>` as
+/// `LinkedList<f64>` (a word that starts with `__p_` and names no such type is kept)
+pub fn unrenamed_prelude_names(s: &str) -> String {
+    if !s.contains("__p_") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find("__p_") {
+        let (head, tail) = rest.split_at(k);
+        out.push_str(head);
+        let end = tail[4..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(tail.len(), |e| e + 4);
+        let word_start = !head.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        out.push_str(if word_start { crate::prelude::unrenamed(&tail[..end]) } else { &tail[..end] });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A collection's default hasher left out, as rustc prints it: `HashMap<u8, String>`, not
@@ -2753,16 +2774,12 @@ impl TraitDb {
     /// Whether neither the standard impls nor a program's Borrow impl can supply this view.
     #[cold]
     pub fn excludes_standard_borrow(&self, p: &Program, key: Ty, query: Ty) -> bool {
-        if self.user.contains("Borrow") {
-            return false;
-        }
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, key, "Borrow", "Borrow", Some(std::slice::from_ref(&query))) == Ans::No
+        !self.user.contains("Borrow") && self.holds_borrow(p, key, "Borrow", query) == Ans::No
     }
 
-    pub(crate) fn holds_borrow_mut(&self, p: &Program, receiver: Ty, target: Ty) -> Ans {
+    pub(crate) fn holds_borrow(&self, p: &Program, receiver: Ty, borrow: &str, target: Ty) -> Ans {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
-        cx.solve(FUEL, receiver, "BorrowMut", "BorrowMut", Some(&[target]))
+        cx.solve(FUEL, receiver, borrow, borrow, Some(&[target]))
     }
 
     /// A default method still requires an impl of the trait with its inferred arguments.
@@ -3841,10 +3858,11 @@ impl Cx<'_> {
     /// Use signatures and built-in projections to solve parameters used only in impl predicates.
     #[cold]
     fn infer_builtin_bound(&self, trait_name: &str, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
-        if pred.hr.is_some() || pred.raw.contains('\'') || self.db.user.contains(&pred.tr) {
+        if pred.hr.is_some() || self.db.user.contains(&pred.tr) {
             return Ans::Overflow;
         }
-        if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
+        let written_lifetimes = pred.raw.contains('\'');
+        if !written_lifetimes && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
             && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
         {
             let Some(formal) = self.db.callable_signatures.get(&clause.item) else { return Ans::Overflow };
@@ -3893,12 +3911,14 @@ impl Cx<'_> {
             if formal.params.len() != params.len() {
                 return Ans::No;
             }
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
+            if (written_lifetimes || params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)))
+                && (trait_name != "Future" || !self.proves_ignored_future_inputs(pred, subject, &params, ret))
+            {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(formal.params.iter().copied().zip(params).chain([(formal.ret, ret)]), sol);
         }
-        if pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
+        if !written_lifetimes && pred.tr == "Future" && pred.eqs_read && pred.args.as_ref().is_some_and(Vec::is_empty)
             && let [(name, formal)] = pred.eqs.as_slice()
             && name == "Output"
             && let Some(actual) = self.p.builtin_async_output(subject)
@@ -3906,6 +3926,23 @@ impl Cx<'_> {
             return self.infer_builtin_types(std::iter::once((*formal, actual)), sol);
         }
         Ans::Overflow
+    }
+
+    /// A closure can ignore a fresh borrow on each call. Its fixed output is then
+    /// available to a Future adapter that projects through this callable bound.
+    fn proves_ignored_future_inputs(&self, pred: &Pred, subject: Ty, params: &[Ty], ret: Ty) -> bool {
+        if self.search.future_layout.is_none() || pred.tr != "FnOnce" || !self.p.types_without_lifetimes(ret, 0) {
+            return false;
+        }
+        let Ty::Struct(id) = subject else { return false };
+        let Some(closure) = self.p.closure_of_struct.get(&self.p.base_of(id)) else { return false };
+        let ignored = self.p.closures[closure].ignored_inputs;
+        ignored != 0 && params.iter().enumerate().all(|(index, &ty)| {
+            self.p.types_without_lifetimes(ty, 0) || matches!(ty, Ty::Ref(..))
+                && (ignored.checked_shr(index as u32).unwrap_or(0) & 1 != 0)
+        }) && pred.raw.split('\'').skip(1).all(|part| {
+            part.strip_prefix('_').is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
     }
 
     fn infer_builtin_types(&self, mut pairs: impl Iterator<Item = (Ty, Ty)> + Clone, sol: &mut [Option<Ty>]) -> Ans {
