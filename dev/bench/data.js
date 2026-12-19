@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797646754246,
+  "lastUpdate": 1797646762011,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -547356,6 +547356,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f8285ce27a34c13cd63cbee7d239d1cb0167c2d5"
         },
         "date": 1797644699396,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "84dbb97c64e991c6fc22271dfd5a21f316067b43",
+          "message": "Prefer applicable inherent associated functions on nominal type paths (#2163)",
+          "timestamp": "2026-12-19T10:46:26+09:00",
+          "tree_id": "092430bf38e59579180b9dcf858cab43b3fb7254",
+          "url": "https://github.com/mizchi/zust/commit/84dbb97c64e991c6fc22271dfd5a21f316067b43"
+        },
+        "date": 1797646760981,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
