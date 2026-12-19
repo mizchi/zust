@@ -7627,10 +7627,9 @@ impl Cx<'_> {
             let seg = crate::parse::Seg { name: n.clone(), args: vec![], fn_args: None, text: n.clone() };
             let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
             let field = cd.projected_field(args, i);
-            let p = match field {
-                Some(field) => Expr::Field(Box::new(p), field.to_owned(), Default::default()),
-                None => p,
-            };
+            // (a dotted path, `inner.zone`: a field of each field before it)
+            let p = field.into_iter().flat_map(|field| field.split('.'))
+                .fold(p, |p, part| Expr::Field(Box::new(p), part.to_owned(), Default::default()));
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
             if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) {
                 let r = self.rg.var();

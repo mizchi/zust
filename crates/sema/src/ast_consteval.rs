@@ -932,6 +932,43 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             return write(prog, &tail, ty, v, off, depth + 1);
         }
     }
+    // (a panic the constant reaches, `None => panic!("..")` of the arm a match picks: E0080)
+    if matches!(e, Expr::Macro(..)) && let Some(error) = prog.const_macro_failure(e, depth + 1) {
+        return Err(error);
+    }
+    // (`f(..).unwrap()` / `.expect(msg)` of a const fn's `Option` of the type: its `Some`'s value, and a `None`
+    // panics (E0080); jiff-core's `ArrayStr::new(s).expect("string too big")`)
+    if matches!(ty, Ty::Struct(_) | Ty::Array(..))
+        && let Expr::MethodCall(receiver, method, generics, args, span) = e
+        && generics.is_empty()
+        && (method == "unwrap" && args.is_empty() || method == "expect" && args.len() == 1)
+        && matches!(strip_parens(receiver), Expr::Call(..))
+        && let Some(&option) = prog.struct_index.get("Option")
+        && prog.is_prelude_ty(Ty::Struct(option))
+        && let Ok(instance) = prog.instantiate(option, vec![ty])
+    {
+        let value = const_enum_value(prog, receiver, Some(Ty::Struct(instance)), depth + 1)?;
+        let variant = |path: &Path| const_variant(prog, instance, path).map(|index| prog.structs[instance as usize].variants[index].name.clone());
+        match strip_parens(&value) {
+            Expr::Call(target, payload) if let Expr::Path(None, path) = strip_parens(target)
+                && let [payload] = payload.as_slice()
+                && variant(path).as_deref() == Some("Some") =>
+            {
+                return write(prog, payload, ty, v, off, depth + 1);
+            }
+            Expr::Path(None, path) if variant(path).as_deref() == Some("None") => {
+                let message = match args.as_slice() {
+                    [message] => const_string_bytes(prog, message, depth + 1)
+                        .and_then(|(kind, bytes)| (kind == ConstStringKind::Str).then(|| String::from_utf8(bytes).ok()).flatten())
+                        .ok_or("unsupported panic message in a constant")?,
+                    _ => "called `Option::unwrap()` on a `None` value".to_string(),
+                };
+                let at = span.start;
+                return Err(format!("{}:{}:{}:{}: evaluation panicked: {message} (E0080)", at.line, at.col + 1, at.line, at.col + 1));
+            }
+            _ => {}
+        }
+    }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_)) {
         if let Expr::Match(scrutinee, arms) = e
             && let Some(result) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1)
@@ -989,6 +1026,19 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 && let Some(initializer) = const_tuple_constructor(prog, p, args, Some(ty), depth + 1)
             {
                 return write(prog, &initializer?, ty, v, off, depth + 1);
+            }
+            // (a struct or an enum a const fn generic over a const parameter builds by statements, loops and
+            // assignments to its locals' elements: jiff-core's `SmallStr::<N>::array("UTC")`, whose
+            // `ArrayStr::new` copies the string's bytes into a `[0; N]`. Run as the array interpreter runs one)
+            if matches!(ty, Ty::Struct(_))
+                && let Some((name, function, bindings)) = generic_const_function(prog, p, ty, None)
+            {
+                let args = static_const_args(prog, name, args, depth + 1)?;
+                match run_enum_const_fn(prog, p, ty, function, &args, bindings, depth + 1) {
+                    Ok(value) => return write(prog, &value, ty, v, off, depth + 1),
+                    Err(error) if crate::program::const_eval_err(&error) => return Err(error),
+                    Err(_) => {}
+                }
             }
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum && const_variant(prog, sid, p).is_some());
             let name = (!variant).then(|| prog.const_fn_name(p).or_else(|| {
@@ -1299,6 +1349,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         }
                         t => (DRef::Anon(eval(prog, x, t)?), None),
                     }
+                }
+                // (a call of a const fn that gives a reference (jiff's `Designators::new(Designator::Compact)`, a
+                // `&'static Designators`): its body's tail with the arguments put in; and a `match` of a constant
+                // enum there: the arm it picks)
+                (Expr::Call(f, args), _, _) if let Expr::Path(None, p) = strip_parens(f) && let Some(name) = prog.const_fn_name(p) => {
+                    let (ps, body) = &prog.const_fns[name];
+                    let args = if p.segs.len() >= 2 { static_const_args(prog, name, args, depth + 1)? } else { args.clone() };
+                    let tail = inline_const_fn(prog, ps, body, &args)?;
+                    return write(prog, &tail, ty, v, off, depth + 1);
+                }
+                (Expr::Match(scrutinee, arms), _, _) if let Some(arm) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1) => {
+                    return write(prog, &arm?, ty, v, off, depth + 1);
                 }
                 _ => return Err("unsupported reference constant".to_string()),
             };
@@ -1951,7 +2013,8 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
     }
     let chunk = const_byte_first_chunk(prog, scrutinee, depth + 1);
     let ty @ Ty::Struct(sid) = chunk.as_ref().map(|(ty, _)| *ty).or_else(|| prog.const_ty_of(scrutinee)).or_else(|| {
-        let path = match scrutinee {
+        // (also in parentheses: a const fn's argument put in for its parameter, `match (Kind::A) {..}`)
+        let path = match strip_parens(scrutinee) {
             Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
                 _ => return None,
@@ -2828,6 +2891,9 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         },
         Expr::Path(..) | Expr::Lit(..) => e.clone(),
         Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
+        // (a panic of an arm, `None => panic!("invalid country code")` of jiff's `country`: kept, an error only
+        // where it is the one evaluated)
+        Expr::Macro(..) if prog.const_macro_failure(e, 0).is_some() => e.clone(),
         Expr::Paren(x) => Expr::Paren(r(x)?),
         Expr::Ref(false, x) => Expr::Ref(false, r(x)?),
         Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
@@ -3192,7 +3258,9 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     }
                     _ => return Err("unsupported array constant".to_string()),
                 },
-                Expr::Field(..) => {
+                // (of a field, and of a method's result: `s.as_bytes()[i]` of a `&str` parameter (jiff-core's
+                // `ArrayStr::new`))
+                Expr::Field(..) | Expr::MethodCall(..) => {
                     let array = put(prog, a, env)?;
                     let index = put(prog, k, env)?;
                     prog.const_index_part(&array, &index, *span, 0)?.0

@@ -3836,20 +3836,23 @@ impl Cx<'_> {
             // (`Box::from(s)` of a `&str` into a `Box<str>`: a copy, `s.to_string().into_boxed_str()`; of a String, its
             //  bytes, `s.into_boxed_str()` (#315))
             let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
-            let to_str = matches!(expected, Some(Ty::Box(Ty::Str)));
+            // (the Box's type as the path writes it, before the one expected: `Small::from(Box::<str>::from(s))`,
+            // where `Small` has several `From` impls (jiff-core's SmallStr), expects no `Box<str>` of the argument)
+            let target = named.or(expected);
+            let to_str = matches!(target, Some(Ty::Box(Ty::Str)));
             if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || expected.is_none())) || (string_arg && to_str)) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let owned = if string_arg { cargs[0].clone() } else { Expr::MethodCall(Box::new(cargs[0].clone()), "to_string".into(), vec![], vec![], sp) };
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(owned), "into_boxed_str".into(), vec![], vec![], sp));
-                return self.expr(ne, expected).map(Some);
+                return self.expr(ne, target).map(Some);
             }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
-            let to_slice = matches!(expected, Some(Ty::Box(Ty::Slice(_))));
+            let to_slice = matches!(target, Some(Ty::Box(Ty::Slice(_))));
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let v = Expr::MethodCall(Box::new(cargs[0].clone()), "to_vec".into(), vec![], vec![], sp);
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(v), "into_boxed_slice".into(), vec![], vec![], sp));
-                return self.expr(ne, expected).map(Some);
+                return self.expr(ne, target).map(Some);
             }
             if arg.is_some_and(owned) && !(user_from && matches!(arg, Some(Ty::Struct(_) | Ty::Box(_)))) {
                 // (the `Box` segment as written, with its arguments: `Box::<u64>::from(1)`)

@@ -1,0 +1,4 @@
+SmallStr { kind: Array(ArrayStr { bytes: [85, 84, 67, 0, 0, 0], len: 3 }) } 0
+SmallStr { kind: Array(ArrayStr { bytes: [69, 83, 84, 0, 0, 0], len: 3 }) } 1
+SmallStr { kind: Static("X") } 2
+true

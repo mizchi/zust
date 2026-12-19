@@ -5506,7 +5506,8 @@ impl Inf<'_> {
         let mut adapters: Vec<String> = vec![];
         loop {
             match e {
-                Expr::MethodCall(r, n, _, a, _) if a.is_empty() => {
+                // (not a slice's `utf8_chunks()`, whose items are no elements of the slice: the iterable is the call)
+                Expr::MethodCall(r, n, _, a, _) if a.is_empty() && n != "utf8_chunks" => {
                     adapters.push(n.clone());
                     e = r;
                 }
@@ -6458,6 +6459,15 @@ impl Inf<'_> {
                             }
                         }
                         return self.with(Shape::Bx(arg));
+                    }
+                    // (`Box::<str>::from(s)`: the turbofish's Box, by whichever of std's `From` impls (the code
+                    // generator's `Box::from`), also where nothing expects a Box of the argument (`SmallStr::from(..)`
+                    // of jiff-core, whose type has several `From` impls, chooses its impl by it))
+                    "from" if !self.prog.struct_index.contains_key("Box") => {
+                        if let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() {
+                            let written = self.ty_var(t);
+                            return self.with(Shape::Bx(written));
+                        }
                     }
                     operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
                         let pointee = self.var();
@@ -9149,7 +9159,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -9425,6 +9435,7 @@ impl Inf<'_> {
         let pre = match self.shape[root as usize] {
             Some(Shape::Known(Ty::Str)) => Some("__exr_str_"),
             Some(Shape::Known(Ty::Char)) => Some("__exr_char_"),
+            Some(Shape::Known(Ty::U8)) if self.prog.index.contains_key(&format!("__exr_u8_{name}")) => Some("__exr_u8_"),
             // (a float's methods the prelude writes, `x.sin_cos()`)
             Some(Shape::Known(Ty::F64)) if name == "sin_cos" => Some("__exr_f64_"),
             Some(Shape::Known(Ty::F32)) if name == "sin_cos" => Some("__exr_f32_"),

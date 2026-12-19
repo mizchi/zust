@@ -959,7 +959,7 @@ const SHADOWABLE: &[&str] = &[
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
-    "Wake",
+    "Wake", "Utf8Chunks", "Utf8Chunk",
     // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
     "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
     "DLL_EXTENSION", "EXE_SUFFIX", "EXE_EXTENSION",
@@ -4335,6 +4335,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend([f, "Iterator", "next"]);
         }
     }
+    // (`b.escape_ascii()` of a u8: the prelude's `__exr_u8_escape_ascii`, an iterator of bytes)
+    if sc.has("escape_ascii") {
+        need.extend(["__exr_u8_escape_ascii", "Iterator", "next"]);
+    }
+    // (`bytes.utf8_chunks()`: no prelude item has the method's name, so `need` does not hold it)
+    if sc.has("utf8_chunks") {
+        need.extend(["__exr_slice_utf8_chunks", "Iterator", "next"]);
+    }
     // (a slice's iterator named by its type alone, `x: std::slice::ChunksMut<'_, u8>` with no `chunks_mut` call: its
     // Iterator impl too (iterators/explicit-deref-non-deref-type-15756))
     for name in ["Chunks", "ChunksMut", "ChunksExact", "Windows"] {
@@ -6189,6 +6197,21 @@ fn selects_os_str_from_bytes_only_for_its_callers() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert_eq!(select(source, &items).contains("fn __exr_os_str_of_bytes"), expected, "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_utf8_chunks_only_for_its_callers() {
+    // (their impls belong to them (build.rs's prelude_impl_owner): not every program that iterates gets them)
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        ("use std::collections::HashMap; fn f() { let mut m = HashMap::new(); m.insert(1, 2); for x in m.iter() {} }", false),
+        (r#"fn f() { for c in b"a\xff".utf8_chunks() { c.valid(); } }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("Iterator for Utf8Chunks"), expected, "{source}");
     }
 }
 

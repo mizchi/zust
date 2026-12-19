@@ -1154,33 +1154,62 @@ fn direct_capture_field<'a, 'n>(expr: &'a Expr, names: &'n [String]) -> Option<(
     }
 }
 
-fn captured_field_use<'a, 'n>(
-    expr: &'a Expr,
-    names: &'n [String],
-    pat: Option<&Pat>,
-    method_moves: &dyn Fn(&str) -> bool,
-) -> Option<(&'n str, &'a str)> {
-    let place = match unparen(expr) {
-        Expr::MethodCall(receiver, method, ..) if method_moves(method) => receiver,
-        expr if pat.is_none_or(binds_by_value) => expr,
-        _ => return None,
-    };
-    direct_capture_field(place, names).map(|(name, field, _)| (name, field))
+/// A chain of fields of a captured binding (`s.a.b`, also `(s.a).b`): the binding, the fields' dotted path (`a.b`)
+/// and the outermost field's position
+fn capture_field_path<'n>(expr: &Expr, names: &'n [String]) -> Option<(&'n str, String, Pos)> {
+    let Expr::Field(base, field, span) = unparen(expr) else { return None };
+    let mut path = vec![field.as_str()];
+    let mut base = unparen(base);
+    while let Expr::Field(inner, field, _) = base {
+        path.push(field);
+        base = unparen(inner);
+    }
+    let name = cap_name(base, names)?;
+    path.reverse();
+    Some((name, path.join("."), span.at))
 }
 
-/// Whether the closure moves a direct field through a value use or a method receiver.
-pub fn moves_capture_field(closure: &Expr, name: &str, field: &str, method_moves: &dyn Fn(&str) -> bool) -> bool {
+/// Whether the dotted field path lies within the selected one (`a.b` and `a.b.c` within `a.b`, `a.bc` not)
+pub fn within_field_path(path: &str, selected: &str) -> bool {
+    path.strip_prefix(selected).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The places a use moves out of a captured binding's fields, with the binding and each place's dotted path: of a
+/// method call, its receiver where moves says the method takes it by value (`s.a.into_x()`) and the arguments
+/// moves says are moved (`t.with(s.a.b)`: moves_in asks of the call, not of its arguments); else the use itself
+/// where it is read by value and moves says its path moves (`f(s.a.b)`)
+fn captured_field_uses<'n>(
+    expr: &Expr,
+    names: &'n [String],
+    pat: Option<&Pat>,
+    moves: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Vec<(&'n str, String)> {
+    if let Expr::MethodCall(receiver, method, _, args, _) = unparen(expr) {
+        let receiver = capture_field_path(receiver, names).filter(|(_, path, _)| moves(path, Some(method)));
+        let args = args.iter().filter_map(|arg| capture_field_path(arg, names)).filter(|(_, path, _)| moves(path, None));
+        return receiver.into_iter().chain(args).map(|(name, path, _)| (name, path)).collect();
+    }
+    capture_field_path(expr, names)
+        .filter(|(_, path, _)| pat.is_none_or(binds_by_value) && moves(path, None))
+        .map(|(name, path, _)| (name, path))
+        .into_iter()
+        .collect()
+}
+
+/// Whether the closure moves the selected field (a dotted path, `inner.zone`), or a part of it, through a value
+/// use or a method receiver. moves decides for a place's path and the method it is the receiver of, if any
+pub fn moves_capture_field(closure: &Expr, name: &str, field: &str, moves: &dyn Fn(&str, Option<&str>) -> bool) -> bool {
     moves_capture_places(closure, &[name.to_owned()], &|expr, names, pat| {
-        captured_field_use(expr, names, pat, method_moves).is_some_and(|(_, actual)| actual == field)
+        captured_field_uses(expr, names, pat, moves).iter().any(|(_, actual)| within_field_path(actual, field))
     })
 }
 
-/// Visit the direct fields or an unsplittable use of each captured binding.
+/// Visit the field paths (`a.b` of `s.a.b`) or an unsplittable use of each captured binding.
 fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Option<(&str, Pos)>)) {
     if names.is_empty() {
         return;
-    } else if let Some((name, field, pos)) = direct_capture_field(expr, names) {
-        visit(name, Some((field, pos)));
+    } else if let Some((name, path, pos)) = capture_field_path(expr, names) {
+        visit(name, Some((&path, pos)));
     } else if let Some(name) = cap_name(expr, names) {
         visit(name, None);
     } else if matches!(expr, Expr::Macro(..) | Expr::Closure(..)) {
@@ -1213,8 +1242,9 @@ pub fn direct_self_field_call(closure: &Expr) -> Option<(&str, &str)> {
     (!path.global && segment.name == "self" && segment.args.is_empty()).then_some((field, method))
 }
 
-/// Direct fields that account for every use of their respective bindings and
-/// could be used by value. The caller decides which uses move the field.
+/// Field paths (`a` of `s.a`, `a.b` of uses `s.a.b` alone) that account for every use of their respective
+/// bindings, the longest that all of a binding's uses share, and could be used by value. The caller decides
+/// which uses move the field.
 pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<(u64, String)> {
     let Expr::Closure(by_move, params, _, body, _) = closure else { return Vec::new() };
     if captures.is_empty() {
@@ -1226,22 +1256,28 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
     for (pat, _) in params {
         names = unbound(&names, pat);
     }
-    let mut candidates = vec![None::<String>; captures.len()];
+    let mut uses = vec![Vec::<String>::new(); captures.len()];
     let mut excluded = vec![false; captures.len()];
     capture_fields(body, &names, &mut |name, field| {
         let i = indexes[name];
         match field {
-            Some((field, _)) if !excluded[i] => {
-                if let Some(previous) = &candidates[i] {
-                    excluded[i] = previous != field;
-                } else {
-                    candidates[i] = Some(field.to_owned());
-                }
-            }
+            Some((field, _)) => uses[i].push(field.to_owned()),
             None => excluded[i] = true,
-            _ => {}
         }
     });
+    // (the one place a capture splits to, as edition 2021 captures places: the shortest path used where every
+    // other use is within it (`a` of `s.a` and `s.a.b`, `a.b` of `s.a.b` alone). Uses of places beside each other
+    // (`s.a.x` and `s.a.n`) are places of their own, which one capture cannot hold: not split. A `move` closure
+    // splits at a first field all its uses share, as the place is cut at a dereference (`s.b.x` of a `Box` `b`
+    // is `s.b`), which only the types tell)
+    let candidates: Vec<Option<String>> = uses.iter().zip(&excluded).map(|(paths, &excluded)| {
+        let shortest = paths.iter().min_by_key(|path| path.split('.').count()).filter(|_| !excluded)?;
+        if *by_move {
+            let first = shortest.split('.').next().unwrap_or(shortest);
+            return paths.iter().all(|path| within_field_path(path, first)).then(|| first.to_owned());
+        }
+        paths.iter().all(|path| within_field_path(path, shortest)).then(|| shortest.clone())
+    }).collect();
     let moved = vec![std::cell::Cell::new(*by_move); captures.len()];
     if !*by_move {
         names.retain(|name| {
@@ -1249,9 +1285,9 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
             !excluded[i] && candidates[i].is_some()
         });
         moves_capture_places(closure, &names, &|expr, names, pat| {
-            if let Some((name, field)) = captured_field_use(expr, names, pat, &|_| true) {
+            for (name, field) in captured_field_uses(expr, names, pat, &|_, _| true) {
                 let i = indexes[name];
-                if candidates[i].as_deref() == Some(field) {
+                if candidates[i].as_deref().is_some_and(|selected| within_field_path(&field, selected)) {
                     moved[i].set(true);
                 }
             }
@@ -1277,22 +1313,26 @@ pub fn rewrite_capture_fields(body: &mut Block, fields: &[(String, String)]) {
     }
     let empty = Block { stmts: Vec::new(), spos: Default::default() };
     let mut expr = Expr::Block(None, false, std::mem::replace(body, empty));
-    let mut uses = crate::fxhash::FxSet::default();
     let names: Vec<_> = fields.iter().map(|(name, _)| name.clone()).collect();
     let selected: crate::fxhash::FxMap<_, _> = fields.iter()
         .map(|(name, field)| (name.as_str(), field.as_str())).collect();
+    // (each use of a selected field, or of a path within it (`s.a.b` of `a`), by its whole path and position:
+    // how many of its outer fields stay where the use is rewritten)
+    let mut found = Vec::new();
     capture_fields(&expr, &names, &mut |name, field| {
         if let Some((actual, pos)) = field
             && let Some((&name, &field)) = selected.get_key_value(name)
-            && field == actual
+            && within_field_path(actual, field)
         {
-            uses.insert((name, field, pos));
+            let keep = actual.split('.').count() - field.split('.').count();
+            found.push((name.to_owned(), actual.to_owned(), pos, keep));
         }
     });
+    let uses: Uses = found.into_iter().map(|(name, path, pos, keep)| ((name, path, pos), keep)).collect();
 
-    type Uses<'a> = crate::fxhash::FxSet<(&'a str, &'a str, Pos)>;
+    type Uses = crate::fxhash::FxMap<(String, String, Pos), usize>;
 
-    fn rewrite_block(block: &mut Block, uses: &Uses<'_>) {
+    fn rewrite_block(block: &mut Block, uses: &Uses) {
         for stmt in &mut block.stmts {
             match stmt {
                 Stmt::Let(_, _, init, els, ..) => {
@@ -1309,13 +1349,41 @@ pub fn rewrite_capture_fields(body: &mut Block, fields: &[(String, String)]) {
         }
     }
 
-    fn rewrite(expr: &mut Expr, uses: &Uses<'_>) {
-        if let Expr::Field(base, field, span) = expr
-            && let Expr::Path(None, path) = unparen(base)
-            && let [segment] = path.segs.as_slice()
-            && uses.contains(&(segment.name.as_str(), field.as_str(), span.at))
-        {
-            *expr = *base.clone();
+    fn unparen_mut(mut e: &mut Expr) -> &mut Expr {
+        while let Expr::Paren(inner) = e {
+            e = inner;
+        }
+        e
+    }
+
+    // (a chain of fields of a single-segment path: the path's name, the dotted fields and the outer one's position)
+    fn chain(expr: &Expr) -> Option<(String, String, Pos)> {
+        let Expr::Field(base, field, span) = expr else { return None };
+        let mut path = vec![field.as_str()];
+        let mut base = unparen(base);
+        while let Expr::Field(inner, field, _) = base {
+            path.push(field);
+            base = unparen(inner);
+        }
+        let Expr::Path(None, root) = base else { return None };
+        let [segment] = root.segs.as_slice() else { return None };
+        path.reverse();
+        Some((segment.name.clone(), path.join("."), span.at))
+    }
+
+    fn rewrite(expr: &mut Expr, uses: &Uses) {
+        if let Some(&keep) = chain(expr).and_then(|key| uses.get(&key)) {
+            // (the selected field's node becomes the binding: `s.a.b` of `a` is `s.b`)
+            let mut node = expr;
+            for _ in 0..keep {
+                let Expr::Field(base, ..) = node else { unreachable!() };
+                node = unparen_mut(base);
+            }
+            let mut root: &Expr = node;
+            while let Expr::Field(base, ..) = root {
+                root = unparen(base);
+            }
+            *node = root.clone();
             return;
         }
         let expr_at = |expr: &mut Box<Expr>| rewrite(expr, uses);
@@ -2817,8 +2885,8 @@ fn identifies_direct_field_capture_candidates() {
         assert_eq!(captures.first().map(|(_, field)| field.as_str()), expected, "{source}");
     }
     let method_call = crate::parse::parse_expr("|| state.endpoint.read()").unwrap();
-    assert!(!moves_capture_field(&method_call, "state", "endpoint", &|_| false));
-    assert!(moves_capture_field(&method_call, "state", "endpoint", &|name| name == "read"));
+    assert!(!moves_capture_field(&method_call, "state", "endpoint", &|_, method| method.is_none()));
+    assert!(moves_capture_field(&method_call, "state", "endpoint", &|_, method| method.is_none_or(|name| name == "read")));
 
     let closure = crate::parse::parse_expr("|| (take(state.endpoint), other, pair.right)").unwrap();
     let captures = ["state".to_owned(), "other".to_owned(), "pair".to_owned()];

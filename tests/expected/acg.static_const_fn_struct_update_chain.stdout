@@ -1,0 +1,5 @@
+Parser { zulu: true, require_minute: false, subminute: true, subsecond: false, colon: Absent, width: 2 }
+Parser { zulu: false, require_minute: true, subminute: false, subsecond: true, colon: Optional, width: 4 }
+Parser { zulu: false, require_minute: false, subminute: true, subsecond: true, colon: Required, width: 2 }
+offset Parser { zulu: true, require_minute: false, subminute: true, subsecond: false, colon: Required, width: 2 }
+Parser { zulu: true, require_minute: false, subminute: true, subsecond: true, colon: Optional, width: 9 }

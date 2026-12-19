@@ -85,6 +85,9 @@ struct CallFields {
     owner: u32,
     option: bool,
     fields: Vec<(usize, Src)>,
+    /// The sources are hidden locals of a local bound from a struct literal (Cx::bk_lit_shadows), each standing for
+    /// what the fields of one lifetime hold: only that local's own (Bk::shadows)
+    shadow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +230,17 @@ pub struct Bk {
     pub frames: Vec<Vec<Src>>,
     call_fields: HashMap<usize, CallFields>,
     local_fields: HashMap<u32, CallFields>,
+    /// The struct literal a `let` binds (its address): adt_value collects what each of its fields' values holds there
+    /// (lit_fields), for Cx::bk_lit_shadows
+    pub lit_fields_for: usize,
+    /// The literal's address, its fields' indices in the order written, and what each one's value holds
+    pub lit_fields: Option<(usize, Vec<usize>, Vec<Vec<Src>>)>,
+    /// Hidden locals that hold what the fields of one lifetime of a local bound from a struct literal hold, and that
+    /// local (Cx::bk_lit_shadows): a copy read out of such a field holds what its hidden local holds, not all the
+    /// loans of the local (`self.inp = p.inp` with `p = Parser { inp: self.inp, tm: self.tm }` does not hold the
+    /// reborrow of `*self.tm`), while nothing else may give the local loans (Bk::check sets shadow_ok)
+    pub shadows: Vec<(u32, u32)>,
+    shadow_ok: std::cell::RefCell<Vec<bool>>,
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
     /// Returned pinned calls use the sources produced by call lowering, including an empty result.
@@ -1641,10 +1655,39 @@ impl Bk {
         for s in srcs {
             match *s {
                 Src::Loan(l) => out.push(l),
-                Src::Local(x) => out.extend_from_slice(st.held(x)),
+                Src::Local(x) => match self.shadows.iter().position(|s| s.0 == x) {
+                    // (a hidden local of a field's lifetime: what it holds that the local still does (an
+                    // overwritten reference's loans are gone); all the local holds where something else may have
+                    // given it loans)
+                    Some(k) => {
+                        let owner = st.held(self.shadows[k].1);
+                        if self.shadow_ok.borrow().get(k).copied().unwrap_or(false) {
+                            out.extend(st.held(x).iter().copied().filter(|ln| owner.binary_search(ln).is_ok()));
+                        } else {
+                            out.extend_from_slice(owner);
+                        }
+                    }
+                    None => out.extend_from_slice(st.held(x)),
+                },
             }
         }
         out
+    }
+
+    /// Whether each hidden local of Bk::shadows stands for its fields: the local it shadows gets no loans after it is
+    /// bound (no other definition of it, no flow into it, no store through a reference that may point to it, no loan
+    /// held through its type's regions)
+    fn shadow_validity(&self) {
+        if self.shadows.is_empty() {
+            return;
+        }
+        let stores = self.evs.iter().any(|(_, e)| matches!(e, Ev::Store(.., s) | Ev::HoldThrough(_, s) if !s.is_empty()));
+        let ok = self.shadows.iter().map(|&(_, p)| {
+            let defs = self.evs.iter().filter(|(_, e)| matches!(e, Ev::Def(l, s) if *l == p && !s.is_empty())).count();
+            let flows = self.evs.iter().any(|(_, e)| matches!(e, Ev::Flow(l, s) if *l == p && !s.is_empty()));
+            !stores && defs == 1 && !flows && !self.held_by.iter().any(|h| h.1.contains(&p)) && !self.copy_masks.contains_key(&p)
+        }).collect();
+        *self.shadow_ok.borrow_mut() = ok;
     }
 
     /// Run the analyses. `nblocks` is the number of blocks of the function (block 0 is the entry)
@@ -1652,6 +1695,7 @@ impl Bk {
         if self.level == 0 || self.evs.is_empty() {
             return None;
         }
+        self.shadow_validity();
         if bk_debug() {
             for (i, l) in self.locals.iter().enumerate() {
                 eprintln!("local {i}: {} refs={} copy={} mut={:?}", l.name, l.refs, l.copy, l.mutable);
@@ -3852,7 +3896,7 @@ impl Cx<'_> {
             fields.push((i, source));
         }
         if !fields.is_empty() {
-            self.bk.call_fields.insert(e as *const Expr as usize, CallFields { owner, option, fields });
+            self.bk.call_fields.insert(e as *const Expr as usize, CallFields { owner, option, fields, shadow: false });
         }
     }
 
@@ -3866,7 +3910,7 @@ impl Cx<'_> {
 
     fn bk_bind_call_fields(&mut self, local: u32, fields: CallFields) {
         let l = &self.bk.locals[local as usize];
-        if l.mutable == Some(false) && !l.via_ref && (fields.option || l.ty == Ty::Struct(fields.owner)) {
+        if !fields.shadow && l.mutable == Some(false) && !l.via_ref && (fields.option || l.ty == Ty::Struct(fields.owner)) {
             self.bk.local_fields.insert(local, fields);
         }
     }
@@ -6089,7 +6133,9 @@ impl Cx<'_> {
         let mut copy_cap = false;
         if let Some((field, ty)) = field {
             let at = paths.iter().map(|x| x.3).find(|pos| pos.line != 0).unwrap_or(super::SP);
-            paths = vec![(BPlace { local: l, proj: vec![Proj::Field(field.to_owned())] }, Some(ty), CapMode::Val, at)];
+            // (a dotted path, `inner.zone`, is a field of each field before it)
+            let proj = field.split('.').map(|part| Proj::Field(part.to_owned())).collect();
+            paths = vec![(BPlace { local: l, proj }, Some(ty), CapMode::Val, at)];
         } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
@@ -7200,7 +7246,88 @@ impl Cx<'_> {
                 if !direct.is_empty() {
                     self.bk_ev(Ev::Keep(l, direct));
                 }
+                self.bk_lit_shadows(l, init);
             }
+        }
+    }
+
+    /// A local bound from a struct literal of a struct whose fields each name at most one of its lifetimes (and no
+    /// type parameter, no outlives bound relates them): a hidden local per lifetime holds what the fields of that
+    /// lifetime hold, and a copy read out of one (`p.inp`) holds that, not what the other fields borrow (Bk::shadows)
+    fn bk_lit_shadows(&mut self, l: u32, init: &Expr) {
+        let lit = strip_paren(init) as *const Expr as usize;
+        let Some((addr, order, sources)) = self.bk.lit_fields.take() else { return };
+        let local = &self.bk.locals[l as usize];
+        let Ty::Struct(owner) = local.ty else { return };
+        if addr != lit || local.via_ref || self.bk.level < 2 || order.len() != sources.len() {
+            return;
+        }
+        let def = &self.prog.structs[owner as usize];
+        let Some(declared) = self.prog.adt_regions.get(&self.prog.base_of(owner)).cloned() else { return };
+        if def.is_enum || !def.args.is_empty() || self.prog.unions.contains(&def.name) || self.prog.is_tuple(owner)
+            || !declared.outlives.is_empty() || !declared.ty_outlives.is_empty() || declared.fields.len() != def.fields.len()
+        {
+            return;
+        }
+        // (each field's lifetime: Some(code) of one named lifetime, None of none or a region not followed (its
+        // sources go to every lifetime's); the fields of no references hold nothing)
+        let mut lts: Vec<Option<Option<u8>>> = Vec::with_capacity(def.fields.len());
+        for (i, &(_, ty, _)) in def.fields.iter().enumerate() {
+            if !self.bk_ty(ty).1 {
+                lts.push(None);
+                continue;
+            }
+            let codes = &declared.fields[i];
+            let mut named: Vec<u8> = codes.iter().copied().filter(|&c| (c as usize) < declared.lts.len()).collect();
+            named.sort_unstable();
+            named.dedup();
+            if named.len() > 1 {
+                return;
+            }
+            // (a path written without lifetime arguments in a struct's field is of a type that has none (E0106
+            // otherwise), and its type parameters are none here)
+            let followed = codes.iter().all(|&c| (c as usize) < declared.lts.len() || matches!(c, crate::types::R_STATIC | crate::types::R_ELIDED_ADT));
+            lts.push(Some(named.first().copied().filter(|_| followed)));
+        }
+        let mut groups: Vec<(u8, Vec<Src>)> = vec![];
+        let mut wild: Vec<Src> = vec![];
+        for (&fi, srcs) in order.iter().zip(&sources) {
+            match lts.get(fi).copied().flatten() {
+                Some(Some(code)) => match groups.iter_mut().find(|g| g.0 == code) {
+                    Some(g) => g.1.extend(srcs.iter().copied()),
+                    None => groups.push((code, srcs.clone())),
+                },
+                Some(None) => wild.extend(srcs.iter().copied()),
+                None => {}
+            }
+        }
+        if groups.len() < 2 && wild.is_empty() {
+            return;
+        }
+        let mut fields = vec![];
+        let mut made: Vec<(u8, u32)> = vec![];
+        for (i, &(_, ty, _)) in def.fields.iter().enumerate() {
+            let Some(Some(code)) = lts[i] else { continue };
+            if !super::borrowck::is_copy(self.prog, ty, 0) {
+                continue;
+            }
+            let hidden = match made.iter().find(|m| m.0 == code) {
+                Some(m) => m.1,
+                None => {
+                    let mut srcs: Vec<Src> = groups.iter().find(|g| g.0 == code).map(|g| g.1.clone()).unwrap_or_default();
+                    srcs.extend(wild.iter().copied());
+                    srcs.sort_unstable_by_key(|s| match *s { Src::Loan(x) => (0, x), Src::Local(x) => (1, x) });
+                    srcs.dedup();
+                    let id = self.bk_scope_sources(ty, srcs);
+                    self.bk.shadows.push((id, l));
+                    made.push((code, id));
+                    id
+                }
+            };
+            fields.push((i, Src::Local(hidden)));
+        }
+        if !fields.is_empty() {
+            self.bk.local_fields.insert(l, CallFields { owner, option: false, fields, shadow: true });
         }
     }
 

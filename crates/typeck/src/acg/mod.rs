@@ -5986,7 +5986,13 @@ impl Cx<'_> {
                     let ai0 = std::mem::replace(&mut self.ann_init, if ann_ty.is_some() { init as *const Expr as usize } else { 0 });
                     let ha0 = std::mem::replace(&mut self.hint_args, if ann_ty.as_ref().is_none_or(|a| matches!(a, crate::parse::Ty::Infer)) { first_arg(init) } else { 0 });
                     let args_start = self.mark_format_args_scopes(init);
+                    let lit = match strip_paren(init) {
+                        lit @ Expr::Struct(_, _, None) if self.bk_on() => lit as *const Expr as usize,
+                        _ => 0,
+                    };
+                    let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
                     let r = self.expr(init, ann.or(hint));
+                    self.bk.lit_fields_for = lit0;
                     self.ann_init = ai0;
                     self.hint_args = ha0;
                     self.bk.plain_init = plain0;
