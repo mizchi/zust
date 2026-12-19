@@ -43,6 +43,34 @@ fn main() {}
 }
 
 #[test]
+fn item_compile_error_reports_its_message_at_the_macro_name() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let direct = check("compile_error!(\"custom text from compile_error\");\nfn main() {}\n");
+    assert_eq!(direct.len(), 1, "{direct:?}");
+    assert_eq!((direct[0].line, direct[0].col, direct[0].msg.as_str()), (1, 1, "custom text from compile_error"));
+
+    let expanded = check("macro_rules! need { () => { compile_error!(\"from a macro\"); } }\nneed!();\nfn main() {}\n");
+    assert_eq!(expanded.len(), 1, "{expanded:?}");
+    assert_eq!((expanded[0].line, expanded[0].col, expanded[0].msg.as_str()), (1, 29, "from a macro"));
+
+    for spelling in ["compile_error", "std::compile_error", "core :: r#compile_error"] {
+        let source = format!(
+            "macro_rules! need {{ () => {{ {spelling}!(r#\"cannot infer from here\"#); }} }}\nneed!();\nfn main() {{}}\n"
+        );
+        let raw = check(&source);
+        assert_eq!(raw.len(), 1, "{spelling}: {raw:?}");
+        assert_eq!((raw[0].line, raw[0].col, raw[0].msg.as_str()), (1, 29, "cannot infer from here"), "{spelling}");
+    }
+
+    let concat = check("std::compile_error!(concat!(\"part \", \"two\"),);\nfn main() {}\n");
+    assert_eq!(concat.len(), 1, "{concat:?}");
+    assert_eq!((concat[0].line, concat[0].col, concat[0].msg.as_str()), (1, 1, "part two"));
+
+    let disabled = check("#[cfg(any())]\ncompile_error!(\"disabled\");\nfn main() {}\n");
+    assert!(disabled.is_empty(), "{disabled:?}");
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;
