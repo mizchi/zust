@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797652901929,
+  "lastUpdate": 1797652910436,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -454229,6 +454229,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/3f20c8ffc612ce59e882be41f39c22f65aa90d26"
         },
         "date": 1797649941815,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.914,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.571,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 74.074,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.292,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9db5cde91a7cd35b6874df46a535830e4c27439f",
+          "message": "Survey: write #2087 as closed in issues.tsv (#2243)\n\n#2087 (std's BorrowMut impls, which tokio-util's FramedRead needs) is\nfixed on main 5e1fd4c and closed: its eight programs give rustc's\nresults in editions 2021 and 2024 (#2131), and tokio-util's codecs read\nand write (#2123, #2133). Its row says (2087), as the file's header asks\nonce an issue closes, and test_ratchet.py maps the three messages to the\nclosed issue.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fred4XpqSP76WLP3W",
+          "timestamp": "2026-12-19T03:34:25Z",
+          "tree_id": "c35089e6d6e36174b67a4e2ab351189e791b694f",
+          "url": "https://github.com/mizchi/zust/commit/9db5cde91a7cd35b6874df46a535830e4c27439f"
+        },
+        "date": 1797652909210,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
