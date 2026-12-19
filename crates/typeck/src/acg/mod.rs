@@ -1390,6 +1390,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // parameter by a lifetime: what T must outlive for it (E0310, E0311, E0309))
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
+    let non_const_ref_eq = |e: &str| e.ends_with(p3_ops::NON_CONST_REF_EQ);
     if recheck || recheck_static.is_some() || recheck_env || recheck_ret {
         let kept = |e: &String| {
             // A generic function without a concrete instance can still contain an
@@ -1410,6 +1411,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_OPERATOR)
                 || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
+                || non_const_ref_eq(e)
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
                 || e.ends_with(RIGID_FMT_BOUND)
                 || e.ends_with(RIGID_NO_BOUND)
@@ -1697,7 +1699,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     {
         return Err(e);
     }
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
