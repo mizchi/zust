@@ -12182,3 +12182,16 @@ fn main() {
     let diagnostics = session.check(src);
     assert!(diagnostics.iter().any(|d| d.msg.contains("ParseQuote")), "{diagnostics:?}");
 }
+
+#[test]
+fn if_branch_cannot_coerce_a_capturing_closure_to_a_function_pointer() {
+    let source = r#"
+fn call(first: bool, add: u8) -> u8 {
+    let function = if first { |value: u8| value } else { |value: u8| value + add };
+    function(1)
+}
+fn main() {}
+"#;
+    let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
