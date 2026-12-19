@@ -23814,3 +23814,1076 @@ fn part226_probe_passes_over_impls_whose_bounds_fail() {
         ("use std::fmt::Display;\ntrait Tr { fn show(&self) -> String; }\nimpl<T: Display> Tr for Box<T> { fn show(&self) -> String { format!(\"[{}]\", self) } }\nstruct N;\nimpl Tr for N { fn show(&self) -> String { \"n\".into() } }\nfn use_it() { println!(\"{} {}\", Box::new(N).show(), Box::new(7).show()); }\n", None, None),
     ]);
 }
+
+#[test]
+fn part227_literal_receivers_take_the_one_impl_that_fits() {
+    // A numeric literal's receiver takes the type of the one impl of a trait of the program's that has the method, at
+    // every level a literal hides: a slice or an array of literals (`[1, 2].m()`, `vec![1].m()` with `impl M for
+    // [u8]`), a `&mut [_]` (`impl M for &mut [u8]`), a float (`2.5.m()` with `impl M for f32`, and f64 when both
+    // impls are there). Two impls for instances the receiver may yet be (`impl M for Vec<u8>` and `.. for Vec<u16>`)
+    // leave the literal open for a later use, and else to its default, which neither is for (E0277 at the call). A
+    // `&self` method of `impl M for &mut [u8]` at a receiver of that type takes the reference to it. Each as rustc 1.97
+    part118_cases(&[
+        // (g1 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { *self as u32 + 1 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p02)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8; 2] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = [1, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p03)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p04)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for Vec<u8> { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g1 p05)
+        ("trait M { fn m(self) -> u32; }\nimpl<I: Iterator<Item = u8>> M for I { fn m(self) -> u32 { self.map(|d| d as u32).sum() } }\nfn run() { let xs = vec![1, 2, 3]; println!(\"{}\", xs.into_iter().m()); }\n", None, None),
+        // (g1 p06)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&mut self) -> usize { self.len() } }\nfn run() { let mut b = [0; 4]; let mut w: &mut [_] = &mut b; println!(\"{}\", w.m()); }\n", None, None),
+        // (g1 p07)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u32; 0] {}\nfn run() { let p = [0; 0]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g1 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for (u8, u16) { fn m(&self) -> u32 { self.0 as u32 + self.1 as u32 } }\nfn run() { let t = (1, 2); println!(\"{}\", t.m()); }\n", None, None),
+        // (g1 p09)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u64> { fn m(&self) -> u32 { 7 } }\nfn run() { let o = Some(4); println!(\"{}\", o.m()); }\n", None, None),
+        // (g1 p10)
+        ("struct W<T>(T);\ntrait M { fn m(&self) -> u32; }\nimpl M for W<u16> { fn m(&self) -> u32 { self.0 as u32 } }\nfn run() { let w = W(9); println!(\"{}\", w.m()); }\n", None, None),
+        // (g1 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nimpl M for i32 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p13)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 2.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g1 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 5.m()); }\n", None, None),
+        // (g1 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for &[u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = [1, 2]; let s: &[_] = &v; println!(\"{}\", s.m()); }\n", None, None),
+        // (g1 p16)
+        ("trait M { fn m(self) -> u32; }\nimpl M for u8 { fn m(self) -> u32 { self as u32 * 2 } }\nfn run() { let x = 21; let y = x; println!(\"{} {}\", x.m(), y); }\n", None, None),
+        // (g1 p17)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = [1, 2, 3]; println!(\"{}\", v[..].m()); }\n", None, None),
+        // (g2 p01)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32; 0] { fn m(&self) -> usize { 3 } }\nfn run() { let p = [0; 0]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p02)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u32; 2] {}\nfn run() { let p = [0; 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p03)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u8; 2] {}\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p04)
+        ("trait M { fn m(&self) -> usize { 3 } }\nimpl M for [u8] {}\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p05)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8] { fn m(&self) -> usize { self.len() } }\nfn run() { let p = [1, 2]; println!(\"{}\", p.m()); }\n", None, None),
+        // (g2 p06)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u16] { fn m(&self) -> u32 { self.iter().map(|&x| x as u32).sum() } }\nfn run() { let v = vec![300, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p07)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u16] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = vec![1, 2]; let r = &v; println!(\"{}\", r.m()); }\n", None, None),
+        // (g2 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for &[u8] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let a = [1, 2, 3]; let s = &a[..]; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p09)
+        ("trait M { fn m(self) -> u32; }\nimpl M for &[u8] { fn m(self) -> u32 { self.len() as u32 } }\nfn run() { let a = [1, 2, 3]; let s: &[_] = &a; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p10)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl M for [u8] { fn m(&mut self) -> usize { self[0] = 9; self.len() } }\nfn run() { let mut b = [0; 4]; let w: &mut [_] = &mut b; println!(\"{}\", w.m()); }\n", None, None),
+        // (g2 p11)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 2.5.m()); }\n", None, None),
+        // (g2 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { (*self * 2.0) as u32 } }\nfn run() { let x = 1.5; let y = x; println!(\"{} {}\", x.m(), y); }\n", None, None),
+        // (g2 p13)
+        ("trait M { fn m(&self) -> u32 { 4 } }\nimpl M for f32 {}\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g2 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nimpl M for f64 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g2 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [f32] { fn m(&self) -> u32 { self.len() as u32 } }\nfn run() { let v = vec![1.0, 2.0]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p16)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [f32; 2] { fn m(&self) -> u32 { (self[0] + self[1]) as u32 } }\nfn run() { let v = [1.5, 2.5]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p17)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; let n = v.m(); let w: Vec<u32> = v; println!(\"{} {}\", n, w.len()); }\n", None, None),
+        // (g2 p18)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nimpl M for [u8] { fn m(&self) -> usize { self.len() + 10 } }\nfn run() { let v: Vec<u8> = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p19)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for Vec<u32> { fn m(&self) -> usize { self.len() } }\nimpl M for [u8] { fn m(&self) -> usize { self.len() + 10 } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g2 p20)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8; 3] { fn m(&self) -> usize { 3 } }\nimpl M for [u16] { fn m(&self) -> usize { 10 } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); }\n", None, None),
+        // (g2 p21)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u32] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; let s = &v[..]; println!(\"{}\", s.m()); }\n", None, None),
+        // (g2 p24)
+        ("trait M { fn m(&self) -> usize; }\nimpl<const N: usize> M for [u8; N] { fn m(&self) -> usize { N } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); }\n", None, None),
+        // (g3 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nimpl M for [i32] { fn m(&self) -> u32 { 2 } }\nfn run() { println!(\"{}\", [1, 2].m()); }\n", None, None),
+        // (g3 p02)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nimpl M for f64 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 1.5; println!(\"{}\", x.m()); }\n", None, None),
+        // (g3 p03)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 2.0; println!(\"{}\", x.m()); let y: f64 = x; println!(\"{}\", y); }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        // (g3 p04)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { (*self * 2.0) as u32 } }\nfn run() { let x = 2.5; println!(\"{}\", x.m()); println!(\"{}\", x / 2.0); }\n", None, None),
+        // (g3 p05)
+        ("trait M { fn m(&self) -> usize { 7 } }\nimpl M for [u16] {}\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); println!(\"{}\", v[0] + 65535); }\n", None, None),
+        // (g3 p06)
+        ("trait M { fn m(&self) -> usize; }\nimpl<T> M for [T] { fn m(&self) -> usize { self.len() } }\nfn run() { let v = vec![1, 2, 3]; println!(\"{}\", v.m()); println!(\"{}\", v[0] + 1); }\n", None, None),
+        // (g3 p07)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [u8] { fn m(&self) -> usize { self.len() } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", a.m()); println!(\"{}\", a[0] + 250); }\n", None, None),
+        // (g3 p08)
+        ("trait M { fn m(self) -> usize; }\nimpl M for &[u8] { fn m(self) -> usize { self.len() } }\nfn run() { let a = [1, 2, 3]; println!(\"{}\", (&a[..]).m()); }\n", None, None),
+        // (g3 p10)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl M for [u8] { fn m(&mut self) -> usize { self[0] = 9; self.len() } }\nfn run() { let mut a = [1, 2]; println!(\"{}\", a.m()); println!(\"{:?}\", a); }\n", None, None),
+        // (g3 p11)
+        ("trait M { fn m(&self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&self) -> usize { self.len() + self[1] as usize } }\nfn run() { let mut b = [0, 5]; let w = &mut b[..]; println!(\"{}\", w.m()); }\n", None, None),
+        // (g3 p12)
+        ("trait M { fn m(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn m(&mut self) -> usize { self[0] = 4; self.len() } }\nfn run() { let mut b = [0u8, 5]; let mut w: &mut [u8] = &mut b; println!(\"{}\", w.m()); println!(\"{:?}\", b); }\n", None, None),
+        // (g3 p13)
+        ("trait M { fn reverse(&mut self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn reverse(&mut self) -> usize { 99 } }\nfn run() { let mut b = [1u8, 2]; let w: &mut [u8] = &mut b; w.reverse(); println!(\"{:?}\", b); }\n", None, None),
+        // (g3 p14)
+        ("trait M { fn len(&self) -> usize; }\nimpl<'a> M for &'a mut [u8] { fn len(&self) -> usize { 99 } }\nfn run() { let mut b = [1u8, 2]; let w: &mut [u8] = &mut b; println!(\"{}\", w.len()); }\n", None, None),
+        // (g3 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Vec<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for Vec<i32> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1]; println!(\"{}\", v.m()); }\n", None, None),
+        // (g3 p17)
+        ("trait M { fn m(&self) -> u32; }\nstruct W<T>(T);\nimpl M for W<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for W<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = W(1); println!(\"{}\", v.m()); let _x: u16 = v.0; }\n", None, None),
+        // (g3 p18)
+        ("use std::io::Read;\nfn run() { let mut c = std::io::Cursor::new(vec![1u8, 2, 3]); let mut b = [0; 2]; let n = c.read(&mut b).unwrap(); println!(\"{} {:?}\", n, b); }\n", None, None),
+        // (g3 p19)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f64 { fn m(&self) -> u32 { 3 } }\nfn run() { println!(\"{}\", 2.0.m()); let x = 1.0; println!(\"{}\", x.m()); }\n", None, None),
+        // (g3 p21)
+        ("trait M { fn m(&self) -> usize; }\nimpl M for [f32] { fn m(&self) -> usize { self.len() } }\nfn run() { let a = [1.0, 2.0]; println!(\"{}\", a.m()); let s: f32 = a[0]; println!(\"{}\", s); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part228_method_calls_that_no_impl_or_inherent_method_fits() {
+    // A method call that no impl of the program's and no inherent method fits is an error, where it was accepted: a
+    // signed integer's method of an unsigned type and the other way (`5u8.abs()`, `x.is_power_of_two()` of an i32,
+    // E0599), a number literal's inherent method (`5.abs()`, `x.pow(2)` of `let x = 5;`, `2.0.sqrt()`, a float's
+    // `max`: rustc's probe finds no inherent method of `{integer}` / `{float}`, E0689; not `1.max(2)`, Ord's), and a
+    // slice or array of literals with impls for slices of two number types (`[1, 2].m()` with `impl M for [u8]` and
+    // `impl M for [u16]`): the literal stays open for a later use (`let _c: u16 = a[0];` takes the `[u16]` impl), else
+    // it is an i32, which neither impl is for (rustc's E0277; zust's text is "mismatched types"). The programs that
+    // rustc accepts are accepted. Each as rustc 1.97
+    part118_cases(&[
+        // (g1 p01)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x: i32 = 3; println!(\"{}\", x.m()); }\n", Some((3, "no method `m` on type `i32`")), Some((3, "no method `m` on type `i32`"))),
+        // (g1 p02)
+        ("trait M { fn m(&self) -> u32; }\nfn run() { println!(\"{}\", 5u8.abs()); }\n", Some((2, "no method `abs` on type `u8`")), Some((2, "no method `abs` on type `u8`"))),
+        // (g1 p03)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nimpl M for u16 { fn m(&self) -> u32 { 2 } }\nfn run() { let x = 5; println!(\"{}\", x.m()); }\n", Some((4, "no method `m` on type `i32`")), Some((4, "no method `m` on type `i32`"))),
+        // (g1 p04)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Vec<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for Vec<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1]; println!(\"{}\", v.m()); }\n", Some((4, "mismatched types: expected `&Vec<u8>`, found `&Vec<i32>`")), Some((4, "mismatched types: expected `&Vec<u8>`, found `&Vec<i32>`"))),
+        // (g1 p05)
+        ("trait M { fn m(&self) -> u32; }\nstruct W<T>(T);\nimpl M for W<u8> { fn m(&self) -> u32 { 1 } }\nimpl M for W<u16> { fn m(&self) -> u32 { 2 } }\nfn run() { let v = W(1); println!(\"{}\", v.m()); }\n", Some((5, "mismatched types: expected `&W<u8>`, found `&W<i32>`")), Some((5, "mismatched types: expected `&W<u8>`, found `&W<i32>`"))),
+        // (g1 p06)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nimpl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); }\n", Some((4, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((4, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (g1 p07)
+        ("trait M { fn m(&self) -> u32; }\nstruct S;\nfn run() { println!(\"{}\", S.m()); }\n", Some((3, "no method named `m` found for `S`")), Some((3, "no method named `m` found for `S`"))),
+        // (g1 p08)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for f32 { fn m(&self) -> u32 { 1 } }\nfn take(_: f64) {}\nfn run() { let x = 1.0; take(x); println!(\"{}\", x.m()); }\n", Some((4, "no method `m` on type `f64`")), Some((4, "no method `m` on type `f64`"))),
+        // (g1 p09)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u32] { fn m(&self) -> u32 { 1 } }\nfn f() -> Vec<i32> { vec![1] }\nfn run() { let v = f(); println!(\"{}\", v.m()); }\n", Some((4, "mismatched types: expected `&[u32]`, found `&[i32]`")), Some((4, "mismatched types: expected `&[u32]`, found `&[i32]`"))),
+        // (g1 p10)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for (u8, u16) { fn m(&self) -> u32 { 1 } }\nfn run() { let t = (1u32, 2); println!(\"{}\", t.m()); }\n", Some((3, "mismatched types: expected `&(u8, u16)`, found `&(u32, i32)`")), Some((3, "mismatched types: expected `&(u8, u16)`, found `&(u32, i32)`"))),
+        // (g1 p11)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for String { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", \"a\".m()); }\n", Some((3, "no method `m` on `&str`")), Some((3, "no method `m` on `&str`"))),
+        // (g1 p12)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", true.m()); }\n", Some((3, "no method `m` on type `bool`")), Some((3, "no method `m` on type `bool`"))),
+        // (g1 p13)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nfn run() { let a = [1u32, 2]; println!(\"{}\", a.m()); }\n", Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`")), Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`"))),
+        // (g1 p14)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`")), Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`"))),
+        // (g1 p15)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 3i64.m()); }\n", Some((3, "no method `m` on type `i64`")), Some((3, "no method `m` on type `i64`"))),
+        // (g1 p16)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 'c'.m()); }\n", Some((3, "no method `m` on type `char`")), Some((3, "no method `m` on type `char`"))),
+        // (g1 p17)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 3u32; let r = &x; println!(\"{}\", r.m()); }\n", Some((3, "no method `m` on type `u32`")), Some((3, "no method `m` on type `u32`"))),
+        // (g1 p18)
+        ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { let x = 3u32; println!(\"{}\", x.m() + 1); }\n", Some((3, "no method `m` on type `u32`")), Some((3, "no method `m` on type `u32`"))),
+        // (g1 p19)
+        ("trait M { fn m(&self) -> u32; }\nfn run() { let v = vec![1u8]; println!(\"{}\", v.m()); }\n", Some((2, "no method named `m` found for `Vec<u8>`")), Some((2, "no method named `m` found for `Vec<u8>`"))),
+        // (g1 p20)
+        ("trait M { fn m(&self) -> u32; }\nenum E { A }\nfn run() { println!(\"{}\", E::A.m()); }\n", Some((3, "no method named `m` found for `E`")), Some((3, "no method named `m` found for `E`"))),
+        // (a p01)
+        ("fn run() { let x: u8 = 5; println!(\"{}\", x.abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p02)
+        ("fn run() { println!(\"{}\", 5u16.signum()); }\n", Some((1, "no method `signum` on type `u16`")), Some((1, "no method `signum` on type `u16`"))),
+        // (a p03)
+        ("fn run() { println!(\"{}\", (-5i32).is_power_of_two()); }\n", Some((1, "no method `is_power_of_two` on type `i32`")), Some((1, "no method `is_power_of_two` on type `i32`"))),
+        // (a p04)
+        ("fn run() { println!(\"{}\", 3u8.wrapping_abs()); }\n", Some((1, "no method `wrapping_abs` on type `u8`")), Some((1, "no method `wrapping_abs` on type `u8`"))),
+        // (a p05)
+        ("fn run() { println!(\"{}\", u8::abs(5)); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p06)
+        ("fn run() { println!(\"{}\", 5.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (a p07)
+        ("fn run() { let x = 5; println!(\"{}\", x.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (a p08)
+        ("fn run() { let x = 5; let _y: u8 = x; println!(\"{}\", x.abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p09)
+        ("fn run() { println!(\"{}\", 3usize.is_negative()); }\n", Some((1, "no method `is_negative` on type `usize`")), Some((1, "no method `is_negative` on type `usize`"))),
+        // (a p10)
+        ("fn run() { println!(\"{}\", 7i64.next_power_of_two()); }\n", Some((1, "no method `next_power_of_two` on type `i64`")), Some((1, "no method `next_power_of_two` on type `i64`"))),
+        // (a p11)
+        ("fn run() { println!(\"{}\", 3u32.checked_abs().is_some()); }\n", Some((1, "no method `checked_abs` on type `u32`")), Some((1, "no method `checked_abs` on type `u32`"))),
+        // (a p12)
+        ("fn run() { println!(\"{}\", 3u32.unsigned_abs()); }\n", Some((1, "no method `unsigned_abs` on type `u32`")), Some((1, "no method `unsigned_abs` on type `u32`"))),
+        // (a p13)
+        ("fn run() { let v: Vec<u8> = vec![1]; println!(\"{}\", v[0].abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p14)
+        ("fn run() { println!(\"{}\", 3i32.overflowing_abs().0); }\n", None, None),
+        // (a p15)
+        ("fn run() { println!(\"{}\", 3i8.is_power_of_two()); }\n", Some((1, "no method `is_power_of_two` on type `i8`")), Some((1, "no method `is_power_of_two` on type `i8`"))),
+        // (a p16)
+        ("fn run() { println!(\"{}\", (-3i128).abs()); }\n", None, None),
+        // (a p17)
+        ("fn run() { println!(\"{}\", 3u128.signum()); }\n", Some((1, "no method `signum` on type `u128`")), Some((1, "no method `signum` on type `u128`"))),
+        // (a p18)
+        ("fn run() { println!(\"{}\", i32::is_positive(4)); }\n", None, None),
+        // (a p19)
+        ("fn run() { println!(\"{}\", 2u8.pow(3).abs()); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (a p20)
+        ("fn run() { let f = |x: u8| x.abs(); println!(\"{}\", f(1)); }\n", Some((1, "no method `abs` on type `u8`")), Some((1, "no method `abs` on type `u8`"))),
+        // (b p01)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1i32, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p02)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a: [i32; 2] = [1, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p03)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p04)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a[..].m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p05)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", (&a[..]).m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p06)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1, 2]; println!(\"{}\", v.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p07)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1, 2]; println!(\"{}\", v.as_slice().m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b p08)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _b: [u16; 2] = a; }\n", None, None),
+        // (b p09)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1u16, 2]; println!(\"{}\", a.m()); }\n", None, None),
+        // (b p10)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let v = vec![1u8, 2]; println!(\"{}\", v.m()); }\n", None, None),
+        // (b p11)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; let s: &[i64] = &a; println!(\"{}\", s.m()); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i64]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i64]`"))),
+        // (b p12)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", M::m(&a[..])); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b q1)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: i32 = a[0]; }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (b q2)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: u16 = a[0]; }\n", None, None),
+        // (b q3)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [1, 2]; println!(\"{}\", a.m()); let _c: u8 = a[0]; }\n", None, None),
+        // (b q4)
+        ("trait M { fn m(&self) -> u32; } impl M for [u8] { fn m(&self) -> u32 { 1 } } impl M for [u16] { fn m(&self) -> u32 { 2 } }\nfn run() { let a = [300, 2]; println!(\"{} {}\", a.m(), a[0]); }\n", Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`")), Some((2, "mismatched types: expected `&[u8]`, found `&[i32]`"))),
+        // (n p01)
+        ("fn run() { println!(\"{}\", 5.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p02)
+        ("fn run() { let x = 5; println!(\"{}\", x.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p03)
+        ("fn run() { let x = 5; let y: u32 = x; println!(\"{} {}\", x.pow(2), y); }\n", None, None),
+        // (n p04)
+        ("fn run() { let x = 5; println!(\"{}\", x.pow(2)); let _y: u32 = x; }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p05)
+        ("fn run() { println!(\"{}\", 2.0.sqrt()); }\n", Some((1, "can't call method `sqrt` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `sqrt` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p06)
+        ("fn run() { let x = 2.0; println!(\"{}\", x.max(1.0)); }\n", Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p07)
+        ("fn run() { println!(\"{}\", 1.max(2)); }\n", None, None),
+        // (n p08)
+        ("fn run() { println!(\"{}\", 5.clone()); }\n", None, None),
+        // (n p09)
+        ("fn run() { println!(\"{}\", 5.to_string()); }\n", None, None),
+        // (n p10)
+        ("fn run() { let v: Vec<u32> = vec![1]; println!(\"{}\", v.iter().map(|x| x.pow(2)).sum::<u32>()); }\n", None, None),
+        // (n p11)
+        ("fn run() { let _ = (0..10).filter(|&v| v.pow(2) > 0).count(); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p12)
+        ("fn run() { let _ = (0..10u32).filter(|&v| v.pow(2) > 0).count(); }\n", None, None),
+        // (n p13)
+        ("fn f(x: u8) -> u8 { x } fn run() { let x = 5; f(x); println!(\"{}\", x.count_ones()); }\n", None, None),
+        // (n p14)
+        ("fn run() { let x = 5; println!(\"{}\", x.count_ones()); f(x); } fn f(_: u8) {}\n", Some((1, "can't call method `count_ones` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `count_ones` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p15)
+        ("fn run() { println!(\"{}\", (3.).recip()); }\n", Some((1, "can't call method `recip` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `recip` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p16)
+        ("fn run() { println!(\"{}\", 2.0f32.sqrt()); }\n", None, None),
+        // (n p17)
+        ("fn run() { let a = [1, 2, 3]; println!(\"{}\", a[0].pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p18)
+        ("fn run() { let a: [u8; 3] = [1, 2, 3]; println!(\"{}\", a[0].pow(2)); }\n", None, None),
+        // (n p19)
+        ("fn run() { let x = 1.5; println!(\"{}\", x.floor()); let _y: f32 = x; }\n", Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p20)
+        ("fn run() { println!(\"{}\", 1.0.min(2.0)); }\n", Some((1, "can't call method `min` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `min` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p21)
+        ("fn run() { println!(\"{}\", 3.partial_cmp(&4).is_some()); }\n", None, None),
+        // (n p22)
+        ("fn run() { let t = (1, 2); println!(\"{}\", t.0.leading_zeros()); }\n", Some((1, "can't call method `leading_zeros` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `leading_zeros` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p23)
+        ("fn run() { println!(\"{}\", 2.0.clamp(0.0, 1.0)); }\n", Some((1, "can't call method `clamp` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `clamp` on ambiguous numeric type `{float}` (E0689)"))),
+        // (n p24)
+        ("fn run() { println!(\"{}\", 7.rem_euclid(3)); }\n", Some((1, "can't call method `rem_euclid` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `rem_euclid` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p25)
+        ("fn run() { println!(\"{}\", 7.checked_add(3).is_some()); }\n", Some((1, "can't call method `checked_add` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `checked_add` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p26)
+        ("fn run() { let mut s = 0; for i in 0..3 { s += i; } println!(\"{}\", s.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p27)
+        ("fn run() { let s: i64 = (1..4).sum(); println!(\"{}\", s.pow(2)); }\n", None, None),
+        // (n p28)
+        ("fn run() { let v = vec![1, 2]; println!(\"{}\", v[0].pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p29)
+        ("fn run() { let x = if true { 1 } else { 2 }; println!(\"{}\", x.is_power_of_two()); }\n", Some((1, "can't call method `is_power_of_two` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `is_power_of_two` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (n p30)
+        ("fn run() { println!(\"{}\", 5.min(3).abs_diff(1)); }\n", Some((1, "can't call method `abs_diff` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs_diff` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p01)
+        ("fn f(v: &[u32]) -> u32 { let mut s = 0; for x in v { s += x.pow(2); } s } fn run() { println!(\"{}\", f(&[1, 2])); }\n", None, None),
+        // (m p02)
+        ("fn run() { let x = 5; let y = x + 1u32; println!(\"{} {}\", x.pow(2), y); }\n", None, None),
+        // (m p03)
+        ("fn run() { let mut x = 0; x += 1u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p04)
+        ("fn run() { let x = 5; let v: Vec<u16> = vec![x]; println!(\"{} {}\", x.pow(2), v.len()); }\n", None, None),
+        // (m p05)
+        ("struct S { a: u8 } fn run() { let s = S { a: 5 }; println!(\"{}\", s.a.pow(2)); }\n", None, None),
+        // (m p06)
+        ("fn run() { let x = 5 as u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p07)
+        ("fn run() { let x = 5; let b = x == 3u64; println!(\"{} {}\", x.pow(2), b); }\n", None, None),
+        // (m p08)
+        ("fn run() { let f = |x: u32| x; let y = 5; f(y); println!(\"{}\", y.pow(2)); }\n", None, None),
+        // (m p09)
+        ("fn run() { let x = 5; match x { _ => {} }; println!(\"{}\", x.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p10)
+        ("fn g<T>(t: T) -> T { t } fn run() { let x = g(5u8); println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p11)
+        ("fn run() { let x = [1u8, 2]; println!(\"{:?}\", x.iter().map(|v| v.pow(2)).collect::<Vec<_>>()); }\n", None, None),
+        // (m p12)
+        ("fn run() { let x = Some(5); if let Some(v) = x { println!(\"{}\", v.pow(2)); } }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p13)
+        ("fn run() { let x: Option<u8> = Some(5); println!(\"{:?}\", x.map(|v| v.pow(2))); }\n", None, None),
+        // (m p14)
+        ("fn run() { let n = \"5\".parse().unwrap(); let _: u32 = n; println!(\"{}\", n.pow(2)); }\n", None, None),
+        // (m p15)
+        ("fn run() { let x = 5; let y = x.pow(2) as u32; println!(\"{}\", y); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p16)
+        ("fn run() { println!(\"{}\", 5u8.pow(2).pow(2)); }\n", None, None),
+        // (m p17)
+        ("fn h() -> u32 { 5.pow(2) } fn run() { println!(\"{}\", h()); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p18)
+        ("fn run() { let x: u32 = 5.pow(2); println!(\"{}\", x); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p19)
+        ("fn run() { println!(\"{}\", (1..10).map(|x| x.pow(2)).sum::<u32>()); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p20)
+        ("fn run() { println!(\"{}\", (1..10u32).map(|x| x.pow(2)).sum::<u32>()); }\n", None, None),
+        // (m p21)
+        ("fn run() { let v = vec![1u8]; let x = v[0]; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p22)
+        ("fn run() { let s: u32 = [1, 2].iter().sum(); println!(\"{}\", s.pow(2)); }\n", None, None),
+        // (m p23)
+        ("fn run() { let mut x = 0; for i in 0..10u8 { x = i; } println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p24)
+        ("fn run() { let (a, b) = (1, 2u8); println!(\"{} {}\", a.pow(2), b); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p25)
+        ("fn run() { let x = -5; println!(\"{}\", x.abs()); }\n", Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `abs` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p26)
+        ("fn run() { let x = 2.0_f64; println!(\"{}\", x.sqrt()); }\n", None, None),
+        // (m p27)
+        ("fn run() { let x = 2.0; let y: f64 = x * 2.0; println!(\"{} {}\", x.sqrt(), y); }\n", None, None),
+        // (m p28)
+        ("struct W<T>(T); fn run() { let w = W(5); println!(\"{}\", w.0.pow(2)); }\n", Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)")), Some((1, "can't call method `pow` on ambiguous numeric type `{integer}` (E0689)"))),
+        // (m p29)
+        ("fn run() { let x = 3; let a = [0u8; 4]; println!(\"{} {}\", a[x], x.pow(2)); }\n", None, None),
+        // (m p30)
+        ("fn run() { let x = 3; let v = vec![0u8; x]; println!(\"{} {}\", v.len(), x.pow(2)); }\n", None, None),
+        // (m p31)
+        ("fn take(x: &u64) {} fn run() { let x = 3; take(&x); println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p32)
+        ("fn run() { let x = 3; let r: &i16 = &x; println!(\"{} {}\", r, x.pow(2)); }\n", None, None),
+        // (m p33)
+        ("fn run() { let x; x = 4u8; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p34)
+        ("fn run() { let x = 1.5; let p = (x, 2.0f32); println!(\"{} {:?}\", x.floor(), p); }\n", Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `floor` on ambiguous numeric type `{float}` (E0689)"))),
+        // (m p35)
+        ("fn run() { let v: Vec<f64> = vec![1.0]; let m = v.iter().fold(0.0, |a, &b| b.max(a)); println!(\"{}\", m); }\n", None, None),
+        // (m p36)
+        ("fn run() { let v: Vec<f64> = vec![1.0]; let m = v.iter().fold(0.0, |a, &b| a.max(b)); println!(\"{}\", m); }\n", Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)")), Some((1, "can't call method `max` on ambiguous numeric type `{float}` (E0689)"))),
+        // (m p37)
+        ("fn run() { let mut m = 0.0; for &b in &[1.0f64] { m = b; } println!(\"{}\", m.sqrt()); }\n", None, None),
+        // (m p38)
+        ("fn run() { let x = 3; let y: usize = x; println!(\"{}\", x.count_ones() as usize + y); }\n", None, None),
+        // (m p39)
+        ("fn run() { const N: u32 = 3; let x = N; println!(\"{}\", x.pow(2)); }\n", None, None),
+        // (m p40)
+        ("fn run() { let x = i32::MAX; println!(\"{}\", x.wrapping_add(1)); }\n", None, None),
+        // (an error before the E0689's call comes first: `W(3)`'s E0277, a line before `w.0.pow(2)`)
+        ("trait Tr { fn m(&self) -> u32; }\nimpl Tr for String { fn m(&self) -> u32 { 1 } }\nstruct W<A: Tr>(A);\nfn run() {\n    let w = W(3);\n    let r = w.0.pow(2) as u64;\n    println!(\"{}\", r);\n}\n", Some((5, "the trait bound `i32: Tr` is not satisfied (E0277)")), Some((5, "the trait bound `i32: Tr` is not satisfied (E0277)"))),
+        // (std's f64 constants a `use` brings in, by name, a list or a glob: f64s, whose methods are found)
+        ("use std::f64::consts::PI;\nfn run() {\n    println!(\"{:.3} {:.3}\", (PI / 6.0).sin(), (6.0 / PI).cos());\n    let y = PI * 2.0;\n    println!(\"{:.3}\", y.sqrt());\n}\n", None, None),
+        ("use std::f64::consts::{FRAC_PI_2, SQRT_2};\nfn run() { let y = SQRT_2 * 1.0; println!(\"{:.3} {:.3}\", y.powi(2), (FRAC_PI_2 - 0.0).sin()); }\n", None, None),
+        ("use std::f64::consts::*;\nfn run() { println!(\"{:.3} {:.3}\", (TAU / 4.0).sin(), (E * 1.0).ln()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part229_const_paths_in_patterns_type_the_scrutinee() {
+    // A const path in a pattern gives the scrutinee the const's type, as rustc's check of the pattern does, where the
+    // literal scrutinee fell back to i32 and the pattern was "mismatched types: expected `i32`, found `u8`": an
+    // associated const (`D::C`, `m::D::C`, `W::<u8>::C`), `Self::C` in an impl, a trait's default through a type that
+    // implements it (`S::C` with `impl Tr for S {}`), and a primitive's const (`u8::MAX`, `u64::BITS`, `std::u16::MAX`,
+    // `char::MAX`, `f32::MAX`). A later use of another type is E0308 at the use. The elements of a slice pattern take the
+    // array's element type from a later use (`let [a, _] = v; let _: u8 = a;`). `X::C` with X a type parameter is E0158
+    // "constant pattern cannot depend on generic parameters". Each as rustc 1.97
+    part118_cases(&[
+        // (a p01)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => println!(\"c {}\", std::mem::size_of_val(&n)), _ => println!(\"other\") } }\n", None, None),
+        // (a p02)
+        ("struct D;\nimpl D { const C: usize = 1; }\nfn run() { let n = 1; if let D::C = n { println!(\"{}\", std::mem::size_of_val(&n)); } }\n", None, None),
+        // (a p03)
+        ("trait T { const C: u16; }\nstruct S;\nimpl T for S { const C: u16 = 7; }\nfn run() { let n = 7; match n { S::C => println!(\"s {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p04)
+        ("struct D;\nimpl D { const C: u64 = 2; fn g(&self) -> usize { let n = 2; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", D.g()); }\n", None, None),
+        // (a p05)
+        ("trait T { const C: i16; fn g() -> usize; }\nstruct S;\nimpl T for S { const C: i16 = -1; fn g() -> usize { let n = -1; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", S::g()); }\n", None, None),
+        // (a p06)
+        ("fn run() { let n = 255; match n { u8::MAX => println!(\"max {}\", std::mem::size_of_val(&n)), _ => println!(\"no\") } }\n", None, None),
+        // (a p07)
+        ("fn run() { let n = 0; match n { i64::MIN => println!(\"min\"), _ => println!(\"other {}\", std::mem::size_of_val(&n)) } }\n", None, None),
+        // (a p08)
+        ("fn run() { let c = 'a'; match c { char::MAX => println!(\"max\"), _ => println!(\"other\") } }\n", None, None),
+        // (a p09)
+        ("#[allow(deprecated)]\nfn run() { let n = 65535; match n { std::u16::MAX => println!(\"m {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p10)
+        ("#[allow(deprecated)]\nfn run() { let n = 1; match n { core::u32::MAX => {}, _ => println!(\"{}\", std::mem::size_of_val(&n)) } }\n", None, None),
+        // (a p11)
+        ("fn run() { let n = 32; match n { u32::BITS => println!(\"bits {}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p12)
+        ("struct D;\nimpl D { const C: u8 = 4; }\nfn run() { let o = Some(4); if let Some(D::C) = o { println!(\"{}\", std::mem::size_of_val(&o)); } }\n", None, None),
+        // (a p13)
+        ("struct D;\nimpl D { const C: u32 = 5; }\nfn run() { let t = (5, 6); if let (D::C, _) = t { println!(\"{}\", std::mem::size_of_val(&t)); } }\n", None, None),
+        // (a p14)
+        ("struct D;\nimpl D { const C: usize = 1; }\nfn run() { let v = [1, 2]; if let [D::C, _] = v { println!(\"{}\", std::mem::size_of_val(&v)); } }\n", None, None),
+        // (a p15)
+        ("fn run() { let v = [1, 2]; let [a, _] = v; let _: usize = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (a p16)
+        ("struct D;\nimpl D { const C: u8 = 1; }\nfn run() { let n = 5; match n { D::C | 5 => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p17)
+        ("struct D;\nimpl D { const C: u16 = 9; }\nfn run() { let n = 9; println!(\"{} {}\", matches!(n, D::C), std::mem::size_of_val(&n)); }\n", None, None),
+        // (a p18)
+        ("struct D;\nimpl D { const C: i8 = 2; }\nfn run() { let n = 2; let r = &n; match r { &D::C => println!(\"{}\", std::mem::size_of_val(r)), _ => {} } }\n", None, None),
+        // (a p19)
+        ("struct D;\nimpl D { const C: i8 = 2; }\nfn run() { let n = 2; match &n { D::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", Some((3, "mismatched types: expected `&i8`, found `i8`")), Some((3, "mismatched types: expected `&i8`, found `i8`"))),
+        // (a p20)
+        ("#[derive(PartialEq, Eq, Debug, Clone, Copy)]\nenum E { X, Y }\nimpl E { const A: E = E::Y; }\nfn run() { let e = E::Y; match e { E::A => println!(\"a\"), _ => println!(\"{:?}\", e) } }\n", None, None),
+        // (a p21)
+        ("struct D;\nimpl D { const B: bool = true; }\nfn run() { let b = 1 < 2; match b { D::B => println!(\"t\"), _ => println!(\"f\") } }\n", None, None),
+        // (a p22)
+        ("mod m { pub struct D; impl D { pub const C: u8 = 3; } }\nfn run() { let n = 3; match n { m::D::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p23)
+        ("trait T { const C: u8 = 6; }\nstruct S;\nimpl T for S {}\nfn run() { let n = 6; match n { S::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p24)
+        ("trait T { const C: u8; fn g() -> usize; }\nimpl T for u8 { const C: u8 = 1; fn g() -> usize { let n = 1; match n { Self::C => std::mem::size_of_val(&n), _ => 0 } } }\nfn run() { println!(\"{}\", <u8 as T>::g()); }\n", None, None),
+        // (a p25)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let m = n.wrapping_add(255); println!(\"{}\", m); }\n", None, None),
+        // (a p26)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = vec![3, 4]; for x in v { if let D::C = x { println!(\"{}\", std::mem::size_of_val(&x)); } } }\n", None, None),
+        // (a p27)
+        ("struct D;\nimpl D { const C: u32 = 3; }\nfn run() { let n = 3; let k = match n { D::C => n << 31, _ => 0 }; println!(\"{}\", k); }\n", None, None),
+        // (a p28)
+        ("struct D;\nimpl D { const LO: u8 = 1; const HI: u8 = 9; }\nfn run() { let n = 5; match n { D::LO..=D::HI => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p29)
+        ("struct D;\nimpl D { const C: i64 = 3; }\nfn f(x: i64) -> bool { x == 3 }\nfn run() { let n = 3; if let D::C = n { println!(\"{}\", f(n)); } }\n", None, None),
+        // (a p30)
+        ("struct D;\nimpl D { const C: usize = 2; }\nfn run() { let v = [1, 2, 3]; match v { [_, D::C, rest] => println!(\"{} {}\", rest, std::mem::size_of_val(&v)), _ => {} } }\n", None, None),
+        // (a p31)
+        ("fn run() { let v = [1, 2]; match &v[..] { [1u64, _] => println!(\"{}\", std::mem::size_of_val(&v)), _ => {} } }\n", None, None),
+        // (a p32)
+        ("fn run() { let v = [7, 8]; let [a, b] = v; let s: u16 = a + b; println!(\"{} {}\", s, std::mem::size_of_val(&v)); }\n", None, None),
+        // (a p33)
+        ("struct D;\nimpl D { const C: f64 = 1.5; }\nfn run() { let x = 1.5; match x { D::C => println!(\"{}\", std::mem::size_of_val(&x)), _ => {} } }\n", None, None),
+        // (a p34)
+        ("fn run() { let x = 1.0; match x { f32::MAX => println!(\"m\"), _ => println!(\"{}\", std::mem::size_of_val(&x)) } }\n", None, None),
+        // (a p35)
+        ("struct W<T>(T);\nimpl W<u8> { const C: u8 = 1; }\nfn run() { let n = 1; match n { W::<u8>::C => println!(\"{}\", std::mem::size_of_val(&n)), _ => {} } }\n", None, None),
+        // (a p50)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n: i32 = 3; match n { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (a p51)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let _: i32 = n; }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (a p52)
+        ("trait T { const C: u8; }\nimpl T for u16 { const C: u8 = 1; }\nfn g<X: T>() { let n = 3; match n { X::C => {} _ => {} } }\nfn run() { g::<u16>(); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p53)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { match \"a\" { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `&str`, found `u8`")), Some((3, "mismatched types: expected `&str`, found `u8`"))),
+        // (a p54)
+        ("fn run() { let v = [1, 2]; let [a, b] = v; let _: u8 = a; let _: u16 = b; }\n", Some((1, "mismatched types: expected `u16`, found `u8`")), Some((1, "mismatched types: expected `u16`, found `u8`"))),
+        // (a p56)
+        ("fn run() { let n = 3; match n { u8::MAX => {} _ => {} } let _: u16 = n; }\n", Some((1, "mismatched types: expected `u16`, found `u8`")), Some((1, "mismatched types: expected `u16`, found `u8`"))),
+        // (a p57)
+        ("struct D;\nimpl D { const C: u8 = 3; fn g(&self) { let n = 3; match n { Self::C => {} _ => {} } let _: i64 = n; } }\nfn run() { D.g(); }\n", Some((2, "mismatched types: expected `i64`, found `u8`")), Some((2, "mismatched types: expected `i64`, found `u8`"))),
+        // (a p58)
+        ("trait T { const C: u16; }\nstruct S;\nimpl T for S { const C: u16 = 7; }\nfn run() { let n = 7; if let S::C = n {} let x: u8 = n; }\n", Some((4, "mismatched types: expected `u8`, found `u16`")), Some((4, "mismatched types: expected `u8`, found `u16`"))),
+        // (a p59)
+        ("struct D;\nimpl D { const C: u8 = 4; }\nfn run() { let o = Some(4); if let Some(D::C) = o {} let _: Option<i32> = o; }\n", Some((3, "mismatched types: expected `Option<i32>`, found `Option<u8>`")), Some((3, "mismatched types: expected `Option<i32>`, found `Option<u8>`"))),
+        // (a p60)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 300; match n { D::C => {} _ => {} } }\n", Some((3, "literal out of range for `u8`")), Some((3, "literal out of range for `u8`"))),
+        // (a p61)
+        ("fn run() { let x = 1.0; match x { f64::NAN => {} _ => {} } }\n", Some((1, "cannot use NaN in patterns")), Some((1, "cannot use NaN in patterns"))),
+        // (a p62)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { D::C => {} _ => {} } let m: u8 = n; let _: i32 = m; }\n", Some((3, "mismatched types: expected `i32`, found `u8`")), Some((3, "mismatched types: expected `i32`, found `u8`"))),
+        // (b p01)
+        ("struct W;\nimpl W { const C: u8 = 3; }\nfn run() { let n: u16 = 3; match n { W::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `u16`, found `u8`")), Some((3, "mismatched types: expected `u16`, found `u8`"))),
+        // (b p03)
+        ("struct G<T>(T);\nimpl<T> G<T> { const C: u8 = 1; fn f(&self) -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", G(1).f()); }\n", None, None),
+        // (b p04)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let f = |x| match x { D::C => 1, _ => 0 }; println!(\"{}\", f(3)); }\n", None, None),
+        // (b p05)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; match n { x if x == D::C => println!(\"{}\", std::mem::size_of_val(&x)), _ => {} } }\n", None, None),
+        // (b p06)
+        ("fn run() { let r = &[1, 2]; if let [x, _] = r { let _: &u64 = x; println!(\"{}\", std::mem::size_of_val(r)); } }\n", None, None),
+        // (b p07)
+        ("fn run() { let v = vec![1, 2]; if let [a, ..] = v.as_slice() { let _: &u8 = a; println!(\"{}\", v.len()); } }\n", None, None),
+        // (b p08)
+        ("fn run() { let v = [[1, 2], [3, 4]]; let [[a, _], _] = v; let _: u8 = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p09)
+        ("fn run() { let v = [1, 2, 3]; if let [first, rest @ ..] = &v { let _: &[u16] = rest; println!(\"{} {}\", first, std::mem::size_of_val(&v)); } }\n", None, None),
+        // (b p10)
+        ("fn run() { let v: [u8; 2] = [1, 2]; let [a, _] = v; let _: u8 = a; println!(\"{}\", a); }\n", None, None),
+        // (b p11)
+        ("fn run() { let v = [1, 2]; match v { [a, b] if a < b => println!(\"{}\", (a as u64) << 40), _ => {} } }\n", None, None),
+        // (b p12)
+        ("fn run() { let v = [1, 2]; let [a, b] = v; let c: i64 = a * b; println!(\"{} {}\", c, std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p13)
+        ("fn run() { let mut v = [1, 2]; let [a, _] = &mut v; *a = 300u32; println!(\"{:?}\", v); }\n", None, None),
+        // (b p14)
+        ("fn run() { let v = [1, 2]; for [a, b] in [v, [3, 4]] { let _: i8 = a; println!(\"{}\", b); } }\n", None, None),
+        // (b p15)
+        ("fn run() { let v = [(1, 2), (3, 4)]; let [(a, _), _] = v; let _: u32 = a; println!(\"{}\", std::mem::size_of_val(&v)); }\n", None, None),
+        // (b p16)
+        ("#[derive(PartialEq, Eq)]\nstruct P(u8);\nimpl P { const Z: P = P(0); }\nfn run() { let p = P(0); match p { P::Z => println!(\"z\"), _ => println!(\"nz\") } }\n", None, None),
+        // (b p17)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; let m = match n { D::C => 1, _ => 2 }; println!(\"{}\", m + 1000); }\n", None, None),
+        // (b p18)
+        ("struct D;\nimpl D { const C: char = 'x'; }\nfn run() { let c = 'x'; match c { D::C => println!(\"x\"), _ => {} } }\n", None, None),
+        // (b p19)
+        ("struct D;\nimpl D { const C: &'static str = \"hi\"; }\nfn run() { let s = \"hi\"; match s { D::C => println!(\"hi\"), _ => {} } }\n", None, None),
+        // (b p20)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = [3, 4]; let r = &v[..]; match r { [D::C, x] => println!(\"{}\", x), _ => {} } }\n", None, None),
+        // (b p21)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn g(x: u8) -> u8 { x }\nfn run() { let n = 3; if let D::C = n { println!(\"{}\", g(n)); } }\n", None, None),
+        // (b p22)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; while let D::C = n { println!(\"{}\", std::mem::size_of_val(&n)); break; } }\n", None, None),
+        // (b p23)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let n = 3; let D::C = n else { return; }; println!(\"{}\", std::mem::size_of_val(&n)); }\n", None, None),
+        // (b p24)
+        ("enum E { A(u8) }\nimpl E { const K: u8 = 1; }\nfn run() { let e = E::A(1); match e { E::A(E::K) => println!(\"k\"), _ => {} } }\n", None, None),
+        // (b p25)
+        ("struct D;\nimpl D { const C: i32 = 3; }\nfn run() { let n = 3u8; match n { D::C => {} _ => {} } }\n", Some((3, "mismatched types: expected `u8`, found `i32`")), Some((3, "mismatched types: expected `u8`, found `i32`"))),
+        // (b p26)
+        ("fn run() { let n = 3u8; match n { i32::MAX => {} _ => {} } }\n", Some((1, "mismatched types: expected `u8`, found `i32`")), Some((1, "mismatched types: expected `u8`, found `i32`"))),
+        // (b p27)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn run() { let v = [1, 2]; let [a, b] = v; let _: u8 = a; let _: i16 = b; }\n", Some((3, "mismatched types: expected `i16`, found `u8`")), Some((3, "mismatched types: expected `i16`, found `u8`"))),
+        // (b p28)
+        ("trait T { const C: u8 = 6; }\nstruct S;\nimpl T for S {}\nfn run() { let n = S::C; let m = 3; let _ = n == m; println!(\"{}\", std::mem::size_of_val(&m)); }\n", None, None),
+        // (a u8 scrutinee: the instance's `C` would type it)
+        ("trait T { const C: u8; }\nimpl T for u16 { const C: u8 = 1; }\nfn g<X: T>() { let n: u8 = 3; match n { X::C => {} _ => {} } }\nfn run() { g::<u16>(); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (`Self::C` in a trait's default method that is called)
+        ("trait T { const C: u8; fn f() -> u8 { let n: u8 = 3; match n { Self::C => 1, _ => 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() { println!(\"{}\", S::f()); }\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+    ]);
+}
+
+#[test]
+fn part230_paths_of_type_parameters_in_patterns() {
+    // A path pattern through a type parameter of a generic fn (or of its impl; `Self` in a trait's default method) is
+    // an error of the generic body, whether or not anything calls it, as rustc checks it before any instance: a const
+    // of the parameter's traits (`A::X` with `A: Foo`, through supertraits and where clauses, with or without a default,
+    // `<A as Foo>::X`, `<A>::X`, `<Self as Foo>::X`) is E0158 "constant pattern cannot depend on generic parameters"; a
+    // method of the traits is E0533 "expected unit struct, unit variant or constant, found associated function"; a
+    // name none of the program's traits declare as a fn or const (an associated type too) is E0599 "no associated
+    // function or constant named `Y` found for type parameter `A`". Paths of concrete types and uses outside patterns
+    // stay accepted. Each as rustc 1.97
+    part118_cases(&[
+        // (a p01)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p02)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p03)
+        ("trait Foo { const X: u8; }\nfn g<A>(n: u8) where A: Foo { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p04)
+        ("trait Foo { const X: u8; }\ntrait Sub: Foo {}\nfn g<A: Sub>(n: u8) {\n    match n {\n        A::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p05)
+        ("trait Foo { const X: u8 = 4; }\nfn g<A: Foo>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p06)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo + Clone>(n: u8) { match n { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p07)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(o: Option<u8>) { if let Some(A::X) = o {} }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p08)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(t: (u8, u8)) { match t { (_, A::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p09)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { 0 | A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p10)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let A::X = n; }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p11)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(A::X: u8) {}\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p12)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { match n { A::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p13)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo, B: Foo>(n: u8) {\n    match n {\n        B::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p14)
+        ("#[derive(PartialEq, Eq)]\npub enum E { A, B }\npub trait Foo { const X: E; }\npub fn g<A: Foo>(arg: E) { match arg { A::X => {} _ => {} } }\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p15)
+        ("trait Foo { const X: &'static str; }\nfn g<A: Foo>(s: &str) { match s { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p16)
+        ("trait T { const C: u8; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p17)
+        ("trait T { const C: u8; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p18)
+        ("trait T { const C: u8 = 2; fn f(&self) -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p19)
+        ("trait Foo { const X: u8; }\nstruct W<A>(A);\nimpl<A: Foo> W<A> { fn f(n: u8) { match n { A::X => {} _ => {} } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p20)
+        ("trait Foo { const X: u8; }\ntrait Bar { fn h(); }\nimpl<A: Foo> Bar for (A,) { fn h() { match 3u8 { A::X => {} _ => {} } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (a p21)
+        ("trait Bar { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::f => {} _ => {} } }\nfn run() {}\n", Some((2, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((2, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p22)
+        ("trait Bar { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::Y => {} _ => {} } }\nfn run() {}\n", Some((2, "no associated function or constant named `Y` found for type parameter `A` in the current scope (E0599)")), Some((2, "no associated function or constant named `Y` found for type parameter `A` in the current scope (E0599)"))),
+        // (a p23)
+        ("fn g<A>(n: u8) { match n { A::Z => {} _ => {} } }\nfn run() {}\n", Some((1, "no associated function or constant named `Z` found for type parameter `A` in the current scope (E0599)")), Some((1, "no associated function or constant named `Z` found for type parameter `A` in the current scope (E0599)"))),
+        // (a p24)
+        ("trait Bar { fn f(&self); }\nfn g<A: Bar>(n: u8) {\n    match n {\n        A::f => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((4, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((4, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p25)
+        ("trait T { fn g() -> u8 { match 3 { Self::D => 1, _ => 0 } } }\nfn run() {}\n", Some((1, "no associated function or constant named `D` found for type parameter `Self` in the current scope (E0599)")), Some((1, "no associated function or constant named `D` found for type parameter `Self` in the current scope (E0599)"))),
+        // (a p26)
+        ("trait Foo { const X: u8; }\ntrait Bar: Foo { fn f(); }\nfn g<A: Bar>(n: u8) { match n { A::f => {} _ => {} } }\nfn run() {}\n", Some((3, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)")), Some((3, "expected unit struct, unit variant or constant, found associated function `A::f` (E0533)"))),
+        // (a p27)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> bool { n == A::X }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (a p28)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> bool { matches!(n, x if x == A::X) }\nfn run() { println!(\"{}\", g::<u16>(2)); }\n", None, None),
+        // (a p29)
+        ("struct G<T>(T);\nimpl<T> G<T> { const C: u8 = 1; fn f(&self) -> u8 { match 1 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", G(5u32).f()); }\n", None, None),
+        // (a p30)
+        ("struct D;\nimpl D { const C: u8 = 3; }\nfn g<A>(n: u8) -> u8 { match n { D::C => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u32>(3)); }\n", None, None),
+        // (a p31)
+        ("fn g<A>(n: u8) -> u8 { match n { u8::MAX => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u32>(255)); }\n", None, None),
+        // (a p32)
+        ("enum E { P, Q }\nfn g<A>(e: E) -> u8 { match e { E::P => 1, E::Q => 2 } }\nfn run() { println!(\"{}\", g::<u8>(E::Q)); }\n", None, None),
+        // (a p33)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 7; }\nfn g<A: Foo>() -> u8 { const K: u8 = 7; match A::X { K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>()); }\n", None, None),
+        // (a p34)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 7; }\nfn g<A: Foo>() -> u8 { match A::X { 7 => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>()); }\n", None, None),
+        // (a p35)
+        ("trait T { const C: u8; fn f() -> u8 { if 3 == Self::C { 1 } else { 0 } } }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (a p36)
+        ("#[derive(PartialEq, Eq, Clone, Copy)]\nenum E { P, Q }\nimpl E { const K: E = E::Q; }\nfn g<A>(e: E) -> u8 { match e { E::K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u8>(E::Q)); }\n", None, None),
+        // (a p37)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { S::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<S>(2)); }\n", None, None),
+        // (a p38)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <S as Foo>::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<S>(2)); }\n", None, None),
+        // (a p39)
+        ("mod m { pub const K: u8 = 4; }\nfn g<A>(n: u8) -> u8 { match n { m::K => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u8>(4)); }\n", None, None),
+        // (a p40)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { let k = A::X; match n { x if x == k => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (b p03)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(v: Vec<u8>) { let _ = v.iter().filter(|&&x| matches!(x, A::X)).count(); }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p04)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let f = |m: u8| match m { A::X => 1, _ => 0 }; f(n); }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p05)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { fn inner(m: u8) -> u8 { m } match inner(n) { A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p06)
+        ("fn g<const N: usize>(n: usize) -> u8 { match n { N => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<3>(3)); }\n", Some((1, "constant parameters cannot be referenced in patterns (E0158)")), Some((1, "constant parameters cannot be referenced in patterns (E0158)"))),
+        // (b p07)
+        ("trait Foo { const X: u8; }\nstruct D;\nimpl D { const X: u8 = 3; }\nfn g<D: Foo>(n: u8) { match n { D::X => {} _ => {} } }\nfn run() {}\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p08)
+        ("trait Foo { const X: u8; }\ntrait T: Foo { fn f() -> u8 { match 3 { Self::X => 1, _ => 0 } } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p09)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct S;\nimpl S { fn f<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S.f::<u16>(1)); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p10)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl S { fn f<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p11)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct W<A>(A);\nimpl<A: Foo> W<A> { fn f(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", W(1u16).f(1)); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p12)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nstruct S;\ntrait Bar { fn h<A: Foo>(&self, n: u8) -> u8; }\nimpl Bar for S { fn h<A: Foo>(&self, n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S.h::<u16>(1)); }\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p13)
+        ("trait Foo { const X: u8; }\ntrait Bar { fn h<A: Foo>(n: u8) -> u8 { match n { A::X => 1, _ => 0 } } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p14)
+        ("trait T { const C: u8; }\nstruct S;\nimpl T for S { const C: u8 = 3; }\nimpl S { fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (b p15)
+        ("trait T { const C: u8; fn f() -> u8; }\nstruct S;\nimpl T for S { const C: u8 = 3; fn f() -> u8 { match 3 { Self::C => 1, _ => 0 } } }\nfn run() { println!(\"{}\", S::f()); }\n", None, None),
+        // (b p16)
+        ("trait Foo { const X: u8; }\nimpl Foo for u16 { const X: u8 = 1; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <u16 as Foo>::X => 1, _ => 0 } }\nfn run() { println!(\"{}\", g::<u16>(1)); }\n", None, None),
+        // (b p17)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { <A as Foo>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p18)
+        ("trait Foo { type Item; }\nfn g<A: Foo>(n: u8) { match n { A::Item => {} _ => {} } }\nfn run() {}\n", Some((2, "no associated function or constant named `Item` found for type parameter `A` in the current scope (E0599)")), Some((2, "no associated function or constant named `Item` found for type parameter `A` in the current scope (E0599)"))),
+        // (b p19)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) {\n    match n {\n        1 => {}\n        A::X => {}\n        _ => {}\n    }\n}\nfn run() {}\n", Some((5, "constant pattern cannot depend on generic parameters (E0158)")), Some((5, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p20)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: &u8) { match n { &A::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p21)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { x @ A::X => { let _ = x; } _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p22)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: [u8; 2]) { match n { [A::X, _] => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p23)
+        ("trait Foo { const X: u8; }\nstruct P { v: u8 }\nfn g<A: Foo>(p: P) { match p { P { v: A::X } => {} _ => {} } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p24)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) -> u8 { while let A::X = n { return 1; } 0 }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (b p25)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { let Some(A::X) = Some(n) else { return }; }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p02)
+        ("trait Foo { const X: u8; fn d(n: u8) { match n { <Self as Foo>::X => {} _ => {} } } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p04)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: u8) { match n { <A>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p05)
+        ("trait Foo { const X: u8; }\nfn g<A>(n: u8) where A: Foo { if let <A as Foo>::X = n {} }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p07)
+        ("trait Foo<T> { const X: u8; }\nfn g<A: Foo<u8>>(n: u8) { match n { <A as Foo<u8>>::X => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p08)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 3; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <S as Foo>::X => 1, _ => A::X } }\nfn run() { assert_eq!(g::<S>(3), 1); }\n", None, None),
+        // (c p09)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 7; }\nfn g<A: Foo>(n: u8) -> bool { n == <A as Foo>::X }\nfn run() { assert!(g::<S>(7)); println!(\"{}\", <S as Foo>::X); }\n", None, None),
+        // (c p10)
+        ("trait Foo { const X: u8; }\nimpl Foo for u8 { const X: u8 = 2; }\nfn g<A: Foo>(n: u8) -> u8 { match n { <u8 as Foo>::X => 1, _ => <A>::X } }\nfn run() { println!(\"{}\", g::<u8>(2) + g::<u8>(5)); }\n", None, None),
+        // (c p11)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo>(n: Option<u8>) { match n { Some(<A as Foo>::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p12)
+        ("trait Foo { const X: u8; }\nfn g<A: Foo, B: Foo>(n: (u8, u8)) { match n { (0, <B as Foo>::X) => {} _ => {} } }\nfn run() {}\n", Some((2, "constant pattern cannot depend on generic parameters (E0158)")), Some((2, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p13)
+        ("trait Foo { const X: u8; }\nstruct S;\nimpl Foo for S { const X: u8 = 3; }\nfn g<A: Foo>(n: u8) { match n { 1 | <A as Foo>::X => {} _ => {} } }\nfn run() { g::<S>(3); }\n", Some((4, "constant pattern cannot depend on generic parameters (E0158)")), Some((4, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p14)
+        ("trait Foo { const X: u8; }\nstruct W<T>(T);\nimpl<T: Foo> W<T> { fn h(n: u8) -> bool { match n { <T as Foo>::X => true, _ => false } } }\nfn run() {}\n", Some((3, "constant pattern cannot depend on generic parameters (E0158)")), Some((3, "constant pattern cannot depend on generic parameters (E0158)"))),
+        // (c p15)
+        ("trait Foo { const X: u8 = 4; }\nstruct S;\nimpl Foo for S {}\nfn g<A: Foo>(n: u8) -> bool { let k = <A as Foo>::X; n == k }\nfn run() { assert!(g::<S>(4)); }\n", None, None),
+        // (c p16)
+        ("trait Foo { const X: u8; fn d(n: u8) -> bool { matches!(n, <Self as Foo>::X) } }\nfn run() {}\n", Some((1, "constant pattern cannot depend on generic parameters (E0158)")), Some((1, "constant pattern cannot depend on generic parameters (E0158)"))),
+    ]);
+}
+
+#[test]
+fn part230_default_called_with_arguments() {
+    // (std's `Default::default` takes no arguments: E0061 at the path, or at the `<` of a qualified one, however the
+    // path names it, in a generic body too (`T::A::default(1)` of `type A: Default`, #2224's review). A fn named
+    // `default` of the program's, with parameters, is called as it is. Each as rustc 1.97)
+    part118_cases(&[
+        // (d1)
+        ("trait Tr { type A: Default; }\nfn f<T: Tr>() -> T::A { T::A::default(1) }\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (d3)
+        ("trait Tr { type A: Default; }\nfn f<T: Tr>() { let _a = T::A::default(1, 2); }\n", Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)")), Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)"))),
+        // (a)
+        ("fn run() {\n    let _a: u8 = <u8 as Default>::default(1);\n}\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (b)
+        ("fn run() {\n    let _a: u8 = Default::default(1, 2);\n}\n", Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)")), Some((2, "this function takes 0 arguments but 2 arguments were supplied (E0061)"))),
+        // (c)
+        ("fn run() {\n    let _a = u8::default(1);\n}\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (d)
+        ("fn f<T: Default>() -> T { T::default(1) }\n", Some((1, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((1, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (e)
+        ("trait Tr { type A: Default + Clone; }\nfn f<T: Tr>() -> T::A { <T::A as Default>::default(3) }\n", Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((2, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (g)
+        ("#[derive(Default)]\nstruct S;\nfn run() {\n    let _a = S::default(1);\n}\n", Some((4, "this function takes 0 arguments but 1 argument was supplied (E0061)")), Some((4, "this function takes 0 arguments but 1 argument was supplied (E0061)"))),
+        // (v1)
+        ("struct S(u8);\nimpl S { fn default(x: u8) -> S { S(x) } }\nfn run() { let s = S::default(3); println!(\"{}\", s.0); }\n", None, None),
+        // (v2)
+        ("trait Tr { fn default(x: u8) -> Self; }\n#[derive(Debug)]\nstruct S(u8);\nimpl Tr for S { fn default(x: u8) -> S { S(x + 1) } }\nfn f<T: Tr>() -> T { T::default(4) }\nfn run() { let s: S = f(); println!(\"{:?}\", s); }\n", None, None),
+        // (v3)
+        ("mod m { pub fn default(x: u8) -> u8 { x * 2 } }\nfn default(x: u8, y: u8) -> u8 { x + y }\nfn run() { println!(\"{} {}\", m::default(4), default(1, 2)); }\n", None, None),
+        // (v4)
+        ("trait Tr { type A: Default + std::fmt::Debug; fn mk(x: u8) -> Self::A; }\nstruct S;\nimpl Tr for S { type A = u8; fn mk(x: u8) -> u8 { x } }\nfn f<T: Tr>() -> (T::A, T::A) { (T::A::default(), <T::A as Default>::default()) }\nfn g<T: Default>() -> T { let d = Default::default; d() }\nfn run() { println!(\"{:?} {:?} {}\", f::<S>(), S::mk(7), g::<u16>()); }\n", None, None),
+        // (v5)
+        ("#[derive(Debug, Default)]\nstruct P { a: u8 }\nimpl P { fn with(a: u8) -> P { P { a } } }\ntrait Mk { fn default(a: u8) -> Self; }\nimpl Mk for u32 { fn default(a: u8) -> u32 { a as u32 * 10 } }\nfn h<T: Mk + Default + std::fmt::Debug>() -> (T, T) { (<T as Mk>::default(2), <T as Default>::default()) }\nfn run() { println!(\"{:?} {:?} {:?}\", P::default(), P::with(2), h::<u32>()); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part231_by_value_methods_of_bounds_and_calls_of_captured_fnmut_closures() {
+    // (#2226's review. A placeholder's method takes `self` by value when a trait of its bounds, or of their supertraits
+    // however many, declares it so, whatever the bounds' order (rustc's probe takes the by-value receiver first), and
+    // std's `into_iter` of `T: IntoIterator` or `T: Iterator` does: an `Fn` closure moving the capture out is E0507, or
+    // only `FnOnce` (E0525). A call of a captured `FnMut` closure borrows it by `&mut`: in an `Fn` closure E0596 at the
+    // call, in an `AsyncFn` one at the closure. Each as rustc 1.97)
+    const E0507: &str = "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)";
+    const E0525: &str = "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce` (E0525)";
+    const E0596: &str = "cannot borrow `c` as mutable, as it is a captured variable in a `Fn` closure (E0596)";
+    let marks = |n: usize| (0..n).map(|i| format!("trait M{i} {{}}\n")).collect::<String>();
+    let sup = |n: usize| (0..n).map(|i| format!(" + M{i}")).collect::<String>();
+    let eat = |n: usize| format!("{}trait Eater {{ fn eat(self); }}\ntrait Root: Eater{} {{}}\nfn make<T: Root>(t: T) -> impl Fn() {{ move || {{ t.eat(); }} }}\n", marks(n), sup(n));
+    let (f1, f1b) = (eat(30), eat(29));
+    let a1 = format!("{}trait Looker {{ fn look(&self); }}\ntrait Root: Looker{} {{}}\nfn make<T: Root>(t: T) -> impl Fn() {{ move || {{ t.look(); }} }}\n", marks(30), sup(30));
+    const FNMUT: &str = "    let mut c = {\n        let mut n = 0u32;\n        move || { n += 1; }\n    };\n";
+    let f4 = format!("fn f() -> impl AsyncFn() {{\n{FNMUT}    async move || {{ c(); }}\n}}\n");
+    let f5 = format!("fn f() -> impl Fn() {{\n{FNMUT}    move || {{ c(); }}\n}}\n");
+    let a5 = format!("fn f() -> impl FnMut() {{\n{FNMUT}    move || {{ c(); }}\n}}\n");
+    let a9 = format!("fn f() -> impl AsyncFnMut() {{\n{FNMUT}    async move || {{ c(); }}\n}}\n");
+    part118_cases(&[
+        // (f1: 30 supertraits besides the one that declares the method; f1b: 29)
+        (&f1, Some((33, E0507)), Some((33, E0507))),
+        (&f1b, Some((32, E0507)), Some((32, E0507))),
+        // (f2)
+        ("fn make<T: IntoIterator>(t: T) -> impl Fn() {\n    let c = move || { let _ = t.into_iter(); };\n    c\n}\n", Some((2, E0525)), Some((2, E0525))),
+        // (f3, f3b: either order of the bounds)
+        ("trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\nfn make<T: BorrowRun + EatRun>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, E0507)), Some((3, E0507))),
+        ("trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\nfn make<T: EatRun + BorrowRun>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, E0507)), Some((3, E0507))),
+        // (e1, e3)
+        ("fn make<T: Iterator>(t: T) -> impl Fn() {\n    move || { let _ = t.into_iter(); }\n}\n", Some((2, E0507)), Some((2, E0507))),
+        ("trait Eat { fn eat(self); }\ntrait Tidy: Eat {}\ntrait Root: Tidy { fn peek(&self); }\nfn make<T: Root>(t: T) -> impl Fn() { move || { t.peek(); t.eat(); } }\n", Some((4, E0507)), Some((4, E0507))),
+        // (f4, f5, e2)
+        (&f4, Some((6, E0596)), Some((6, E0596))),
+        (&f5, Some((6, E0596)), Some((6, E0596))),
+        ("fn apply<F: Fn()>(f: F) { f() }\nfn run() {\n    let mut n = 0u32;\n    let mut c = move || { n += 1; };\n    apply(|| { c(); });\n}\n", Some((5, E0596)), Some((5, E0596))),
+        // (a1: borrowed; a2: the clone moved; a3: the program's `into_iter(&self)`; a4: the other bound's method by
+        // value, not called; a5, a9: the closure is `FnMut` itself; a6, a8: the captured closure is `Fn`; a7: `FnOnce`)
+        (&a1, None, None),
+        ("fn make<T: IntoIterator + Clone>(t: T) -> impl Fn() {\n    let c = move || { let _ = t.clone().into_iter(); };\n    c\n}\n", None, None),
+        ("trait Tr { fn into_iter(&self); }\nfn make<T: Tr>(t: T) -> impl Fn() { move || { t.into_iter(); } }\n", None, None),
+        ("trait BorrowRun { fn run(&self); }\ntrait Other { fn go(self); }\nfn make<T: BorrowRun + Other>(t: T) -> impl Fn() { move || { t.run(); } }\n", None, None),
+        (&a5, None, None),
+        ("fn f() -> impl Fn() {\n    let c = {\n        let n = 0u32;\n        move || { let _ = n; }\n    };\n    move || { c(); }\n}\n", None, None),
+        ("fn make<T: Iterator>(t: T) -> impl FnOnce() { move || { let _ = t.into_iter(); } }\n", None, None),
+        ("fn f() -> impl AsyncFn() {\n    let c = {\n        let n = 0u32;\n        move || { let _ = n; }\n    };\n    async move || { c(); }\n}\n", None, None),
+        (&a9, None, None),
+    ]);
+}
+
+#[test]
+fn part231_receiver_order_of_type_parameters_methods() {
+    // (a method that several traits of a type parameter's bounds declare is the one rustc's probe takes: for a value,
+    // `self` before `&self` before `&mut self`, whatever the bounds' order and a supertrait's before its subtrait's;
+    // for a `&mut T`, `&mut self` first; for a `&T`, `&self`. Each as rustc 1.97)
+    const MOVED: &str = "use of moved value: `t`";
+    const H1: &str = "trait BorrowRun { fn run(&self); }\ntrait EatRun { fn run(self); }\n";
+    const RM: &str = "trait BorrowRun { fn run(&self); }\ntrait MutRun { fn run(&mut self); }\n";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let (t1, t5, t6) = (
+        c(H1, "fn f<T: BorrowRun + EatRun>(t: T) {\n    t.run();\n    t.run();\n}\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(t: &mut T) { let r = &*t; t.run(); let _ = r; }\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(t: &T) {\n    t.run();\n}\n"),
+    );
+    let (t7, t8, t9) = (
+        c(H1, "fn f<T: EatRun + BorrowRun>(t: T) { (&t).run(); (&t).run(); }\n"),
+        c(RM, "fn f<T: MutRun + BorrowRun>(mut t: T) { let r = &t; t.run(); let _ = r; }\n"),
+        c(RM, "fn f<T: BorrowRun + MutRun>(t: T) {\n    let r = &t;\n    t.run();\n    let _ = r;\n}\n"),
+    );
+    part118_cases(&[
+        // (t1: `self` taken although `&self` is the first bound's; t2: the supertrait's `self` before the subtrait's
+        // `&self`, by a where clause; t3: the same in an `Fn` closure; t4: std's `into_iter` in an `FnMut` one)
+        (&t1, Some((5, MOVED)), Some((5, MOVED))),
+        ("trait Base { fn go(self); }\ntrait Child: Base { fn go(&self); }\nfn f<T>(t: T) where T: Child { t.go(); t.go(); }\n", Some((3, MOVED)), Some((3, MOVED))),
+        ("trait A { fn run(self); }\ntrait B: A { fn run(&self); }\nfn make<T: B>(t: T) -> impl Fn() { move || { t.run(); } }\n", Some((3, "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)")), Some((3, "cannot move out of `t`, a captured variable in an `Fn` closure (E0507)"))),
+        ("fn make<T: Iterator>(t: T) -> impl FnMut() {\n    move || { let _ = t.into_iter(); }\n}\n", Some((2, "cannot move out of `t`, a captured variable in an `FnMut` closure (E0507)")), Some((2, "cannot move out of `t`, a captured variable in an `FnMut` closure (E0507)"))),
+        // (t5: a `&mut T`'s `&mut self` first, so the shared reborrow conflicts)
+        (&t5, Some((3, "cannot borrow `*t` as mutable because it is also borrowed as immutable")), Some((3, "cannot borrow `*t` as mutable because it is also borrowed as immutable"))),
+        // (t6: a `&T`'s `&self`, not the first bound's `&mut self`; t7: `(&t)`'s `&self`, not the first bound's `self`;
+        // t8, t9: a value's `&self` before `&mut self`, in either order)
+        (&t6, None, None),
+        (&t7, None, None),
+        (&t8, None, None),
+        (&t9, None, None),
+        // (t10: a method only a supertrait declares, of `trait B: A {}`; t11: of `Self` in a default method. Before,
+        // zustc check left such a generic body unchecked)
+        ("trait A { fn eat(self); }\ntrait B: A {}\nfn f<T: B>(t: T) {\n    t.eat();\n    t.eat();\n}\n", Some((5, MOVED)), Some((5, MOVED))),
+        ("trait A { fn a(self); }\ntrait B: A + Sized { fn b(self) { self.a(); self.a(); } }\n", Some((2, "use of moved value: `self`")), Some((2, "use of moved value: `self`"))),
+        // (t12 to t14: supertraits' methods that borrow, two levels down, of a field and of a `&mut T`)
+        ("trait A { fn a(&self) -> String; }\ntrait B: A {}\ntrait C: B {}\nfn f<T: C>(v: &[T]) -> Vec<String> { v.iter().map(|t| t.a()).collect() }\n", None, None),
+        ("trait A { fn a(&self); }\ntrait B: A {}\nstruct W<T>(T);\nimpl<T: B> W<T> { fn g(&self) { self.0.a(); self.0.a(); } }\n", None, None),
+        ("trait A { fn m(&mut self); }\ntrait B: A {}\nfn f<T: B>(t: &mut T) { t.m(); t.m(); }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part233_pin_by_target_and_names_of_shadowed_std_types() {
+    // (a Pin compares and hashes what its pointer points to, `impl<Ptr: Deref<Target: Hash>> Hash for Pin<Ptr>`: a
+    // `Pin<P>` of the program's `P: Deref<Target = u8>` is Hash and Ord without P, through a derive or a bound. It
+    // formats and clones as its pointer does, and defaults only as a `Pin<Box<T>>`. A type of the program's named as
+    // a std one the prelude has (`IoError`) keeps its name in a derive's message; fn pointers are Hash in nested std
+    // types, and a zero-length array defaults whatever it holds inside Wrapping and Saturating (#2242's review). A
+    // map or set compares only with a hasher that is a BuildHasher, and a raw pointer defaults (to null) only to a
+    // sized type. Each as rustc 1.97)
+    const P: &str = "use std::hash::Hash;\nuse std::ops::Deref;\nuse std::pin::Pin;\n";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let (p1, p2, p3, p4, p5) = (
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Hash, PartialEq, Eq, PartialOrd, Ord)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Debug)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(f64);\nimpl Deref for Q { type Target = f64; fn deref(&self) -> &f64 { &self.0 } }\n#[derive(PartialEq, Eq)]\nstruct S(Pin<Q>);\n"),
+        c(P, "#[derive(Clone)]\nstruct N;\nstruct Q(N);\nimpl Deref for Q { type Target = N; fn deref(&self) -> &N { &self.0 } }\n#[derive(Hash)]\nstruct S(Pin<Q>);\n"),
+        c(P, "struct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\nfn need<T: Hash + Ord>(_: &T) {}\nfn run() { need(&Pin::new(Q(3))); }\n"),
+    );
+    let (p6, p7, p8) = (
+        c(P, "#[derive(Default)]\nstruct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\n#[derive(Default)]\nstruct S(Pin<Q>);\n"),
+        c(P, "#[derive(Default)]\nstruct Q(u8);\nimpl Deref for Q { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }\nfn need<T: Default>() {}\nfn run() { need::<Pin<Q>>(); }\n"),
+        c(P, "#[derive(Default)]\nstruct S(Pin<Box<u8>>, Option<Pin<Box<String>>>);\nfn need<T: Default>() {}\nfn run() { need::<Pin<Box<Vec<u8>>>>(); }\n"),
+    );
+    part118_cases(&[
+        // (p1, p5: by the target; p2: Debug by the pointer; p3, p4: a target that lacks the trait)
+        (&p1, None, None),
+        (&p2, Some((7, "`Q` doesn't implement `Debug` (E0277)")), Some((7, "`Q` doesn't implement `Debug` (E0277)"))),
+        (&p3, Some((7, "the trait bound `f64: Eq` is not satisfied (E0277)")), Some((7, "the trait bound `f64: Eq` is not satisfied (E0277)"))),
+        (&p4, Some((9, "the trait bound `N: Hash` is not satisfied (E0277)")), Some((9, "the trait bound `N: Hash` is not satisfied (E0277)"))),
+        (&p5, None, None),
+        // (p6, p7: a Pin of the program's `Q: Default` has no Default, std's one is `Pin<Box<T>>`'s, p8)
+        (&p6, Some((8, "the trait bound `Pin<Q>: Default` is not satisfied (E0277)")), Some((8, "the trait bound `Pin<Q>: Default` is not satisfied (E0277)"))),
+        (&p7, Some((8, "`Pin<Q>: Default` is not satisfied")), Some((8, "`Pin<Q>: Default` is not satisfied"))),
+        (&p8, None, None),
+        // (n1: the program's `IoError`, not std::io::Error, in the message)
+        ("struct IoError;\n#[derive(Debug)]\nstruct S(IoError);\n", Some((3, "`IoError` doesn't implement `Debug` (E0277)")), Some((3, "`IoError` doesn't implement `Debug` (E0277)"))),
+        // (h1, h2: fn pointers in nested std types, beside a LinkedList of the program's)
+        ("use std::hash::Hash;\nfn need<T: Hash>() {}\nfn run() { need::<Vec<Vec<fn()>>>(); need::<std::collections::LinkedList<fn()>>(); }\n", None, None),
+        ("use std::hash::Hash;\nstruct LinkedList;\nfn need<T: Hash>() {}\nfn run() { let _ = LinkedList; need::<std::collections::LinkedList<fn()>>(); }\n", None, None),
+        // (z1, z2: zero-length arrays inside Wrapping and Saturating, by a bound and in a derive's fields)
+        ("use std::num::{Saturating, Wrapping};\nstruct NoDefault;\nfn need<T: Default>() -> T { T::default() }\nfn run() { let _a: Wrapping<[NoDefault; 0]> = need(); let _b: Saturating<[NoDefault; 0]> = need(); }\n", None, None),
+        ("use std::collections::HashMap;\nuse std::num::Wrapping;\nstruct NoDefault;\n#[derive(Default)]\nstruct S { a: Option<Wrapping<[NoDefault; 0]>>, b: HashMap<u8, Wrapping<[NoDefault; 0]>>, c: Box<Wrapping<[NoDefault; 0]>>, d: (Wrapping<[NoDefault; 0]>, u8) }\n", None, None),
+        // (m1–m3: a map or set whose hasher is a type of the program's that is no BuildHasher compares by none (rustc:
+        // "the trait bound `NoHasher: BuildHasher` is not satisfied"), and a BTreeMap's PartialEq asks its values' ("can't
+        // compare `N` with `N`"); m4: std's hashers and one of the program's)
+        ("use std::collections::HashMap;\nstruct NoHasher;\nfn need<T: Eq>() {}\nfn run() { need::<HashMap<u8, u8, NoHasher>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::HashSet;\nstruct NoHasher;\nfn need<T: PartialEq>() {}\nfn run() { need::<HashSet<u8, NoHasher>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::BTreeMap;\nstruct N;\nfn need<T: PartialEq>() {}\nfn run() { need::<BTreeMap<u8, N>>(); }\n", Some((4, "is not satisfied")), Some((4, "is not satisfied"))),
+        ("use std::collections::{hash_map::{DefaultHasher, RandomState}, HashMap, HashSet};\nuse std::hash::{BuildHasher, BuildHasherDefault};\n#[derive(Clone)]\nstruct MyB;\nimpl BuildHasher for MyB { type Hasher = DefaultHasher; fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() } }\nfn need<T: Eq>() {}\nfn run() { need::<HashMap<u8, u8, BuildHasherDefault<DefaultHasher>>>(); need::<HashMap<u8, u8, RandomState>>(); need::<HashSet<u8, MyB>>(); }\n", None, None),
+        // (m5, m6: the same in a derive's fields)
+        ("use std::collections::HashMap;\nstruct NoHasher;\n#[derive(PartialEq)]\nstruct S(HashMap<u8, u8, NoHasher>);\n", Some((4, "binary operation `==` cannot be applied to type `HashMap<u8, u8, NoHasher>` (E0369)")), Some((4, "binary operation `==` cannot be applied to type `HashMap<u8, u8, NoHasher>` (E0369)"))),
+        ("use std::collections::HashSet;\nstruct NoHasher;\n#[derive(PartialEq, Eq)]\nstruct T(HashSet<u8, NoHasher>);\n", Some((4, "binary operation `==` cannot be applied to type `HashSet<u8, NoHasher>` (E0369)")), Some((4, "binary operation `==` cannot be applied to type `HashSet<u8, NoHasher>` (E0369)"))),
+        // (r1, r2: a raw pointer to a type with an unsized tail has no Default (rustc: "type mismatch resolving `<Tail as
+        // Pointee>::Metadata == ()`" at both); r3: pointers to sized types default to null, by a bound and in a derive)
+        ("struct Tail([u8]);\n#[derive(Default)]\nstruct S(*mut Tail);\n", Some((3, "type mismatch resolving `<Tail as Pointee>::Metadata == ()` (E0271)")), Some((3, "type mismatch resolving `<Tail as Pointee>::Metadata == ()` (E0271)"))),
+        ("struct Tail([u8]);\nfn need<T: Default>() {}\nfn run() { need::<*const Tail>(); }\n", Some((3, "`*const Tail: Default`")), Some((3, "`*const Tail: Default`"))),
+        ("struct Gen<T: ?Sized>(u8, T);\nstruct Thin(u8);\nfn need<T: Default>() {}\nfn run() { need::<*const Thin>(); need::<*mut Gen<u8>>(); need::<*const [u8; 2]>(); }\n#[derive(Default)]\nstruct S(*const Thin, *mut Gen<u8>);\n", None, None),
+    ]);
+}
+
+#[test]
+fn part234_debug_and_clone_of_std_containers_by_their_elements() {
+    // (std's collections format and clone what they hold, `impl<T: Debug> Debug for Vec<T>`, a map its keys and
+    // values, and a Cell the copy it gets, `impl<T: Copy + Debug> Debug for Cell<T>`: a generic call's bound of
+    // `Vec<N>: Debug` or `VecDeque<N>: Clone` needs `N`'s. Option and the other value wrappers clone an argument
+    // that holds a trait object only where it clones, `Option<Box<dyn Fn()>>` does not. Each as rustc 1.97, which
+    // names the element ("`N` doesn't implement `Debug`") at the line of the call)
+    const D: &str = "use std::cell::{Cell, RefCell};\nuse std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};\nuse std::fmt::Debug;\nstruct N;\nfn need<T: Debug>() {}\n";
+    const C: &str = "use std::collections::{HashMap, HashSet, LinkedList, VecDeque};\nuse std::fmt::Debug;\nstruct N;\nfn need<T: Clone>() {}\n";
+    const NO: &str = "is not satisfied";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let d: Vec<String> = ["Vec<N>", "HashMap<u8, N>", "BTreeMap<N, u8>", "RefCell<N>", "Cell<String>", "Option<VecDeque<N>>"]
+        .iter().map(|t| c(D, &format!("fn run() {{ need::<{t}>(); }}\n"))).collect();
+    let k: Vec<String> = ["VecDeque<N>", "HashSet<N>", "LinkedList<N>", "HashMap<u8, N>", "Option<Box<dyn Fn()>>", "Result<u8, Box<dyn std::error::Error>>"]
+        .iter().map(|t| c(C, &format!("fn run() {{ need::<{t}>(); }}\n"))).collect();
+    let d_ok = c(D, "#[derive(Debug)]\nstruct D;\nfn run() { need::<Vec<D>>(); need::<HashMap<String, Vec<u8>>>(); need::<BTreeMap<u8, D>>(); need::<Cell<u8>>(); need::<RefCell<Vec<D>>>(); need::<HashSet<&str>>(); need::<LinkedList<fn()>>(); need::<VecDeque<Box<dyn Debug>>>(); let _ = N; }\n");
+    let k_ok = c(C, "#[derive(Clone)]\nstruct C;\nfn run() { need::<VecDeque<C>>(); need::<HashSet<String>>(); need::<LinkedList<fn()>>(); need::<HashMap<u8, Vec<C>>>(); need::<Option<&dyn Debug>>(); need::<Option<fn(&u8)>>(); need::<Option<Box<fn()>>>(); let _ = N; }\n");
+    let mut cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = Vec::new();
+    // (d: Debug of a collection, a RefCell or a Cell whose element lacks it, also inside an Option)
+    cases.extend(d.iter().map(|s| (s.as_str(), Some((6, NO)), Some((6, NO)))));
+    // (k: Clone of a collection whose element lacks it, and of value wrappers holding a trait object)
+    cases.extend(k.iter().map(|s| (s.as_str(), Some((5, NO)), Some((5, NO)))));
+    // (and of elements that have them: the program's derives, std's types, fn pointers, objects behind a reference)
+    cases.push((&d_ok, None, None));
+    cases.push((&k_ok, None, None));
+    part118_cases(&cases);
+}
+
+#[test]
+fn part235_associated_types_through_bindings_and_own_impls() {
+    // (associated types reached through where-clause bindings of std's Copy and Clone impls, supertraits, a type's
+    // own impl beside a blanket impl, and `Into::into` paths, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (k1–k3: std's Copy and Clone impls of the program's types hold only where their where clauses' bindings do
+        // (issue-25700): `S<T>: Tr<Out = T>` fails for `impl<T> Tr for T`, whose `Out` of `S<u8>` is `S<u8>`, so the
+        // value moves and a bound of Copy or Clone reports the binding (rustc: "type mismatch resolving `<S<u8> as
+        // Tr>::Out == u8`" at the call); k4: one whose binding holds is Copy)
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where S<T>: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn run() { let t = S::<u8>(None); drop(t); drop(t); }\n", Some((7, "use of moved value: `t`")), Some((7, "use of moved value: `t`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where S<T>: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn need<X: Copy>(_x: X) {}\nfn run() { let t = S::<u8>(None); need(t); }\n", Some((8, "type mismatch resolving `<S<u8> as Tr>::Out == u8`")), Some((8, "type mismatch resolving `<S<u8> as Tr>::Out == u8`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Clone> Clone for S<T> where S<T>: Tr<Out = T> { fn clone(&self) -> Self { S(self.0.clone()) } }\nfn need<X: Clone>(_x: X) {}\nfn run() { let t = S::<u8>(None); need(t); }\n", Some((7, "type mismatch resolving `<S<u8> as Tr>::Out == u8`")), Some((7, "type mismatch resolving `<S<u8> as Tr>::Out == u8`"))),
+        ("#[derive(Debug)]\nstruct S<T>(Option<T>);\ntrait Tr { type Out; }\nimpl<T> Tr for T { type Out = T; }\nimpl<T: Copy> Copy for S<T> where T: Tr<Out = T> {}\nimpl<T: Copy> Clone for S<T> where T: Tr<Out = T> { fn clone(&self) -> Self { *self } }\nfn need<X: Copy>(_x: X) {}\nfn run() { let t = S::<u8>(None); let u = t; need(t); need(u); let _ = S::<u8>(None).clone(); }\n", None, None),
+        // (i1: `Into::<U>::into` by std's path asks `U: From<T>` (rustc: "the trait bound `u8: From<u16>` is not
+        // satisfied"); i2: `Into::into` of an `impl Into<U>` result, and std's and core's paths with the target written)
+        ("fn run() {\n    let b = std::convert::Into::<u8>::into(300u16);\n    let _ = b;\n}\n", Some((2, "From<u16>")), Some((2, "From<u16>"))),
+        ("fn unit() -> impl Into<u64> { 3u8 }\nfn run() { let _ = Into::into(unit()); let _: u64 = std::convert::Into::<u64>::into(4u8); let _ = core::convert::Into::<u32>::into(5u16); let _: u64 = <u8 as std::convert::Into<u64>>::into(6); }\n", None, None),
+        // (s1: a supertrait's associated type bound through the subtrait, in an object type and a parameter bound)
+        ("trait Base { type Out; fn get(&self) -> Self::Out; }\ntrait Sub: Base {}\nstruct S<T>(T);\nimpl<T: Copy> Base for S<T> { type Out = T; fn get(&self) -> T { self.0 } }\nimpl<T: Copy> Sub for S<T> {}\nfn by_bound<X: Sub<Out = u16>>(x: X) -> u16 { x.get() }\nfn run() { let b: Box<dyn Sub<Out = i64>> = Box::new(S(5)); let _ = b.get() + 1; let _ = by_bound(S(7)); }\n", None, None),
+        // (f1: a blanket impl's Output through a type's query, beside the query's own impl of the trait)
+        ("trait AsQuery { type Query; }\nstruct Table;\nstruct Query;\nimpl AsQuery for Table { type Query = Query; }\ntrait FilterDsl<P> { type Output; }\nimpl<T: AsQuery, P> FilterDsl<P> for T where T::Query: FilterDsl<P> { type Output = <T::Query as FilterDsl<P>>::Output; }\nimpl<P> FilterDsl<P> for Query { type Output = &'static str; }\ntrait HandleDelete { type Filter; }\nimpl<T: AsQuery> HandleDelete for T where T::Query: FilterDsl<()> { type Filter = <T::Query as FilterDsl<()>>::Output; }\nfn run() { let a: <Query as FilterDsl<u8>>::Output = \"q\"; let b: <Table as HandleDelete>::Filter = \"t\"; let _ = (a, b); }\n", None, None),
+        // (o1, o2: a type's own impl beside a blanket impl of the trait for any marked type gives the projection's
+        // value, accepted and mismatched)
+        ("trait Conv<P> { type Out; }\nstruct A;\ntrait Marker {}\nimpl<T: Marker, P> Conv<P> for T { type Out = (); }\nimpl Conv<u8> for A { type Out = u16; }\nfn run() { let x: <A as Conv<u8>>::Out = 7u16; let _ = x; }\n", None, None),
+        ("trait Conv<P> { type Out; }\nstruct A;\ntrait Marker {}\nimpl<T: Marker, P> Conv<P> for T { type Out = (); }\nimpl Conv<u8> for A { type Out = u16; }\nfn run() {\n    let x: <A as Conv<u8>>::Out = \"no\";\n    let _ = x;\n}\n", Some((7, "mismatched types")), Some((7, "mismatched types"))),
+    ]);
+}
+
+#[test]
+fn part236_fn_outputs_and_callable_supertraits() {
+    // (`F::Output` of Fn-bounded parameters, and calls through a program's trait whose supertrait is `Fn(..)` /
+    // `FnMut(..)`: its objects and the parameters it bounds, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (c1, c2: a call through the object of a program's trait whose supertrait is a Fn trait is checked against
+        // that Fn bound, its argument types and its arity; c4, c8: so is one through a parameter it bounds, `FnMut`
+        // borrowing the callee mutably (E0596 behind a `&`); c5: a closure coerced to the object takes the bound's
+        // parameter types)
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run(c: &dyn Callback) -> u8 { c(\"a\") }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run(c: &dyn Callback) -> u8 { c(1, 2) }\n", Some((3, "expected 1 arguments, found 2")), Some((3, "expected 1 arguments, found 2"))),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run<C: Callback>(c: C) -> String { c(1) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed<S: Sink>(s: &S) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("trait Op: Fn(i64) -> i64 {}\nimpl<F: Fn(i64) -> i64> Op for F {}\nfn op(o: &dyn Op) -> i64 { o(1) }\nfn run() { let k: i32 = 5; let _ = op(&move |x| x + k); }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        // (c3, c6: `F::Output` of a parameter bounded by a Fn trait is the bound's result, in the body and at a call)
+        ("fn wait<F: Fn() -> u8>(f: F) -> F::Output { let _ = f; \"x\" }\n", Some((1, "mismatched types")), Some((1, "mismatched types"))),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { f() }\nfn run() { let _x: String = wait(|| 5); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (c7, c7b, m1, m2: a call of an `FnMut` object is a `&mut` of it, as a closure's: behind a `&` (the object
+        // of a program's trait whose supertrait is `FnMut(..)` too), a Box not declared `mut`, an element of `iter()`;
+        // m3–m5: through a pointer that derefs only to a shared reference (a `Ref`, an Rc, an `RwLockReadGuard`)
+        // it is E0596 at the call)
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed(s: &dyn Sink) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("fn feed(s: &dyn FnMut(i32)) { s(1) }\n", Some((1, "cannot borrow `*s` as mutable")), Some((1, "cannot borrow `*s` as mutable"))),
+        ("fn f(b: Box<dyn FnMut() -> i32>) -> i32 { b() }\n", Some((1, "cannot borrow `b` as mutable")), Some((1, "cannot borrow `b` as mutable"))),
+        ("fn f(fs: &[Box<dyn FnMut() -> i32>]) -> i32 { let mut n = 0; for f in fs.iter() { n += f(); } n }\n", Some((1, "cannot borrow `*f` as mutable")), Some((1, "cannot borrow `*f` as mutable"))),
+        ("use std::cell::RefCell;\nfn f(c: &RefCell<Box<dyn FnMut() -> i32>>) -> i32 { (c.borrow())() }\n", Some((2, "cannot borrow data in dereference of `Ref")), Some((2, "cannot borrow data in dereference of `Ref"))),
+        ("use std::rc::Rc;\nfn f(c: Rc<Box<dyn FnMut() -> i32>>) -> i32 { c() }\n", Some((2, "cannot borrow data in an `Rc` as mutable")), Some((2, "cannot borrow data in an `Rc` as mutable"))),
+        ("use std::sync::RwLock;\nfn f(m: &RwLock<Box<dyn FnMut() -> i32>>) -> i32 { (m.read().unwrap())() }\n", Some((2, "cannot borrow data in dereference of `RwLockReadGuard")), Some((2, "cannot borrow data in dereference of `RwLockReadGuard"))),
+        // (a1–a4: the same calls accepted: a parameter, an object in a field and a reference, a supertrait of a
+        // supertrait, `impl Op` and `&dyn Op` whose closures' captured literals take the bound's types, `&mut dyn Sink`;
+        // a5: `F::Output` in signatures and lets; a6: an object whose binding its supertrait implies is the object
+        // without it)
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\nfn run<C: Callback>(c: C) -> u8 { c(4) }\nfn run_dyn(c: &dyn Callback) -> u8 { c(5) }\nstruct H { cb: Box<dyn Callback> }\nfn go() -> u8 { let h = H { cb: Box::new(|x| x + 1) }; (h.cb)(1) + run(|x| x * 2) + run_dyn(&|x| x * 3) }\n", None, None),
+        ("trait Callback: Fn(u8) -> u8 {}\nimpl<F: Fn(u8) -> u8> Callback for F {}\ntrait Logged: Callback + Send {}\nimpl<F: Callback + Send> Logged for F {}\nfn logged(c: &dyn Logged) -> u8 { c(7) }\nfn go() -> u8 { logged(&|x| x + 3) }\n", None, None),
+        ("trait Op: Fn(i64) -> i64 {}\nimpl<F: Fn(i64) -> i64> Op for F {}\nfn g<O: Op>(o: O) -> i64 { o(1) }\nfn i(o: impl Op) -> i64 { o(2) }\nfn d(o: &dyn Op) -> i64 { o(3) }\nfn go() -> i64 { let k = 5; let m = 6; let n = 7; g(move |x| x + k) + i(move |x| x * m) + d(&move |x| x - n) }\n", None, None),
+        ("trait Sink: FnMut(i32) {}\nimpl<F: FnMut(i32)> Sink for F {}\nfn feed(s: &mut dyn Sink) { for i in 0..3 { s(i); } }\nfn go() -> Vec<i32> { let mut acc = Vec::new(); { let mut push = |x: i32| acc.push(x); feed(&mut push); } acc }\n", None, None),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { f() }\nfn wait_where<T, F>(f: F) -> F::Output where F: FnOnce() -> T { f() }\nfn apply<F: FnOnce(u8) -> u8>(f: F) -> F::Output { f(2) }\nfn shown<T: std::fmt::Display, F: Fn(u8) -> T>(f: F) -> String { let v: F::Output = f(4); format!(\"{}\", v) }\nfn go() { let x: i32 = wait(|| 5); let y: u16 = wait_where(|| 6); let z: u8 = apply(|x| x + 1); let _ = (x, y, z, shown(|x| x as u32)); }\n", None, None),
+        ("trait Bar { type Out; }\ntrait Foo: Bar<Out = ()> {}\nstruct S;\nimpl Bar for S { type Out = (); }\nimpl Foo for S {}\nfn implied(x: &dyn Foo<Out = ()>) -> u8 { let _plain: &dyn Foo = x; 1 }\nfn go() -> u8 { implied(&S) }\n", None, None),
+        // (a7: a call through a parameter's Fn bound gives its argument the bound's type, the range's literals usize as
+        // rustc's; a8: a callee behind a cell's or a lock's guard is called through it; a9: `FnMut` objects
+        // called through `&mut`, a `mut` Box, `iter_mut()` and a `&mut` field)
+        ("fn run<F: Fn(usize) -> String>(f: F) -> Vec<String> { (0..3).map(|i| f(i)).collect() }\nfn run_where<F>(f: F) -> Vec<F::Output> where F: Fn(usize) -> String { (0..3).map(|i| f(i)).collect() }\n", None, None),
+        ("use std::cell::RefCell;\nuse std::sync::{Mutex, RwLock};\nstruct W { cb: RefCell<Box<dyn FnMut(u32) -> u32>> }\nimpl W { fn fire(&self, x: u32) -> u32 { (self.cb.borrow_mut())(x) } }\nfn locks(m: &Mutex<Box<dyn FnMut() -> i32 + Send>>, r: &RwLock<Box<dyn FnMut() -> i32>>, c: &RefCell<Box<dyn Fn(u8) -> u8>>) -> i32 { (m.lock().unwrap())() + (r.write().unwrap())() + (c.borrow())(1) as i32 }\n", None, None),
+        ("fn feed(s: &mut dyn FnMut(i32)) { s(1); s(2) }\nfn boxed(mut b: Box<dyn FnMut() -> i32>) -> i32 { b() + b() }\nfn each(fs: &mut Vec<Box<dyn FnMut() -> i32>>) -> i32 { let mut n = 0; for f in fs.iter_mut() { n += f(); } n }\nstruct H<'a> { f: &'a mut dyn FnMut(u8) -> u8 }\nimpl H<'_> { fn run(&mut self) -> u8 { (self.f)(2) } }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part237_generic_callable_supertraits_and_fn_objects() {
+    // (a program's generic trait whose supertrait is `Fn(T) -> T` / `FnMut(T)`, generic parameters taken from closures
+    // behind `&dyn Fn` / `Box<dyn Fn>` and generic fields, and `From::from` of a value of the wanted type, each as
+    // rustc 1.97 in both editions)
+    part118_cases(&[
+        // (c1–c4: a call through the object of a program's generic trait whose supertrait is a Fn trait of its
+        // parameter, `dyn Cb<u8>` (with auto traits too) and a parameter bounded by `Cb<u32>`, is checked against the
+        // bound with the trait's arguments put in: its argument types, its arity, its result; c9: `FnMut(T)` behind a
+        // `&` is E0596; c5–c7, c10: the same calls accepted)
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(\"a\") }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(1, 2) }\n", Some((3, "expected 1 arguments, found 2")), Some((3, "expected 1 arguments, found 2"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run<C: Cb<u32>>(c: C) -> String { c(5) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &(dyn Cb<u8> + Send)) -> u16 { c(1) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Sink<T>: FnMut(T) {}\nimpl<T, F: FnMut(T)> Sink<T> for F {}\nfn feed(s: &dyn Sink<i32>) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(1) }\n", None, None),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &(dyn Cb<u8> + Send + Sync)) -> u8 { c(1) + 1 }\n", None, None),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run<C: Cb<u32>>(c: C) -> u32 { c(5) + 1 }\n", None, None),
+        ("trait Sink<T>: FnMut(T) {}\nimpl<T, F: FnMut(T)> Sink<T> for F {}\nfn feed(s: &mut dyn Sink<i32>) { s(1) }\n", None, None),
+        // (h1–h3: a generic struct's `Box<dyn Fn(T) -> T>` field (or `Box<dyn Cb<T>>`) takes `T` from the closure
+        // boxed into it, so a call of the field is checked against `i64`; h4: accepted)
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: u8 = (h.f)(3);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y = (h.f)(3u8);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nstruct H<T> { f: Box<dyn Cb<T>> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: u8 = (h.f)(3);\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: i64 = (h.f)(3);\n}\n", None, None),
+        // (w1: `From::from` of the call of an `FnOnce() -> T` parameter is `T` itself where the result is `T` (or
+        // `F::Output`), so the caller's `String` asks the closure for one; w2, w3: accepted, `()` and `u8`; w4, w5: the
+        // same with `T` inferred from the closure, `&str` accepted and its `u8` mismatched)
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { From::from(f()) }\nfn run() { let _x: String = wait(|| 5u8); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { From::from(f()) }\nfn run() { wait(|| ()); }\n", None, None),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> u8 { wait(|| 5u8) }\n", None, None),
+        ("fn made<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> usize { made(|| \"seven\").len() }\n", None, None),
+        ("fn made<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> u8 { made(|| \"seven\") }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (b1–b4: a generic fn's `&dyn Fn(T) -> T` / `Box<dyn Fn(T) -> T>` parameter takes `T` from the closure passed
+        // to it, so the rest of the call and the returned object are checked against it, directly and through `Cb<T>`;
+        // b5–b14: accepted, and where the result does not name `T` (rustc infers it from the closure all the same))
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _y: bool = g(3);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn mk<T>(f: Box<dyn Cb<T>>) -> Box<dyn Cb<T>> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _y: u8 = g(3);\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("fn first<T>(f: &dyn Fn(T) -> T, x: T) -> T { f(x) }\nfn run() -> u8 { first(&|x: u8| x / 2, \"a\") }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("fn pass<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() -> usize {\n    let p = pass(Box::new(|s: String| s + \"!\"));\n    p(\"a\").len()\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("fn first<T>(f: &dyn Fn(T) -> T, x: T) -> T { f(x) }\nfn run() -> u8 { first(&|x: u8| x / 2, 9) }\n", None, None),
+        ("fn pass<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() -> usize {\n    let p = pass(Box::new(|s: String| s + \"!\"));\n    p(String::new()).len()\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let y = g(3);\n    println!(\"{}\", y);\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    println!(\"{}\", g(3));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> T { f(todo!()) }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _ = g;\n}\n", None, None),
+        ("fn mk<T>(f: &dyn Fn(T) -> T) -> u8 { 0 }\nfn run() {\n    let g = mk(&|x: i64| x - 1);\n    println!(\"{}\", g);\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> u8 { let _ = f; 0 }\nfn run() {\n    let b: Box<dyn Fn(i64) -> i64> = Box::new(|x: i64| x - 1);\n    println!(\"{}\", mk(b));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> u8 { let _ = f; 0 }\nfn run() {\n    println!(\"{}\", mk(Box::new(|x: i64| x - 1)));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T)>) -> u8 { let _ = f; 0 }\nfn run() {\n    println!(\"{}\", mk(Box::new(|x: i64| {let _ = x;})));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn() -> T>) -> T { f() }\nfn run() {\n    println!(\"{}\", mk(Box::new(|| 4i64)));\n}\n", None, None),
+    ]);
+}

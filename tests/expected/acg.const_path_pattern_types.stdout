@@ -1,0 +1,13 @@
+D::C 1
+D::W 8
+Self::C 1 2
+S::E 1
+m::D::C 8
+W::<u8>::C 2
+std::u16::MAX 2
+u8::MAX 1
+u64::BITS 4
+f32::MAX 4
+char::MAX other
+slice 16
+rest 1 6

@@ -350,6 +350,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "ToSocketAddrs", "for", ..] | ["impl", "T", "ToSocketAddrs", "Sized", "ToSocketAddrs", "for", ..] => Some("ToSocketAddrs"),
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
+        ["impl", "W", "Write", "Sized", "Write", "for", "Box", "W"] => Some("__boxed_write"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
         // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
         ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),
@@ -386,6 +387,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),
         // (the Hash impls of std's collections and wrappers: only for a program that names the type, select_with_in's
         // gate)
+        // (`impl<P: Deref> Hash for Pin<P> where P::Target: Hash`)
+        ["impl", "P", "Deref", "Hash", "for", "Pin", "P", ..] => Some("__pin_hash_impl"),
         ["impl", .., "Hash", "for", ty, _] | ["impl", .., "Hash", "for", ty, _, _] if hash_impl_gate(ty).is_some() => hash_impl_gate(ty),
         ["impl", "T", "Default", "Default", "for", "Mutex" | "RwLock", "T"] => Some("__lock_default"),
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),

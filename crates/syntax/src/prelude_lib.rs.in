@@ -2888,6 +2888,53 @@ fn __exr_slice_to_vec<T: Clone>(s: &[T]) -> Vec<T> {
     r
 }
 
+// (std's `impl<T: Sum<U>, U> Sum<Option<U>> for Option<T>` and Product, and Result's, of numbers: None (Err) at the
+// first one, else the sum (product) of the values. acg's lowering of `it.sum::<Option<i32>>()`)
+fn __exr_sum_option<T, I: Iterator<Item = Option<T>>>(it: I) -> Option<T> {
+    let mut it = it;
+    let mut acc: T = 0;
+    while let Some(x) = it.next() {
+        match x {
+            Some(v) => acc = acc + v,
+            None => return None,
+        }
+    }
+    Some(acc)
+}
+fn __exr_product_option<T, I: Iterator<Item = Option<T>>>(it: I) -> Option<T> {
+    let mut it = it;
+    let mut acc: T = 1;
+    while let Some(x) = it.next() {
+        match x {
+            Some(v) => acc = acc * v,
+            None => return None,
+        }
+    }
+    Some(acc)
+}
+fn __exr_sum_result<T, E, I: Iterator<Item = Result<T, E>>>(it: I) -> Result<T, E> {
+    let mut it = it;
+    let mut acc: T = 0;
+    while let Some(x) = it.next() {
+        match x {
+            Ok(v) => acc = acc + v,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(acc)
+}
+fn __exr_product_result<T, E, I: Iterator<Item = Result<T, E>>>(it: I) -> Result<T, E> {
+    let mut it = it;
+    let mut acc: T = 1;
+    while let Some(x) = it.next() {
+        match x {
+            Ok(v) => acc = acc * v,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(acc)
+}
+
 // `["a", "b"].join(", ")` / `.concat()` (要素が &str か String。codegen が要素の型で選ぶ)
 fn __exr_join_str<G>(s: &[&str], sep: &str) -> String {
     let mut r = String::new();
@@ -8635,6 +8682,22 @@ impl<W: Write + ?Sized> Write for &mut W {
     }
 }
 
+// (std's `impl<W: Write + ?Sized> Write for Box<W>`: a `Box<dyn Write>` meets a BufWriter's `W: Write`)
+impl<W: Write + ?Sized> Write for Box<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write(buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        (**self).flush()
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all(buf)
+    }
+    fn write_fmt<'a>(&mut self, args: Arguments<'a>) -> Result<(), IoError> {
+        (**self).write_fmt(args)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Sink {
     _private: (),
@@ -13976,19 +14039,56 @@ impl IsTerminal for StderrLock {
 }
 
 // `BufWriter::new(stdout.lock())`: 書き込みはそのまま中身へ (stdio がバッファする)
+// (it does not buffer: `buffer()` is empty, and the inner writer sees each write at once. `capacity()` is the one asked
+// for, std's 8 KiB by default)
 pub struct BufWriter<W> {
     w: W,
+    cap: usize,
 }
 
-impl<W> BufWriter<W> {
+// (std's `W: Write`: it also gives `BufWriter::new(Vec::new())` its `Vec<u8>`)
+impl<W: Write> BufWriter<W> {
     pub fn new(w: W) -> BufWriter<W> {
-        BufWriter { w: w }
+        BufWriter { w: w, cap: 8192 }
     }
+    pub fn with_capacity(cap: usize, w: W) -> BufWriter<W> {
+        BufWriter { w: w, cap: cap }
+    }
+    pub fn get_ref(&self) -> &W {
+        &self.w
+    }
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.w
+    }
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+    pub fn buffer(&self) -> &[u8] {
+        &[]
+    }
+    // (std's error is `IntoInnerError<BufWriter<W>>`, for a failed flush of the buffer; there is none here)
+    pub fn into_inner(self) -> Result<W, IoError> {
+        Ok(self.w)
+    }
+    // (`write!` into it: through the inner writer's io::Write, which a Vec<u8> or a File has and a str's write_str not)
     pub fn write_str(&mut self, s: &str) -> Result<(), IoError> {
-        self.w.write_str(s)
+        self.w.write_all(s.as_bytes())
     }
     pub fn flush(&mut self) -> Result<(), IoError> {
         self.w.flush()
+    }
+}
+
+// (std's `impl<W: Write> Write for BufWriter<W>`: `write_all`, `write!` and a `W: Write` bound on the buffer)
+impl<W: Write> Write for BufWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        self.w.write(buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.w.flush()
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        self.w.write_all(buf)
     }
 }
 
@@ -17839,6 +17939,24 @@ impl Add for Duration {
     fn add(self, rhs: Duration) -> Duration {
         self.checked_add(rhs).expect("overflow when adding durations")
     }
+}
+// (std's `impl Sum for Duration` and `impl<'a> Sum<&'a Duration> for Duration`, which the Iterator's numeric sum is
+// not: acg's lowering of `ds.iter().sum::<Duration>()`)
+fn __exr_sum_duration<I: Iterator<Item = Duration>>(it: I) -> Duration {
+    let mut it = it;
+    let mut acc = Duration::ZERO;
+    while let Some(d) = it.next() {
+        acc = acc + d;
+    }
+    acc
+}
+fn __exr_sum_duration_ref<'a, I: Iterator<Item = &'a Duration>>(it: I) -> Duration {
+    let mut it = it;
+    let mut acc = Duration::ZERO;
+    while let Some(d) = it.next() {
+        acc = acc + *d;
+    }
+    acc
 }
 impl Sub for Duration {
     type Output = Duration;
@@ -24210,6 +24328,9 @@ impl<T> LinkedList<T> {
     pub fn new() -> LinkedList<T> {
         LinkedList { d: VecDeque::new() }
     }
+    pub fn from(v: Vec<T>) -> LinkedList<T> {
+        LinkedList { d: VecDeque::from(v) }
+    }
     pub fn len(&self) -> usize {
         self.d.len()
     }
@@ -27810,9 +27931,10 @@ impl<T: Hash> Hash for BTreeSet<T> {
 }
 // (and of a wrapper's value. A range's and fmt::Error's, which std derives, have no impl here: their fields are
 // hashed in order, as a tuple's are)
-impl<P: Hash> Hash for Pin<P> {
+// (a Pin hashes what its pointer points to: `Pin<P>` of a program's `P: Deref<Target = u8>` is Hash without P)
+impl<P: Deref> Hash for Pin<P> where P::Target: Hash {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.pointer.hash(state);
+        (*self.pointer).hash(state);
     }
 }
 impl<T: Hash> Hash for ManuallyDrop<T> {

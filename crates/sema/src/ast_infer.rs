@@ -88,6 +88,51 @@ pub fn signed_of(t: Ty) -> Ty {
     }
 }
 
+/// The methods the integer types have only as inherent ones (no std trait's of the name is implemented for them):
+/// rustc's probe finds none of them for an `{integer}` receiver (E0689)
+pub fn int_inherent_only(n: &str) -> bool {
+    matches!(
+        n,
+        "pow" | "abs" | "signum" | "is_positive" | "is_negative" | "count_ones" | "count_zeros" | "leading_zeros"
+            | "trailing_zeros" | "leading_ones" | "trailing_ones" | "rotate_left" | "rotate_right" | "swap_bytes"
+            | "reverse_bits" | "to_be" | "to_le" | "to_be_bytes" | "to_le_bytes" | "to_ne_bytes" | "is_power_of_two"
+            | "next_power_of_two" | "checked_next_power_of_two" | "abs_diff" | "isqrt" | "ilog" | "ilog2" | "ilog10"
+            | "checked_ilog2" | "checked_ilog10" | "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+            | "checked_rem" | "checked_neg" | "checked_shl" | "checked_shr" | "checked_abs" | "checked_pow"
+            | "checked_div_euclid" | "checked_rem_euclid" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            | "wrapping_div" | "wrapping_rem" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "wrapping_abs"
+            | "wrapping_pow" | "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_div"
+            | "saturating_pow" | "saturating_abs" | "saturating_neg" | "overflowing_add" | "overflowing_sub"
+            | "overflowing_mul" | "overflowing_neg" | "overflowing_abs" | "overflowing_pow" | "overflowing_shl"
+            | "overflowing_shr" | "rem_euclid" | "div_euclid" | "unsigned_abs" | "cast_signed" | "cast_unsigned"
+            | "div_ceil" | "next_multiple_of" | "is_multiple_of"
+    )
+}
+
+/// The methods the float types have only as inherent ones (their `max` / `min` / `clamp` too: they are not Ord):
+/// rustc's probe finds none of them for a `{float}` receiver (E0689)
+pub fn float_inherent_only(n: &str) -> bool {
+    matches!(
+        n,
+        "sqrt" | "cbrt" | "powi" | "powf" | "floor" | "ceil" | "round" | "round_ties_even" | "trunc" | "fract"
+            | "recip" | "abs" | "signum" | "copysign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+            | "sin_cos" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "exp" | "exp2" | "exp_m1" | "ln"
+            | "ln_1p" | "log" | "log10" | "log2" | "mul_add" | "hypot" | "to_degrees" | "to_radians" | "is_nan"
+            | "is_finite" | "is_infinite" | "is_normal" | "is_subnormal" | "is_sign_positive" | "is_sign_negative"
+            | "classify" | "to_bits" | "total_cmp" | "max" | "min" | "clamp" | "rem_euclid" | "div_euclid"
+    )
+}
+
+/// The names of std's f64 constants acg reads as such where a `use` brings them in and nothing of the program's has the
+/// name (`PI` of `use std::f64::consts::PI;`, acg's float_const_name)
+pub fn std_float_const(n: &str) -> bool {
+    matches!(
+        n,
+        "PI" | "E" | "TAU" | "SQRT_2" | "LN_2" | "LN_10" | "FRAC_PI_2" | "FRAC_PI_3" | "FRAC_PI_4" | "FRAC_PI_6" | "FRAC_1_SQRT_2"
+            | "LOG2_E" | "LOG10_E"
+    )
+}
+
 /// 整数 / &str / 生ポインタの組み込みメソッド名 (infer.rs と同じ)
 pub fn is_builtin_scalar_method(n: &str) -> bool {
     matches!(
@@ -495,6 +540,9 @@ struct Inf<'p> {
     /// (method, trait) of a path call `Tr::m(x)` the method call it becomes keeps to (the code generator's
     /// explicit_traits)
     named_trait: Option<(String, String)>,
+    /// Whether a trait of the program's has an impl for a slice or array type (or a reference to one), the only
+    /// impls narrow_literal_elems picks from: asked at each method call, once
+    user_seq_impls: Option<bool>,
     /// the body is the program's own code, not the prelude's (the code generator's user_code)
     user: bool,
     /// Earliest numeric method call that requires a concrete receiver during method lookup.
@@ -760,6 +808,7 @@ fn infer_block(
         pre_recv: None,
         prim_own: false,
         named_trait: None,
+        user_seq_impls: None,
         ambiguous_numeric: None,
         ordered_arguments,
         aggregate_expected: None,
@@ -1214,9 +1263,78 @@ impl Inf<'_> {
         if owner.is_empty() || !self.prog.const_by_last.contains_key(*member) && !member.contains('#') {
             return None;
         }
-        let &ci = self.prog.const_index.get(format!("{owner}::{member}").as_str())?;
+        let ci = self.assoc_const_index(segs)?;
         let t = self.prog.consts[ci as usize].ty;
         (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
+    }
+
+    /// The const `T::C` names: the type's own, or else the default of the one trait among its impls that has a const of
+    /// the name (`S::C` with `trait Tr { const C: u8 = 6; } impl Tr for S {}`, as rustc's lookup finds it)
+    fn assoc_const_index(&self, segs: &[&str]) -> Option<u32> {
+        let [.., ty, c] = segs else { return None };
+        if let Some(&ci) = self.prog.const_index.get(format!("{ty}::{c}").as_str()) {
+            return Some(ci);
+        }
+        if !self.prog.const_by_last.contains_key(*c) {
+            return None;
+        }
+        let base = self.prog.base_of(*self.prog.struct_index.get(*ty)?);
+        let mut found = None;
+        for (sid, tr) in &self.prog.impls {
+            if *sid == base && let Some(&ci) = self.prog.const_index.get(format!("{tr}::{c}").as_str()) {
+                if found.is_some_and(|f| f != ci) {
+                    return None;
+                }
+                found = Some(ci);
+            }
+        }
+        found
+    }
+
+    /// The type of a constant written as a path pattern past a type, `D::C` / `Self::C` (an impl's or a trait impl's
+    /// associated const), `u8::MAX` / `char::MAX` (a primitive's) or `std::u8::MAX`: the scrutinee has that type, as
+    /// rustc's, so `let n = 3; match n { D::C => .. }` with `const C: u8` makes n a u8 and not the literal's i32. (A
+    /// type parameter's, `X::C`, is rustc's E0158 and is left alone.)
+    fn pattern_const_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() < 2 || !p.segs.iter().all(|seg| seg.fn_args.is_none()) || !p.segs.last()?.args.is_empty() {
+            return None;
+        }
+        // (`W::<u8>::C`, with type arguments: the const of one impl only, `impl W<u8> { const C: u8 }`; of more
+        // (`impl W<u16> { const C: u16 }` beside it) the arguments choose, and it is left alone)
+        if p.segs.iter().any(|seg| !seg.args.is_empty()) {
+            let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+            let ci = self.assoc_const_index(&segs).filter(|ci| !self.prog.const_group.contains_key(ci))?;
+            let t = self.prog.consts[ci as usize].ty;
+            return (t.is_int() || matches!(t, Ty::Bool | Ty::Char)).then_some(t);
+        }
+        if let Some(ci) = self.prog.std_const(p) {
+            let t = self.prog.consts[ci as usize].ty;
+            return (!self.prog.has_param(t)).then_some(t);
+        }
+        let mut segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+        if segs.len() > 2 && matches!(segs[0], "std" | "core") && Ty::prim(segs[1]).is_some() {
+            segs.remove(0);
+        }
+        if segs.len() == 2 {
+            let prim = Ty::from_suffix(segs[0]).or(if segs[0] == "char" { Some(Ty::Char) } else { None });
+            if let Some(t) = prim {
+                return match segs[1] {
+                    "BITS" if t != Ty::Char => Some(Ty::U32),
+                    c if c != "BITS" && crate::program::prim_assoc_const(t, c).is_some() => Some(t),
+                    _ => None,
+                };
+            }
+            if matches!(segs[0], "f32" | "f64") && matches!(segs[1], "MIN" | "MAX" | "EPSILON" | "MIN_POSITIVE" | "INFINITY" | "NEG_INFINITY") {
+                return Some(if segs[0] == "f32" { Ty::F32 } else { Ty::F64 });
+            }
+            if segs[0] == "Self" {
+                let it = self.env.self_ty.filter(|&t| !self.prog.has_param(t))?;
+                let &ci = self.prog.const_index.get(format!("{}::{}", self.prog.tn(it), segs[1]).as_str())?;
+                let t = self.prog.consts[ci as usize].ty;
+                return (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t));
+            }
+        }
+        self.assoc_const_ty(&segs)
     }
 
     fn struct_by(&self, p: &Path) -> Option<u32> {
@@ -1361,6 +1479,9 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
+            // (`PI` of `use std::f64::consts::PI;` (or of a glob of the module), a name nothing of the program's is: std's
+            // f64, as acg reads it (float_const_name), so `(PI / 6.0).sin()` is an f64's method, not a `{float}`'s (E0689))
+            None if p.segs.len() == 1 && !p.global && p.segs[0].args.is_empty() && std_float_const(&p.segs[0].name) => self.known(Ty::F64),
             None => self.var(),
         }
     }
@@ -2011,6 +2132,24 @@ impl Inf<'_> {
     /// return type (`(0..n).try_for_each(|_| write!(self, "{}", c))?` in codespan-reporting)
     /// (v: the destination's variable, from fmt_width_vars' one pass over the arguments)
     fn write_dest_result(&mut self, v: u32) -> Option<Ty> {
+        // (`write!(v, ..)` of a `let mut v = Vec::new()` whose elements nothing else gives: the one impl of io::Write for a
+        // Vec, std's `Vec<u8>`'s, gives them, as a call of `v.write_all(..)` does by the impl's self type)
+        if self.resolve(v).is_none() {
+            let d = self.deref_expr(v);
+            let r = self.find(d);
+            if matches!(self.shape[r as usize], Some(Shape::Adt(b, _, 1)) if self.is_vec(b)) {
+                let p = self.prog;
+                let mut impls: Vec<Ty> = p.index.get("Vec::write").into_iter().chain(p.overloads.get("Vec::write").into_iter().flatten())
+                    .filter(|&&c| p.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| t.trim() == "Write"))
+                    .filter_map(|&c| p.sigs[c as usize].self_ty)
+                    .collect();
+                impls.dedup();
+                if let [st] = impls[..] && !p.has_param(st) && self.fits(d, st, 0) {
+                    let k = self.known(st);
+                    self.unify(d, k);
+                }
+            }
+        }
         let mut t = self.resolve(v)?;
         while let Ty::Ref(_, inner) = t {
             t = *inner;
@@ -2769,6 +2908,9 @@ impl Inf<'_> {
                     let ty = self.prog.consts[ci as usize].ty;
                     let value = self.known(ty);
                     self.unify(v, value);
+                } else if let Some(ty) = self.pattern_const_ty(p) {
+                    let value = self.known(ty);
+                    self.unify(v, value);
                 }
             }
             Pat::TupleStruct(p, elems) => {
@@ -2860,9 +3002,12 @@ impl Inf<'_> {
                     let fixed = self.known(Ty::Array(intern(Ty::Unit), elems.len() as u32));
                     self.unify(length, fixed);
                 }
+                // (the element's variable first: `let v = [1, 2]; let [a, _] = v;` resolves v to `[i32; 2]` by the
+                // literals' default, and a known i32 for the elements would not tell `let _: usize = a` or a `[D::C, _]`
+                // with `const C: usize` back to the literals, as rustc's inference does)
                 let elem = match (t, self.shape[root as usize]) {
-                    (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     (_, Some(Shape::Slc(e)) | Some(Shape::Arr(e, _))) => e,
+                    (Some(Ty::Slice(e)) | Some(Ty::Array(e, _)), _) => self.known(*e),
                     _ => return,
                 };
                 for p in elems {
@@ -3154,6 +3299,73 @@ impl Inf<'_> {
         hit
     }
 
+    /// The element of a receiver r that is a Vec, array or slice of number literals (through references), with the
+    /// one element type the program's impls of a trait with the method n for slices or arrays of numbers take: rustc's
+    /// probe unifies `{integer}` with it (`vec![300, 2].m()` with `impl M for [u16]` is a `Vec<u16>`, `[0; 2].m()` with
+    /// `impl M for [u32; 2]` a `[u32; 2]`). Nothing where a generic impl of such a trait could take the element, the
+    /// type has an inherent method of the name, or two element types fit
+    #[cold]
+    #[inline(never)]
+    fn narrow_literal_elems(&mut self, r: u32, n: &str) {
+        let mut v = self.find(r);
+        for _ in 0..4 {
+            let Some(Shape::Ref(_, i)) = self.shape[v as usize] else { break };
+            v = self.find(i);
+        }
+        // (the element and whether the receiver is an array, which an impl for an array type alone takes)
+        let (e, arr) = match self.shape[v as usize] {
+            Some(Shape::Slc(e)) => (e, false),
+            Some(Shape::Arr(e, _)) => (e, true),
+            Some(Shape::Adt(b, start, 1)) if self.is_vec(b) && self.prog.self_method(b, n).is_none() => (self.adt_args[start as usize], false),
+            _ => return,
+        };
+        let er = self.find(e) as usize;
+        let (int, float) = (self.int_lit[er], self.float_lit[er]);
+        if self.shape[er].is_some() || !(int || float) || crate::program::Program::std_inherent(Ty::Slice(&Ty::Unit), n) {
+            return;
+        }
+        let has = |tr: &String| self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)));
+        let pats = self.prog.slice_impl_pats.iter().map(|p| (p.0, &p.1)).chain(self.prog.ref_impl_pats.iter().map(|p| (p.0, &p.1)));
+        let mut pick = None;
+        for (pt, tr) in pats {
+            let core = match pt {
+                Ty::Ref(_, i) => *i,
+                t => t,
+            };
+            let (x, of_arr) = match core {
+                Ty::Slice(x) => (*x, false),
+                Ty::Array(x, _) => (*x, true),
+                _ => continue,
+            };
+            if of_arr && !arr || !has(tr) {
+                continue;
+            }
+            if self.prog.has_param(x) {
+                return;
+            }
+            if !self.prog.user_traits.contains(tr.as_str()) || !(int && x.is_int() || float && x.is_float()) {
+                continue;
+            }
+            match pick {
+                None => pick = Some(x),
+                Some(p) if p == x => {}
+                Some(_) => return,
+            }
+        }
+        if let Some(x) = pick {
+            let k = self.known(x);
+            self.unify(e, k);
+        }
+    }
+
+    #[inline]
+    fn has_user_seq_impls(&mut self) -> bool {
+        let p = self.prog;
+        *self.user_seq_impls.get_or_insert_with(|| {
+            p.slice_impl_pats.iter().map(|x| &x.1).chain(p.ref_impl_pats.iter().map(|x| &x.1)).any(|tr| p.user_traits.contains(tr.as_str()))
+        })
+    }
+
     /// The method `n` of a trait impl for a reference to the struct sid (`De::__ref_n`), and whether the reference
     /// is `&mut`
     #[cold]
@@ -3172,6 +3384,15 @@ impl Inf<'_> {
             (true, Some(Ty::Ref(m, _))) => Some((id, m)),
             _ => None,
         }
+    }
+
+    /// A trait impl on a float or its autoref, as integer_trait_method's
+    #[cold]
+    fn float_trait_method(&self, method: &str) -> bool {
+        self.prog.user_trait_methods(method).iter().any(|(tr, _)| {
+            tr.is_empty() || [Ty::F32, Ty::F64].into_iter()
+                .any(|t| self.prog.implements(t, tr) || [false, true].into_iter().any(|m| self.prog.implements(Ty::Ref(m, intern(t)), tr)))
+        })
     }
 
     /// A trait impl on an integer or its autoref can resolve the call before integer fallback.
@@ -4861,14 +5082,19 @@ impl Inf<'_> {
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // These integer inherent methods need the receiver's type before their arguments
                 // or result can be used. A trait method may instead select a concrete integer impl.
+                // (and the other methods integers or floats have only as inherent ones, `5.abs()`, `x.pow(2)` of `let x =
+                // 5;`, `2.0.sqrt()`, a float's `max`: rustc's probe finds none for `{integer}` / `{float}`, E0689. Not
+                // `1.max(2)`, Ord's)
                 if self.user && sp.at.line != 0 && self.ambiguous_numeric.is_none() && self.named_trait.is_none()
-                    && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg")
+                    && (int_inherent_only(name) || float_inherent_only(name))
                 {
                     let r = self.expr(recv);
                     let rv = self.deref_expr(r);
                     let v = self.find(rv) as usize;
-                    if self.shape[v].is_none() && self.int_lit[v] && !self.integer_trait_method(name) {
+                    if self.shape[v].is_none() && self.int_lit[v] && int_inherent_only(name) && !self.integer_trait_method(name) {
                         self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{integer}}` (E0689)")));
+                    } else if self.shape[v].is_none() && self.float_lit[v] && float_inherent_only(name) && !self.float_trait_method(name) {
+                        self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{float}}` (E0689)")));
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
@@ -5704,7 +5930,7 @@ impl Inf<'_> {
         let mut selected = None;
         for bound in bounds {
             let tr = split(bound);
-            let args = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+            let bound_args = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
                 .map(crate::program::written_type_args).unwrap_or_default();
             for id in self.prog.dyn_methods(&tr) {
                 let sig = &self.prog.sigs[id as usize];
@@ -5712,7 +5938,7 @@ impl Inf<'_> {
                     continue;
                 }
                 let declaring_trait = sig.trait_of.as_deref()?;
-                let written: Vec<String> = args.iter().map(|&a| a.to_string()).collect();
+                let written: Vec<String> = bound_args.iter().map(|&a| a.to_string()).collect();
                 let args = if declaring_trait == tr { written } else { self.prog.super_args(&tr, &written, declaring_trait, 0)? };
                 if args.len() + 1 != sig.generics.len() { return None; }
                 let mut sol = vec![Some(ty)];
@@ -5725,8 +5951,8 @@ impl Inf<'_> {
                 selected = Some(candidate);
             }
             // (std's `Default`, whose declaration the prelude may not load: `T::A::default()` of `type A: Default` is
-            // the associated type's value)
-            if tr == "Default" && member.name == "default" && args.is_empty() && !self.prog.traits.contains_key("Default") {
+            // the associated type's value; with arguments it is no such call, and the call's check reports them)
+            if tr == "Default" && member.name == "default" && bound_args.is_empty() && args.is_empty() && !self.prog.traits.contains_key("Default") {
                 let candidate = (vec![], ty);
                 if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
                 selected = Some(candidate);
@@ -5824,7 +6050,8 @@ impl Inf<'_> {
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
         if let (Expr::Path(q, p), [x]) = (f, args)
-            && let [tr, m] = p.segs.as_slice()
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && crate::program::std_convert_prefix(prefix)
             && tr.name == "Into" && m.name == "into" && m.args.is_empty()
             && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
             && !self.prog.user_traits.contains("Into")
@@ -5915,7 +6142,7 @@ impl Inf<'_> {
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
             if let [prefix @ .., owner, m] = p.segs.as_slice()
                 && m.name == "from"
-                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+                && matches!(owner.name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
                 && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
                 && self.prog.struct_index.contains_key("Vec")
             {
@@ -6904,6 +7131,17 @@ impl Inf<'_> {
         (cands.len() > 1 && distinct && cands.contains(&id)).then_some(cands)
     }
 
+    /// Whether two or more of the trait impls `of_trait` (overloads of one method) are of traits of the program's for
+    /// instances the receiver rv may yet be, by its shape (its numeric literals not settled)
+    #[cold]
+    #[inline(never)]
+    fn user_impls_open(&mut self, of_trait: &[u32], rv: u32) -> bool {
+        let p = self.prog;
+        let user = |c: u32| p.sigs[c as usize].impl_trait.as_deref().is_some_and(|tr| p.user_traits.contains(tr.split('<').next().unwrap_or(tr).trim()));
+        of_trait.iter().all(|&c| user(c))
+            && of_trait.iter().filter(|&&c| p.sigs[c as usize].self_ty.is_some_and(|st| self.fits(rv, st, 0))).count() > 1
+    }
+
     /// Of the inherent methods with `self` overloading `id` (Program's overloads: impls for other instances of the
     /// type), the one whose self type the receiver `rv` fits; `id` when it has none, None when the receiver does not
     /// tell them apart yet
@@ -6931,6 +7169,13 @@ impl Inf<'_> {
                     if let [c] = fit.as_slice() {
                         return Some(*c);
                     }
+                    // (impls of a trait of the program's for two instances the receiver may yet be, `v.m()` of `let v =
+                    // vec![1]` with `impl M for Vec<u8>` and `.. for Vec<u16>` (resolve gives the literal's i32): not the
+                    // first, which would make the literal a u8. A later use may still tell, as rustc's; else no impl is for
+                    // the i32)
+                    if fit.is_empty() && self.user_impls_open(&of_trait, rv) {
+                        return None;
+                    }
                 }
                 // (or, while it is known only in part, the one its shape fits: `Cursor::new([])`'s `Cursor<[_; 0]>` is the
                 // `Cursor<[u8; N]>` impl's)
@@ -6938,6 +7183,9 @@ impl Inf<'_> {
                     let fit: Vec<u32> = of_trait.iter().copied().filter(|&c| p.sigs[c as usize].self_ty.is_some_and(|st| self.fits(rv, st, 0))).collect();
                     if let [c] = fit.as_slice() {
                         return Some(*c);
+                    }
+                    if self.user_impls_open(&of_trait, rv) {
+                        return None;
                     }
                 }
             }
@@ -8100,6 +8348,11 @@ impl Inf<'_> {
             self.unify(elem, value);
             return elem;
         }
+        // (a Vec, array or slice of number literals: the element type the program's impls for slices or arrays of
+        // numbers take)
+        if self.named_trait.is_none() && self.has_user_seq_impls() {
+            self.narrow_literal_elems(r, n);
+        }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
             return self.seq_method(r, el, n, tf, args);
         }
@@ -8799,8 +9052,9 @@ impl Inf<'_> {
                     let result = self.known_g(ret, &mut pv);
                     self.late_bounds(d, pv);
                     // (the collection's elements from the item, as at the other `collect`s: `i.collect::<Vec<_>>()`
-                    // of `I: Iterator`, a `Vec<I::Item>`)
-                    if n == "collect" {
+                    // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
+                    // of the program's, whose result need not hold the receiver's items)
+                    if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
                         self.collects.push((rv, result));
                     }
                     return result;
@@ -8894,6 +9148,25 @@ impl Inf<'_> {
                     let ref_recv = ref_inner.is_some_and(|i| self.find(i) == root);
                     if by_ref.is_some() && (hit.is_none() || ref_recv) {
                         hit = by_ref;
+                    }
+                }
+                if let Some(t) = hit.filter(|t| *t != Ty::Never) {
+                    let k = self.known(t);
+                    self.unify(rv, k);
+                }
+            } else if self.shape[root as usize].is_none() && self.float_lit[root as usize] && !is_builtin_scalar_method(n) && !self.prog.user_traits.is_empty() {
+                // (`1.5.m()` with `impl M for f32` only: the one float type whose impl of a trait of the program's has
+                // the method, or a default method of one it implements. With both, the literal is f64, as rustc's)
+                let user = |tr: &str| self.prog.user_traits.contains(tr);
+                let mut hit = None;
+                for t in [Ty::F32, Ty::F64] {
+                    let own = self.prog.prim_method(t, n).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(user))
+                        || self.prog.user_traits.iter().any(|tr| {
+                            self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(n)))
+                                && self.prog.prim_impls.contains(&(t, tr.clone()))
+                        });
+                    if own {
+                        hit = if hit.is_none() { Some(t) } else { Some(Ty::Never) };
                     }
                 }
                 if let Some(t) = hit.filter(|t| *t != Ty::Never) {
@@ -9432,9 +9705,30 @@ impl Inf<'_> {
                 } else {
                     id
                 };
+                // (impls of a trait of the program's for slices of two number types the literal element may yet be,
+                // `[1, 2].m()` with `impl M for [u8]` and `impl M for [u16]`: not the first's, which would make the
+                // literal a u8. rustc's probe leaves `{integer}` open: a later `let _c: u16 = a[0];` takes the
+                // `[u16]` impl, else no impl is for the `[i32]` (E0277))
+                let receiver = if self.seq_literal_impls_open(id, el, receiver) { self.var() } else { receiver };
                 self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
                 self.apply_recv(Some(id), avs, receiver)
             }
+        }
+    }
+
+    /// Whether the receiver rv of a sequence method id is a slice or array of number literals not settled yet that two
+    /// or more of id's overloads (the program's impls of a trait for instances of slices or arrays) may take
+    #[inline]
+    fn seq_literal_impls_open(&mut self, id: u32, el: u32, rv: u32) -> bool {
+        let er = self.find(el) as usize;
+        if self.shape[er].is_some() || !(self.int_lit[er] || self.float_lit[er]) {
+            return false;
+        }
+        let p = self.prog;
+        let name = p.names[id as usize].as_str();
+        match p.overloads.get(name.split('#').next().unwrap_or(name)) {
+            Some(group) if group.len() > 1 => self.user_impls_open(group, rv),
+            _ => false,
         }
     }
 

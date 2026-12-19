@@ -1,0 +1,12 @@
+[P { x: 1, tag: "a" }, P { x: 2, tag: "b" }]
+[P { x: 0, tag: "z" }, P { x: 1, tag: "a" }]
+2 true
+[P { x: 1, tag: "a" }] 1
+{1: P { x: 1, tag: "a" }, 2: P { x: 3, tag: "c" }}
+{1, 2, 3}
+{7: P { x: 1, tag: "a" }} true
+{5}
+Cell { value: 9 }
+RefCell { value: [P { x: 1, tag: "a" }] }
+4
+2

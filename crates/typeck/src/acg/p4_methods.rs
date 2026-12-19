@@ -1870,7 +1870,12 @@ impl Cx<'_> {
                 name,
                 "wrapping_div_euclid" | "wrapping_rem_euclid" | "overflowing_div_euclid" | "overflowing_rem_euclid"
             );
-        if matches!((name, t.signed()), ("saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned", false) | ("next_multiple_of", true))
+        // (and the signed ones' `abs` / `signum` / `is_positive` .. of an unsigned type, an unsigned one's
+        // `is_power_of_two` / `next_power_of_two` of a signed type: `5u8.abs()` is rustc's E0599)
+        let signed_only = matches!(name, "saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned"
+            | "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "overflowing_abs" | "unsigned_abs");
+        if (signed_only && t.is_int() && !t.signed())
+            || (matches!(name, "next_multiple_of" | "is_power_of_two" | "next_power_of_two") && t.signed())
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
             || euclid_128
         {

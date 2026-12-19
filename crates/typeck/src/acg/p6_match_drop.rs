@@ -1000,12 +1000,110 @@ impl Cx<'_> {
 
     /// Whether a path pattern names a constant.
     fn path_const_pat(&self, p: &Path) -> bool {
-        let [ty, item] = p.segs.as_slice() else { return false };
+        let n = p.segs.len();
+        if n < 2 {
+            return false;
+        }
+        // (a longer path is a type's const through its modules, `m::D::C`, or a primitive's through std's, `std::u16::MAX`:
+        // one through modules to a plain const has been resolved before, and is here only when a module is missing,
+        // `crate::missing::nested::KEY`, rustc's E0433)
+        if n > 2 && !p.segs[n - 2].name.starts_with(|c: char| c.is_ascii_uppercase()) && !(n == 3 && matches!(p.segs[0].name.as_str(), "std" | "core")) {
+            return false;
+        }
         let e = Expr::Path(None, p.clone());
         if let Some(ci) = self.const_of(&e) {
             return self.prog.consts[ci as usize].stat.is_none();
         }
-        Ty::from_suffix(&ty.name).is_some_and(|t| crate::program::prim_assoc_const(t, &item.name).is_some())
+        // (a primitive's: `u8::MAX`, `char::MAX`, `f32::MAX` (`f64::NAN` too, which nan_pattern rejects as rustc does),
+        // also through std's deprecated modules, `std::u16::MAX`)
+        let segs = match p.segs.as_slice() {
+            [root, rest @ ..] if rest.len() == 2 && matches!(root.name.as_str(), "std" | "core") => rest,
+            segs => segs,
+        };
+        let [ty, item] = segs else { return false };
+        if !ty.args.is_empty() || !item.args.is_empty() {
+            return false;
+        }
+        match Ty::prim(&ty.name) {
+            Some(t) if t.is_float() => Self::float_inherent_const(t, &item.name).is_some(),
+            Some(t) if t.is_int() || t == Ty::Char => (t != Ty::Char || item.name != "BITS") && crate::program::prim_assoc_const(t, &item.name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether a path pattern `T::C` names an associated const through a type parameter (`Self` of a trait's default
+    /// body too), which depends on the parameter.
+    fn generic_const_pat(&self, p: &Path) -> bool {
+        self.generic_path_pat(p).is_some()
+    }
+
+    /// A path pattern whose first segment is a type parameter the fn declares (or its base fn, for an instance; `Self`
+    /// is one of a trait's default methods), `A::X`: a const of the parameter's traits (the program's, or a const of
+    /// that name anywhere) is a const rustc cannot evaluate to a pattern (E0158); one of the traits' methods is no
+    /// pattern (E0533); a name none of the traits has as a fn or const (all of them the program's, so all their items
+    /// are known; an associated type is no value either) is E0599 at the name. Its place and rustc's words
+    pub(super) fn generic_path_pat(&self, p: &Path) -> Option<(crate::parse::Pos, String)> {
+        let [ty, item] = p.segs.as_slice() else { return None };
+        if !ty.args.is_empty() || !item.args.is_empty() || item.fn_args.is_some() || self.lookup(&ty.name).is_some() {
+            return None;
+        }
+        let traits = self.param_bound_traits(&ty.name)?;
+        let e0158 = || Some((p.pos, "constant pattern cannot depend on generic parameters (E0158)".to_string()));
+        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))) {
+            return e0158();
+        }
+        if !traits.iter().all(|t| self.prog.user_traits.contains(t)) {
+            return None;
+        }
+        let method = |t: &String| self.prog.traits.get(t).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(item.name.as_str())));
+        if traits.iter().any(method) {
+            return Some((p.pos, format!("expected unit struct, unit variant or constant, found associated function `{}::{}` (E0533)", ty.name, item.name)));
+        }
+        let at = crate::parse::Pos { line: p.pos.line, col: p.pos.col + ty.name.len() as u32 + 2 };
+        Some((at, format!("no associated function or constant named `{}` found for type parameter `{}` in the current scope (E0599)", item.name, ty.name)))
+    }
+
+    /// The traits a type parameter the fn declares (or its base fn, for an instance; `Self` of a trait's default
+    /// method) is bound by, with their supertraits: not `?Sized` nor a lifetime, each named by its path's head
+    fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
+        let declared = |id: u32| self.prog.sigs.get(id as usize).and_then(|sig| sig.generics.iter().find(|(n, _)| n == name).map(|(_, bounds)| bounds));
+        let bounds = declared(self.root).or_else(|| declared(self.rg.base))?;
+        let head = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
+        let mut traits: Vec<String> = bounds.iter().filter(|b| !b.starts_with('?') && !b.starts_with('\'')).map(|b| head(b)).collect();
+        let mut i = 0;
+        while i < traits.len() && traits.len() < 32 {
+            for s in self.prog.trait_supers.get(&traits[i]).into_iter().flatten() {
+                let s = head(s);
+                if !traits.contains(&s) {
+                    traits.push(s);
+                }
+            }
+            i += 1;
+        }
+        Some(traits)
+    }
+
+    /// A qualified path pattern of a type parameter's const, `<A as Foo>::X` with `A: Foo` (Foo itself declaring
+    /// `X`, as rustc's resolution of a qualified path looks only there) or `<A>::X` (read as the path `A::X`): E0158,
+    /// at the `<`
+    fn generic_qpath_pat(&self, e: &Expr) -> Option<crate::parse::Pos> {
+        let before = |at: crate::parse::Pos| (at.col > 1).then_some(crate::parse::Pos { line: at.line, col: at.col - 1 });
+        let Expr::Path(Some(q), path) = e else {
+            let Expr::Path(None, path) = e else { return None };
+            let (at, msg) = self.generic_path_pat(path)?;
+            return if msg.ends_with("(E0158)") { before(at) } else { None };
+        };
+        let crate::parse::Ty::Path(None, qp) = &**q else { return None };
+        let ([ty], Some((item, tr))) = (qp.segs.as_slice(), path.segs.split_last()) else { return None };
+        if qp.global || !ty.args.is_empty() || !item.args.is_empty() || item.fn_args.is_some() {
+            return None;
+        }
+        let traits = self.param_bound_traits(&ty.name)?;
+        let found = match tr {
+            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))),
+            [.., t] => traits.contains(&t.name) && self.prog.trait_const_names.contains(&format!("{}::{}", t.name, item.name)),
+        };
+        if found { before(qp.pos) } else { None }
     }
 
     /// A NaN constant matches nothing: rustc rejects it as a pattern.
@@ -1699,6 +1797,15 @@ impl Cx<'_> {
                     self.same(SP, pt, pd.ty())?;
                 }
                 Ok(())
+            }
+            // (`X::C` with X a type parameter, `Self::C` in a trait's default body: a const of the parameter's trait,
+            // which rustc cannot evaluate to a pattern)
+            Pat::Path(path) if self.user_code && self.variant_on(path, p.ty()).is_none() && self.generic_const_pat(path) => {
+                let (pos, msg) = self.generic_path_pat(path).unwrap();
+                Err(self.at(pos, msg))
+            }
+            Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
+                Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
             Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
                 let t = p.ty();

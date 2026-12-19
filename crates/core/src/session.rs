@@ -4950,6 +4950,14 @@ impl Session {
             if !comparisons.is_empty() {
                 impl_ref_eq_hr.insert(ii, comparisons);
             }
+            // (an impl of std's Copy or Clone whose where clauses bind an associated type of a type holding its
+            // parameters: those clauses decide which instances it is for, issue-25700)
+            if all && let Some(tr @ ("Copy" | "Clone")) = sm.impl_trait.as_deref()
+                && !prog.tdb.user.contains(tr) && extra.iter().any(crate::traits::bound_struct_binding)
+                && let Some(Ok(self_ty)) = sm.impl_self_ty.as_ref().map(|t| prog.resolve_g(t, &gn))
+            {
+                prog.tdb.add_std_impl_where(tr, ii, gn.len(), self_ty, extra.clone());
+            }
             wheres.push((ii, extra, all));
             where_all.insert(ii, all);
         }
@@ -34667,9 +34675,26 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if builtin && matches!(tr, "PartialOrd" | "Ord") && is_std_range(name) {
                         return Some((t, None));
                     }
+                    // (a map or set with a hasher of the program's that is no BuildHasher compares by none:
+                    // `HashMap<u8, u8, NoHasher>`)
+                    if builtin && matches!(tr, "PartialEq" | "Eq")
+                        && let Some(&hasher) = def.args.get(match name { "HashMap" => 2, "HashSet" => 1, _ => usize::MAX })
+                        && p.own_non_hasher(hasher)
+                    {
+                        return Some((t, None));
+                    }
+                    // (a Pin compares and hashes what its pointer points to, `impl<Ptr: Deref<Target: Hash>> Hash for
+                    // Pin<Ptr>`: a `Pin<P>` of the program's `P: Deref<Target = u8>` is Hash without P, and a `Pin<&f32>`
+                    // none)
                     if builtin && name == "Pin" && matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
-                        let target = p.std_deref_target(*def.args.first()?)?;
+                        let ptr = *def.args.first()?;
+                        let target = p.own_deref_target(ptr).or_else(|| p.std_deref_target(ptr))?;
                         return std_arg_missing(p, target, tr, tr, user, cmp, depth + 1);
+                    }
+                    // (and defaults only as a `Pin<Box<T>>`, std's one Default of a Pin: not as a `Pin<Q>` of the
+                    // program's `Q: Default`)
+                    if builtin && name == "Pin" && tr == "Default" && !matches!(def.args.first(), Some(Ty::Box(_))) {
+                        return Some((t, None));
                     }
                     // (std's collections, cells, locks and wrappers, by what std's impl asks of their arguments: a
                     // `VecDeque<f64>` is no Eq for its `f64`, a `Cell<u8>` no Hash at all)
@@ -34707,7 +34732,8 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             // (and one of up to 32 is by its element's: `[fn(); 2]` has none)
             Ty::Array(element, n) if n > 0 && n <= 32 => missing_in_field(p, *element, tr, user, cmp, depth + 1),
             // (a raw pointer defaults to null where it is thin: core's `impl<T: ?Sized + Thin> Default for *const T`)
-            Ty::Ptr(_, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) if tr == "Default" => Some((t, None)),
+            // (and not to a struct with an unsized tail: `*const Tail` of `struct Tail([u8])`)
+            Ty::Ptr(_, i) if tr == "Default" && i.is_unsized() => Some((t, None)),
             // (a Box derives as what it holds does, `Box<Cell<u8>>` is no Hash; a fn pointer has no default)
             Ty::Box(_) => std_arg_missing(p, t, tr, tr, user, cmp, depth),
             Ty::Fn(_) if tr == "Default" => Some((t, None)),
@@ -34822,7 +34848,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|(field, other)| {
                             if let Ty::Ptr(_, pointee) = field && d == "Default" {
-                                fat = Some(std_shown(&prog.tn(*pointee).replace("__u_", "")));
+                                fat = Some(std_shown(&prog.tn(*pointee)).replace("__u_", ""));
                             }
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { lacks = other; field };
                             // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
