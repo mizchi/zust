@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797685394851,
+  "lastUpdate": 1797685402486,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -554405,6 +554405,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/444c8d653cdde21bf1cc0b41cd74d42893a30ce2"
         },
         "date": 1797683179027,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7cd546b28c5aa2dd8ad724a24ea56617c95cf4b1",
+          "message": "Resolve Futures lazy outputs through ignored callback inputs (#2153)\n\n* Infer Future output from callbacks that ignore borrowed inputs\n\n* Infer Future output from annotated wildcard borrows\n\n* Retain ignored callback facts in program encoding\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T21:47:51+09:00",
+          "tree_id": "2e6571706663768cc46de59c3d8f775884f414cb",
+          "url": "https://github.com/mizchi/zust/commit/7cd546b28c5aa2dd8ad724a24ea56617c95cf4b1"
+        },
+        "date": 1797685401470,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
