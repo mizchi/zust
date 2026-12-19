@@ -1394,6 +1394,8 @@ pub struct Program {
     pub allow_implicit_autorefs: bool,
     /// `#![deny(trivial_casts)]` / `#![deny(trivial_numeric_casts)]`: a cast a coercion or nothing would do
     pub deny_trivial_casts: (bool, bool),
+    /// Items from other crates do not inherit this crate's cast lint levels.
+    pub cast_lint_dependency_items: Vec<bool>,
     /// `#![deny(late_bound_lifetime_arguments)]`: a method call's lifetime arguments of a method with late-bound
     /// lifetimes (`S.late::<'static>(&0)`) are an error, not only a warning
     pub deny_late_bound_args: bool,
@@ -4224,6 +4226,7 @@ impl Program {
             const_try: false,
             allow_implicit_autorefs: false,
             deny_trivial_casts: (false, false),
+            cast_lint_dependency_items: vec![],
             deny_late_bound_args: false,
             deny_deprecated_safe: false,
             deny_future_prelude_collision: false,
@@ -7792,6 +7795,21 @@ impl Program {
         }
         p.impls_by_type = Some(by_type);
         Ok(p)
+    }
+
+    #[inline]
+    pub fn cast_lints_of_fn(&self, id: u32) -> (bool, bool) {
+        self.item_of.get(id as usize).copied().flatten()
+            .map_or((false, false), |item| self.cast_lints_of_item(item))
+    }
+
+    #[inline]
+    pub fn cast_lints_of_item(&self, item: u32) -> (bool, bool) {
+        if item >= self.prelude_from || self.cast_lint_dependency_items.get(item as usize) == Some(&true) {
+            (false, false)
+        } else {
+            self.deny_trivial_casts
+        }
     }
 
     fn edition_of_item(&self, item: usize, default: u16) -> u16 {
