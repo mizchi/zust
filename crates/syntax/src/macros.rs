@@ -791,6 +791,10 @@ fn generic_end(args: &[TokenTree], open: usize, edition: u16) -> Option<usize> {
 /// Where the path at t[i..] ends, read as rustc reads a `path` fragment (a type's path): `a::B<T>::C`, `B::<T>`,
 /// `Fn(u8) -> u8`, `<T as Tr>::Out`, `::std::X`. None when no path starts there
 fn path_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
+    // (a type or path another macro passed on: one path, as rustc reads it)
+    if t.get(i).is_some_and(is_opaque) {
+        return Some(i + 1);
+    }
     let mut j = i;
     if punct_at(t, j, '<') {
         j = angle_end(t, j)?;
@@ -869,6 +873,8 @@ fn bound_end(t: &[TokenTree], i: usize, edition: u16) -> Option<usize> {
     // In 2015 a modifier or a binder has already selected a trait path, where
     // `dyn` can be an identifier. At the start of a bound it has special syntax.
     if word_at(t, j, "dyn") && !(punct_at(t, i, '?') || word_at(t, i, "for")) { return None; }
+    // (a type another macro passed on begins no bound, as rustc's can_begin_bound: `impl $ty` is no type there)
+    if t.get(j).is_some_and(is_opaque_ty) { return None; }
     path_end(t, j, edition)
 }
 
@@ -937,6 +943,8 @@ fn ty_end(t: &[TokenTree], i: usize, plus: bool, edition: u16) -> Option<usize> 
                 if !inner.is_empty() && bound_end(&inner, 0, edition) == Some(inner.len()) { more_bounds(t, i + 1, edition) } else { Some(i + 1) }
             }
             Delimiter::Parenthesis => Some(i + 1),
+            // (a type or path another macro passed on: one type, as rustc reads it)
+            Delimiter::None => Some(i + 1),
             Delimiter::Bracket => {
                 let inner: Vec<TokenTree> = g.stream().into_iter().collect();
                 let e = ty_end(&inner, 0, true, edition)?;
@@ -1014,7 +1022,7 @@ fn ty_may_begin(t: &[TokenTree], edition: u16) -> bool {
             let w = id.to_string();
             !reserved_word(&w, edition) || matches!(w.as_str(), "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for" | "typeof")
         }
-        Some(TokenTree::Group(g)) => matches!(g.delimiter(), Delimiter::Parenthesis | Delimiter::Bracket),
+        Some(TokenTree::Group(g)) => matches!(g.delimiter(), Delimiter::Parenthesis | Delimiter::Bracket | Delimiter::None),
         // (by the whole operator rustc's lexer glues there: `<` and `<<` begin a type (`<T as Tr>::X`), `<=` and
         //  `<-` do not, `&&` does and `&=` does not)
         Some(TokenTree::Punct(p)) => match op_len(t, 0) {
@@ -1030,6 +1038,122 @@ thread_local! {
     /// Once a type or path has begun parsing, a syntax error commits the whole rule,
     /// including a fragment inside a repetition. No later arm can consume it as text.
     static FRAG_FATAL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// A fragment other than `tt`, `ty` and `path` began at an opaque fragment: the call is matched again with its
+    /// opaque fragments read as their tokens (opaque_fragments)
+    static OPAQUE_ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a transcription on this thread has written an opaque fragment's marker (kept once set: an expansion
+    /// can begin and end inside another)
+    static OPAQUE_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The marker of a `ty` or `path` fragment of several tokens that a transcription passes on to another `macro_rules!`
+/// call: a group of `(`, the name OPAQUE_FRAGMENT, the fragment's tokens and `)`. rustc passes it as one token tree (an invisible group): a `$x:tt` there takes
+/// the whole type, and an `$i:ident` does not take its first token (konst's `__choose!(false $Rev $Self)`, with
+/// `$Rev: path` and `$Self: ty`). The arguments are read with the marker as a group without delimiters, whose tokens a
+/// transcription writes without them; when no rule matches that way, as the tokens alone, as before
+const OPAQUE_FRAGMENT: &str = "__zust_fragment";
+
+fn is_opaque_marker(g: &proc_macro2::Group) -> bool {
+    g.delimiter() == Delimiter::Parenthesis && matches!(g.stream().into_iter().next(), Some(TokenTree::Ident(i)) if i == OPAQUE_FRAGMENT)
+}
+
+fn is_opaque(t: &TokenTree) -> bool {
+    matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::None)
+}
+
+/// Whether an opaque fragment is a type's: its marker is written twice, one inside the other, so that it is read as a
+/// group without delimiters around one such group (a path's or a type's that `$x:tt` passed on keeps its kind)
+fn is_opaque_ty(t: &TokenTree) -> bool {
+    matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::None && {
+        let mut inner = g.stream().into_iter();
+        matches!((inner.next(), inner.next()), (Some(u), None) if is_opaque(&u))
+    })
+}
+
+/// A call's arguments with each marked fragment as a group without delimiters (`keep`), or as its tokens
+fn opaque_fragments(toks: &[TokenTree], keep: bool) -> Vec<TokenTree> {
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        match t {
+            TokenTree::Group(g) if is_opaque_marker(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().skip(1).collect();
+                let inner = opaque_fragments(&inner, keep);
+                if keep {
+                    let mut group = proc_macro2::Group::new(Delimiter::None, inner.into_iter().collect());
+                    group.set_span(g.span());
+                    out.push(TokenTree::Group(group));
+                } else {
+                    out.extend(inner);
+                }
+            }
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let mut group = proc_macro2::Group::new(g.delimiter(), opaque_fragments(&inner, keep).into_iter().collect());
+                group.set_span(g.span());
+                out.push(TokenTree::Group(group));
+            }
+            _ => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+fn has_opaque_marker(toks: &[TokenTree]) -> bool {
+    toks.iter().any(|t| match t {
+        TokenTree::Group(g) => is_opaque_marker(g) || has_opaque_marker(&g.stream().into_iter().collect::<Vec<_>>()),
+        _ => false,
+    })
+}
+
+/// The rule that matches a call's arguments read with their opaque fragments (opaque_fragments), when one does
+/// before a fragment other than `tt`, `ty` or `path` meets one of them
+fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u16) -> Option<usize> {
+    let fatal = FRAG_FATAL.with(|c| c.get());
+    OPAQUE_ABORT.with(|c| c.set(false));
+    let mut found = None;
+    for (index, rule) in rules.iter().enumerate() {
+        let mut binds = HashMap::default();
+        let matched = match_pat(&rule.pat, args, &mut binds, edition(rule));
+        if OPAQUE_ABORT.with(|c| c.get()) {
+            break;
+        }
+        if matched {
+            found = Some(index);
+            break;
+        }
+    }
+    OPAQUE_ABORT.with(|c| c.set(false));
+    FRAG_FATAL.with(|c| c.set(fatal));
+    found
+}
+
+/// The markers of opaque fragments (OPAQUE_FRAGMENT) left in the text, those passed to a call no `macro_rules!` read,
+/// made blank: the `(`, the name and the `)` of each, read as tokens (not in a string or a comment). The text keeps its
+/// length, so that the places recorded in it stay where they are
+fn blank_opaque_markers(text: &mut String) {
+    if !OPAQUE_WRITTEN.with(|c| c.get()) || !text.contains(OPAQUE_FRAGMENT) {
+        return;
+    }
+    let toks = crate::lexer::tokenize(text.as_bytes());
+    let (close, _) = brackets(text.as_bytes(), &toks);
+    let mut blank = vec![];
+    for k in 1..toks.len() {
+        let (kind, start, end) = toks[k];
+        if kind == 0 && &text[start..end] == OPAQUE_FRAGMENT && toks[k - 1].0 == 1 && text.as_bytes()[toks[k - 1].1] == b'(' && close[k - 1] != usize::MAX {
+            blank.push(toks[k - 1].1..end);
+            let c = toks[close[k - 1]].1;
+            blank.push(c..c + 1);
+        }
+    }
+    if blank.is_empty() {
+        return;
+    }
+    let mut b = std::mem::take(text).into_bytes();
+    for range in blank {
+        b[range].fill(b' ');
+    }
+    // (only ASCII bytes were replaced, by spaces)
+    *text = String::from_utf8(b).unwrap_or_default();
 }
 
 /// A committed fragment parse error, at the call (col counted from 0)
@@ -1355,7 +1479,11 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 #[cold]
 #[inline(never)]
 fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> Option<String> {
-    let args: Vec<TokenTree> = macro_arguments(text.get(a..b)?).ok()?.into_iter().collect();
+    let arguments = text.get(a..b)?;
+    let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
+    if arguments.contains(OPAQUE_FRAGMENT) {
+        args = opaque_fragments(&args, false);
+    }
     let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
@@ -1545,6 +1673,14 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 _ => return None,
             },
             Pt::Var(name, kind, _) => {
+                // (an opaque fragment is one token tree, a type and a path; no identifier, lifetime, literal, block
+                // nor visibility. The other fragments are read with its tokens: the call is matched again so)
+                if toks.get(i).is_some_and(is_opaque)
+                    && !matches!(kind.as_str(), "tt" | "ty" | "path" | "ident" | "lifetime" | "literal" | "block" | "vis")
+                {
+                    OPAQUE_ABORT.with(|c| c.set(true));
+                    return None;
+                }
                 let stop = next_lit(pat, k + 1, follow);
                 let fragment = if kind == "stmt" {
                     statements.take(&toks[i..]).map(|n| (n, false))
@@ -2311,9 +2447,13 @@ struct Hygiene<'a> {
     suffix: &'a str,
     keep: &'a [usize],
     functions: &'a HashMap<usize, LocalNames>,
+    /// Whether a name is a `macro_rules!` macro's (its calls take opaque fragments: OPAQUE_FRAGMENT)
+    rules_macro: &'a dyn Fn(&str) -> bool,
+    /// Whether the tokens being transcribed are the arguments of a call of a `macro_rules!` macro
+    in_rules_call: bool,
 }
 
-fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool) -> Result<(), String> {
+fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool, rules_macro: &dyn Fn(&str) -> bool) -> Result<(), String> {
     let template = rule.lets.get_or_init(|| {
         let mut template = TemplateLocals::default();
         let LocalNames { lets, arms, kept } = &mut template.root;
@@ -2346,8 +2486,38 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         longer = "__mh".repeat(captured + 1);
         &longer
     };
-    let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions };
+    let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions, rules_macro, in_rules_call: false };
     transcribe(&rule.body, &bindings, out, hygiene, editions, true, false)
+}
+
+/// Whether the group at body[k] is the arguments of a `macro_rules!` macro's call, `m!(..)` / `$crate::m!(..)`:
+/// None when it is no call's. Not a builtin's (`stringify!`, `concat!`, ..), a call through `std` / `core` /
+/// `alloc`, nor one through a `$m` (which may be a proc macro's): those read the tokens, not the fragments
+fn rules_callee(body: &[Pt], k: usize, rules_macro: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let punct = |j: usize, c: char| matches!(body.get(j), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
+    if k < 2 || !punct(k - 1, '!') {
+        return None;
+    }
+    let Pt::Tok(TokenTree::Ident(name)) = &body[k - 2] else {
+        return Some(false);
+    };
+    let name = name.to_string();
+    if name == "macro_rules" {
+        return None;
+    }
+    let mut first = k - 2;
+    while first >= 3 && punct(first - 1, ':') && punct(first - 2, ':') && matches!(&body[first - 3], Pt::Tok(TokenTree::Ident(_)) | Pt::Var(..)) {
+        first -= 3;
+    }
+    if matches!(&body[first], Pt::Tok(TokenTree::Ident(seg)) if first < k - 2 && matches!(seg.to_string().as_str(), "std" | "core" | "alloc")) {
+        return Some(false);
+    }
+    const BUILTINS: &[&str] = &[
+        "stringify", "concat", "concat_idents", "concat_bytes", "format_args", "format_args_nl", "const_format_args",
+        "include", "include_str", "include_bytes", "env", "option_env", "cfg", "line", "column", "file", "module_path",
+        "compile_error", "asm", "global_asm", "naked_asm", "trace_macros", "log_syntax", "offset_of",
+    ];
+    Some(!BUILTINS.contains(&name.as_str()) && rules_macro(&name))
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -2591,6 +2761,10 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                 } else {
                     hygiene
                 };
+                let scope = match rules_callee(body, k, hygiene.rules_macro) {
+                    Some(in_rules_call) => Hygiene { in_rules_call, ..scope },
+                    None => scope,
+                };
                 let scoped_names;
                 let inner_lets = if scope.locals.is_empty() {
                     scope.items
@@ -2674,8 +2848,14 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if !ts.is_empty() && out.ends_with(',') {
                         out.push(' ');
                     }
+                    // (a type or a path of several tokens, or a fragment another macro passed on, in the arguments of a
+                    // `macro_rules!` call: one token tree there, as rustc passes it (OPAQUE_FRAGMENT))
+                    let opaque = hygiene.in_rules_call
+                        && (ts.len() > 1 && (*ty || *origin == FragmentOrigin::PathOrIdent) || matches!(ts.as_slice(), [t] if is_opaque(t)));
+                    // (a type's marker twice (is_opaque_ty): one `$x:ty` took, or one `$x:tt` passes on)
+                    let opaque_ty = opaque && (*ty || matches!(ts.as_slice(), [t] if is_opaque_ty(t)));
                     // (`stringify!($e)`: the text of the expression, without the parentheses that keep its precedence)
-                    let wrap = &((*wrap || (*ty && punct(k + 1, '<'))) && !{
+                    let wrap = &(!opaque && (*wrap || (*ty && punct(k + 1, '<'))) && !{
                         let mut start = out.len().saturating_sub(40);
                         while !out.is_char_boundary(start) {
                             start -= 1;
@@ -2719,6 +2899,14 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if *wrap {
                         out.push('(');
                     }
+                    if opaque {
+                        for _ in 0..1 + opaque_ty as usize {
+                            out.push_str("( ");
+                            out.push_str(OPAQUE_FRAGMENT);
+                            out.push(' ');
+                        }
+                        OPAQUE_WRITTEN.with(|c| c.set(true));
+                    }
                     for (i, t) in ts.iter().enumerate() {
                         let boundary = i == 0 || i + 1 == ts.len();
                         let metavariable = (boundary && (*origin != FragmentOrigin::Raw || mark_metavariable)).then_some(*origin);
@@ -2733,8 +2921,11 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         }
                         out.push(')');
                     }
+                    if opaque {
+                        out.push_str(if opaque_ty { ") ) " } else { ") " });
+                    }
                     // (`$t:tt` の `-` の後に `>` が続く (`->`): Joint の記号の後には空白を入れない)
-                    let joint = !*wrap && matches!(ts.last(), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint);
+                    let joint = !*wrap && !opaque && matches!(ts.last(), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint);
                     if !joint {
                         out.push(' ');
                     }
@@ -5589,12 +5780,25 @@ fn expand_joined(
                     let args_start = toks[i + 2].2;
                     let arguments = &text[args_start..toks[ge].1];
                     let ts = macro_arguments(arguments).map_err(|e| macro_argument_lex_error(&text, args_start, arguments, e))?;
-                    let args: Vec<TokenTree> = ts.into_iter().collect();
+                    let mut args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
+                    // (the rule that takes the opaque fragments other macros passed on, as rustc's; else the rules
+                    // read with their tokens, as before)
+                    let mut opaque = None;
+                    if arguments.contains(OPAQUE_FRAGMENT) {
+                        let kept = opaque_fragments(&args, true);
+                        opaque = opaque_match(rules, &kept, |r| r.edition).map(|index| (index, kept));
+                        args = opaque_fragments(&args, false);
+                    }
+                    let rules_macro = |name: &str| macros.contains_key(name);
                     for (index, r) in rules.iter().enumerate() {
                         let mut binds = HashMap::default();
-                        if match_pat(&r.pat, &args, &mut binds, r.edition) {
+                        let matched = match &opaque {
+                            Some((chosen, kept)) => index == *chosen && match_pat(&r.pat, kept, &mut binds, r.edition),
+                            None => match_pat(&r.pat, &args, &mut binds, r.edition),
+                        };
+                        if matched {
                             if let Some(usage) = &mut usage {
                                 usage.mark(rules, index);
                             }
@@ -5638,7 +5842,7 @@ fn expand_joined(
                                 occurrence: None,
                                 struct_fields: false,
                             });
-                            transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"))?;
+                            transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
                             if let Some(editions) = editions {
                                 definition_editions = editions.marks;
                             }
@@ -5778,6 +5982,7 @@ fn expand_joined(
             if let Some(usage) = &usage {
                 usage.check()?;
             }
+            blank_opaque_markers(&mut text);
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
             }
@@ -5915,6 +6120,7 @@ fn expand_joined(
             if let Some(usage) = &usage {
                 usage.check()?;
             }
+            blank_opaque_markers(&mut text);
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
             }
@@ -6536,6 +6742,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         };
         find_calls(ts, &macros, &local_macros, &origins, &text, &std_calls, scope, &mut reps)?;
         if reps.is_empty() {
+            blank_opaque_markers(&mut text);
             return Ok(Some(text));
         }
         // 後ろから置き換える (1 行に収めるので、置き換えた範囲の改行は残す)
@@ -6569,6 +6776,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             return Err("1:1: macro expansion is too large (a recursive macro that grows)".into());
         }
         if !again {
+            blank_opaque_markers(&mut text);
             return Ok(Some(text));
         }
     }
@@ -6671,14 +6879,26 @@ fn find_calls(
                             return Err(format!("{}:{}: recursion limit reached while expanding `{name}!`", lc.line, lc.column + 1));
                         }
                         let original = text.get(g.span().byte_range());
-                        let args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original.unwrap_or("")).into_iter().collect();
+                        let mut args: Vec<TokenTree> = raw_doc_arguments(g.stream(), text, original.unwrap_or("")).into_iter().collect();
                         let mut done = false;
                         FRAG_FATAL.with(|c| c.set(None));
-                        for r in rules.iter() {
+                        // (as the fast expansion: the rule that takes the opaque fragments, else the tokens' rule)
+                        let mut opaque = None;
+                        if has_opaque_marker(&args) {
+                            let kept = opaque_fragments(&args, true);
+                            opaque = opaque_match(rules, &kept, |_| 2021).map(|index| (index, kept));
+                            args = opaque_fragments(&args, false);
+                        }
+                        let rules_macro = |name: &str| macros.contains_key(name);
+                        for (index, r) in rules.iter().enumerate() {
                             let mut binds = HashMap::default();
-                            if match_pat(&r.pat, &args, &mut binds, 2021) {
+                            let matched = match &opaque {
+                                Some((chosen, kept)) => index == *chosen && match_pat(&r.pat, kept, &mut binds, 2021),
+                                None => match_pat(&r.pat, &args, &mut binds, 2021),
+                            };
+                            if matched {
                                 let mut body = String::new();
-                                transcribe_h(r, &binds, &mut body, None, original.is_none_or(|args| args.is_empty() || args.contains("__mh")))?;
+                                transcribe_h(r, &binds, &mut body, None, original.is_none_or(|args| args.is_empty() || args.contains("__mh")), &rules_macro)?;
                                 // 式の位置は `({ .. })`、トップレベルはアイテムとしてそのまま
                                 // (as expand_cfg: a call in statement position in a block puts its statements into the
                                 // block (followed by `;` or the block's end), or its items before the `({ .. })`)
@@ -8276,6 +8496,36 @@ const VALUE: V = include!("value.rs");
         assert!(norm.contains("concat!(\"{n}\")"), "{norm}");
         assert!(norm.contains("k__mh=>format!(\"{k__mh:.w__mh$}\")+&format!(\"{n}\")"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    /// A `ty` or `path` fragment passed on to another `macro_rules!` call is one token tree there (konst's
+    /// `__choose!(false $Rev $Self)`); its marker is left in no expansion: passed on through a `tt`, to a builtin
+    /// (`stringify!`), through `core::`, inside `stringify!`'s arguments, or to a macro no rule of which matches it so.
+    /// A type passed on after `impl` begins no bound (tests/ui parser/bad-recover-ty-after-impl.rs)
+    #[test]
+    fn opaque_fragments_are_one_token_tree() {
+        let src = "macro_rules! choose { (true $a:tt $($b:tt)*) => { $a }; (false $a:tt $b:tt) => { $b }; }\n\
+            macro_rules! pick { ($f:ident, $A:ty, $B:path) => { fn $f() -> choose!(false $A $B) { 7 } }; }\n\
+            pick!(g, Option<&'static u8>, core::primitive::u32);\n\
+            macro_rules! kind { (@ $i:ident) => { 1 }; (@ $t:tt) => { 2 }; }\n\
+            macro_rules! again { ($t:tt) => { kind!(@ $t) }; }\n\
+            macro_rules! name { ($($t:tt)*) => { stringify!($($t)*) }; }\n\
+            macro_rules! uses { ($t:ty) => { (again!($t), name!($t), stringify!($t), core::stringify!($t), stringify!(name!($t)), ::core::matches!(1, 1)) }; }\n\
+            macro_rules! eat { ($e:expr) => { $e }; }\n\
+            macro_rules! path_call { ($p:path) => { eat!($p(1)) }; }\n\
+            macro_rules! prim { ($t:ty) => { prim!(impl $t); }; (impl $t:ty) => { fn h(_: $t) {} }; }\n\
+            prim! { Vec<u8> }\n\
+            fn main() { let _ = uses!(Vec<u8>); let _ = path_call!(self::f); }\n";
+        for out in [expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap(), expand_reference(src).unwrap().unwrap()] {
+            let norm: String = out.split_whitespace().collect();
+            assert!(norm.contains("fng()->core::primitive::u32{7}"), "{norm}");
+            assert!(norm.contains("({2})") && !norm.contains("{1}),"), "{norm}");
+            assert!(norm.contains("self::f(1)"), "{norm}");
+            // (a type passed on begins no bound: `impl $t` is no type, the second rule takes it)
+            assert!(norm.contains("fnh(_:Vec<u8>){}"), "{norm}");
+            assert!(!out.contains(OPAQUE_FRAGMENT), "{out}");
+            assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+        }
     }
 
     /// A body's own `let ptr` is renamed for hygiene, but not the path `ptr::read` (yoke's `unsafe_complex_yoke_impl!`);
