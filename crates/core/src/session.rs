@@ -3709,7 +3709,7 @@ impl Session {
         }
         // (naming lints: the first item whose name breaks its case convention)
         if deny_style.iter().any(|&d| d) && self.ctx.lib.is_none() {
-            if let Some((line, msg)) = first_bad_name(&src, &items[..user_src], &sums[..user_src], deny_style) {
+            if let Some((line, msg)) = first_bad_name(&src, src0, &src0_lines, &src0_all_toks, &items[..user_src], &sums[..user_src], &marks, deny_style) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -11914,11 +11914,11 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 }
 
 /// Names of constants, unit structs, and imported unit variants in the flattened source.
-fn pattern_value_names<'a>(src: &'a str, items: &[SrcItem], sums: &'a [Summary]) -> FxSet<&'a str> {
+fn pattern_value_names<'a>(src: &'a str, items: &[SrcItem], sums: &'a [Summary], marks: &[(usize, usize)]) -> FxSet<&'a str> {
     let mut names = FxSet::default();
     let mut enums: FxMap<&str, &[crate::types::VariantSyn]> = FxMap::default();
     for (item, sum) in items.iter().zip(sums) {
-        if !matches!(item.kind, ItemKind::Normal) {
+        if !matches!(item.kind, ItemKind::Normal) || crate::prep::hoisted_at(marks, item.line).is_some() {
             continue;
         }
         names.extend(sum.consts.iter().map(|(name, ..)| name.as_str()));
@@ -12056,14 +12056,14 @@ fn first_env_capture<'a, 't>(
     });
     let pattern_values = std::cell::OnceCell::new();
     let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
-        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums)).contains(name);
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums, marks)).contains(name);
     // (a fn's own locals: its parameters, its `let`s and its `self`)
     fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
         if sig.recv.is_some() {
             out.push("self".to_string());
         }
         for (p, _) in &sig.params {
-            crate::ast_closure::pat_idents(p, out);
+            crate::ast_closure::pattern_binding_names(p, is_value_path, out);
         }
         out.extend(crate::ast_closure::let_bindings(body, is_value_path).into_iter().map(|(_, n)| n));
     }
@@ -12075,7 +12075,7 @@ fn first_env_capture<'a, 't>(
         sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String],
         items: &dyn Fn(&str) -> bool, is_value_path: &dyn Fn(&str) -> bool,
     ) -> Option<(String, String, crate::parse::Pos)> {
-        let mut used = crate::ast_closure::block_used_vars_at(body);
+        let mut used = crate::ast_closure::block_used_vars_at(body, is_value_path);
         // (`self` in its own statements, not in an item inside it: serde's `deserialize` with an `impl Visitor for
         // KindVisitor` whose methods take `self`)
         if sig.recv.is_none() && outer.iter().any(|n| n == "self") && !used.iter().any(|(n, _)| n == "self")
@@ -12086,18 +12086,12 @@ fn first_env_capture<'a, 't>(
         // (its own parameters are in its signature, not its body)
         let mut own = vec![];
         for (p, _) in &sig.params {
-            crate::ast_closure::pat_idents(p, &mut own);
+            crate::ast_closure::pattern_binding_names(p, is_value_path, &mut own);
         }
         if sig.recv.is_some() {
             own.push("self".to_string());
         }
         used.retain(|(n, _)| outer.contains(n) && !own.contains(n));
-        // (a capitalized name its own `let` binds is its local: `let T0 = ..; (T0, T1)` in serde's tuple impls, with
-        // `#[allow(non_snake_case)]`. The free-variable walk reads a bare capitalized name in a pattern as a path)
-        if used.iter().any(|(n, _)| n.starts_with(char::is_uppercase)) {
-            let bindings = crate::ast_closure::let_bindings(body, is_value_path);
-            used.retain(|(n, _)| !n.starts_with(char::is_uppercase) || !bindings.iter().any(|(_, bound)| bound == n));
-        }
         if let Some((n, at)) = used.iter().find(|(n, _)| !items(n.as_str())) {
             return Some((sig.name.clone(), n.clone(), *at));
         }
@@ -12392,7 +12386,7 @@ fn first_env_capture<'a, 't>(
                         outer.push("self".to_string());
                     }
                     for (p, _) in &gf.sig.params {
-                        crate::ast_closure::pat_idents(p, &mut outer);
+                        crate::ast_closure::pattern_binding_names(p, &is_value_path, &mut outer);
                     }
                     outer.extend(lets);
                     scoped.extend_from_slice(&outer[start..]);
@@ -19432,7 +19426,10 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
 
 /// The naming lints (`deny` = [non_snake_case, non_camel_case_types, non_upper_case_globals]): the first fn / method,
 /// type / trait or static / const of the program whose name breaks its case convention, with rustc's message
-fn first_bad_name(src: &str, items: &[SrcItem], sums: &[Summary], deny: [bool; 3]) -> Option<(usize, String)> {
+fn first_bad_name<'a, 't>(
+    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn() -> &'t [(u8, usize, usize)],
+    items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], deny: [bool; 3],
+) -> Option<(usize, String)> {
     let snake = |n: &str| !n.chars().any(|c| c.is_uppercase());
     let camel = |n: &str| {
         let t = n.trim_matches('_');
@@ -19444,8 +19441,59 @@ fn first_bad_name(src: &str, items: &[SrcItem], sums: &[Summary], deny: [bool; 3
     let upper = |n: &str| !n.chars().any(|c| c.is_lowercase());
     let pattern_values = std::cell::OnceCell::new();
     let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
-        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums)).contains(name);
-    for it in items {
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums, marks)).contains(name);
+    let hoisted_values = std::cell::OnceCell::new();
+    let columns = std::cell::OnceCell::new();
+    let delimiters = std::cell::OnceCell::new();
+    let is_local_value = |i: usize, pos: crate::parse::Pos, name: &str| {
+        let values = hoisted_values.get_or_init(|| {
+            let mut values: FxMap<&str, Vec<(usize, &str)>> = FxMap::default();
+            for (item, sum) in items.iter().zip(sums) {
+                if !matches!(item.kind, ItemKind::Normal) {
+                    continue;
+                }
+                let Some(line) = crate::prep::hoisted_at(marks, item.line) else { continue };
+                for (name, ..) in &sum.consts {
+                    values.entry(name).or_default().push((line, "const"));
+                }
+                if sum.unit {
+                    for (name, _) in &sum.structs {
+                        values.entry(name).or_default().push((line, "struct"));
+                    }
+                }
+            }
+            values
+        });
+        let Some(declarations) = values.get(name) else { return false };
+        let written_line = crate::prep::hoisted_at(marks, items[i].line).unwrap_or(items[i].line) + pos.line as usize - 1;
+        let Some(line) = orig_lines.get(written_line - 1) else { return false };
+        let bytes = orig.as_bytes();
+        let tokens = orig_tokens();
+        let line_tokens = |text: &str| {
+            let start = text.as_ptr() as usize - orig.as_ptr() as usize;
+            let a = tokens.partition_point(|&(_, p, _)| p < start);
+            let b = tokens.partition_point(|&(_, p, _)| p < start + text.len());
+            a..b
+        };
+        let word = |index: usize| tokens.get(index).filter(|t| t.0 == 0)
+            .and_then(|&(_, a, b)| orig.get(a..b)).unwrap_or("");
+        let column = pos.col as usize + if pos.line == 1 { columns.get_or_init(|| item_columns(src, orig_lines, items, marks))[i] as usize } else { 0 };
+        let offset = line.as_ptr() as usize - orig.as_ptr() as usize
+            + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at);
+        let Some(binding) = line_tokens(line).filter(|&token| word(token) == "let")
+            .min_by_key(|&token| tokens[token].1.abs_diff(offset))
+        else { return false };
+        let close = delimiters.get_or_init(|| delimiter_ends(bytes, tokens));
+        let written_name = name.split("__h").next().unwrap_or(name).rsplit("__").next().unwrap_or(name);
+        declarations.iter().any(|&(line, keyword)| orig_lines.get(line - 1).is_some_and(|line| {
+            line_tokens(line).filter(|&token| word(token) == keyword && matches!(word(token + 1), n if n == name || n == written_name))
+                .any(|declaration| {
+                    (0..declaration).rev().find(|&open| tokens[open].0 == 1 && bytes[tokens[open].1] == b'{' && close[open] > declaration)
+                        .is_some_and(|open| open < binding && binding < close[open])
+                })
+        }))
+    };
+    for (i, it) in items.iter().enumerate() {
         let text = &src[it.start..it.end];
         if text.contains("allow(non_") || text.contains("expect(non_") || text.contains("allow(nonstandard_style") || text.contains("#[cfg") || text.contains("no_mangle")
             || text.contains("extern \"C\"") || text.contains("export_name")
@@ -19538,7 +19586,9 @@ fn first_bad_name(src: &str, items: &[SrcItem], sums: &[Summary], deny: [bool; 3
                     }
                 }
                 for (pos, n) in crate::ast_closure::let_bindings(&f.block, &is_value_path) {
-                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0 {
+                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0
+                        && !is_local_value(i, pos, &n)
+                    {
                         return Some((it.line + pos.line as usize - 1, format!("variable `{n}` should have a snake case name")));
                     }
                 }

@@ -4893,6 +4893,8 @@ fn e0434_with_renamed_heads() {
     assert_eq!(first(src), None, "sibling_block_let_renamed_inner");
     let src = "fn f() {\n    let y = 1u8;\n    fn inner() -> u8 { y }\n    inner();\n}\nfn g() {\n    fn inner() {}\n    inner();\n}\nfn main() { f(); g(); }\n";
     assert_eq!(first(src), at(3, 24, cap), "enclosing_let_renamed_inner");
+    let src = "fn outer(BadName: u8) {\n    fn inner() {\n        let before = BadName;\n        let (Some(BadName) | Some(BadName)) = None::<u8> else { return };\n    }\n}\nfn main() {}\n";
+    assert_eq!(first(src), at(3, 22, cap), "capture_before_a_shadowing_or_pattern");
 }
 
 #[test]
@@ -4905,6 +4907,17 @@ fn naming_lint_distinguishes_let_else_bindings_from_value_paths() {
     let paths = "#![deny(non_snake_case)]\nenum Flag { Off, On }\nuse Flag::Off as Idle;\nstruct Token;\nconst Limit: u8 = 7;\nfn main() {\n    let None = None::<u8> else { return };\n    let Idle = Flag::Off else { return };\n    let Token = Token;\n    let Limit = 7u8 else { return };\n}\n";
     let diagnostics = s.check(paths);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let local_path = "#![deny(non_snake_case)]\nfn main() {\n    const LocalName: u8 = 1;\n    let LocalName = 1u8 else { return };\n}\n";
+    let diagnostics = s.check(local_path);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let sibling_fn = "#![deny(non_snake_case)]\nfn other() { const BadName: u8 = 0; }\nfn main() {\n    let BadName = 1u8;\n    let _ = BadName;\n}\n";
+    let sibling_block = "#![deny(non_snake_case)]\nfn main() {\n    { const BadName: u8 = 0; let BadName = 0u8 else { return }; }\n    let BadName = 1u8;\n    let _ = BadName;\n}\n";
+    for source in [sibling_fn, sibling_block] {
+        let diagnostics = s.check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg == "variable `BadName` should have a snake case name"), "{diagnostics:?}");
+    }
 }
 
 #[test]
