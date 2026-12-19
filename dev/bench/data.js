@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797662918190,
+  "lastUpdate": 1797662927592,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -338740,6 +338740,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 409.34,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dd3d4f9bb7de9f6687d22731a7e037456afbea18",
+          "message": "Keep poll callback context loans out of executor results (#2161)\n\n* Keep poll callback context loans out of executor results\n\n* Test Tokio lock guards through the Futures executor\n\n* Record expected output for the regression example\n\n* Avoid repeated parsing of callback input lifetimes\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T15:11:17+09:00",
+          "tree_id": "01ff2d15d85deefe8bd4ec2652039b3a9da4e079",
+          "url": "https://github.com/mizchi/zust/commit/dd3d4f9bb7de9f6687d22731a7e037456afbea18"
+        },
+        "date": 1797662926195,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.958,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.419,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.392,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 87.825,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.879,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.13,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 38.129,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 748.029,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.613,
             "unit": "MiB"
           }
         ]
