@@ -761,6 +761,13 @@ pub fn used_vars_at(c: &Expr) -> Vec<(String, Pos)> {
     v.out.into_iter().zip(v.at).collect()
 }
 
+/// Free uses and their positions in a block.
+pub fn block_used_vars_at(block: &Block) -> Vec<(String, Pos)> {
+    let mut v = Free::new(Vec::new(), true);
+    v.block(block);
+    v.out.into_iter().zip(v.at).collect()
+}
+
 /// The variables closure c reads only by `let _ = place;`, which it does not capture: its body skips those `let`s
 pub fn fake_reads(c: &Expr) -> Vec<String> {
     // (none before edition 2021, where such a `let` captures; and none without such a `let`, found without the two
@@ -2720,70 +2727,69 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
     ps.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (None, n)).chain(found.into_iter().map(|(p, n)| (Some(p), n))).collect()
 }
 
-/// Every `let` binding of a body (nested blocks too) with its `let`'s position, in order (the naming lint)
-/// (in a `let .. else`, whose pattern is refutable, a bare capitalized name is a path, as `pat_idents` reads one:
-/// `let Ty::Path(None, p) = t else { .. }` binds `p`, not `None`. Without `else`, `let T0 = ..` binds `T0`)
-pub fn let_bindings(body: &Block) -> Vec<(Pos, String)> {
-    fn names(p: &Pat, refutable: bool, out: &mut Vec<String>) {
+/// Every `let` binding with its statement's position, using known value paths to distinguish bare names.
+pub fn let_bindings(body: &Block, is_value_path: &dyn Fn(&str) -> bool) -> Vec<(Pos, String)> {
+    fn names(p: &Pat, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
         match p {
             Pat::Ident(r, m, n, sub) => {
-                let path_like = refutable && n.starts_with(|c: char| c.is_ascii_uppercase()) && sub.is_none() && !*r && !*m;
+                let path_like = sub.is_none() && !*r && !*m && is_value_path(n);
                 if !path_like {
                     out.push(n.clone());
                 }
                 if let Some(s) = sub {
-                    names(s, refutable, out);
+                    names(s, is_value_path, out);
                 }
             }
-            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) => ps.iter().for_each(|q| names(q, refutable, out)),
-            Pat::Ref(_, q) => names(q, refutable, out),
-            Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| names(q, refutable, out)),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) =>
+                ps.iter().for_each(|q| names(q, is_value_path, out)),
+            Pat::Ref(_, q) => names(q, is_value_path, out),
+            Pat::Struct(_, fs, _) => fs.iter().for_each(|(_, q)| names(q, is_value_path, out)),
             _ => {}
         }
     }
-    fn block(b: &Block, out: &mut Vec<(Pos, String)>) {
+    fn block(b: &Block, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<(Pos, String)>) {
         for s in &b.stmts {
             match s {
                 Stmt::Let(p, _, init, els, pos) => {
                     let mut ns = vec![];
-                    names(p, els.is_some(), &mut ns);
+                    names(p, is_value_path, &mut ns);
                     out.extend(ns.into_iter().map(|n| (*pos, n)));
                     if let Some(e) = init {
-                        expr(e, out);
+                        expr(e, is_value_path, out);
                     }
                     if let Some(eb) = els {
-                        block(eb, out);
+                        block(eb, is_value_path, out);
                     }
                 }
-                Stmt::Expr(e, _) => expr(e, out),
+                Stmt::Expr(e, _) => expr(e, is_value_path, out),
                 Stmt::Item(_) => {}
             }
         }
     }
-    fn expr(e: &Expr, out: &mut Vec<(Pos, String)>) {
+    fn expr(e: &Expr, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<(Pos, String)>) {
         match e {
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, out),
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, is_value_path, out),
             Expr::If(c, t, els) => {
-                expr(c, out);
-                block(t, out);
+                expr(c, is_value_path, out);
+                block(t, is_value_path, out);
                 if let Some(x) = els {
-                    expr(x, out);
+                    expr(x, is_value_path, out);
                 }
             }
             Expr::While(_, c, b) => {
-                expr(c, out);
-                block(b, out);
+                expr(c, is_value_path, out);
+                block(b, is_value_path, out);
             }
             Expr::For(_, _, x, b) => {
-                expr(x, out);
-                block(b, out);
+                expr(x, is_value_path, out);
+                block(b, is_value_path, out);
             }
             Expr::Macro(..) => {}
-            _ => each_child(e, &mut |c| expr(c, out)),
+            _ => each_child(e, &mut |c| expr(c, is_value_path, out)),
         }
     }
     let mut out = vec![];
-    block(body, &mut out);
+    block(body, is_value_path, &mut out);
     out
 }
 

@@ -3367,7 +3367,7 @@ impl Session {
             }
         }
         // (E0434: a fn written inside another fn that uses one of its locals; only with hoisted items)
-        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
+        if let Some(e) = first_env_capture(&src, src0, &src0_lines, &src0_all_toks, &items[..user_src], &sums[..user_src], &marks, self.ctx.own_lines as usize) {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
@@ -3707,7 +3707,7 @@ impl Session {
         }
         // (naming lints: the first item whose name breaks its case convention)
         if deny_style.iter().any(|&d| d) && self.ctx.lib.is_none() {
-            if let Some((line, msg)) = first_bad_name(&src, &items[..user_src], deny_style) {
+            if let Some((line, msg)) = first_bad_name(&src, &items[..user_src], &sums[..user_src], deny_style) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -11911,6 +11911,51 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
     format!("{}:1: {e}", it.line)
 }
 
+/// Names of constants, unit structs, and imported unit variants in the flattened source.
+fn pattern_value_names<'a>(src: &'a str, items: &[SrcItem], sums: &'a [Summary]) -> FxSet<&'a str> {
+    let mut names = FxSet::default();
+    let mut enums: FxMap<&str, &[crate::types::VariantSyn]> = FxMap::default();
+    for (item, sum) in items.iter().zip(sums) {
+        if !matches!(item.kind, ItemKind::Normal) {
+            continue;
+        }
+        names.extend(sum.consts.iter().map(|(name, ..)| name.as_str()));
+        if sum.unit {
+            names.extend(sum.structs.iter().map(|(name, _)| name.as_str()));
+        }
+        enums.extend(sum.enums.iter().map(|(owner, variants)| (owner.as_str(), variants.as_slice())));
+    }
+    for item in items {
+        let Some(rest) = item_text(&src[item.start..item.end]).strip_prefix("use")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ':' || c == '{'))
+        else { continue };
+        let line = src[..item.start].rfind('\n').map_or(0, |start| start + 1);
+        if src[line..item.start].starts_with(crate::prep::HOIST_MARK) {
+            continue;
+        }
+        let tree = rest.as_bytes();
+        let tokens = lexer::tokenize(tree);
+        let close = delimiter_ends(tree, &tokens);
+        let mut leaves = Vec::new();
+        use_tree_names(tree, &tokens, &close, 0, &mut Vec::new(), &mut leaves);
+        for (alias, path, _, module_only) in leaves {
+            if module_only {
+                continue;
+            }
+            if alias == b"*" {
+                let Some(variants) = path.last().and_then(|name| std::str::from_utf8(name).ok()).and_then(|name| enums.get(name)) else { continue };
+                names.extend(variants.iter().filter(|v| v.kind == crate::types::VariantKind::Unit).map(|v| v.name.as_str()));
+            } else if let [.., owner, variant] = path.as_slice()
+                && let (Ok(owner), Ok(variant), Ok(alias)) = (std::str::from_utf8(owner), std::str::from_utf8(variant), std::str::from_utf8(alias))
+                && enums.get(owner).is_some_and(|variants| variants.iter().any(|v| v.name == variant && v.kind == crate::types::VariantKind::Unit))
+            {
+                names.insert(alias);
+            }
+        }
+    }
+    names
+}
+
 /// E0434: a fn item written inside another fn (hoisted out of it) that uses a local of a fn it is in, or its `self`:
 /// `fn foo() { let y = 5; fn bar() -> u32 { y } }`. A name the program also has an item of is that item.
 /// E0435 the same way for a value a constant holds: a `const` / `static` item's, an enum's discriminant, an impl's
@@ -11918,7 +11963,10 @@ fn relocate(e: String, it: &SrcItem, src: &str) -> String {
 /// ol: the crate's own lines (a workspace crate's, 0 for a program of one crate): the dependencies' items, whose own
 /// builds checked them, are not looked at
 /// (orig_lines_cell: orig's lines (split_lines), when they are split: made here if they are read)
-fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize) -> Option<String> {
+fn first_env_capture<'a, 't>(
+    src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, orig_tokens: &dyn Fn() -> &'t [(u8, usize, usize)],
+    items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)], ol: usize,
+) -> Option<String> {
     use crate::parse::{Expr, GArg, Stmt, Ty as PTy};
     // (hoisted items come last, each piece's first line starting with a mark: none when the last item's isn't)
     let last = items.last()?;
@@ -11935,6 +11983,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     }
     // (where a head the flattening rewrote is in the line it was written on: `fn f(p: &a__P) -> key__Key` for
     // `fn f(p: &P) -> Key`, a hoisted `fn names__h59` for `fn names`. Its keyword and name, the one on the line)
+    #[cold]
     fn renamed_head_at(head: &str, l: &str) -> Option<usize> {
         let words: Vec<&str> = crate::lexer::tokenize(head.as_bytes()).iter().filter(|t| t.0 == 0).map(|&(_, a, b)| &head[a..b]).collect();
         let at = words.windows(2).position(|w| KEYWORDS.contains(&w[0]) && !KEYWORDS.contains(&w[1]))?;
@@ -11974,12 +12023,13 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     if hoisted.is_empty() {
         return None;
     }
-    let layout_helpers: FxMap<_, _> = sums.iter().flat_map(|summary| {
+    let layout_helpers_cell = std::cell::OnceCell::new();
+    let layout_helpers = || layout_helpers_cell.get_or_init(|| sums.iter().flat_map(|summary| {
         summary.const_fns.iter().filter_map(|(name, _, _)| {
             let name = name.strip_suffix("#const-callable-fn")?;
             summary.fns.iter().find(|(function, _)| function == name).map(|(_, sig)| (name, sig))
         })
-    }).collect();
+    }).collect::<FxMap<_, _>>());
     // (the program's item names)
     // (the identifier after the first keyword among an item's first eight; made when a fn is looked at)
     let item_names_cell: std::cell::OnceCell<crate::fxhash::FxSet<&str>> = std::cell::OnceCell::new();
@@ -11998,26 +12048,33 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         }
         names
     });
+    let pattern_values = std::cell::OnceCell::new();
+    let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums)).contains(name);
     // (a fn's own locals: its parameters, its `let`s and its `self`)
-    fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, out: &mut Vec<String>) {
+    fn locals_of(sig: &crate::parse::FnSig, body: &crate::parse::Block, is_value_path: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
         if sig.recv.is_some() {
             out.push("self".to_string());
         }
         for (p, _) in &sig.params {
             crate::ast_closure::pat_idents(p, out);
         }
-        out.extend(crate::ast_closure::let_bindings(body).into_iter().map(|(_, n)| n));
+        out.extend(crate::ast_closure::let_bindings(body, is_value_path).into_iter().map(|(_, n)| n));
     }
     // (the first fn in `body` or nested in it (one level of items per hoisting) that names an outer local: the fn's
     // name, the local, and where the fn's text uses it free (line 0 when not known))
     // (items: whether a name is an item's, asked only of a name an outer fn has as a local: the item names are made
     // when one is)
-    fn capture(sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String], items: &dyn Fn(&str) -> bool) -> Option<(String, String, crate::parse::Pos)> {
-        let mut used = crate::ast_closure::used_vars_at(&Expr::Block(None, false, body.clone()));
+    fn capture(
+        sig: &crate::parse::FnSig, body: &crate::parse::Block, outer: &[String],
+        items: &dyn Fn(&str) -> bool, is_value_path: &dyn Fn(&str) -> bool,
+    ) -> Option<(String, String, crate::parse::Pos)> {
+        let mut used = crate::ast_closure::block_used_vars_at(body);
         // (`self` in its own statements, not in an item inside it: serde's `deserialize` with an `impl Visitor for
         // KindVisitor` whose methods take `self`)
-        let names_self = body.stmts.iter().any(|st| !matches!(st, crate::parse::Stmt::Item(_)) && format!("{st:?}").contains("\"self\""));
-        if sig.recv.is_none() && names_self && !used.iter().any(|(n, _)| n == "self") {
+        if sig.recv.is_none() && outer.iter().any(|n| n == "self") && !used.iter().any(|(n, _)| n == "self")
+            && body.stmts.iter().any(|st| !matches!(st, Stmt::Item(_)) && format!("{st:?}").contains("\"self\""))
+        {
             used.push(("self".to_string(), Default::default()));
         }
         // (its own parameters are in its signature, not its body)
@@ -12028,18 +12085,20 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         if sig.recv.is_some() {
             own.push("self".to_string());
         }
-        used.retain(|(n, _)| !own.contains(n));
+        used.retain(|(n, _)| outer.contains(n) && !own.contains(n));
         // (a capitalized name its own `let` binds is its local: `let T0 = ..; (T0, T1)` in serde's tuple impls, with
         // `#[allow(non_snake_case)]`. The free-variable walk reads a bare capitalized name in a pattern as a path)
-        let upper_lets: Vec<String> = crate::ast_closure::let_bindings(body).into_iter().map(|(_, n)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase())).collect();
-        used.retain(|(n, _)| !upper_lets.contains(n));
-        if let Some((n, at)) = used.iter().find(|(n, _)| outer.contains(n) && !items(n.as_str())) {
+        if used.iter().any(|(n, _)| n.starts_with(char::is_uppercase)) {
+            let bindings = crate::ast_closure::let_bindings(body, is_value_path);
+            used.retain(|(n, _)| !n.starts_with(char::is_uppercase) || !bindings.iter().any(|(_, bound)| bound == n));
+        }
+        if let Some((n, at)) = used.iter().find(|(n, _)| !items(n.as_str())) {
             return Some((sig.name.clone(), n.clone(), *at));
         }
         let mut mine = outer.to_vec();
-        locals_of(sig, body, &mut mine);
+        locals_of(sig, body, is_value_path, &mut mine);
         body.stmts.iter().find_map(|st| match st {
-            crate::parse::Stmt::Item(crate::parse::Item { kind: crate::parse::ItemKind::Fn(s2, Some(b2)), .. }) => capture(s2, b2, &mine, items),
+            crate::parse::Stmt::Item(crate::parse::Item { kind: crate::parse::ItemKind::Fn(s2, Some(b2)), .. }) => capture(s2, b2, &mine, items, is_value_path),
             _ => None,
         })
     }
@@ -12056,13 +12115,10 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
         let l = orig_lines.get(line.checked_sub(1)?)?;
         let column = l.find(head).filter(|_| !head.is_empty()).or_else(|| {
-            if layout_helpers.is_empty() {
-                return None;
-            }
             // A hoisted static has a suffix that is absent in the original declaration.
             let name = head.strip_prefix("static ")?.trim_start_matches("mut ").split(|c: char| c == ':' || c.is_whitespace()).next()?;
             let (name, suffix) = name.rsplit_once("__h")?;
-            if suffix.is_empty() || !suffix.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) {
+            if suffix.is_empty() || !suffix.trim_end_matches('_').bytes().all(|c| c.is_ascii_digit()) || layout_helpers().is_empty() {
                 return None;
             }
             let tokens = crate::lexer::tokenize(l.as_bytes());
@@ -12074,23 +12130,31 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                 let &(_, a, b) = if &l[a..b] == "mut" { tokens.get(i + 2)? } else { &tokens[i + 1] };
                 (&l[a..b] == name).then_some(start)
             })
-        }).or_else(|| renamed_head_at(head, l))?;
+        }).or_else(|| {
+            if head.contains("__") || l.contains("::") { renamed_head_at(head, l) } else { None }
+        })?;
         Some(l.as_ptr() as usize - orig.as_ptr() as usize + column)
     };
-    // Index matching braces once the enclosure checks would otherwise
-    // tokenize more bytes than the entire original source.
+    // Reuse the front end's tokens once local scans would read the whole source again.
     let brace_index = std::cell::OnceCell::new();
     let examined = std::cell::Cell::new(0usize);
+    let indexed_slice = |a: usize, b: usize| {
+        examined.set(examined.get().saturating_add(b - a));
+        if examined.get() < orig.len() {
+            return None;
+        }
+        let tokens = orig_tokens();
+        let start = tokens.binary_search_by_key(&a, |&(_, pos, _)| pos).ok()?;
+        let end = tokens.binary_search_by_key(&b, |&(_, pos, _)| pos).ok()?;
+        tokens.get(start..end)
+    };
     let encloses = |a: usize, b: usize| {
         let Some(seg) = orig.as_bytes().get(a..b) else { return false };
-        examined.set(examined.get().saturating_add(seg.len()));
-        if examined.get() >= orig.len() {
-            let (starts, braces) = brace_index.get_or_init(|| {
-                let mut starts = vec![];
+        if indexed_slice(a, b).is_some() {
+            let braces = brace_index.get_or_init(|| {
                 let mut braces = Vec::<(usize, usize)>::new();
                 let mut open = vec![];
-                for (kind, pos, _) in crate::lexer::tokenize(orig.as_bytes()) {
-                    starts.push(pos);
+                for &(kind, pos, _) in orig_tokens() {
                     if kind != 1 {
                         continue;
                     }
@@ -12108,12 +12172,10 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         _ => {}
                     }
                 }
-                (starts, braces)
+                braces
             });
-            if starts.binary_search(&a).is_ok() && starts.binary_search(&b).is_ok() {
-                return braces.get(braces.partition_point(|&(start, _)| start < a))
-                    .is_some_and(|&(start, end)| start < b && b <= end);
-            }
+            return braces.get(braces.partition_point(|&(start, _)| start < a))
+                .is_some_and(|&(start, end)| start < b && b <= end);
         }
         // Textual matches inside tokens still need the local enclosure check.
         let mut d = 0i32;
@@ -12134,7 +12196,16 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
     // not in its initializer; an `if let` / `while let`'s in its body only. None when the text is not read)
     let scoped_lets = |a: usize, b: usize| -> Option<Vec<String>> {
         let seg = orig.as_bytes().get(a..b)?;
-        let t = crate::lexer::tokenize(seg);
+        if memchr::memmem::find(seg, b"let").is_none() {
+            return Some(vec![]);
+        }
+        let local_tokens;
+        let (seg, t) = if let Some(tokens) = indexed_slice(a, b) {
+            (orig.as_bytes(), tokens)
+        } else {
+            local_tokens = crate::lexer::tokenize(seg);
+            (seg, local_tokens.as_slice())
+        };
         let w = |q: usize| if q < t.len() && t[q].0 == 0 { std::str::from_utf8(&seg[t[q].1..t[q].2]).unwrap_or("") } else { "" };
         let sym = |q: usize, c: u8| q < t.len() && t[q].0 == 1 && seg[t[q].1] == c;
         let mut open: Vec<Vec<String>> = vec![];
@@ -12171,8 +12242,12 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                         d -= 1;
                     } else if t[q].0 == 0 && !path && !(t[q].1 > 0 && seg[t[q].1 - 1] == b'\'') {
                         let n = w(q);
-                        let binds = n.starts_with(|c: char| c.is_lowercase() || c == '_') && !matches!(n, "mut" | "ref" | "box" | "_");
-                        if binds && !sym(q + 1, b'(') && !sym(q + 1, b'{') && !(sym(q + 1, b':') && d > 0) {
+                        let binds = n.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                            && !matches!(n, "mut" | "ref" | "box" | "_" | "true" | "false");
+                        let explicit_binding = (q > 0 && matches!(w(q - 1), "mut" | "ref")) || sym(q + 1, b'@');
+                        if binds && !sym(q + 1, b'(') && !sym(q + 1, b'{') && !(sym(q + 1, b':') && d > 0)
+                            && (explicit_binding || !is_value_path(n))
+                        {
                             names.push(n.to_string());
                         }
                     }
@@ -12211,7 +12286,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
             let Expr::Call(callee, actuals) = unparen(root) else { continue };
             let Expr::Path(None, path) = unparen(callee) else { continue };
             let Some((name, pos)) = bare(path) else { continue };
-            let Some(signature) = layout_helpers.get(name.as_str()) else { continue };
+            let Some(signature) = layout_helpers().get(name.as_str()) else { continue };
             uses.push((name, pos));
             uses.extend(actuals.iter().flat_map(crate::ast_closure::used_vars_at));
             for (arg, (_, bounds)) in path.segs[0].args.iter().zip(&signature.generics) {
@@ -12233,7 +12308,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         match item.kind {
             crate::parse::ItemKind::Const(_, _, Some(e)) => (vec![e], vec![]),
             crate::parse::ItemKind::Static(_, _, ty, e) => {
-                let uses = if layout_helpers.is_empty() { vec![] } else { layout_uses(&ty) };
+                let uses = if layout_helpers().is_empty() { vec![] } else { layout_uses(&ty) };
                 (vec![e], uses)
             }
             crate::parse::ItemKind::Enum(_, _, vs) => (vs.into_iter().filter_map(|(_, _, d)| d).collect(), vec![]),
@@ -12315,7 +12390,7 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
                     outer.extend(lets);
                     scoped.extend_from_slice(&outer[start..]);
                 }
-                None => locals_of(&gf.sig, &gf.block, &mut outer),
+                None => locals_of(&gf.sig, &gf.block, &is_value_path, &mut outer),
             }
         }
         if outer.is_empty() {
@@ -12332,12 +12407,14 @@ fn first_env_capture<'a>(src: &str, orig: &'a str, orig_lines: &LazyLines<'a>, i
         // (a constant's value: the first local it names, with `self` (which the walk does not give) where it is written)
         let in_const = f.is_none();
         let found_use = match &f {
-            Some(f) => capture(&f.sig, &f.block, &outer, &|n| item_names().contains(n)),
+            Some(f) => capture(&f.sig, &f.block, &outer, &|n| item_names().contains(n), &is_value_path),
             None => layout_uses.into_iter().find(|(name, _)| scoped.contains(name))
                 .map(|(name, pos)| (String::new(), name, pos))
                 .or_else(|| values.iter().find_map(|e| {
                     let mut used = crate::ast_closure::used_vars_at(e);
-                    if format!("{e:?}").contains("\"self\"") && !used.iter().any(|(n, _)| n == "self") {
+                    if outer.iter().any(|n| n == "self") && !used.iter().any(|(n, _)| n == "self")
+                        && format!("{e:?}").contains("\"self\"")
+                    {
                         used.push(("self".to_string(), Default::default()));
                     }
                     used.into_iter().find(|(n, _)| outer.contains(n) && !item_names().contains(n.as_str())).map(|(n, at)| (String::new(), n, at))
@@ -19348,7 +19425,7 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
 
 /// The naming lints (`deny` = [non_snake_case, non_camel_case_types, non_upper_case_globals]): the first fn / method,
 /// type / trait or static / const of the program whose name breaks its case convention, with rustc's message
-fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usize, String)> {
+fn first_bad_name(src: &str, items: &[SrcItem], sums: &[Summary], deny: [bool; 3]) -> Option<(usize, String)> {
     let snake = |n: &str| !n.chars().any(|c| c.is_uppercase());
     let camel = |n: &str| {
         let t = n.trim_matches('_');
@@ -19358,6 +19435,9 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
                 && !t.as_bytes().windows(2).any(|w| w[0] == b'_' && !w[1].is_ascii_digit()))
     };
     let upper = |n: &str| !n.chars().any(|c| c.is_lowercase());
+    let pattern_values = std::cell::OnceCell::new();
+    let is_value_path = |name: &str| name == "None" || name.starts_with(char::is_uppercase)
+        && pattern_values.get_or_init(|| pattern_value_names(src, items, sums)).contains(name);
     for it in items {
         let text = &src[it.start..it.end];
         if text.contains("allow(non_") || text.contains("expect(non_") || text.contains("allow(nonstandard_style") || text.contains("#[cfg") || text.contains("no_mangle")
@@ -19450,8 +19530,7 @@ fn first_bad_name(src: &str, items: &[SrcItem], deny: [bool; 3]) -> Option<(usiz
                         }
                     }
                 }
-                for (pos, n) in crate::ast_closure::let_bindings(&f.block) {
-                    // (an upper-case name in a pattern may be a constant or a unit struct: only clear variables)
+                for (pos, n) in crate::ast_closure::let_bindings(&f.block, &is_value_path) {
                     if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0 {
                         return Some((it.line + pos.line as usize - 1, format!("variable `{n}` should have a snake case name")));
                     }

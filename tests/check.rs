@@ -4884,6 +4884,8 @@ fn e0434_with_renamed_heads() {
     assert_eq!(first(&src), None, "let_else_path");
     let src = format!("{two}fn f(_: &a::P, o: Option<u8>) -> u8 {{\n    let Some(v) = o else {{ return 0 }};\n    fn g() -> u8 {{ v }}\n    g()\n}}\nfn main() {{ let _ = b::P; f(&a::P, None); }}\n");
     assert_eq!(first(&src), at(5, 20, cap), "let_else_binding");
+    let src = format!("{two}fn f(_: &a::P) -> u8 {{\n    let Value = 1u8;\n    fn g() -> u8 {{ Value }}\n    g()\n}}\nfn main() {{ let _ = b::P; f(&a::P); }}\n");
+    assert_eq!(first(&src), at(5, 20, cap), "uppercase_binding_with_renamed_head");
     // (a sibling block's `let` is not in scope at the nested fn)
     let src = format!("{two}fn f(_: &a::P) {{\n    {{ let drop = 1u8; let _ = drop; }}\n    fn inner() {{ drop(0u8); }}\n    inner();\n}}\nfn main() {{ let _ = b::P; f(&a::P); }}\n");
     assert_eq!(first(&src), None, "sibling_block_let_renamed_outer");
@@ -4891,6 +4893,18 @@ fn e0434_with_renamed_heads() {
     assert_eq!(first(src), None, "sibling_block_let_renamed_inner");
     let src = "fn f() {\n    let y = 1u8;\n    fn inner() -> u8 { y }\n    inner();\n}\nfn g() {\n    fn inner() {}\n    inner();\n}\nfn main() { f(); g(); }\n";
     assert_eq!(first(src), at(3, 24, cap), "enclosing_let_renamed_inner");
+}
+
+#[test]
+fn naming_lint_distinguishes_let_else_bindings_from_value_paths() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let bad = "#![deny(non_snake_case)]\nfn main() {\n    let Some(BadName) = Some(1u8) else { return };\n    let _ = BadName;\n}\n";
+    let diagnostics = s.check(bad);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg == "variable `BadName` should have a snake case name"), "{diagnostics:?}");
+
+    let paths = "#![deny(non_snake_case)]\nenum Flag { Off, On }\nuse Flag::Off as Idle;\nstruct Token;\nconst Limit: u8 = 7;\nfn main() {\n    let None = None::<u8> else { return };\n    let Idle = Flag::Off else { return };\n    let Token = Token;\n    let Limit = 7u8 else { return };\n}\n";
+    let diagnostics = s.check(paths);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
