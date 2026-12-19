@@ -251,8 +251,10 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
 fn overload_group(prog: &Program, id: u32) -> &[u32] {
     let name = &prog.names[id as usize];
     // (one lookup for a name without an overload suffix, as most are)
-    let group = match name.split_once('#') {
-        Some((base, _)) => prog.overloads.get(name).or_else(|| prog.overloads.get(base)),
+    // (the suffix found by its byte: a loop that stays inline, where split_once's char searcher is a call in some
+    // builds and not in others, 0.2% of an edit build)
+    let group = match name.bytes().position(|b| b == b'#') {
+        Some(i) => prog.overloads.get(name).or_else(|| prog.overloads.get(&name[..i])),
         None => prog.overloads.get(name),
     };
     group.map_or(&[][..], Vec::as_slice)

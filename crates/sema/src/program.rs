@@ -9589,7 +9589,10 @@ impl Program {
                 }
             }
         }
-        if let Some(holds) = self.standard_borrow_bound(t, tr, &[], &[]) {
+        // (asked of Borrow bounds alone here: the function is a call, and this is asked thousands of times per build)
+        if tr.starts_with("Borrow")
+            && let Some(holds) = self.standard_borrow_bound(t, tr, &[], &[])
+        {
             return holds;
         }
         // `AsyncFn(A) -> R` (and Mut / Once): a closure, fn item or pointer whose call gives a future (core's blanket
@@ -9607,7 +9610,8 @@ impl Program {
             }
         }
         // `Iterator<Item = T>` is checked by the trait's name (the caller solves the associated type constraint)
-        if let Some(i) = tr.find('<') {
+        // (`<` found by its byte, as overload_group's `#`: thousands of calls per build)
+        if let Some(i) = tr.bytes().position(|b| b == b'<') {
             if parse_fn_bound(tr).is_none() {
                 // (the trait's name alone: its certainty goes on to evaluate, as impl_applies_noted's does)
                 let c = self.evaluate(t, tr[..i].trim());
