@@ -253,6 +253,58 @@ fn main() {
 }
 
 #[test]
+fn a_supertrait_methods_self_result_times_a_reference_through_a_higher_ranked_bound() {
+    // (#2146: ff 0.14's `helpers::sqrt_ratio_generic`, `div.invert().unwrap_or(F::ZERO) * num` with `F: PrimeField`, in a generic fn
+    // that the library does not instantiate. `invert` is a method of the supertrait `Field`, so the left operand is `F`, and `F * &F`
+    // comes from `Field: for<'a> Mul<&'a Self, Output = Self>`. `check` took the left operand to be `&F` (E0369) until part 203
+    // (#2224) looked for a method in the bound's supertraits)
+    let source = r#"
+use std::ops::{Add, Mul};
+
+pub trait Field: Sized + for<'a> Mul<&'a Self, Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn invert(&self) -> Self;
+}
+
+pub trait PrimeField: Field {}
+
+#[allow(dead_code)]
+pub fn ratio<F: PrimeField>(num: &F, div: &F) -> F {
+    div.invert() * num
+}
+
+#[derive(Debug)]
+struct G(u64);
+
+impl<'a> Mul<&'a G> for G {
+    type Output = G;
+    fn mul(self, o: &G) -> G { G(self.0 * o.0 % 7) }
+}
+
+impl<'a> Add<&'a G> for G {
+    type Output = G;
+    fn add(self, o: &G) -> G { G((self.0 + o.0) % 7) }
+}
+
+impl Field for G {
+    fn invert(&self) -> G { G((1..7).find(|x| x * self.0 % 7 == 1).unwrap()) }
+}
+
+impl PrimeField for G {}
+
+fn main() {
+    println!("{:?}", G(2).invert() * &G(3));
+}
+"#;
+    for body in ["div.invert() * num", "(*div).invert() * num", "div.invert().invert() * num", "div.invert() + num"] {
+        let program = source.replace("    div.invert() * num\n", &format!("    {body}\n"));
+        for edition in [2021, 2024] {
+            let diagnostics = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&program);
+            assert!(diagnostics.is_empty(), "`{body}`, edition {edition}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn enum_field_keeps_its_generic_into_bound() {
     let source = r#"
 struct Code(u32);
@@ -2823,6 +2875,62 @@ fn scalar_extension_method_lookup_uses_the_call_site_imports() {
     let ambiguous = source.replace("let byte =", "use conversions::sealed::NarrowTo as _; let byte =");
     let diagnostics = check(&ambiguous);
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_method_named_like_a_scalar_method_on_a_closure_parameter_typed_by_a_turbofish() {
+    // (#2172: sec1 0.8.1 `src/private_key.rs:108`, `reader.context_specific::<BitStringRef<'_>>(..)?.map(|bs| bs.as_bytes()..)` with
+    // `R: Reader<'a>`. `as_bytes` is in the table of built-in scalar and `&str` methods, and with `b`'s type not known yet, `check`
+    // gave the call the built-in's result type by name (`bool` for `as_bytes`, `u32` for `count_ones`, `usize` for `len`). Since
+    // part 203 (#2224) the turbofish of a type parameter's method types `read::<Bits>()`, so `b` is a `Bits`)
+    let source = r#"
+pub struct Bits(u8);
+
+impl Bits {
+    pub fn as_bytes(&self) -> Option<u8> {
+        Some(self.0)
+    }
+}
+
+impl From<u8> for Bits {
+    fn from(x: u8) -> Bits {
+        Bits(x)
+    }
+}
+
+pub trait Reader<'r> {
+    fn read<T: From<u8>>(&mut self) -> Option<T> {
+        Some(T::from(7))
+    }
+}
+
+pub struct Slice;
+
+impl<'a> Reader<'a> for Slice {}
+
+fn key<'a, R: Reader<'a>>(reader: &mut R) -> Option<Option<u8>> {
+    let key = reader.read::<Bits>().map(|b| b.as_bytes());
+    key
+}
+
+fn main() {
+    println!("{:?}", key(&mut Slice));
+}
+"#;
+    // (`key` not called: the generic body alone)
+    let uncalled = source
+        .replace("fn key<", "#[allow(dead_code)]\nfn key<")
+        .replace("println!(\"{:?}\", key(&mut Slice));", "println!(\"none\");");
+    assert!(uncalled.contains("dead_code") && !uncalled.contains("key(&mut Slice)"), "{uncalled}");
+    for name in ["as_bytes", "is_ascii", "as_ptr", "to_le_bytes", "count_ones", "len"] {
+        for program in [source, uncalled.as_str()] {
+            let program = program.replace("as_bytes", name);
+            for edition in [2021, 2024] {
+                let diagnostics = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&program);
+                assert!(diagnostics.is_empty(), "`{name}`, edition {edition}: {diagnostics:?}\n{program}");
+            }
+        }
+    }
 }
 
 #[test]
