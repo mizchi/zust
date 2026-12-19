@@ -7273,6 +7273,21 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
     // (read only where a `for<..>` is: hr_outlives_preds)
     STATIC_TEXT.with(|c| c.set(hrtb && text.contains("'static")));
     let Some(item) = f.items.first() else { return Ok(Summary::default()) };
+    if let ItemKind::Macro(path, group) = &item.kind
+        && match path.segs.as_slice() {
+            [name] => !path.global && name.name == "compile_error",
+            [root, name] => matches!(root.name.as_str(), "core" | "std") && name.name == "compile_error",
+            _ => false,
+        }
+    {
+        let args = crate::macro_text::macro_arg_texts(group);
+        let message = match args.as_slice() {
+            [message] => crate::macro_text::literal_string(message.trim())
+                .unwrap_or_else(|| "argument must be a string literal".into()),
+            _ => "compile_error! takes 1 argument".into(),
+        };
+        return Err(crate::wf::at((Some(path.pos), message)));
+    }
     // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
     // `trait Shadow<'a>`)
     if let (ItemKind::Type(_, g, ..), Some(ow)) = (&item.kind, owner) {
