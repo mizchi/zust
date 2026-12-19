@@ -5,10 +5,13 @@ use crate::types::{Ty, intern};
 use crate::acg::clif::MemFlagsData;
 
 thread_local! {
-    /// How deep eq_at is in its own calls (eq_at), and the type the outermost one compares
-    static EQ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static EQ_TOP: std::cell::Cell<Option<Ty>> = const { std::cell::Cell::new(None) };
+    /// The types the eq_at calls on the way to this one compare, the outermost first
+    static EQ_PATH: std::cell::RefCell<Vec<Ty>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// How many comparisons eq_at writes out one inside the other before it gives up, also when none meets its own type
+/// again, before the stack ends (rustc's recursion limit is 128)
+const EQ_DEPTH_LIMIT: usize = 1024;
 
 /// `(x)` (the same shape as the parentheses of syn's parse_quote!)
 fn paren(e: &Expr) -> Expr {
@@ -1887,26 +1890,28 @@ impl Cx<'_> {
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
         // (a type that holds itself through a slice or a reference (`enum Node { Branch(&'static [Node]) }`), with no `eq`
-        //  called on the way: comparing it field by field has no end. An error at the `==`, not a stack overflow)
-        struct Depth;
-        impl Drop for Depth {
+        //  called on the way: its comparison, written out field by field, holds the same comparison again, without end.
+        //  An error at the `==`, not a stack overflow)
+        struct Pop;
+        impl Drop for Pop {
             fn drop(&mut self) {
-                EQ_DEPTH.with(|d| d.set(d.get() - 1));
+                EQ_PATH.with(|path| path.borrow_mut().pop());
             }
         }
-        let depth = EQ_DEPTH.with(|d| d.replace(d.get() + 1));
-        if depth == 0 {
-            EQ_TOP.with(|top| top.set(Some(t)));
+        let (again, depth, top) = EQ_PATH.with(|path| {
+            let path = path.borrow();
+            (path.contains(&t), path.len(), path.first().copied().unwrap_or(t))
+        });
+        if again || depth >= EQ_DEPTH_LIMIT {
+            let top = self.prog.tn(top);
+            return err(span, if again {
+                format!("`==` on `{top}` is not supported yet: the type holds itself (through a slice or a reference), and its comparison is written out field by field without end")
+            } else {
+                format!("`==` on `{top}` is not supported yet: its comparison is written out field by field more than {EQ_DEPTH_LIMIT} levels deep")
+            });
         }
-        if depth >= 256 {
-            EQ_DEPTH.with(|d| d.set(d.get() - 1));
-            let top = EQ_TOP.with(|top| top.get()).unwrap_or(t);
-            return err(
-                span,
-                format!("`==` on `{}` is not supported yet: the type holds itself (through a slice or a reference), and its comparison is written out field by field without end", self.prog.tn(top)),
-            );
-        }
-        let _depth = Depth;
+        EQ_PATH.with(|path| path.borrow_mut().push(t));
+        let _pop = Pop;
         self.eq_at_inner(a, b, t, span)
     }
 

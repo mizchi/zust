@@ -1044,6 +1044,28 @@ thread_local! {
     /// Whether a transcription on this thread has written an opaque fragment's marker (kept once set: an expansion
     /// can begin and end inside another)
     static OPAQUE_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the source being expanded writes the name OPAQUE_FRAGMENT itself: then no transcription marks a
+    /// fragment, and no group of that name is read as one (a `id!((__zust_fragment + 2))` keeps its tokens)
+    static OPAQUE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// OPAQUE_OFF for one expansion of a source, the outer expansion's again at its end
+struct OpaqueScope(bool);
+
+impl OpaqueScope {
+    fn new(src: &str) -> Self {
+        OpaqueScope(OPAQUE_OFF.with(|c| c.replace(src.contains(OPAQUE_FRAGMENT))))
+    }
+}
+
+impl Drop for OpaqueScope {
+    fn drop(&mut self) {
+        OPAQUE_OFF.with(|c| c.set(self.0));
+    }
+}
+
+fn opaque_off() -> bool {
+    OPAQUE_OFF.with(|c| c.get())
 }
 
 /// The marker of a `ty` or `path` fragment of several tokens that a transcription passes on to another `macro_rules!`
@@ -1114,7 +1136,9 @@ fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u
     for (index, rule) in rules.iter().enumerate() {
         let mut binds = HashMap::default();
         let matched = match_pat(&rule.pat, args, &mut binds, edition(rule));
-        if OPAQUE_ABORT.with(|c| c.get()) {
+        // (a committed fragment error (FRAG_FATAL) ends the search too: the tokens' match reports it, as before, where a
+        // later rule here would take the call)
+        if OPAQUE_ABORT.with(|c| c.get()) || FRAG_FATAL.with(|c| c.get()).is_some_and(|_| fatal.is_none()) {
             break;
         }
         if matched {
@@ -1131,7 +1155,7 @@ fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u
 /// made blank: the `(`, the name and the `)` of each, read as tokens (not in a string or a comment). The text keeps its
 /// length, so that the places recorded in it stay where they are
 fn blank_opaque_markers(text: &mut String) {
-    if !OPAQUE_WRITTEN.with(|c| c.get()) || !text.contains(OPAQUE_FRAGMENT) {
+    if !OPAQUE_WRITTEN.with(|c| c.get()) || opaque_off() || !text.contains(OPAQUE_FRAGMENT) {
         return;
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
@@ -1481,7 +1505,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> Option<String> {
     let arguments = text.get(a..b)?;
     let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
-    if arguments.contains(OPAQUE_FRAGMENT) {
+    if arguments.contains(OPAQUE_FRAGMENT) && !opaque_off() {
         args = opaque_fragments(&args, false);
     }
     let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
@@ -2848,14 +2872,17 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if !ts.is_empty() && out.ends_with(',') {
                         out.push(' ');
                     }
-                    // (a type or a path of several tokens, or a fragment another macro passed on, in the arguments of a
-                    // `macro_rules!` call: one token tree there, as rustc passes it (OPAQUE_FRAGMENT))
+                    // (a type, a path of several tokens, or a fragment another macro passed on, in the arguments of a
+                    // `macro_rules!` call: one token tree there, as rustc passes it (OPAQUE_FRAGMENT). Also a type of one
+                    // token, which an `$i:ident` there does not take: `u8`)
                     let opaque = hygiene.in_rules_call
-                        && (ts.len() > 1 && (*ty || *origin == FragmentOrigin::PathOrIdent) || matches!(ts.as_slice(), [t] if is_opaque(t)));
+                        && (*ty && !ts.is_empty() || ts.len() > 1 && *origin == FragmentOrigin::PathOrIdent || matches!(ts.as_slice(), [t] if is_opaque(t)));
                     // (a type's marker twice (is_opaque_ty): one `$x:ty` took, or one `$x:tt` passes on)
                     let opaque_ty = opaque && (*ty || matches!(ts.as_slice(), [t] if is_opaque_ty(t)));
                     // (`stringify!($e)`: the text of the expression, without the parentheses that keep its precedence)
-                    let wrap = &(!opaque && (*wrap || (*ty && punct(k + 1, '<'))) && !{
+                    // (a type before a `<` in parentheses also when it is marked, around the marker: an expression the
+                    // call takes writes the type's tokens, `1 as (T) << 1`)
+                    let wrap = &((!opaque && *wrap || (*ty && punct(k + 1, '<'))) && !{
                         let mut start = out.len().saturating_sub(40);
                         while !out.is_char_boundary(start) {
                             start -= 1;
@@ -2915,14 +2942,14 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if let Some(editions) = editions.as_deref_mut() {
                         editions.occurrence = None;
                     }
+                    if opaque {
+                        out.push_str(if opaque_ty { ") ) " } else { ") " });
+                    }
                     if *wrap {
                         if let Some(editions) = editions.as_deref_mut() {
                             editions.template_token(out.len(), || None);
                         }
                         out.push(')');
-                    }
-                    if opaque {
-                        out.push_str(if opaque_ty { ") ) " } else { ") " });
                     }
                     // (`$t:tt` の `-` の後に `>` が続く (`->`): Joint の記号の後には空白を入れない)
                     let joint = !*wrap && !opaque && matches!(ts.last(), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint);
@@ -5275,6 +5302,7 @@ fn expand_joined(
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
     module_discovery_marker: Option<&str>,
 ) -> Result<(Option<String>, bool), String> {
+    let _opaque = OpaqueScope::new(src);
     let mut has_pin_module = may_use_pin_module(src);
     let source_files = cfg.and_then(|cfg| cfg.source_files.as_deref()).unwrap_or(&[]);
     let builtin_reexports = cfg.map_or(&[][..], |cfg| &cfg.builtin_reexports);
@@ -5786,12 +5814,13 @@ fn expand_joined(
                     // (the rule that takes the opaque fragments other macros passed on, as rustc's; else the rules
                     // read with their tokens, as before)
                     let mut opaque = None;
-                    if arguments.contains(OPAQUE_FRAGMENT) {
+                    let off = opaque_off();
+                    if !off && arguments.contains(OPAQUE_FRAGMENT) {
                         let kept = opaque_fragments(&args, true);
                         opaque = opaque_match(rules, &kept, |r| r.edition).map(|index| (index, kept));
                         args = opaque_fragments(&args, false);
                     }
-                    let rules_macro = |name: &str| macros.contains_key(name);
+                    let rules_macro = |name: &str| !off && macros.contains_key(name);
                     for (index, r) in rules.iter().enumerate() {
                         let mut binds = HashMap::default();
                         let matched = match &opaque {
@@ -5860,7 +5889,14 @@ fn expand_joined(
                     let (lib, name) = pm_bang.expect("a proc macro's call");
                     pm_done = true;
                     let args_start = toks[i + 2].2;
-                    let expansion = crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &text[args_start..toks[ge].1], env).map_err(|error| {
+                    // (a proc macro takes the fragments' tokens: the markers of the fragments a transcription passed on
+                    // to its name, as a `macro_rules!` one of the same name's (`pm::make!($t)` beside a
+                    // `macro_rules! make`), are blank, the places in the text kept)
+                    let mut input = std::borrow::Cow::Borrowed(&text[args_start..toks[ge].1]);
+                    if input.contains(OPAQUE_FRAGMENT) {
+                        blank_opaque_markers(input.to_mut());
+                    }
+                    let expansion = crate::pm::expand_kind(lib, crate::pm::Kind::Bang, &name, None, &input, env).map_err(|error| {
                         let offset = error.span.map_or(at, |span| args_start + span.range.start);
                         origins.proc_diagnostic(src, &text, offset, &error.message)
                     })?;
@@ -6613,6 +6649,7 @@ fn display_macro_name(name: &str) -> &str {
 pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let joined = join_macro_rules_bang(src);
     let src = joined.as_deref().unwrap_or(src);
+    let _opaque = OpaqueScope::new(src);
     if !src.contains("macro_rules!") {
         return Ok(None);
     }
@@ -6884,12 +6921,13 @@ fn find_calls(
                         FRAG_FATAL.with(|c| c.set(None));
                         // (as the fast expansion: the rule that takes the opaque fragments, else the tokens' rule)
                         let mut opaque = None;
-                        if has_opaque_marker(&args) {
+                        let off = opaque_off();
+                        if !off && has_opaque_marker(&args) {
                             let kept = opaque_fragments(&args, true);
                             opaque = opaque_match(rules, &kept, |_| 2021).map(|index| (index, kept));
                             args = opaque_fragments(&args, false);
                         }
-                        let rules_macro = |name: &str| macros.contains_key(name);
+                        let rules_macro = |name: &str| !off && macros.contains_key(name);
                         for (index, r) in rules.iter().enumerate() {
                             let mut binds = HashMap::default();
                             let matched = match &opaque {
@@ -8525,6 +8563,38 @@ const VALUE: V = include!("value.rs");
             assert!(norm.contains("fnh(_:Vec<u8>){}"), "{norm}");
             assert!(!out.contains(OPAQUE_FRAGMENT), "{out}");
             assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+        }
+    }
+
+    /// Fragments passed on as rustc reads them (opaque_fragments_are_one_token_tree): a type of one token is no
+    /// `$i:ident` there (`u8`), and a type before `<` keeps its parentheses through an expression that takes it
+    /// (`1 as $t << 1`). A type's parse error in the first rule that takes it is the call's: no later rule takes the
+    /// call's tokens. A source that writes the marker's name itself keeps its groups, and nothing in it is marked
+    #[test]
+    fn opaque_fragments_as_rustc_reads_them() {
+        let src = "macro_rules! inner { ($i:ident) => { 1 }; ($t:ty) => { 2 }; }\n\
+            macro_rules! outer { ($t:ty) => { inner!($t) }; }\n\
+            macro_rules! eval { ($e:expr) => { $e }; }\n\
+            macro_rules! shift { ($t:ty) => { eval!(1 as $t << 1) }; }\n\
+            fn main() { let _ = outer!(u8); let _ = shift!(core::primitive::u32); }\n";
+        for out in [expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap(), expand_reference(src).unwrap().unwrap()] {
+            let norm: String = out.split_whitespace().collect();
+            assert!(norm.contains("({2})") && !norm.contains("({1})"), "{norm}");
+            assert!(norm.contains("1as(core::primitive::u32)<<1"), "{norm}");
+            assert!(!out.contains(OPAQUE_FRAGMENT), "{out}");
+            assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+        }
+        let fatal = "macro_rules! inner { ($x:ty) => { 1 }; ($($x:tt)*) => { 2 }; }\n\
+            macro_rules! outer { ($t:ty) => { inner!(Vec<$t,,>) }; }\n\
+            fn main() { let _ = outer!(&u8); }\n";
+        let error = expand_cfg(fatal, Some(&crate::cfg::CfgSet::default())).unwrap_err();
+        assert!(error.contains("do not parse as a type"), "{error}");
+        let own = "macro_rules! id { ($x:tt) => { $x }; }\n\
+            macro_rules! pass { ($t:ty) => { id!($t) }; }\n\
+            fn main() { let __zust_fragment = 40; let _: pass!(u8) = id!((__zust_fragment + 2)); }\n";
+        for out in [expand_cfg(own, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap(), expand_reference(own).unwrap().unwrap()] {
+            let norm: String = out.split_whitespace().collect();
+            assert!(norm.contains("(__zust_fragment+2)") && norm.contains("u8"), "{norm}");
         }
     }
 

@@ -2085,6 +2085,35 @@ pub fn empty_group(input: TokenStream) -> TokenStream {
     assert_eq!(actual, expected);
 }
 
+/// A proc macro's call that a `macro_rules!` writes, `pm::make!($t)` beside a `macro_rules! make`, takes the type's
+/// tokens, not the marker that passes a fragment on to a `macro_rules!` call as one token tree
+#[test]
+fn proc_macro_takes_a_forwarded_type_as_its_tokens() {
+    let sc = Scratch::new("proc-macro-forwarded-type");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "macro_rules! make { ($t:ty) => { \"rules\" }; }\nmacro_rules! outer { ($t:ty) => { pm::make!($t) }; }\nfn main() { println!(\"{} {} {}\", outer!(Vec<u8>), outer!(u8), make!(u8)); }\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn make(input: TokenStream) -> TokenStream {
+    let text: String = input.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+    format!("{text:?}").parse().unwrap()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "Vec<u8> u8 rules\n");
+    let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
 /// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script
 /// that writes to OUT_DIR, built into two target directories, gets the same names (and so the same rustc commands,
 /// which a cache in front of rustc can serve)
