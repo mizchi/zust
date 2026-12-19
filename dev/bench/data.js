@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797665832077,
+  "lastUpdate": 1797665839448,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -456685,6 +456685,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d77078c05f50e83e7fe512aa8caa69f14b81542b"
         },
         "date": 1797664140246,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.914,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 87.879,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 79.412,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.389,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bf9e90b27165b8d2d9f9b088d04c270d245d0f42",
+          "message": "Survey native macro consumers for the top crates (#2113)\n\n* Survey native consumers of the top proc-macro crates\n\n* Protect the native proc-macro profiles that pass\n\n* Infer the partition collection element from its iterator\n\n* Protect the native clap derive consumer\n\n* Infer qualified unit constructor arguments before method lookup\n\n* Protect the native darling derive consumer\n\n* Avoid allocating path keys for common qualified values\n\n* Compute token columns directly for ASCII sources\n\n* Keep compiler panics classified in crate survey fixes\n\n* Use the Iterator item when inferring partition collections\n\n* Keep hoisted dependency symbols stable without documentation\n\n* Count native compiler panics in survey reports\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T16:10:23+09:00",
+          "tree_id": "3a4fa5d45796860d88ee5cb228e995a67214462a",
+          "url": "https://github.com/mizchi/zust/commit/bf9e90b27165b8d2d9f9b088d04c270d245d0f42"
+        },
+        "date": 1797665838456,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
