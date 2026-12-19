@@ -1,0 +1,7 @@
+8 None false torn false
+8 Some("b.jsonl.bak") true torn false
+8 None false torn true
+["c.jsonl"]
+7 3
+2 3
+10 15

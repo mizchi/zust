@@ -6822,14 +6822,27 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
     if owner.is_some_and(|o| o.impl_trait.is_some()) {
         sm.const_slots = const_slots(owner, t);
     }
-    let initializer = if owner.is_none() {
-        // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
-        // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod), each
-        // its own callback)
-        let unnamed = format!("_{:x}", item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
-        initializer_callbacks(if name == "_" { &unnamed } else { &name }, &item.init_text, sm)
-    } else {
-        item.init_text.clone()
+    let text_hash = || item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let initializer = match owner {
+        None => {
+            // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
+            // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod),
+            // each its own callback)
+            let unnamed = format!("_{:x}", text_hash());
+            initializer_callbacks(if name == "_" { &unnamed } else { &name }, &item.init_text, sm, None, &[])
+        }
+        // (an inherent impl's too: `const PLAIN: Self = Self { keep: |_| false, .. };` (ccusage's ReadPolicy). Named
+        // by its initializer as well, since impls of one type for different arguments (`impl S<u8>`, `impl S<u16>`)
+        // can each have a const of one name. The callback is a fn outside the impl: `Self` in it is the impl's type,
+        // and a closure that names the impl's parameters is left as it was. A trait impl's member that has fns is
+        // taken for a method (the E0046 check), so its consts are left as they were)
+        Some(o) if !o.is_trait && o.impl_trait.is_none() => {
+            let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
+            let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
+            let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
+            initializer_callbacks(&format!("{}${n}${:x}", o.base, text_hash()), &item.init_text, sm, self_ty, &hidden)
+        }
+        Some(_) => item.init_text.clone(),
     };
     sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, initializer));
     Ok(())
@@ -6845,7 +6858,7 @@ fn summarize_static(item: &Item, sm: &mut Summary, m: &bool, n: &String, t: &PTy
     if let Some(u) = unsized_value(t) {
         return Err(format!("the size for values of type `{u}` cannot be known at compilation time (E0277)"));
     }
-    let initializer = initializer_callbacks(n, &item.init_text, sm);
+    let initializer = initializer_callbacks(n, &item.init_text, sm, None, &[]);
     sm.statics.push((n.clone(), tysyn(t, None)?, initializer, *m));
     Ok(())
 }
@@ -6853,8 +6866,10 @@ fn summarize_static(item: &Item, sm: &mut Summary, m: &bool, n: &String, t: &PTy
 pub const STATIC_CALLBACK_PREFIX: &str = "$static_callback$";
 pub const STATIC_CALLBACK_MACRO: &str = "__zust_static_callback";
 
-/// Give a captureless closure a callable body when an initializer needs a fn pointer.
-fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
+/// Give a captureless closure a callable body when an initializer needs a fn pointer. `self_ty`: what `Self` is in
+/// it (an impl's const). A closure whose text has one of the words in `hidden` (names the callback's scope does not
+/// have) keeps its place.
+fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary, self_ty: Option<&TySyn>, hidden: &[&str]) -> String {
     if !source.contains('|') { return source.to_string(); }
     let Ok((expression, ranges)) = crate::parse::parse_expr_with_closure_ranges(source) else { return source.to_string() };
     if ranges.is_empty() { return source.to_string(); }
@@ -6868,6 +6883,14 @@ fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
             continue;
         }
         let Some((_, range)) = ranges.iter().find(|(at, _)| *at == position) else { continue };
+        let names_word = |word: &str| {
+            let text = &source[range.clone()];
+            let part = |c: char| c.is_alphanumeric() || c == '_';
+            text.match_indices(word).any(|(i, _)| !text[..i].ends_with(part) && !text[i + word.len()..].starts_with(part))
+        };
+        if hidden.iter().any(|word| names_word(word)) {
+            continue;
+        }
         if ranges.iter().any(|(_, other)| (other.start != range.start || other.end != range.end)
             && (other.start <= range.start && other.end >= range.end || range.start <= other.start && range.end >= other.end))
         {
@@ -6881,7 +6904,7 @@ fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
                     generics.push((parameter.clone(), vec![]));
                     Some(TySyn::Named(parameter))
                 }
-                Some(written) if !crate::regions::names_lt(written) => tysyn(written, None).ok(),
+                Some(written) if !crate::regions::names_lt(written) => tysyn(written, self_ty).ok(),
                 Some(_) => None,
             }
         };
@@ -6895,6 +6918,7 @@ fn initializer_callbacks(name: &str, source: &str, sm: &mut Summary) -> String {
             generics,
             symbol: format!("_x{name}.callback{index}"),
             has_body: true,
+            self_ty: self_ty.cloned(),
             ..Default::default()
         };
         sm.fns.push((callback.clone(), sig));
