@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797665839448,
+  "lastUpdate": 1797665846879,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -551437,6 +551437,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d77078c05f50e83e7fe512aa8caa69f14b81542b"
         },
         "date": 1797664148307,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bf9e90b27165b8d2d9f9b088d04c270d245d0f42",
+          "message": "Survey native macro consumers for the top crates (#2113)\n\n* Survey native consumers of the top proc-macro crates\n\n* Protect the native proc-macro profiles that pass\n\n* Infer the partition collection element from its iterator\n\n* Protect the native clap derive consumer\n\n* Infer qualified unit constructor arguments before method lookup\n\n* Protect the native darling derive consumer\n\n* Avoid allocating path keys for common qualified values\n\n* Compute token columns directly for ASCII sources\n\n* Keep compiler panics classified in crate survey fixes\n\n* Use the Iterator item when inferring partition collections\n\n* Keep hoisted dependency symbols stable without documentation\n\n* Count native compiler panics in survey reports\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T16:10:23+09:00",
+          "tree_id": "3a4fa5d45796860d88ee5cb228e995a67214462a",
+          "url": "https://github.com/mizchi/zust/commit/bf9e90b27165b8d2d9f9b088d04c270d245d0f42"
+        },
+        "date": 1797665845885,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
