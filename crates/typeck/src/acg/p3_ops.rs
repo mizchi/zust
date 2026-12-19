@@ -3,6 +3,12 @@ use crate::parse::{Expr, GArg};
 use crate::types::{Ty, intern};
 use crate::acg::clif::MemFlagsData;
 
+thread_local! {
+    /// How deep eq_at is in its own calls (eq_at), and the type the outermost one compares
+    static EQ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static EQ_TOP: std::cell::Cell<Option<Ty>> = const { std::cell::Cell::new(None) };
+}
+
 /// `(x)` (the same shape as the parentheses of syn's parse_quote!)
 fn paren(e: &Expr) -> Expr {
     Expr::Paren(Box::new(e.clone()))
@@ -1750,6 +1756,31 @@ impl Cx<'_> {
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
+        // (a type that holds itself through a slice or a reference (`enum Node { Branch(&'static [Node]) }`), with no `eq`
+        //  called on the way: comparing it field by field has no end. An error at the `==`, not a stack overflow)
+        struct Depth;
+        impl Drop for Depth {
+            fn drop(&mut self) {
+                EQ_DEPTH.with(|d| d.set(d.get() - 1));
+            }
+        }
+        let depth = EQ_DEPTH.with(|d| d.replace(d.get() + 1));
+        if depth == 0 {
+            EQ_TOP.with(|top| top.set(Some(t)));
+        }
+        if depth >= 256 {
+            EQ_DEPTH.with(|d| d.set(d.get() - 1));
+            let top = EQ_TOP.with(|top| top.get()).unwrap_or(t);
+            return err(
+                span,
+                format!("`==` on `{}` is not supported yet: the type holds itself (through a slice or a reference), and its comparison is written out field by field without end", self.prog.tn(top)),
+            );
+        }
+        let _depth = Depth;
+        self.eq_at_inner(a, b, t, span)
+    }
+
+    fn eq_at_inner(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
         let one = |this: &mut Self| this.b.ins().iconst(types::I8, 1);
         match t {
             Ty::Unit => Ok(one(self)),
