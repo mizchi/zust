@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797660842807,
+  "lastUpdate": 1797660851477,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -550324,6 +550324,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/faffaae398da238b6b47483809fa0017d0e7b119"
         },
         "date": 1797659509497,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c000590c2bf4ad17abae60cf3d9aa96d5c79d9df",
+          "message": "Use universal reference equality predicates in generic comparisons (#2211)\n\n* Use universal reference equality predicates in generic comparisons\n\n* Preserve alias lifetimes and reject const comparison shortcuts\n\n* Retain reference alias regions and const diagnostics during generic checks",
+          "timestamp": "2026-12-19T14:46:33+09:00",
+          "tree_id": "10991bd90d6b88c8862cb9c5f9dd39fcd26eb034",
+          "url": "https://github.com/mizchi/zust/commit/c000590c2bf4ad17abae60cf3d9aa96d5c79d9df"
+        },
+        "date": 1797660850228,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
