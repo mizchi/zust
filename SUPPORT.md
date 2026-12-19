@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-19, afd995b<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-19, 11cc002<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -140,7 +140,7 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>lint</code>: 71 failing (pass tests 229 / 244 · compile-fail 152 / 208)</summary>
+<details><summary><code>lint</code>: 70 failing (pass tests 230 / 244 · compile-fail 152 / 208)</summary>
 
 | kind | reason | tests | examples |
 |---|---|---:|---|
@@ -148,9 +148,9 @@ at no annotated line. Each reason links to some of the tests.
 | check | no method `…` on type `…` | 3 | [dead-code/trait-impl.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/dead-code/trait-impl.rs), [non-local-defs/generics.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/non-local-defs/generics.rs), [unused_import_warning_issue_45268.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/unused_import_warning_issue_45268.rs) |
 | check | no method named `…` found for `…` | 2 | [for_loop_over_fallibles.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/for_loop_over_fallibles.rs), [issue-112489.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/issue-112489.rs) |
 | fail, wrong line | expected an identifier (found `…`) | 2 | [unused/lint-unused-mut-variables.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/unused/lint-unused-mut-variables.rs), [unused/lint-unused-variables.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/unused/lint-unused-variables.rs) |
-| check | `…` doesn't implement `…` | 1 | [fn-ptr-comparisons-weird.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/fn-ptr-comparisons-weird.rs) |
 | check | `…` needs a turbofish: `…` | 1 | [ptr_null_checks.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/ptr_null_checks.rs) |
-| | 14 other reasons | 14 | |
+| check | bad range pattern (found `…`) | 1 | [inclusive-range-pattern-syntax.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/lint/inclusive-range-pattern-syntax.rs) |
+| | 13 other reasons | 13 | |
 
 </details>
 

@@ -3412,9 +3412,12 @@ impl Cx<'_> {
                             true => self.prog.structs[sid as usize].fields.iter().map(|f| f.0.clone()).collect(),
                             false => (0..self.prog.structs[sid as usize].fields.len()).map(|i| i.to_string()).collect(),
                         };
-                        // (the receiver first, as rustc evaluates it, so that it cannot name the state's binding;
-                        // each field through Hash, not through a method of its type's own that is named `hash`)
-                        let mut stmts = vec![let_stmt("__hv", rv), let_stmt("__hs", st.clone())];
+                        // (the receiver and the state in one tuple, the receiver first as rustc evaluates them, so that
+                        // neither can name the other's binding; each field through Hash, not through a method of its
+                        // type's own that is named `hash`)
+                        let bind = |n: &str| Pat::Ident(false, false, n.to_string(), None);
+                        let both = Expr::Tuple(vec![rv, st.clone()]);
+                        let mut stmts = vec![Stmt::Let(Pat::Tuple(vec![bind("__hv"), bind("__hs")]), None, Some(both), None, Default::default())];
                         let hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
                         for n in names {
                             let f = Expr::Ref(false, Box::new(paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()))));
@@ -10375,12 +10378,26 @@ impl Cx<'_> {
         // item: by a turbofish (`d::<fn()>(ex)`, decided's bits), the receiver (`W<fn()>`'s `w.m(ex)`) or an argument
         // before it (`d(f, ex)` with `f: fn()`), whose fn pointer type the item coerces to)
         // (a fn of std's, as the prelude has it, has no bound of the program's traits)
+        // (nor of std's that core implements for fn pointers but not for a fn item's own type: `T: Debug` given `foo`
+        // is rustc's "`fn() {foo}` doesn't implement `Debug`", as `T: PartialEq` / `Hash` / `Ord` are; and given
+        // `&foo`, whose reference has these of the item's type, so none)
+        let peel = |mut t: Ty| {
+            let mut refs = 0;
+            while let Ty::Ref(_, i) = t {
+                t = *i;
+                refs += 1;
+            }
+            (t, refs)
+        };
         if let Some((args, skip, decided)) = expressions
-            && !self.prog.tdb.user.is_empty()
+            && (!self.prog.tdb.user.is_empty() || arg_tys.iter().any(|&t| matches!(peel(t).0, Ty::Fn(_))))
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
         {
             for (index, (&pt, &at)) in sig.params.iter().zip(arg_tys).enumerate() {
-                let (Ty::Param(k), Ty::Fn(_)) = (pt, at) else { continue };
+                let (Ty::Param(k), (at, refs)) = (pt, peel(at)) else { continue };
+                if !matches!(at, Ty::Fn(_)) {
+                    continue;
+                }
                 if k < 64 && decided & 1 << k != 0 {
                     continue;
                 }
@@ -10389,12 +10406,19 @@ impl Cx<'_> {
                 // are looked up)
                 let unmet = bounds.iter().find(|b| {
                     let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                    let std_only_of_pointers = matches!(tr.rsplit("::").next().unwrap_or(tr), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug")
+                        && !self.prog.tdb.user.contains(tr);
                     !matches!(tr, "Fn" | "FnMut" | "FnOnce")
-                        && self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr)
+                        && (std_only_of_pointers
+                            || refs == 0 && self.prog.tdb.user.contains(tr) && !self.prog.blanket_traits.contains(tr) && !self.prog.blanket_bounds.contains_key(tr))
                 });
                 let Some(b) = unmet else { continue };
-                let Some(arg) = index.checked_sub(skip).and_then(|i| args.get(i)) else { continue };
-                let Some(item) = self.fn_item(strip_paren(arg)) else { continue };
+                let Some(mut arg) = index.checked_sub(skip).and_then(|i| args.get(i)).map(|&a| strip_paren(a)) else { continue };
+                for _ in 0..refs {
+                    let Expr::Ref(_, inner) = arg else { break };
+                    arg = strip_paren(inner);
+                }
+                let Some(item) = self.fn_item(arg) else { continue };
                 if self.prog.sigs[item as usize].is_generic() {
                     continue;
                 }
@@ -10410,12 +10434,21 @@ impl Cx<'_> {
                 if let Some(hint) = ret_hint && !args.iter().any(|&a| a as *const Expr as usize == self.hint_args) {
                     let mut by_ret = vec![None; sig.generics.len()];
                     self.prog.match_ty(sig.ret, hint, &mut by_ret);
-                    if matches!(by_ret[k as usize], Some(Ty::Fn(_))) {
+                    if by_ret[k as usize].is_some_and(|t| matches!(peel(t).0, Ty::Fn(_))) {
                         continue;
                     }
                 }
-                let name = self.prog.names[item as usize].path_tail().unwrap_or("");
-                return err(span, format!("the trait bound `{} {{{name}}}: {b}` is not satisfied (E0277)", self.prog.tn(at)));
+                let name = self.fn_item_shown(item);
+                let shown = format!("{} {{{name}}}", self.prog.tn(at));
+                // (std's traits in rustc's words: `T: PartialEq` given `foo` is "can't compare `fn() {foo}` with `fn()
+                // {foo}`", `T: Debug` "`fn() {foo}` doesn't implement `Debug`")
+                let tr = b.split(['<', '(']).next().unwrap_or(b).trim();
+                let msg = match tr.path_tail().unwrap_or(tr) {
+                    "PartialEq" | "PartialOrd" if b == tr && !self.prog.tdb.user.contains(tr) => format!("can't compare `{shown}` with `{shown}` (E0277)"),
+                    "Debug" if !self.prog.tdb.user.contains(tr) => format!("`{shown}` doesn't implement `Debug` (E0277)"),
+                    _ => format!("the trait bound `{shown}: {b}` is not satisfied (E0277)"),
+                };
+                return err(span, msg);
             }
         }
         // 引数から決まらない型パラメータは期待される戻り値型から (`let s: S<i64> = S::new()`)
@@ -17823,6 +17856,7 @@ impl Cx<'_> {
         let pinned = matches!(sig.params[0], Ty::Struct(p) if prog.structs[prog.base_of(p) as usize].name == "Pin"
             && prog.struct_item.get(prog.base_of(p) as usize).is_some_and(|&i| i >= prog.prelude_from)
             && matches!(prog.structs[p as usize].args.first(), Some(Ty::Ref(..))));
+        let skips_receiver_loan = sig.ret_from & ((1 << 63) | 1) == 1 << 63;
         if let Some(rs) = sig.regions.as_deref() {
             let (Some(p0), Some(ret)) = (rs.slots.first(), rs.slots.last()) else { return None };
             if rs.slots.len() != sig.params.len() + 1 {
@@ -17831,7 +17865,14 @@ impl Cx<'_> {
             // (only regions written by name or 'static: an elided or unknown one follows other rules; but an elided one
             //  of `self: Pin<&mut Self>` reaches no result that names no elided region)
             let named = |s: &[u8]| s.iter().all(|&c| c <= crate::types::R_STATIC);
-            if !(named(p0) || pinned) || !named(ret) {
+            // A concrete output can name lifetimes of the pinned value, even
+            // when the pin's own elided borrow ends at the call.
+            let explicit_pin_output = pinned && skips_receiver_loan
+                && matches!(p0.as_slice(), [crate::types::R_ELIDED_ADT, crate::types::R_ELIDED, ..])
+                && rs.ret_proj.is_empty()
+                && ret.iter().all(|&c| c <= crate::types::R_STATIC || c == crate::types::R_ELIDED_ADT)
+                && regionck::count(prog, sig.ret, 0) == Some(ret.iter().filter(|&&c| c <= crate::types::R_STATIC).count());
+            if !(named(p0) || pinned) || !(named(ret) || explicit_pin_output) {
                 return None;
             }
             let mut reach: Vec<u8> = ret.iter().copied().filter(|&c| c < crate::types::R_STATIC).collect();
@@ -17846,9 +17887,9 @@ impl Cx<'_> {
                 }
             }
             if p0.iter().any(|c| reach.contains(c)) {
-                return None;
+                return explicit_pin_output.then_some(false);
             }
-        } else if !(pinned && sig.ret_from >> 63 & 1 == 1 && sig.ret_from & 1 == 0) {
+        } else if !(pinned && skips_receiver_loan) {
             // (no lifetime written: of a pinned self, the elision's own answer (ret_from) that the result borrows none of it)
             return None;
         }

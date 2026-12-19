@@ -2072,11 +2072,14 @@ fn bound_projection_owner(
     owner
 }
 
-/// Keep a positional supertrait's arguments on an inherited projection.
+/// Keep the supertrait that declares an inherited projection and its arguments.
 fn inherited_trait_projection(p: &Program, trait_name: &str, bound: &str, self_ty: &TySyn, name: &str) -> Option<TySyn> {
     let (owner, arguments) = bound_projection_owner(p, self_ty, bound, name)?;
-    if owner == trait_name || arguments.is_empty() {
+    if owner == trait_name {
         return None;
+    }
+    if arguments.is_empty() {
+        return Some(TySyn::Assoc(Box::new(self_ty.clone()), format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC)));
     }
     let parts = std::iter::once(self_ty.clone()).chain(arguments).collect();
     Some(TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX)))
@@ -5902,9 +5905,7 @@ impl Program {
                     let mut inherited_bound = None;
                     for name in names {
                         if !p.assoc_bounds.contains_key(&(trait_name.clone(), name.clone())) {
-                            if !p.trait_super_args.is_empty()
-                                && (p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name))
-                            {
+                            if p.trait_super_args.contains_key(trait_name) || p.trait_supers.contains_key(trait_name) {
                                 let bound = inherited_bound.get_or_insert_with(|| {
                                     let params: Vec<_> = sums[header as usize].trait_generics.iter()
                                         .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
@@ -8846,7 +8847,7 @@ impl Program {
             "RangeInclusive" if matches!(tr, "PartialEq" | "Eq" | "Hash" | "Debug") => first(tr),
             "Pin" if cmp || tr == "Hash" => self.implements(self.std_deref_target(*args.first()?)?, tr),
             "Pin" if matches!(tr, "Debug" | "Default") => first(tr),
-            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Default") => first(tr),
+            "ManuallyDrop" if cmp || matches!(tr, "Hash" | "Debug" | "Default") => first(tr),
             "__FmtError" => true,
             "RefCell" if cmp || tr == "Default" => first(tr),
             // (Cell compares the copies it gets: `impl<T: PartialEq + Copy> PartialEq for Cell<T>`)
@@ -8857,8 +8858,13 @@ impl Program {
             // (std's locks default to what they hold, a OnceCell to an empty one, a Weak to a dangling one and an atomic
             // to 0; a OnceCell compares what it holds. The prelude keeps their impls only for a program that asks a
             // default or a comparison, and has none for OnceCell's or the atomics')
-            "Mutex" | "RwLock" if tr == "Default" => first(tr),
+            "Mutex" | "RwLock" if matches!(tr, "Debug" | "Default") => first(tr),
             "OnceCell" | "OnceLock" if tr == "Default" => true,
+            "OnceCell" | "OnceLock" if tr == "Debug" => first(tr),
+            // (an UnsafeCell, a channel's ends and a JoinHandle format as `UnsafeCell { .. }` whatever they hold, and an
+            // UnsafeCell defaults to what it holds)
+            "UnsafeCell" | "__Sndr" | "__Rcvr__" | "JoinHandle" if tr == "Debug" => true,
+            "UnsafeCell" if tr == "Default" => first(tr),
             "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
             "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
             n if tr == "Default" && n.starts_with("Atomic") => true,
@@ -8990,6 +8996,12 @@ impl Program {
                 return self.structs[sid as usize].args.iter().all(|&a| {
                     matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && self.holds_pointer(a, 0)) || self.implements(a, tr)
                 });
+            }
+            // (std's NonNull orders and hashes its address, whatever it points to: the prelude's impls of the comparisons
+            // are not selected where the program names the trait in a bound only, `need::<NonNull<u8>>()` of `fn
+            // need<T: Ord>()`)
+            if b != sid && matches!(tr, "PartialOrd" | "Ord" | "Hash") && self.structs[b as usize].name == "NonNull" && self.is_prelude_struct(b) {
+                return true;
             }
         }
         // Const arguments are encoded as array lengths when they fit.
@@ -9333,13 +9345,15 @@ impl Program {
             Ty::Struct(_) | Ty::Box(_) | Ty::Ref(..) if tr == "__Flat" => self.flat_collection_item(t).is_some()
                 || self.implements(t, "Iterator")
                 || self.flat_into_iter(t).is_some(),
-            // Tuples: when every element implements it (as core's impls do)
+            // Tuples: when every element implements it (as core's impls do). core has those of the comparisons, Hash,
+            // Debug and Default for tuples of up to 12 elements only: `(u8, .., u8)` of 13 is Copy and Clone alone
             Ty::Struct(sid) if self.is_tuple(sid) => {
                 if matches!(
                     tr,
                     "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default"
                 ) {
-                    self.structs[sid as usize].fields.iter().all(|f| self.implements(f.1, tr))
+                    let fields = &self.structs[sid as usize].fields;
+                    (fields.len() <= 12 || matches!(tr, "Copy" | "Clone" | "Sized")) && fields.iter().all(|f| self.implements(f.1, tr))
                 } else {
                     // The user's `impl<A, B> Tr for (A, B)`: its self type matches t, and its bounds hold (as a struct's)
                     self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr)
@@ -9403,10 +9417,13 @@ impl Program {
                 Some(holds) => holds,
                 None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
             },
-            // (arrays / slices: comparison, Debug and Hash when the element implements them)
-            Ty::Array(e, len) => {
+            // (arrays / slices: comparison, Debug and Hash when the element implements them. core's Default is for
+            // arrays of up to 32 elements, `[T; 0]` whatever T is: `[u8; 33]` has none. Lengths just under
+            // CONST_LEN_BASE stand for const parameters)
+            Ty::Array(_, 0) if tr == "Default" => true,
+            Ty::Array(_, n) if tr == "Default" && n > 32 && n < CONST_LEN_BASE - 256 => false,
+            Ty::Array(e, _) => {
                 tr == "Sized"
-                    || (tr == "Default" && len == 0)
                     || (matches!(tr, "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Hash" | "Default")
                         && self.implements(*e, tr))
                     || self.slice_impl_fits(t, tr)
@@ -9453,7 +9470,9 @@ impl Program {
             Ty::Fn(f) => match parse_fn_bound(tr) {
                 Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
-                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "Hash"),
+                // (core's impls for fn pointers compare, order, hash and format them by their address; a fn item's own
+                // type has none of these, which the call and the format check tell apart by the argument)
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug"),
             },
             // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
             Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
@@ -9468,8 +9487,11 @@ impl Program {
             Ty::Ref(_, i) if matches!(tr, "Display" | "Debug" | "Hash" | "PartialOrd" | "Ord") => {
                 self.implements(*i, tr)
             }
-            // (raw pointers order and format by their address, and a thin one defaults to null)
-            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
+            // (and `&T: PartialEq` / `Eq`, as core's `impl<A: PartialEq<B>, B> PartialEq<&B> for &A`: `&f64` is no Eq,
+            // `&dyn Fn()` no PartialEq. A reference to a type with parameters, or to `!`, as before)
+            Ty::Ref(_, i) if matches!(tr, "PartialEq" | "Eq") && !self.has_param(*i) && *i != Ty::Never => self.implements(*i, tr),
+            // (raw pointers order, hash and format by their address, and a thin one defaults to null)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Hash" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
@@ -10049,7 +10071,8 @@ impl Program {
                     // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                     n if ours && n.starts_with("Atomic") => return true,
                     "LocalKey" | "__p_LocalKey" if ours => return true,
-                    "Rc" | "__RcWeak" | "Ref" | "RefMut" if ours => return false,
+                    // (and NonNull, which is the raw pointer it holds)
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
@@ -22146,6 +22169,19 @@ impl Program {
                 Ty::Param(HOLE) => None,
                 Ty::Param(i) if projection => Some(format!("<{PMARK}{i}_{}>", t.text)),
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
+                // An alias argument such as F::Output can still name a parameter.
+                // Preserve it until the object's enclosing type is instantiated.
+                Ty::Assoc(assoc) if !projection && matches!(assoc.base, Ty::Param(i) if i != HOLE) => {
+                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+                    if member.contains([':', '#']) || owner.is_some_and(|name| name.contains([':', '#', '<'])) {
+                        return None;
+                    }
+                    let base = self.dyn_src(assoc.base, "")?;
+                    Some(match owner {
+                        Some(owner) => format!("<{base} as {owner}>::{member}"),
+                        None => format!("<{base}>::{member}"),
+                    })
+                }
                 ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
                 _ if projection => None,
                 ty => self.dyn_src(ty, &t.text),
@@ -22153,7 +22189,7 @@ impl Program {
         })
     }
 
-    /// Normalize the marked receiver of an unqualified projection before substituting the rest of the object.
+    /// Normalize projections with marked receivers before substituting the rest of the object.
     fn subst_dyn_projections(&self, text: &str, args: &[Ty]) -> Option<String> {
         use crate::parse::TokKind;
         if !text.contains("> ::") && !text.contains(">::") {
@@ -22167,18 +22203,30 @@ impl Program {
         let mut output = String::new();
         let mut copied = 0;
         for (position, window) in tokens.windows(6).enumerate() {
-            let [open, base, close, first, second, member] = window else { continue };
-            if open.text != "<" || close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
-                || member.kind != TokKind::Ident || member.is_raw()
-                || tokens.get(position + 6).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
-            {
+            let [open, base, ..] = window else { continue };
+            if open.text != "<" {
                 continue;
             }
             let Some(receiver) = dyn_param_mark(&base.text).and_then(|(index, _)| args.get(index as usize)).copied() else { continue };
-            if self.has_param(receiver) {
+            let (owner, closing) = match &tokens[position + 2..] {
+                [keyword, owner, ..] if keyword.text == "as" && owner.kind == TokKind::Ident => (Some(owner.text.as_str()), position + 4),
+                _ => (None, position + 2),
+            };
+            let Some([close, first, second, member]) = tokens.get(closing..closing + 4) else { continue };
+            if close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
+                || member.kind != TokKind::Ident || member.is_raw()
+                || tokens.get(closing + 4).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
+                || self.has_param(receiver)
+            {
                 continue;
             }
-            let Some(ty) = self.assoc_of(receiver, &member.text).filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            let ty = match owner {
+                Some("Future") if member.text == "Output" && !self.user_traits.contains("Future") =>
+                    self.builtin_future_output(receiver).or_else(|| self.assoc_of(receiver, "#tr:Future:Output")),
+                Some(owner) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
+                None => self.assoc_of(receiver, &member.text),
+            };
+            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
             let Some(ty) = self.dyn_src(ty, "") else { continue };
             output.push_str(&text[copied..open.lo as usize]);
             output.push_str(&ty);

@@ -307,6 +307,8 @@ impl Cx<'_> {
             // (a raw pointer inside a value, `[*const u8; 2]` / a derived Debug's field: its address, with the helper
             // the prelude brings where the program writes a raw pointer type)
             Ty::Ptr(_, i) => debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some(),
+            // (a fn pointer: its address, as a raw pointer's)
+            Ty::Fn(_) => debug && self.ptr_debug_helper(false, false).is_some(),
             // (core::arch's vectors: std's `__m128i(a, b)`)
             Ty::Vec(_) => debug,
             Ty::Struct(sid) => {
@@ -756,7 +758,15 @@ impl Cx<'_> {
                         }
                         _ => (v, t, pt),
                     };
-                    let ptr_debug = *debug && matches!(pt, Ty::Ptr(_, i) if !i.is_fat()) && self.prog.index.contains_key("__exr_fmt_ptr");
+                    let ptr_debug = *debug && (matches!(pt, Ty::Ptr(_, i) if !i.is_fat()) || matches!(pt, Ty::Fn(_))) && self.prog.index.contains_key("__exr_fmt_ptr");
+                    // (but a fn item's own type, `fn() {foo}`, has no Debug: only the fn pointer it coerces to has)
+                    if *debug && matches!(pt, Ty::Fn(_)) && let Some(item) = all.get(*arg).and_then(|e| {
+                        let e = strip_paren(e);
+                        self.fn_item(if let Expr::Ref(_, inner) = e { strip_paren(inner) } else { e })
+                    }) {
+                        let name = self.fn_item_shown(item);
+                        return err(asp, format!("`{} {{{name}}}` doesn't implement `Debug` (E0277)", self.prog.tn(pt)));
+                    }
                     // (`{:x}` / `{:X}` / `{:b}` / `{:o}` / `{:e}` / `{:E}` of a value that is no number (a float's only in
                     // `{:e}` / `{:E}`): its fmt trait's impl, the prelude's LowerHex and so on (`__p_LowerHex` where the
                     // program defines a LowerHex of its own))
@@ -1417,6 +1427,10 @@ impl Cx<'_> {
                 self.fmt_list(f, p, n, *e, me)?;
             }
             // (a raw pointer that is a field or an element: what `{:?}` of the pointer itself writes)
+            Ty::Fn(_) if debug && self.ptr_debug_helper(false, false).is_some() => {
+                let a = self.load_pointer_word(x, 0);
+                self.call_named("__exr_fmt_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize)], span)?;
+            }
             Ty::Ptr(_, i) if debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some() => {
                 let h = self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).unwrap();
                 let a = self.load_pointer_word(x, 0);
@@ -1782,8 +1796,8 @@ impl Cx<'_> {
                     h
                 }
             }
-            // Raw pointers by address (same as std)
-            Ty::Ptr(..) => {
+            // Raw pointers and fn pointers by address (same as std)
+            Ty::Ptr(..) | Ty::Fn(_) => {
                 let v = self.load_pointer_word(x, 0);
                 let z = self.b.ins().iconst(types::I64, 0);
                 self.mix(z, v)
@@ -1930,7 +1944,20 @@ impl Cx<'_> {
     pub(crate) fn cmp_at(&mut self, a: Value, b: Value, t: Ty) -> R<Value> {
         Ok(match t {
             Ty::Unit => self.b.ins().iconst(types::I32, 0),
-            t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..)) => {
+            // (a fat raw pointer by its address, then its metadata, as core's: `*const [u8]`s from one start order by
+            // their lengths, `*const dyn Tr`s by their vtables)
+            Ty::Ptr(..) if t.is_fat() => {
+                let x = self.load_pointer_word(a, 0);
+                let y = self.load_pointer_word(b, 0);
+                let by_address = self.cmp_scalar(x, y, false);
+                let xm = self.load_fat_metadata(a, 0);
+                let ym = self.load_fat_metadata(b, 0);
+                let by_metadata = self.cmp_scalar(xm, ym, false);
+                let same = self.b.ins().icmp_imm(IntCC::Equal, by_address, 0);
+                self.b.ins().select(same, by_metadata, by_address)
+            }
+            // (raw pointers and fn pointers by their address)
+            t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..) | Ty::Fn(_)) => {
                 let ct = clif_ty(t).unwrap();
                 let x = self.load_scalar(t, ct, a, 0);
                 let y = self.load_scalar(t, ct, b, 0);
