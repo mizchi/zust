@@ -11193,22 +11193,24 @@ impl Program {
 
     /// A constant provided by the prelude at its standard-library path.
     pub fn std_const(&self, p: &crate::parse::Path) -> Option<u32> {
+        let [root, module, rest @ ..] = p.segs.as_slice() else { return None };
+        if !matches!(root.name.as_str(), "std" | "core") {
+            return None;
+        }
+        // Match the standard-library path before checking for written arguments.
+        let name = match (root.name.as_str(), module.name.as_str(), rest) {
+            (_, "sync", [parent, item]) if parent.name == "atomic" && item.name == "ATOMIC_USIZE_INIT" => item.name.as_str(),
+            ("std", "env", [parent, item]) if parent.name == "consts" && matches!(item.name.as_str(),
+                "ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "EXE_SUFFIX" | "DLL_EXTENSION" | "EXE_EXTENSION") => item.name.as_str(),
+            (_, "path", [item]) if matches!(item.name.as_str(), "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR") => item.name.as_str(),
+            _ => return None,
+        };
         if !p.segs.iter().all(|seg| seg.args.is_empty() && seg.fn_args.is_none()) {
             return None;
         }
-        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
-        // (and `std::env::consts::EXE_EXTENSION` / `std::path::MAIN_SEPARATOR_STR` by their whole paths, a method
-        // called on one, `std::env::consts::EXE_EXTENSION.is_empty()` (cc))
-        let name = match segs.as_slice() {
-            ["std" | "core", "sync", "atomic", n @ "ATOMIC_USIZE_INIT"] => *n,
-            ["std", "env", "consts", n @ ("ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "DLL_EXTENSION" | "EXE_SUFFIX" | "EXE_EXTENSION")] => *n,
-            ["std" | "core", "path", n @ ("MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR")] => *n,
-            _ => return None,
-        };
-        // (the prelude's, renamed `__p_OS` beside a program's own `OS`)
-        [name.to_string(), format!("__p_{name}")]
-            .iter()
-            .find_map(|n| self.const_index.get(n).copied().filter(|&i| self.consts[i as usize].item >= self.prelude_from))
+        // The prelude renames its constant when the program defines the same name.
+        let prelude = |name: &str| self.const_index.get(name).copied().filter(|&i| self.consts[i as usize].item >= self.prelude_from);
+        prelude(name).or_else(|| prelude(&format!("__p_{name}")))
     }
 
     /// The type of `a::b::T::C` by its modules (`a__b__T` in a crate, `T` of a module in one file, `T` itself for
@@ -12154,7 +12156,8 @@ impl Program {
                         Some(tr) if n == "Owned" || n.starts_with(crate::ast_types::GAT_PREFIX) || keep_projection(tr)
                             || matches!(n, "Ok" | "Error") && (self.user_traits.contains(tr) || self.tdb.result_projection_pattern(tr, n).is_some())
                             || n == "Iter" && matches!(tr, "ToSocketAddrs" | "__p_ToSocketAddrs")
-                            || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target"))
+                            || ((tr == "Future" && n == "Output") || (tr == "Deref" && n == "Target")
+                                || (tr == "Iterator" && n == "Item" && self.assoc_traits_of(n) > 1))
                                 && !self.user_traits.contains(tr)
                             || self.user_traits.contains(tr) && self.assoc_traits_of(n) > 1 => {
                             format!("{}{tr}:{n}", crate::ast_types::TRAIT_ASSOC)

@@ -70,8 +70,8 @@
     <h1>The crates zustc does not build yet</h1>
     <p class="lede" id="lede">Loading the data…</p>
     <p class="note">The top crates of crates.io by recent downloads, and a few more (tokio with all its features, embassy),
-      each one the only dependency of a probe with its default features. zago builds each probe for x86_64 Linux
-      or the Wasm target shown in the table.
+      measured with their default or listed features. zago builds each probe for x86_64 Linux or the Wasm target
+      shown in the table.
       Measured <span id="asof">—</span>. The same tables are in
       <a href="https://github.com/mizchi/zust/blob/main/CRATES_SUPPORT.md">CRATES_SUPPORT.md</a>.</p>
   </section>
@@ -153,8 +153,8 @@
       <li><code>zago check</code> gives each crate of the probe's graph its errors; when there are none,
         <code>zago build</code> compiles and links the crate and its dependencies. The status shows the first failed step
         or a successful build. Probes with a runtime check also have to pass that check.</li>
-      <li>The proc-macro crates of the list are not probed on their own: zago builds and runs them for the crates that
-        use them. The survey counts a crate when it has a probe for Linux or Wasm.</li>
+      <li>Proc-macro probes use a native zustc worker to expand a macro and run the resulting executable.
+        The survey counts crates with a probe for Linux or Wasm.</li>
       <li>CI runs the survey after each push to main that changes the compiler and commits the results; this page is
         rebuilt from them.</li>
     </ul>
@@ -188,7 +188,7 @@
     const m = STATUS.find((x) => x[0] === s);
     return el('span', {className: 'st'}, el('i', {style: `background:var(${m ? m[2] : '--muted'})`}), m ? m[1] : s);
   };
-  const targetLabel = (c) => c.target ? ` · ${c.target}` : '';
+  const targetLabel = (c) => (c.target ? ` · ${c.target}` : '') + (c.probe === 'native-proc-macro' ? ' · proc macro' : '');
   const tip = (() => {
     let t = null;
     return {
@@ -203,14 +203,13 @@
     };
   })();
 
-  // (the crates the survey checks and builds: the proc-macro crates and the crates for another target are not counted)
   function summarize(R) {
-    const libs = Object.values(R.crates).filter((c) => c.kind === 'lib');
-    const dl = d3.sum(libs, (c) => c.downloads) || 1;
-    const by = (s) => libs.filter((c) => c.status === s);
-    const failing = libs.filter((c) => c.status !== 'builds').sort((a, b) => b.downloads - a.downloads);
+    const crates = Object.values(R.crates).filter((c) => c.kind === 'lib' || c.probe === 'native-proc-macro');
+    const dl = d3.sum(crates, (c) => c.downloads) || 1;
+    const by = (s) => crates.filter((c) => c.status === s);
+    const failing = crates.filter((c) => c.status !== 'builds').sort((a, b) => b.downloads - a.downloads);
     const pk = Object.values(R.packages).filter((p) => p.errors && p.errors.length);
-    return {libs, dl, by, failing, nErr: d3.sum(pk, (p) => p.errors.length), nPk: pk.length, nAll: Object.keys(R.packages).length};
+    return {crates, dl, by, failing, nErr: d3.sum(pk, (p) => p.errors.length), nPk: pk.length, nAll: Object.keys(R.packages).length};
   }
 
   // (the change since the survey before this one, as history.tsv has it: "+1 since 0b5e11d", or '')
@@ -226,12 +225,12 @@
     document.getElementById('asof').textContent = `${R.date} on ${R.commit}`;
     const counts = STATUS.filter(([s]) => s !== 'builds').map(([s]) => [s, S.by(s).length]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]);
     document.getElementById('lede').textContent =
-      `${b.length} of ${S.libs.length} surveyed crates build with zustc (${pct(d3.sum(b, (c) => c.downloads), S.dl)} of their downloads). ` +
+      `${b.length} of ${S.crates.length} surveyed crates build with zustc (${pct(d3.sum(b, (c) => c.downloads), S.dl)} of their downloads). ` +
       (S.failing.length ? `${S.failing.length} do not: ${counts.map(([s, n]) => `${n} ${s === 'errors' ? 'with errors in their own code' : s === 'blocked' ? 'blocked by a dependency' : stLabel(s)}`).join(', ')}. ` +
         `zustc reports ${fmt(S.nErr)} errors in ${S.nPk} of the ${S.nAll} packages of their graphs.` : 'Every one of them does.');
     const now = {commit: R.commit};
     const tiles = [
-      ['Build', `${b.length} / ${S.libs.length}`, pct(b.length, S.libs.length) + ' of the crates' + since(H, 'builds', now)],
+      ['Build', `${b.length} / ${S.crates.length}`, pct(b.length, S.crates.length) + ' of the crates' + since(H, 'builds', now)],
       ['By downloads', pct(d3.sum(b, (c) => c.downloads), S.dl), 'of the surveyed crates’ downloads'],
       ['Do not build', fmt(S.failing.length), counts.map(([s, n]) => `${n} ${s === 'errors' ? 'own errors' : s === 'blocked' ? 'blocked' : stLabel(s)}`).join(' · ') || 'none'],
       ['Errors left', fmt(S.nErr), `in ${S.nPk} packages${since(H, 'error_count', now)}`],
@@ -335,9 +334,9 @@
       fq.addEventListener('input', () => renderAll(R, S));
       filtersReady = true;
     }
-    document.getElementById('all-sum').textContent = `Look a crate up (${S.libs.length} crates)`;
+    document.getElementById('all-sum').textContent = `Look a crate up (${S.crates.length} crates)`;
     const q = fq.value.trim().toLowerCase();
-    const rows = S.libs.filter((c) => (!fs.value || c.status === fs.value) && (!q || c.id.toLowerCase().includes(q)))
+    const rows = S.crates.filter((c) => (!fs.value || c.status === fs.value) && (!q || c.id.toLowerCase().includes(q)))
       .sort((a, b) => a.rank - b.rank);
     document.getElementById('f-n').textContent = `${rows.length} crates`;
     document.querySelector('#t-all tbody').replaceChildren(...rows.map((c) => el('tr', {},
