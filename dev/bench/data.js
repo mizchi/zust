@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797693459474,
+  "lastUpdate": 1797693468129,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -556260,6 +556260,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9c99132c398a3dac69eec16b659e66d7e1b5621f"
         },
         "date": 1797692467498,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e7d6bd91b73cb120d5b6ed232485b3aa20b8086f",
+          "message": "tests/ui: cap glibc's malloc arenas for the test binaries under the 2 GiB limit (#2250)\n\nA test binary of many threads (run-pass box/unit/unique-send-2.rs spawns\n100) intermittently failed to spawn a thread with EAGAIN under\nbench/rust_ui.py's prlimit --as=2147483648: glibc gives the threads that\ncontend for malloc an arena each, up to 8 per core, each reserving 64 MiB\nof address space, so on a loaded 4-core machine the arenas alone can take\nthe 2 GiB. MALLOC_ARENA_MAX=4 bounds them to 256 MiB.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T14:57:36Z",
+          "tree_id": "71f4ed214f5c8b3a76bf5a3a9d232b8810806574",
+          "url": "https://github.com/mizchi/zust/commit/e7d6bd91b73cb120d5b6ed232485b3aa20b8086f"
+        },
+        "date": 1797693466888,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
