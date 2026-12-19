@@ -4422,6 +4422,24 @@ impl Cx<'_> {
         Some(self.keep_expr(ne))
     }
 
+    /// A fn item's path as rustc writes it in its type, `fn() {foo}`, an impl's method as `S::m`: without the module
+    /// path zustc flattens it into (`m__foo`), as rustc trims it, but where another fn of the program has that name,
+    /// `fn() {m::foo}`
+    pub(crate) fn fn_item_shown(&self, item: u32) -> String {
+        let name = self.prog.names[item as usize].replace("__u_", "");
+        if name.starts_with("__") {
+            return name;
+        }
+        let tail = |n: &str| n.rsplit_once("__").map_or(n, |(_, t)| t).to_string();
+        let short = tail(&name);
+        let shared = short != name
+            && self.prog.names[..(self.prog.prelude_from as usize).min(self.prog.names.len())]
+                .iter()
+                .enumerate()
+                .any(|(i, n)| i != item as usize && tail(&n.replace("__u_", "")) == short);
+        if shared { name.replace("__", "::") } else { short }
+    }
+
     pub(crate) fn fn_item(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
         if qself.is_some() {

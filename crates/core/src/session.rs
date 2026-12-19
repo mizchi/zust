@@ -34187,7 +34187,8 @@ fn std_impl_needs(name: &str, tr: &str) -> Option<Option<Vec<(usize, &'static st
         "Range" | "RangeInclusive" => each(1),
         "Result" if tr == "Default" => no,
         "NonZero" | "NonNull" if tr == "Default" => no,
-        "NonZero" | "PhantomData" => free,
+        // (a NonNull compares, orders, hashes and formats its address, whatever it points to)
+        "NonZero" | "PhantomData" | "NonNull" => free,
         _ => None,
     }
 }
@@ -34333,6 +34334,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             // (core's Default is for arrays of up to 32 elements: `[u8; 33]` has none. Lengths just under CONST_LEN_BASE
             // stand for const parameters, PARAM_CONST_LEN)
             Ty::Array(_, n) if n > 32 && n < crate::types::CONST_LEN_BASE - 256 => Some((t, None)),
+            // (and one of up to 32 is by its element's: `[fn(); 2]` has none)
+            Ty::Array(element, n) if n > 0 && n <= 32 => missing_in_field(p, *element, tr, user, cmp, depth + 1),
+            // (a raw pointer defaults to null where it is thin: core's `impl<T: ?Sized + Thin> Default for *const T`)
+            Ty::Ptr(_, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) if tr == "Default" => Some((t, None)),
             // (a Box derives as what it holds does, `Box<Cell<u8>>` is no Hash; a fn pointer has no default)
             Ty::Box(_) => std_arg_missing(p, t, tr, tr, user, cmp, depth),
             Ty::Fn(_) if tr == "Default" => Some((t, None)),
@@ -34437,8 +34442,12 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                         .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();
                     // (the trait the type lacks, where it is not the derive's: a `Cell<String>`'s Clone needs `String: Copy`)
                     let mut lacks = None;
+                    let mut fat = None;
                     if let Some(n) = float.map(str::to_string).or_else(|| {
                         field.map(|(field, other)| {
+                            if let Ty::Ptr(_, pointee) = field && d == "Default" {
+                                fat = Some(std_shown(&prog.tn(*pointee).replace("__u_", "")));
+                            }
                             let ty = if matches!(d, "PartialEq" | "PartialOrd") { *ft } else { lacks = other; field };
                             // (a range of the derive's parameter by its name, `std::ops::Range<T>`)
                             if symbolic {
@@ -34449,6 +34458,8 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                     }) {
                         // (the name as written: not the renamer's `__u_Error`)
                         let msg = match (d, lacks) {
+                            // (rustc's word for a fat one's, by its metadata)
+                            _ if let Some(pointee) = &fat => format!("type mismatch resolving `<{pointee} as Pointee>::Metadata == ()` (E0271)"),
                             (_, Some(other)) => format!("the trait bound `{n}: {other}` is not satisfied (E0277)"),
                             ("PartialEq", _) => format!("binary operation `==` cannot be applied to type `{n}` (E0369)"),
                             ("PartialOrd", _) => format!("can't compare `{n}` with `{n}` (E0277)"),

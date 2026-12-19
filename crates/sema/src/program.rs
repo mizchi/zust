@@ -8996,6 +8996,12 @@ impl Program {
                     matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && self.holds_pointer(a, 0)) || self.implements(a, tr)
                 });
             }
+            // (std's NonNull orders and hashes its address, whatever it points to: the prelude's impls of the comparisons
+            // are not selected where the program names the trait in a bound only, `need::<NonNull<u8>>()` of `fn
+            // need<T: Ord>()`)
+            if b != sid && matches!(tr, "PartialOrd" | "Ord" | "Hash") && self.structs[b as usize].name == "NonNull" && self.is_prelude_struct(b) {
+                return true;
+            }
         }
         // Const arguments are encoded as array lengths when they fit.
         if tr == CONST_GENERIC || tr.strip_prefix(CONST_GENERIC).is_some_and(|r| r.starts_with(':')) {
@@ -9463,7 +9469,9 @@ impl Program {
             Ty::Fn(f) => match parse_fn_bound(tr) {
                 Some((_, ps, _)) => f.implements_call_traits() && ps.len() == f.params.len(),
                 None if matches!(tr, "Fn" | "FnMut" | "FnOnce") => f.implements_call_traits(),
-                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "Hash"),
+                // (core's impls for fn pointers compare, order, hash and format them by their address; a fn item's own
+                // type has none of these, which the call and the format check tell apart by the argument)
+                None => matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug"),
             },
             // (`&[T]`, `&mut [T]`, `&str` and `&mut str` default to empty ones)
             Ty::Ref(_, Ty::Slice(_) | Ty::Str) if tr == "Default" => true,
@@ -9481,8 +9489,8 @@ impl Program {
             // (and `&T: PartialEq` / `Eq`, as core's `impl<A: PartialEq<B>, B> PartialEq<&B> for &A`: `&f64` is no Eq,
             // `&dyn Fn()` no PartialEq. A reference to a type with parameters, or to `!`, as before)
             Ty::Ref(_, i) if matches!(tr, "PartialEq" | "Eq") && !self.has_param(*i) && *i != Ty::Never => self.implements(*i, tr),
-            // (raw pointers order and format by their address, and a thin one defaults to null)
-            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
+            // (raw pointers order, hash and format by their address, and a thin one defaults to null)
+            Ty::Ptr(_, p) if matches!(tr, "PartialOrd" | "Ord" | "Hash" | "Debug") || (tr == "Default" && !matches!(p, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) => true,
             Ty::Ptr(..) | Ty::Ref(..) => {
                 matches!(tr, "Copy" | "Clone" | "Sized" | "PartialEq" | "Eq")
             }
