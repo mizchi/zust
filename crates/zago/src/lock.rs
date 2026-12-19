@@ -34,7 +34,10 @@ pub fn read(path: &Path) -> Result<Lock, String> {
 }
 
 pub fn parse(text: &str) -> Result<Lock, String> {
-    let t = toml::parse(text)?;
+    parse_table(&toml::parse(text)?)
+}
+
+fn parse_table(t: &toml::Table) -> Result<Lock, String> {
     let version = match t.get("version") {
         Some(Value::Integer(v)) => *v,
         _ => 1,
@@ -95,12 +98,16 @@ impl Lock {
 /// package's `dependencies` sorted by name, version and source, and an entry naming the version where the lock has
 /// two of the name, and the source where it has two of the name and version. The rest of the text is kept
 pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<String, String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let heads: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim_end() == "[[package]]").collect();
+    let (table, sections) = toml::parse_with_array_tables(text, "package")?;
+    // The resolver's indices refer to the lock it read before building the graph.
+    let current = parse_table(&table)?;
+    if current.version != lock.version || current.packages != lock.packages {
+        return Err("Cargo.lock changed while resolving dependencies; rerun zago".into());
+    }
     // (version 1 keeps the root in `[root]` and the checksums in `[metadata]`, and names each entry's source;
     //  version 2 has no `version` key either, and is written as 3 is)
-    let v1 = lock.version < 2 && lines.iter().any(|l| matches!(l.trim_end(), "[root]" | "[metadata]"));
-    if v1 || heads.len() != lock.packages.len() {
+    let v1 = lock.version < 2 && text.lines().any(|line| matches!(line.trim(), "[root]" | "[metadata]"));
+    if v1 || sections.len() != lock.packages.len() {
         return Err("Cargo.lock is in the old format (version 1): run `cargo update` or `cargo generate-lockfile`".into());
     }
     let entry = |li: usize| {
@@ -115,26 +122,24 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
         }
     };
     let mut out = String::with_capacity(text.len() + 64);
-    for (b, &h) in heads.iter().enumerate() {
+    for (b, section) in sections.iter().enumerate() {
         if b == 0 {
-            out.extend(lines[..h].iter().copied());
+            out.push_str(&text[..section.start]);
         }
-        let end = heads.get(b + 1).copied().unwrap_or(lines.len());
+        let end = sections.get(b + 1).map_or(text.len(), |next| next.start);
         // (an edge the package lists already, in whatever form its entry has, is not added again)
         let listed = |t: usize| lock.packages[b].deps.iter().any(|x| lock.find(x) == Some(t));
         let mut new: Vec<String> = added.iter().filter(|a| a.0 == b && !listed(a.1)).map(|a| entry(a.1)).collect();
         if new.is_empty() {
-            out.extend(lines[h..end].iter().copied());
+            out.push_str(&text[section.start..end]);
             continue;
         }
-        // (the block's keys end at its first blank line)
-        let keys_end = (h + 1..end).find(|&i| lines[i].trim().is_empty()).unwrap_or(end);
+        let field = |name: &str| section.fields.iter().find(|(key, _)| key == name).map(|(_, range)| range);
+        let append = section.fields.last().map_or(section.header_end, |(_, range)| range.end);
         let mut entries: Vec<String> = vec![];
-        let (mut from, mut to) = (keys_end, keys_end);
-        if let Some(d) = (h + 1..keys_end).find(|&i| lines[i].starts_with("dependencies = [")) {
-            // (the entries as the parser read them, not the array's text, which may hold comments)
-            let close = (d..keys_end).find(|&i| without_comment(lines[i]).trim_end().ends_with(']'))
-                .ok_or("Cargo.lock: a `dependencies` array without its end")?;
+        let (mut from, mut to) = (append, append);
+        if let Some(dependencies) = field("dependencies") {
+            // Reuse the parsed entries while replacing the complete assignment.
             entries = lock.packages[b].deps.iter().map(|x| {
                 let mut e = x.name.clone();
                 if let Some(v) = &x.version {
@@ -145,9 +150,9 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
                 }
                 e
             }).collect();
-            (from, to) = (d, close + 1);
-        } else if let Some(r) = (h + 1..keys_end).find(|&i| lines[i].starts_with("replace = ")) {
-            (from, to) = (r, r);
+            (from, to) = (dependencies.start, dependencies.end);
+        } else if let Some(replace) = field("replace") {
+            (from, to) = (replace.start, replace.start);
         }
         new.retain(|n| !entries.contains(n));
         entries.extend(new);
@@ -157,7 +162,7 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
         };
         entries.sort_by_key(key);
         entries.dedup();
-        out.extend(lines[h..from].iter().copied());
+        out.push_str(&text[section.start..from]);
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -166,25 +171,12 @@ pub fn with_deps(text: &str, lock: &Lock, added: &[(usize, usize)]) -> Result<St
             out.push_str(&format!(" \"{e}\",\n"));
         }
         out.push_str("]\n");
-        out.extend(lines[to..end].iter().copied());
+        out.push_str(&text[to..end]);
     }
-    if heads.is_empty() {
+    if sections.is_empty() {
         out.push_str(text);
     }
     Ok(out)
-}
-
-/// A line of TOML without its comment: from a `#` outside a string (a git source has one in its string)
-fn without_comment(line: &str) -> &str {
-    let mut quoted = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '#' if !quoted => return &line[..i],
-            _ => {}
-        }
-    }
-    line
 }
 
 pub fn cargo_home() -> PathBuf {
@@ -253,6 +245,39 @@ pub fn is_registry(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_deps_updates_formatted_lockfile_fields() {
+        for dependencies in [
+            "dependencies=[\"itoa\"]",
+            "  dependencies = ['itoa'] # retained entries",
+            "\n\"\\u0064ependencies\" = [\n 'itoa',\n\n] # multiline values",
+        ] {
+            let input = format!(
+                "version = 4\n\n  [[ package ]] # package table\nname = \"app\"\nversion = \"0.1.0\"\n{dependencies}\n\n\
+                 [package.details]\ndependencies = [\"other\"]\n\n\
+                 [[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\n\n\
+                 [[package]]\nname = \"memchr\"\nversion = \"2.0.0\"\n"
+            );
+            let lock = parse(&input).unwrap();
+            let updated = with_deps(&input, &lock, &[(0, 2)]).unwrap();
+            let tail = input.find("[package.details]").unwrap();
+            assert!(updated.ends_with(&input[tail..]), "{updated}");
+            let updated = parse(&updated).unwrap();
+            let deps: Vec<_> = updated.packages[0].deps.iter().map(|entry| entry.name.as_str()).collect();
+            assert_eq!(deps, ["itoa", "memchr"]);
+        }
+    }
+
+    #[test]
+    fn with_deps_refuses_stale_package_indices() {
+        let input = "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                     [[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\n";
+        let lock = parse(input).unwrap();
+        let concurrent = input.replace("name = \"itoa\"", "name = \"memchr\"");
+        let error = with_deps(&concurrent, &lock, &[(0, 1)]).unwrap_err();
+        assert!(error.contains("Cargo.lock changed"), "{error}");
+    }
 
     #[test]
     fn lockfile() {

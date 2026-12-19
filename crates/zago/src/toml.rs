@@ -68,6 +68,25 @@ struct P<'a> {
 type R<T> = Result<T, String>;
 
 pub fn parse(text: &str) -> R<Table> {
+    parse_with_layout(text, None).map(|(table, _)| table)
+}
+
+pub(crate) struct ArrayTableSection {
+    pub start: usize,
+    pub header_end: usize,
+    pub fields: Vec<(String, std::ops::Range<usize>)>,
+}
+
+/// The source ranges of each selected array table and its own fields.
+pub(crate) fn parse_with_array_tables(text: &str, name: &str) -> R<(Table, Vec<ArrayTableSection>)> {
+    parse_with_layout(text, Some(name))
+}
+
+fn parse_with_layout(text: &str, table_name: Option<&str>) -> R<(Table, Vec<ArrayTableSection>)> {
+    let line_start = |at| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = |at| text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
+    let mut sections = Vec::<ArrayTableSection>::new();
+    let mut record_fields = false;
     let mut p = P { s: text.as_bytes(), i: 0, line: 1 };
     let mut root = Table::new();
     // (the table that `key = value` lines go into: a path from the root; an array of tables means its last element)
@@ -79,6 +98,7 @@ pub fn parse(text: &str) -> R<Table> {
         if p.i >= p.s.len() {
             break;
         }
+        let start = p.i;
         if p.peek() == Some(b'[') {
             let array = p.s.get(p.i + 1) == Some(&b'[');
             p.i += if array { 2 } else { 1 };
@@ -104,8 +124,14 @@ pub fn parse(text: &str) -> R<Table> {
                 defined.push(key.clone());
                 walk(&mut root, &key, p.line)?;
             }
+            record_fields = array && matches!(key.as_slice(), [name] if table_name == Some(name.as_str()));
             cur = key;
             p.end_of_line()?;
+            if record_fields {
+                sections.push(ArrayTableSection {
+                    start: line_start(start), header_end: line_end(p.i), fields: Vec::new(),
+                });
+            }
             continue;
         }
         let key = p.key()?;
@@ -117,8 +143,11 @@ pub fn parse(text: &str) -> R<Table> {
         let t = walk(&mut root, &cur, line)?;
         insert(t, &key, v, line)?;
         p.end_of_line()?;
+        if record_fields && let [name] = key.as_slice() {
+            sections.last_mut().unwrap().fields.push((name.clone(), line_start(start)..line_end(p.i)));
+        }
     }
-    Ok(root)
+    Ok((root, sections))
 }
 
 /// The table at `path` (made if missing). An array of tables on the way means its last element
