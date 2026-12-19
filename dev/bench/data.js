@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797668576772,
+  "lastUpdate": 1797668585270,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -551808,6 +551808,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/bf9e90b27165b8d2d9f9b088d04c270d245d0f42"
         },
         "date": 1797665845885,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "40b5e76cebaf210bd2289f4887a97cf167bdf3d3",
+          "message": "Report item-position compile_error at the macro token (#2127)\n\n* Report item-position compile_error at the macro token\n\n* Use existing literal macro evaluation for compile_error messages\n\n* Preserve expansion locations for qualified compile_error\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T16:55:20+09:00",
+          "tree_id": "bd1c2bfaef9cf78bbcabb54791a39734c9ea10db",
+          "url": "https://github.com/mizchi/zust/commit/40b5e76cebaf210bd2289f4887a97cf167bdf3d3"
+        },
+        "date": 1797668583848,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
