@@ -177,6 +177,7 @@ rand_chacha
 rand_core
 rayon
 rayon-core
+redox_syscall
 ref-cast
 regex
 regex-automata
