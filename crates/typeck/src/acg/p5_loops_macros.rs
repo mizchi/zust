@@ -2969,6 +2969,8 @@ impl Cx<'_> {
         let [address, data] = <[AsmOperand; 2]>::try_from(operands).ok().expect("x86 transfer operands");
         let address: &Expr = self.keep_expr(address.value);
         let data: &Expr = self.keep_expr(data.value);
+        // In a memory load, the output place appears before the input and is evaluated first.
+        let early_output = if matches!(transfer, X86Transfer::Load) { Some(self.asm_output_place(data)?) } else { None };
         let (value, ty) = self.expr(address, None)?;
         if ty == Ty::Never {
             return Ok((None, Ty::Never));
@@ -2988,7 +2990,10 @@ impl Cx<'_> {
         let symbol = format!("__exr_x86_asm_{name}{width}");
         let invalid_data = || err(expr_start(data), format!("inline assembly data must use a {width}-bit register"));
         if transfer.has_output() {
-            let output = self.asm_output_place(data)?;
+            let output = match early_output {
+                Some(place) => place,
+                None => self.asm_output_place(data)?,
+            };
             if !register(output.ty(), width) {
                 return invalid_data();
             }

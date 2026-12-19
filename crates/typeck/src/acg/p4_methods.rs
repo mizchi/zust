@@ -518,6 +518,7 @@ impl Cx<'_> {
             && let Some(&helper) = self.prog.index.get("__exr_array_each_ref")
         {
             self.bk_builtin_recv(mc, mc_recv, false, true);
+            self.index_owns = true;
             let (address, _, _) = self.indexable(mc_recv)?;
             let receiver = (address, Ty::Ref(false, intern(rt)));
             return self.call_fn(helper, Some(receiver), &[], None, expected, SP).map(Some);

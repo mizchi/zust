@@ -3506,6 +3506,7 @@ fn collect_defs(
             let ge = close[i + 3];
             let name = String::from_utf8_lossy(tk(i + 2)).into_owned();
             let (edition, external, dependency) = origin_at(toks[i].1);
+            let appended = toks[i].1 > dependencies_from;
             let body_start = toks[i + 3].2;
             let (deny_macro, deny_rules) = lint_scopes.as_ref().filter(|_| !external && dependency.is_none())
                 .map_or((false, false), |scopes| unused::Scope::denied(scopes, i));
@@ -3513,7 +3514,7 @@ fn collect_defs(
             // (a dependency's macro is reported at its calls, as rustc reports an external macro)
             let site = site_at.filter(|_| !external).map(|site_at| std::rc::Rc::new(site_at(toks[i + 3].2, toks[ge].1)));
             // (a dependency's, after the marker: read when a call asks for it)
-            let rules = if toks[i].1 > dependencies_from && !deny_macro && !deny_rules {
+            let rules = if appended && !deny_macro && !deny_rules {
                 Rules::later(&text[body_start..toks[ge].1], edition, external, site)
             } else {
                 let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
@@ -3558,12 +3559,13 @@ fn collect_defs(
                 usage.add(rules.get(), &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
-            if (dependency.is_some() || external) && local.names.contains_key(&name)
+            let dependency_definition = dependency.is_some() || external && appended;
+            if dependency_definition && local.names.contains_key(&name)
                 && !local.dependency_collisions.contains(&name)
             {
                 local.dependency_collisions.push(name.clone());
             }
-            if dependency.is_none() && !external {
+            if !dependency_definition {
                 // Cache the surrounding group for consecutive definitions in the same scope.
                 if (depth[i] != scope.0 || i >= scope.1) && depth[i] != 0 {
                     let end = (0..i).rev().map(|open| close[open]).find(|&end| end != usize::MAX && end > i).unwrap_or(toks.len());

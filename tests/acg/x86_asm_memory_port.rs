@@ -34,6 +34,18 @@ mod x86 {
         }
         assert_eq!(wide, 0x0123456789abcdef);
         assert_eq!(actual, 0x0123456789abcdef);
+
+        let (first, second) = (17u8, 34u8);
+        let output_index = std::cell::Cell::new(1usize);
+        let mut result = [0u8; 2];
+        unsafe {
+            asm!(
+                "mov {}, [{}]",
+                out(reg_byte) result[{ output_index.set(0); output_index.get() }],
+                in(reg) if output_index.get() == 0 { &first as *const u8 } else { &second as *const u8 },
+            );
+        }
+        assert_eq!(result, [17, 0]);
     }
 }
 

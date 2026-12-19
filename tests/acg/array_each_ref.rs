@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 fn names<const N: usize>(values: &[String; N]) -> [&String; N] {
     values.each_ref()
 }
@@ -14,4 +16,15 @@ fn main() {
     let empty: [String; 0] = [];
     let borrowed: [&String; 0] = empty.each_ref();
     assert!(borrowed.is_empty());
+
+    struct CountDrop<'a>(&'a Cell<usize>);
+    impl Drop for CountDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let drops = Cell::new(0);
+    let _ = [CountDrop(&drops)].each_ref();
+    assert_eq!(drops.get(), 1);
 }
