@@ -2164,6 +2164,23 @@ impl Cx<'_> {
     pub(crate) fn if_(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(cond, then_branch, else_branch) = e else { unreachable!() };
         let expected = self.future_branch_expected(e, expected);
+        // The opaque result's async wrapper is built after the conditional has
+        // selected a concrete future. Inference may leave that branch type open.
+        let infer_future = self.user_code && expected == Some(self.ret)
+            && matches!(self.ret, Ty::Struct(id) if self.prog.is_async_fut(id));
+        let expected = if infer_future { None } else { expected };
+        if expected.is_none_or(|ty| matches!(ty, Ty::Struct(sid) if self.prog.is_closure(self.prog.base_of(sid))))
+            && let Some(Stmt::Expr(then, false)) = then_branch.stmts.last()
+            && let Some(otherwise) = else_branch.as_deref()
+            && let otherwise = super::borrowck::value_tail(otherwise)
+            && [then, otherwise].iter().any(|e| matches!(strip_paren(e), Expr::Closure(..) | Expr::Path(..)))
+            && let Some(pointer) = self.closures_lub(&[then, otherwise])
+        {
+            self.lub_fnptr += 1;
+            let result = self.if_(e, Some(pointer));
+            self.lub_fnptr -= 1;
+            return result;
+        }
         // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
         // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
         if let Expr::Binary(op, ..) = &**cond {
@@ -2305,7 +2322,10 @@ impl Cx<'_> {
                 if !(super::borrowck::hint_holed(&hint) && !super::borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
                 }
-                self.expr(e, result_ty.or(expected))?
+                let expected = result_ty.or(expected).filter(|&ty| {
+                    !infer_future || !matches!(ty, Ty::Struct(id) if self.prog.is_async_fut(id))
+                });
+                self.expr(e, expected)?
             }
             None => (None, Ty::Unit),
         };
