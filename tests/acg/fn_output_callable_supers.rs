@@ -117,6 +117,46 @@ impl Button {
     }
 }
 
+// (`Self::Output` of an impl for a parameter with a Fn bound is the impl's own type, not the bound's result: syn's
+// `impl<F, T> Parser for F where F: FnOnce(ParseStream) -> Result<T> { type Output = T; .. }`)
+pub struct Buffer(u8);
+pub trait Parse: Sized {
+    fn parse(input: &Buffer) -> Result<Self, String>;
+}
+pub trait Parser: Sized {
+    type Output;
+    fn parse2(self, input: u8) -> Result<Self::Output, String>;
+    fn parse_scoped(self, input: u8) -> Result<Self::Output, String> {
+        self.parse2(input)
+    }
+}
+impl<F, T> Parser for F
+where
+    F: FnOnce(&Buffer) -> Result<T, String>,
+{
+    type Output = T;
+    fn parse2(self, input: u8) -> Result<T, String> {
+        self(&Buffer(input))
+    }
+    fn parse_scoped(self, input: u8) -> Result<Self::Output, String> {
+        let node = self(&Buffer(input + 1))?;
+        Ok(node)
+    }
+}
+fn parse_with<F: Parser>(f: F, input: u8) -> Result<F::Output, String> {
+    f.parse_scoped(input)
+}
+#[derive(Debug)]
+pub struct Lit(u8);
+impl Parse for Lit {
+    fn parse(input: &Buffer) -> Result<Self, String> {
+        Ok(Lit(input.0 * 2))
+    }
+}
+fn parse_args<T: Parse>(input: u8) -> Result<T, String> {
+    parse_with(T::parse, input)
+}
+
 fn main() {
     let x: i32 = wait(|| 5);
     println!("{} {} {}", x, wait_where(|| 6u16), apply(triple) + apply(|x| x + 1));
@@ -158,4 +198,6 @@ fn main() {
     let m: Mutex<Box<dyn FnMut() -> i32 + Send>> = Mutex::new(Box::new(|| 9));
     let r: RwLock<Box<dyn Fn(u8) -> u8>> = RwLock::new(Box::new(|x| x + 1));
     println!("{} {} {} {}", b.click(3), doubled, (m.lock().unwrap())(), (r.read().unwrap())(4));
+    let lit: Result<Lit, String> = parse_args(3);
+    println!("{:?} {:?}", lit.map(|l| l.0), parse_with(|b: &Buffer| -> Result<u16, String> { Ok(b.0 as u16 * 100) }, 4));
 }

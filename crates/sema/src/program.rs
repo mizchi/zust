@@ -6125,14 +6125,16 @@ impl Program {
                     ss
                 } else {
                     let mut c = ss.clone();
+                    if !own.is_empty() && let Some(st) = ss.self_ty.as_ref().or(ss.trait_of.is_some().then_some(&trait_self)) {
+                        c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
+                        c.ret = own_assoc_syn(&c.ret, st, &own, 0);
+                    }
+                    // (after the impl's own types: `Self::Output` of `impl<F, T> Parser for F where F: FnOnce(..) ->
+                    // Result<T> { type Output = T; .. }` is the impl's T, not the Fn bound's result, syn's)
                     if fn_outputs {
                         for ty in c.params.iter_mut().chain([&mut c.ret]) {
                             fn_bound_outputs(ty, &ss.generics, 0);
                         }
-                    }
-                    if !own.is_empty() && let Some(st) = ss.self_ty.as_ref().or(ss.trait_of.is_some().then_some(&trait_self)) {
-                        c.params = c.params.iter().map(|t| own_assoc_syn(t, st, &own, 0)).collect();
-                        c.ret = own_assoc_syn(&c.ret, st, &own, 0);
                     }
                     if bound_projections {
                         for ty in c.params.iter_mut().chain([&mut c.ret]).chain(&mut c.self_ty) {
