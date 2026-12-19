@@ -3960,6 +3960,44 @@ pub fn self_of(name: &str, generics: &[String]) -> TySyn {
 const NUM_OPS: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "Sum", "Product"];
 /// The type arguments written between a path's `<` and `>` (inner), split at the commas outside brackets, its
 /// lifetimes and associated type bindings left out: `&'a isize, u8, Item = u8` gives `&'a isize` and `u8`
+/// text with each of params, a word not after `::`, replaced by its argument; one an associated type is read of
+/// (`T::V`) in angle brackets where it is more than a path (`< Vec < u8 > >::V`)
+fn subst_param_text(text: &str, params: &[String], args: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut word = None;
+    let mut flush = |out: &mut String, st: usize, end: usize| {
+        let w = &text[st..end];
+        let after_path = text[..st].trim_end().ends_with("::") || text[..st].ends_with('\'');
+        match params.iter().position(|p| p == w) {
+            Some(k) if !after_path => {
+                let arg = args[k].trim();
+                if text[end..].trim_start().starts_with("::") && !arg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b':') {
+                    out.push_str("< ");
+                    out.push_str(arg);
+                    out.push_str(" >");
+                } else {
+                    out.push_str(arg);
+                }
+            }
+            _ => out.push_str(w),
+        }
+    };
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() || c == '_' {
+            word.get_or_insert(i);
+            continue;
+        }
+        if let Some(st) = word.take() {
+            flush(&mut out, st, i);
+        }
+        out.push(c);
+    }
+    if let Some(st) = word {
+        flush(&mut out, st, text.len());
+    }
+    out
+}
+
 pub fn written_type_args(inner: &str) -> Vec<&str> {
     let (mut parts, mut depth, mut st, mut prev) = (vec![], 0i32, 0usize, b' ');
     for (k, &c) in inner.as_bytes().iter().enumerate() {
@@ -21750,6 +21788,26 @@ impl Program {
     /// its argument closures are inferred, as an `Fn(u8) -> u8`
     pub fn callable_super_bound(&self, bound: &str) -> Option<&str> {
         self.tdb.callable_super(bound.trim(), |tr| self.trait_ngen.get(tr).is_some_and(|&n| n > 1))
+    }
+
+    /// callable_super_bound, and for a bound that gives its trait's own parameters (`Cb<u8>` of `trait Cb<T>: Fn(T)
+    /// -> T {}`) the trait's Fn supertrait with the bound's arguments in their place (`Fn(u8) -> u8`; `T::V` of
+    /// `trait Callback<T: Foo>: Fn(&T, &T::V)` through `Callback<A>` is `A::V`)
+    pub fn callable_super_text(&self, bound: &str) -> Option<std::borrow::Cow<'_, str>> {
+        let bound = bound.trim();
+        if !bound.contains('<') {
+            return self.callable_super_bound(bound).map(std::borrow::Cow::Borrowed);
+        }
+        // (an object's auto traits are not its trait's: `Cb<u8> + Send`)
+        let (name, rest) = crate::types::dyn_autos(bound).0.split_once('<')?;
+        let name = name.trim();
+        let params = self.trait_params.get(name)?;
+        let args = written_type_args(rest.trim_end().strip_suffix('>')?);
+        if args.len() != params.len() {
+            return None;
+        }
+        let written = self.tdb.callable_super(name, |tr| tr != name && self.trait_ngen.get(tr).is_some_and(|&n| n > 1))?;
+        Some(std::borrow::Cow::Owned(subst_param_text(written, params, &args)))
     }
 
     /// The parameters and result of a value of type t called: a fn pointer's, a closure's (a struct's instance), and

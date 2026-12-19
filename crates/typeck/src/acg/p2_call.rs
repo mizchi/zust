@@ -10888,6 +10888,47 @@ impl Cx<'_> {
         direct
     }
 
+    /// The callee's type parameters a closure argument decides where its parameter is a trait object of a Fn trait
+    /// over them (`Box<dyn Fn(T) -> T>`, `&dyn Fn(T)`, or a program's trait whose supertrait is one): the closure's
+    /// parameters and result, as inference typed them, are that Fn bound's
+    #[cold]
+    #[inline(never)]
+    fn args_from_fn_objects(&self, params: &[Ty], args: &[&Expr], sol: &mut Vec<Option<Ty>>) {
+        for (a, &pt) in args.iter().zip(params) {
+            let (object, boxed) = match pt {
+                Ty::Ref(_, Ty::Dyn(object)) => (*object, false),
+                Ty::Box(Ty::Dyn(object)) => (*object, true),
+                _ => continue,
+            };
+            if !self.prog.has_param(pt) {
+                continue;
+            }
+            let closure = match strip_paren(a) {
+                Expr::Ref(_, x) if !boxed => strip_paren(x),
+                Expr::Call(_, inner) if boxed && is_box_new(a) && inner.len() == 1 => strip_paren(&inner[0]),
+                _ => continue,
+            };
+            let Expr::Closure(_, inputs, ..) = closure else { continue };
+            // (its parameters' types and its result's as inference gave them, as for a closure coerced to a fn pointer)
+            let mut cps: Vec<Option<Ty>> = inputs.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
+            cps.push(self.peek(closure));
+            let principal = crate::types::dyn_autos(object).0;
+            let bound = crate::ast_summary::parse_fn_bound(principal)
+                .or_else(|| self.prog.callable_super_text(principal).and_then(|b| crate::ast_summary::parse_fn_bound(&b)));
+            let Some((_, ps, r)) = bound else { continue };
+            if ps.len() + 1 != cps.len() {
+                continue;
+            }
+            let Some(tys) = ps.iter().chain([&r]).map(|t| self.prog.resolve_g(t, &[]).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+            let mut known = sol.clone();
+            if tys.iter().zip(&cps).all(|(&p, q)| {
+                q.is_none_or(|q| self.prog.has_param(q) || has_hole(self.prog, q) || self.prog.match_ty(p, q, &mut known))
+            }) {
+                *sol = known;
+            }
+        }
+    }
+
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
         expressions: Option<(&[&Expr], usize, u64)>,
@@ -13348,6 +13389,14 @@ impl Cx<'_> {
                     sol = known;
                 }
             }
+        }
+        // (a closure coerced to a trait object of a Fn trait over the callee's parameters, which is lowered by their
+        // names: `mk(Box::new(|x: i64| x - 1))` of `fn mk<T>(f: Box<dyn Fn(T) -> T>)`. Its signature is that Fn
+        // bound's, as rustc deduces them)
+        if sol.iter().any(Option::is_none)
+            && sig0.params[skip..].iter().any(|&t| matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) && self.prog.has_param(t))
+        {
+            self.args_from_fn_objects(&sig0.params[skip..], args, &mut sol);
         }
         // A result type can determine the element type of an array of unsuffixed
         // literals or the target of an `into()` through a result trait argument.

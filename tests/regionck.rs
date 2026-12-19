@@ -24834,3 +24834,56 @@ fn part236_fn_outputs_and_callable_supertraits() {
         ("fn feed(s: &mut dyn FnMut(i32)) { s(1); s(2) }\nfn boxed(mut b: Box<dyn FnMut() -> i32>) -> i32 { b() + b() }\nfn each(fs: &mut Vec<Box<dyn FnMut() -> i32>>) -> i32 { let mut n = 0; for f in fs.iter_mut() { n += f(); } n }\nstruct H<'a> { f: &'a mut dyn FnMut(u8) -> u8 }\nimpl H<'_> { fn run(&mut self) -> u8 { (self.f)(2) } }\n", None, None),
     ]);
 }
+
+#[test]
+fn part237_generic_callable_supertraits_and_fn_objects() {
+    // (a program's generic trait whose supertrait is `Fn(T) -> T` / `FnMut(T)`, generic parameters taken from closures
+    // behind `&dyn Fn` / `Box<dyn Fn>` and generic fields, and `From::from` of a value of the wanted type, each as
+    // rustc 1.97 in both editions)
+    part118_cases(&[
+        // (c1–c4: a call through the object of a program's generic trait whose supertrait is a Fn trait of its
+        // parameter, `dyn Cb<u8>` (with auto traits too) and a parameter bounded by `Cb<u32>`, is checked against the
+        // bound with the trait's arguments put in: its argument types, its arity, its result; c9: `FnMut(T)` behind a
+        // `&` is E0596; c5–c7, c10: the same calls accepted)
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(\"a\") }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(1, 2) }\n", Some((3, "expected 1 arguments, found 2")), Some((3, "expected 1 arguments, found 2"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run<C: Cb<u32>>(c: C) -> String { c(5) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &(dyn Cb<u8> + Send)) -> u16 { c(1) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("trait Sink<T>: FnMut(T) {}\nimpl<T, F: FnMut(T)> Sink<T> for F {}\nfn feed(s: &dyn Sink<i32>) { s(1) }\n", Some((3, "cannot borrow `*s` as mutable")), Some((3, "cannot borrow `*s` as mutable"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &dyn Cb<u8>) -> u8 { c(1) }\n", None, None),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run(c: &(dyn Cb<u8> + Send + Sync)) -> u8 { c(1) + 1 }\n", None, None),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn run<C: Cb<u32>>(c: C) -> u32 { c(5) + 1 }\n", None, None),
+        ("trait Sink<T>: FnMut(T) {}\nimpl<T, F: FnMut(T)> Sink<T> for F {}\nfn feed(s: &mut dyn Sink<i32>) { s(1) }\n", None, None),
+        // (h1–h3: a generic struct's `Box<dyn Fn(T) -> T>` field (or `Box<dyn Cb<T>>`) takes `T` from the closure
+        // boxed into it, so a call of the field is checked against `i64`; h4: accepted)
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: u8 = (h.f)(3);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y = (h.f)(3u8);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nstruct H<T> { f: Box<dyn Cb<T>> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: u8 = (h.f)(3);\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("struct H<T> { f: Box<dyn Fn(T) -> T> }\nfn run() {\n    let h = H { f: Box::new(|x: i64| x - 1) };\n    let _y: i64 = (h.f)(3);\n}\n", None, None),
+        // (w1: `From::from` of the call of an `FnOnce() -> T` parameter is `T` itself where the result is `T` (or
+        // `F::Output`), so the caller's `String` asks the closure for one; w2, w3: accepted, `()` and `u8`; w4, w5: the
+        // same with `T` inferred from the closure, `&str` accepted and its `u8` mismatched)
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { From::from(f()) }\nfn run() { let _x: String = wait(|| 5u8); }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> F::Output { From::from(f()) }\nfn run() { wait(|| ()); }\n", None, None),
+        ("fn wait<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> u8 { wait(|| 5u8) }\n", None, None),
+        ("fn made<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> usize { made(|| \"seven\").len() }\n", None, None),
+        ("fn made<T, F: FnOnce() -> T>(f: F) -> T { From::from(f()) }\nfn run() -> u8 { made(|| \"seven\") }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (b1–b4: a generic fn's `&dyn Fn(T) -> T` / `Box<dyn Fn(T) -> T>` parameter takes `T` from the closure passed
+        // to it, so the rest of the call and the returned object are checked against it, directly and through `Cb<T>`;
+        // b5–b14: accepted, and where the result does not name `T` (rustc infers it from the closure all the same))
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _y: bool = g(3);\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Cb<T>: Fn(T) -> T {}\nimpl<T, F: Fn(T) -> T> Cb<T> for F {}\nfn mk<T>(f: Box<dyn Cb<T>>) -> Box<dyn Cb<T>> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _y: u8 = g(3);\n}\n", Some((6, "mismatched types")), Some((6, "mismatched types"))),
+        ("fn first<T>(f: &dyn Fn(T) -> T, x: T) -> T { f(x) }\nfn run() -> u8 { first(&|x: u8| x / 2, \"a\") }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("fn pass<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() -> usize {\n    let p = pass(Box::new(|s: String| s + \"!\"));\n    p(\"a\").len()\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("fn first<T>(f: &dyn Fn(T) -> T, x: T) -> T { f(x) }\nfn run() -> u8 { first(&|x: u8| x / 2, 9) }\n", None, None),
+        ("fn pass<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() -> usize {\n    let p = pass(Box::new(|s: String| s + \"!\"));\n    p(String::new()).len()\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let y = g(3);\n    println!(\"{}\", y);\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> Box<dyn Fn(T) -> T> { f }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    println!(\"{}\", g(3));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> T { f(todo!()) }\nfn run() {\n    let g = mk(Box::new(|x: i64| x - 1));\n    let _ = g;\n}\n", None, None),
+        ("fn mk<T>(f: &dyn Fn(T) -> T) -> u8 { 0 }\nfn run() {\n    let g = mk(&|x: i64| x - 1);\n    println!(\"{}\", g);\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> u8 { let _ = f; 0 }\nfn run() {\n    let b: Box<dyn Fn(i64) -> i64> = Box::new(|x: i64| x - 1);\n    println!(\"{}\", mk(b));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T) -> T>) -> u8 { let _ = f; 0 }\nfn run() {\n    println!(\"{}\", mk(Box::new(|x: i64| x - 1)));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn(T)>) -> u8 { let _ = f; 0 }\nfn run() {\n    println!(\"{}\", mk(Box::new(|x: i64| {let _ = x;})));\n}\n", None, None),
+        ("fn mk<T>(f: Box<dyn Fn() -> T>) -> T { f() }\nfn run() {\n    println!(\"{}\", mk(Box::new(|| 4i64)));\n}\n", None, None),
+    ]);
+}

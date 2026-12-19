@@ -157,6 +157,10 @@ pub struct Solver<'p> {
     /// variable and where its arguments' variables start in adt_args and how many, so the object it is given decides
     /// them (dyn_args_unify)
     pub dyn_args: Vec<(u32, u32, u32)>,
+    /// a field's or callee's `dyn Fn(T) -> T` (or a trait object whose trait has a Fn supertrait) with type parameters
+    /// in its signature: the object's variable, where its parameters' and result's variables start in adt_args and how
+    /// many parameters, so a closure coerced to it decides them (`H { f: Box::new(|x: i64| x - 1) }`, dyn_fn_unify)
+    dyn_fn_args: Vec<(u32, u32, u32)>,
     /// The enclosing type parameters used by an object's associated type bindings.
     dyn_object_params: Vec<(u32, &'static str, Vec<(u8, u32)>)>,
     /// the callee's type parameters a turbofish gives (index, variable), for the next apply_self (`tr::<u16>()`)
@@ -229,6 +233,7 @@ impl<'p> Solver<'p> {
             bound_hints: vec![],
             dyn_hints: vec![],
             dyn_args: vec![],
+            dyn_fn_args: vec![],
             dyn_object_params: vec![],
             pre_pv: vec![],
             unsize_later: vec![],
@@ -1038,6 +1043,9 @@ impl<'p> Solver<'p> {
                 } else {
                     (b, a)
                 };
+                if matches!(t, Ty::Dyn(_)) && !self.dyn_fn_args.is_empty() && self.dyn_fn_unify(ka, st, n) {
+                    return;
+                }
                 if let Some((ps, r)) = self.closure_sig(t) {
                     if ps.len() == n as usize {
                         // `dyn Fn` とは同じ型ではない (強制変換されるだけ) ので要素だけ単一化する
@@ -1076,7 +1084,7 @@ impl<'p> Solver<'p> {
                     let (_, ps, r) = bounds
                         .iter()
                         .find_map(|b| crate::ast_summary::parse_fn_bound(b))
-                        .or_else(|| bounds.iter().find_map(|b| self.prog.callable_super_bound(b)).and_then(crate::ast_summary::parse_fn_bound))?;
+                        .or_else(|| bounds.iter().find_map(|b| self.prog.callable_super_text(b)).and_then(|b| crate::ast_summary::parse_fn_bound(&b)))?;
                     return self.bound_sig(&ps, &r);
                 };
                 let args = &self.prog.structs[sid as usize].args;
@@ -1089,7 +1097,7 @@ impl<'p> Solver<'p> {
             Ty::Dyn(s) => {
                 // (`dyn Op` of `trait Op: Fn(i64) -> i64 {}` too: a closure coerced to one takes an i64)
                 let object = crate::types::dyn_autos(s).0;
-                let (_, ps, r) = crate::ast_summary::parse_fn_bound(object).or_else(|| self.prog.callable_super_bound(object).and_then(crate::ast_summary::parse_fn_bound))?;
+                let (_, ps, r) = crate::ast_summary::parse_fn_bound(object).or_else(|| self.prog.callable_super_text(object).and_then(|b| crate::ast_summary::parse_fn_bound(&b)))?;
                 self.bound_sig(&ps, &r)
             }
             _ => None,
@@ -1121,6 +1129,20 @@ impl<'p> Solver<'p> {
                     return Some((vs[..n].to_vec(), vs[n]));
                 }
                 Some(Shape::Known(mut t)) => {
+                    // (a field's `dyn Fn(T) -> T` of an instance whose T is a variable (dyn_fn_args): those variables,
+                    // `(h.f)(y)` of `H { f: Box::new(|x: i64| x - 1) }` makes y an i64)
+                    if matches!(t, Ty::Dyn(_)) && !self.dyn_fn_args.is_empty()
+                        && let Some((st, k)) = (0..self.dyn_fn_args.len()).find_map(|i| {
+                            let (o, st, k) = self.dyn_fn_args[i];
+                            (self.find(o) == r).then_some((st, k))
+                        })
+                    {
+                        if k as usize != n {
+                            return None;
+                        }
+                        let vs = self.adt_args[st as usize..=(st + k) as usize].to_vec();
+                        return Some((vs[..n].to_vec(), vs[n]));
+                    }
                     // Follow the same built-in pointer dereferences as a value call.
                     for _ in 0..16 {
                         t = match t {
@@ -1896,14 +1918,14 @@ impl<'p> Solver<'p> {
         for (g, (_, bounds)) in generics.iter().enumerate() {
             // (a bound of a program's trait with a callable supertrait is one too: `C: Callback` of `trait Callback:
             // Fn(i64) -> i64 {}` makes `|x| x + k` take an i64, and k with it)
-            let implied = if bounds.iter().any(|b| b.starts_with("Fn")) { None } else { bounds.iter().find_map(|b| prog.callable_super_bound(b)) };
+            let implied = if bounds.iter().any(|b| b.starts_with("Fn")) { None } else { bounds.iter().find_map(|b| prog.callable_super_text(b)) };
             if implied.is_none() && !bounds.iter().any(|b| b.starts_with("Fn")) {
                 if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
                     self.unify_async_fn_bound(generics, self_ty, pv, g);
                 }
                 continue;
             }
-            let Some((_, ps, r)) = implied.map_or_else(|| bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)), crate::ast_summary::parse_fn_bound) else {
+            let Some((_, ps, r)) = implied.map_or_else(|| bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)), |b| crate::ast_summary::parse_fn_bound(&b)) else {
                 continue;
             };
             let Some((cps, cr)) = pv.get(g).copied().flatten().and_then(|v| self.callable(v, ps.len())) else {
@@ -2890,6 +2912,17 @@ impl<'p> Solver<'p> {
             let params = indices.into_iter().map(|i| (i, self.known_g(Ty::Param(i), pv))).collect();
             self.dyn_object_params.push((v, s, params));
         }
+        // (`dyn Fn(T) -> T`, or `dyn Cb<T>` of `trait Cb<T>: Fn(T) -> T`: the variables of its signature (dyn_fn_args))
+        let sig = crate::ast_summary::parse_fn_bound(principal)
+            .or_else(|| self.prog.callable_super_text(principal).and_then(|b| crate::ast_summary::parse_fn_bound(&b)));
+        if let Some((_, ps, r)) = sig
+            && let Some(tys) = ps.iter().chain([&r]).map(|a| self.prog.resolve_g(a, &[]).ok()).collect::<Option<Vec<Ty>>>()
+        {
+            let vars: Vec<u32> = tys.into_iter().map(|t| self.known_g(t, pv)).collect();
+            let st = self.adt_args.len() as u32;
+            self.adt_args.extend(&vars);
+            self.dyn_fn_args.push((v, st, ps.len() as u32));
+        }
         let Some((_, args)) = crate::ast_summary::bound_args(principal) else { return };
         if args.is_empty() {
             return;
@@ -2899,6 +2932,28 @@ impl<'p> Solver<'p> {
         let st = self.adt_args.len() as u32;
         self.adt_args.extend(&vars);
         self.dyn_args.push((v, st, vars.len() as u32));
+    }
+
+    /// A closure (its signature's variables from `st`, `n` parameters) coerced to a trait object of dyn_fn_args: the
+    /// closure's parameters and result are the object's signature's, so its annotations decide the type parameters
+    /// there. Whether the object is one of those
+    #[cold]
+    #[inline(never)]
+    fn dyn_fn_unify(&mut self, object: u32, st: u32, n: u32) -> bool {
+        let r = self.find(object);
+        let Some((ost, on)) = (0..self.dyn_fn_args.len()).find_map(|i| {
+            let (o, ost, on) = self.dyn_fn_args[i];
+            (self.find(o) == r).then_some((ost, on))
+        }) else {
+            return false;
+        };
+        if on == n {
+            for i in 0..=n {
+                let (p, q) = (self.adt_args[(st + i) as usize], self.adt_args[(ost + i) as usize]);
+                self.unify(p, q);
+            }
+        }
+        true
     }
 
     /// Two trait objects of one trait, one a callee's with its type parameters in the trait's arguments (dyn_args):

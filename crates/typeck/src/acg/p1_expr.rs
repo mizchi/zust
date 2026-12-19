@@ -7005,14 +7005,11 @@ impl Cx<'_> {
         crate::ast_summary::parse_fn_bound(s).is_some() || self.dyn_callable_super(crate::types::dyn_autos(s).0).is_some()
     }
 
-    /// The `Fn(..)` / `FnMut(..)` supertrait the object's trait writes, or one of its supertraits does, where none of
-    /// them has parameters of its own that it could name (`dyn Callback` of `trait Callback: Fn(u8) -> u8 {}`)
-    pub(crate) fn dyn_callable_super(&self, object: &str) -> Option<&str> {
-        let base = dyn_base(object);
-        if base.len() != object.trim().len() {
-            return None;
-        }
-        self.prog.callable_super_bound(base)
+    /// The `Fn(..)` / `FnMut(..)` supertrait the object's trait writes, or one of its supertraits does
+    /// (`dyn Callback` of `trait Callback: Fn(u8) -> u8 {}`), with the object's arguments for its trait's parameters
+    /// (`dyn Cb<u8>` of `trait Cb<T>: Fn(T) -> T {}`: `Fn(u8) -> u8`, Program::callable_super_text)
+    pub(crate) fn dyn_callable_super(&self, object: &str) -> Option<std::borrow::Cow<'_, str>> {
+        self.prog.callable_super_text(object)
     }
 
     /// A call through a trait object to a method of an impl for the object (`impl dyn Tr`, `impl X for dyn Tr`, or a
@@ -8220,7 +8217,7 @@ impl Cx<'_> {
 
     pub(crate) fn dyn_fn_sig(&self, s: &str) -> R<(Vec<Ty>, Ty)> {
         let s = crate::types::dyn_autos(s).0;
-        let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s).or_else(|| self.dyn_callable_super(s).and_then(crate::ast_summary::parse_fn_bound)) else {
+        let Some((_, ps, r)) = crate::ast_summary::parse_fn_bound(s).or_else(|| self.dyn_callable_super(s).and_then(|b| crate::ast_summary::parse_fn_bound(&b))) else {
             return Err(format!("`dyn {s}` is not a function type"));
         };
         let ps = ps.iter().map(|t| self.resolve_body_ty(t)).collect::<R<Vec<Ty>>>()?;
@@ -8333,7 +8330,7 @@ impl Cx<'_> {
         let fn_mut = match x {
             Ty::Dyn(s) => {
                 let object = crate::types::dyn_autos(s).0;
-                crate::ast_summary::parse_fn_bound(object).or_else(|| self.dyn_callable_super(object).and_then(crate::ast_summary::parse_fn_bound)).is_some_and(|b| b.0 == "FnMut")
+                crate::ast_summary::parse_fn_bound(object).or_else(|| self.dyn_callable_super(object).and_then(|b| crate::ast_summary::parse_fn_bound(&b))).is_some_and(|b| b.0 == "FnMut")
             }
             Ty::Struct(_) => self.bk.fnmut.contains(&x),
             _ => false,
@@ -8638,7 +8635,7 @@ impl Cx<'_> {
                     // supertrait is one (`C: Callback` of `trait Callback: Fn(u8) -> u8 {}`) is that one)
                     let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| {
                         bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.clone()))).or_else(|| {
-                            bs.iter().find_map(|b| self.prog.callable_super_bound(b)).and_then(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.to_string())))
+                            bs.iter().find_map(|b| self.prog.callable_super_text(b)).and_then(|b| crate::ast_summary::parse_fn_bound(&b).map(|(k, _, _)| (k, b.into_owned())))
                         })
                     });
                     if let (Some((kind, b)), true) = (bound, self.prog.is_placeholder(sid)) {
@@ -8819,7 +8816,7 @@ impl Cx<'_> {
                 // of it, through every reference, as a closure's call: `s: &dyn Sink` is behind a `&` (E0596))
                 let object = crate::types::dyn_autos(s).0;
                 let mutable = crate::ast_summary::parse_fn_bound(object)
-                    .or_else(|| self.dyn_callable_super(object).and_then(crate::ast_summary::parse_fn_bound))
+                    .or_else(|| self.dyn_callable_super(object).and_then(|b| crate::ast_summary::parse_fn_bound(&b)))
                     .is_some_and(|b| b.0 == "FnMut");
                 if mutable && is_place_expr(func) {
                     let mut ft = self.peek(func);
@@ -9687,6 +9684,11 @@ impl Cx<'_> {
             // (a type parameter's placeholder, `R: From<Cow<'a, str>>` (serde's borrow_cow_str): its bound's `from`,
             // `R::from(x)`, not one of an impl the argument's type picks)
             if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_some() {
+                // (x of that parameter already: std's `impl<T> From<T> for T`, the value itself, bound or not
+                // (`From::from(f())` with `F: FnOnce() -> T` in a fn returning `F::Output`))
+                if self.peek(arg) == Some(want) {
+                    return self.expr(arg, Some(want));
+                }
                 if let Some(g) = self.env.params.iter().find(|(_, t)| *t == want).map(|(g, _)| g.clone()) {
                     let mut gp = path_of(&g);
                     gp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
@@ -10138,6 +10140,14 @@ impl Cx<'_> {
                         // (or, with nothing expected here, the type inference gave the call from a later use: `let r =
                         // From::from(v); Ok(r)` in a fn returning `Result<Input, ()>` (untrusted's read_bytes, #316))
                         let target = expected.or_else(|| self.peek(c).filter(|&t| Some(t) != self.peek(x)));
+                        // (x of the type expected already: std's `impl<T> From<T> for T`, the only impl for the pair, the
+                        // value itself: `From::from(f())` of a generic fn whose F::Output is `()` or `&str` here; a struct's
+                        // above)
+                        if let Some(t) = expected.filter(|&t| self.peek(x) == Some(t) && !self.prog.has_param(t) && !has_hole(self.prog, t))
+                            && !self.prog.user_traits.contains("From")
+                        {
+                            return self.expr(x, Some(t));
+                        }
                         if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
                             if (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From") && self.peek(x) == Some(t) {
                                 return self.expr_with_fixed_type(x, t);
