@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797676598291,
+  "lastUpdate": 1797676606237,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -553292,6 +553292,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0172318c30373f4b093a278c6b66ad8325992e09"
         },
         "date": 1797674503483,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "626540750485dd5ec5828b6e9dbece0ffb72c63e",
+          "message": "zago: -p and --workspace, a new dependency the lock has a package for, and a note on doc tests (#2238)\n\n* zago: -p and --workspace, a new dependency the lock has a package for, and a note on doc tests\n\n- `-p` / `--package <name>[@<version>]` (repeatable, also `--package=` and `-p<name>`) selects the workspace\n  members a command works on, with the features they turn on; `--workspace` (`--all`) selects every member. A\n  name no member has is cargo's error, and one only a dependency has says that zago builds members only.\n- A dependency added to a path package's manifest that its lock entry does not list takes the newest locked\n  package that fits it, as cargo does offline, and Cargo.lock gets the edge in cargo's text (`lock::with_deps`).\n  `--locked` and `--frozen` make that an error, as in cargo. zust-analyzer loads the workspace the same way.\n- `zago test` says that it did not run the doc tests of a selected library whose docs have code blocks.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the review's findings on -p, the lock edges and the doc-test note\n\n- A new registry dependency named like a workspace member does not take that member: a path package is a\n  candidate for a path dependency only, so the lock still needs `cargo update` there.\n- `-p name@version` with a member's name and another version matches nothing, as in cargo.\n- `Lock::find` reads an entry without a source that a path package and a registry package both fit as the\n  path package, as cargo does, so a path edge zago writes is found again.\n- `with_deps` takes a package's entries as the parser read them (an array may hold comments), does not add an\n  edge the package lists in another form, and ends the last line before a new array. The temporary file has\n  the process id in its name.\n- The doc-test note counts the files of the library's own modules (`mod x;`, `#[path]`) from its root, not every\n  file beside it (a bin's), and `/** */` and `/*! */` comments too.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the doc-test note reads `~~~` and longer fences, and only top-level `mod x;`\n\n- A fence is three or more backticks or tildes, closed by the same character, as many or more, with nothing\n  after them (CommonMark), so `~~~rust` and a four-backtick block count.\n- A `mod x;` inside braces (`mod a { mod b; }`, whose file is `a/b.rs`) is not followed, so an unrelated\n  `b.rs` beside the root is not read as the library's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* zago: the doc-test note skips `mod x;` inside block comments\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx\n\n* Preserve formatted Cargo.lock dependency fields\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T10:25:22Z",
+          "tree_id": "dd9f99b3e04bcda129a373ba1d67c8f56d708895",
+          "url": "https://github.com/mizchi/zust/commit/626540750485dd5ec5828b6e9dbece0ffb72c63e"
+        },
+        "date": 1797676604885,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
