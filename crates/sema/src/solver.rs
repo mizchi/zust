@@ -1196,6 +1196,21 @@ impl<'p> Solver<'p> {
                 _ => {}
             }
         }
+        let closure = match self.shape[root as usize] {
+            Some(Shape::Clo(..)) => true,
+            Some(Shape::Adt(base, ..)) => self.prog.is_closure(base),
+            _ => false,
+        };
+        if closure && self.prog.tdb.projects_callable_output(tr, trait_args.len(), name)
+            && let Some((inputs, output)) = self.callable(var, trait_args.len())
+            && inputs.iter().zip(trait_args).all(|(&input, &arg)| self.fit_compat(FitBind::Var(input), FitBind::Ty(arg), 0))
+        {
+            for (input, &arg) in inputs.into_iter().zip(trait_args) {
+                let expected = self.known(arg);
+                self.unify(input, expected);
+            }
+            return Some(output);
+        }
         let mut params = Vec::new();
         let receiver = match self.shape[root as usize]? {
             Shape::Adt(base, start, len) => {
