@@ -1800,6 +1800,8 @@ pub struct Program {
     /// members (member_names) and its deep hash). A fn's cache key takes the parts of the names its text writes, so
     /// a field renamed changes the keys of the fns that name it only, and of none that move the struct whole
     pub member_parts: (Vec<u32>, FxMap<String, Vec<(u32, Key)>>),
+    /// Which fields of a nominal definition are written as references, with no outer type alias.
+    pub direct_ref_fields: FxMap<u32, u64>,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -4328,6 +4330,7 @@ impl Program {
             struct_item: vec![],
             adt_regions: FxMap::default(),
             member_parts: Default::default(),
+            direct_ref_fields: FxMap::default(),
         };
         // 0. Type aliases (before the types of struct fields)
         // (a struct / enum of the same name wins: the user's `struct Path` over the prelude's `type Path = str`)
@@ -4935,7 +4938,16 @@ impl Program {
                     }
                 }
                 if let Some(r) = &sm.adt_regions {
-                    p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new((**r).clone()));
+                    let id = sdefs.len() as u32;
+                    p.adt_regions.insert(id, std::sync::Arc::new((**r).clone()));
+                    if ii < user && r.lts.len() > 1 && let AdtShape::Struct(fields) = &shape {
+                        let mask = fields.iter().take(64).enumerate()
+                            .filter(|(_, (_, ty))| matches!(ty, TySyn::Ref(..)))
+                            .fold(0, |mask, (i, _)| mask | 1 << i);
+                        if mask != 0 {
+                            p.direct_ref_fields.insert(id, mask);
+                        }
+                    }
                 } else if ii >= user && crate::prelude::unrenamed(name) == "Iter" {
                     // The prelude's slice iterator uses a raw pointer. Its public type
                     // carries the slice borrow, so the element must outlive that region.
@@ -21330,7 +21342,7 @@ impl Program {
     }
 
     /// t names the type parameter i
-    pub(crate) fn names_param(&self, t: Ty, i: u8) -> bool {
+    pub fn names_param(&self, t: Ty, i: u8) -> bool {
         match t {
             Ty::Param(j) => j == i,
             Ty::Array(x, n) => n.checked_sub(CONST_LEN_BASE) == Some(i as _) || self.names_param(*x, i),
