@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797639094998,
+  "lastUpdate": 1797639102780,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -546243,6 +546243,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/80212a5d03e156b46b9c617a18340f9220be8e53"
         },
         "date": 1797637136129,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d1f4beebafde0a0f7da75622aa40cffed09937cb",
+          "message": "Keep a temporary receiver borrow out of eager map results (#2124)\n\n* Confine receiver borrows in eager mapping callbacks\n\n* Keep eager map filtering off unrelated calls",
+          "timestamp": "2026-12-19T08:34:27+09:00",
+          "tree_id": "492a14f94695436bc451864ffbbe2329483ab725",
+          "url": "https://github.com/mizchi/zust/commit/d1f4beebafde0a0f7da75622aa40cffed09937cb"
+        },
+        "date": 1797639101485,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
