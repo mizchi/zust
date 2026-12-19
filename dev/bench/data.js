@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797693442959,
+  "lastUpdate": 1797693451346,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -342160,6 +342160,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 411.707,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e7d6bd91b73cb120d5b6ed232485b3aa20b8086f",
+          "message": "tests/ui: cap glibc's malloc arenas for the test binaries under the 2 GiB limit (#2250)\n\nA test binary of many threads (run-pass box/unit/unique-send-2.rs spawns\n100) intermittently failed to spawn a thread with EAGAIN under\nbench/rust_ui.py's prlimit --as=2147483648: glibc gives the threads that\ncontend for malloc an arena each, up to 8 per core, each reserving 64 MiB\nof address space, so on a loaded 4-core machine the arenas alone can take\nthe 2 GiB. MALLOC_ARENA_MAX=4 bounds them to 256 MiB.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T14:57:36Z",
+          "tree_id": "71f4ed214f5c8b3a76bf5a3a9d232b8810806574",
+          "url": "https://github.com/mizchi/zust/commit/e7d6bd91b73cb120d5b6ed232485b3aa20b8086f"
+        },
+        "date": 1797693450249,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.431,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.259,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.024,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 55.102,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.435,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.759,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 11.888,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 598.476,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.645,
             "unit": "MiB"
           }
         ]
