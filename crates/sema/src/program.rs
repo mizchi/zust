@@ -26721,9 +26721,12 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
+        let resolved = self.fn_by_p_inner(p, self_sid);
+        // Relative paths (and crate-root paths in Rust 2015) can name a user's module or type.
         if let [prefix @ .., owner, method] = p.segs.as_slice()
             && matches!(method.name.as_str(), "min_value" | "max_value")
             && !owner.args && !method.args
+            && (p.global && self.edition >= 2018 || resolved.is_none())
         {
             let primitive = match prefix {
                 [] if !p.global && !self.struct_index.contains_key(&owner.name) => {
@@ -26734,13 +26737,13 @@ impl Program {
                 _ => None,
             };
             if let Some(primitive) = primitive
-                && Ty::prim(&primitive).is_some_and(|ty| ty.is_int())
+                && Ty::from_suffix(&primitive).is_some()
                 && let Some(&id) = self.index.get(&format!("__exr_{primitive}_{}", method.name))
             {
                 return Some(id);
             }
         }
-        if let Some(r) = self.fn_by_p_inner(p, self_sid) {
+        if let Some(r) = resolved {
             return Some(r);
         }
         // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
