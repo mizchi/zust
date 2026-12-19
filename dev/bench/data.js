@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797642938432,
+  "lastUpdate": 1797642948760,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -336232,6 +336232,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 410.98,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0cb10097db99b15a1699678e8687665921f94d4",
+          "message": "End short field reborrows at generic visitor calls (#2164)\n\n* Keep short field reborrows out of generic visitor results\n\n* Isolate the Serde visitor test workspace\n\n* Skip visitor loan checks on unrelated call arguments\n\n* Encode visitor reborrow metadata in saved programs",
+          "timestamp": "2026-12-19T09:40:46+09:00",
+          "tree_id": "29c6f44a86e50d7734dfaa4edc898ccc8c98d684",
+          "url": "https://github.com/mizchi/zust/commit/c0cb10097db99b15a1699678e8687665921f94d4"
+        },
+        "date": 1797642947122,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.979,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.393,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.996,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 47.399,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 6.606,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.187,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 33.487,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 705.561,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.07,
             "unit": "MiB"
           }
         ]
