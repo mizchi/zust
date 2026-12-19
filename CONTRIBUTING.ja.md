@@ -419,6 +419,18 @@ Markdown を変えたコミットでは、フックが `scripts/docs_check.sh --
   [SUPPORT.md](SUPPORT.md) に書く (英語。割合のある新しい分野には tests/ui のディレクトリを
   書いた `<!-- ui:DIR -->` を付ける)。
 
+### チェックが落ちたとき
+
+- 落ちたチェックは、チェックしている対象を直して通す。テストを飛ばす・消す・弱める (`#[ignore]`、ケースを減らす、
+  assert を緩める)、ベースラインから項目を外す (`bench/rust_ui_passing.txt`、`cratebench/test_passing.txt`、
+  `cratebench/survey/passing.txt`)、上限や予算を上げる (`bench/kpi_ratchet.txt`、`bench/budget.txt`) ことで通さない。
+  その変更を頼まれたときは別で、そのときは pull request にそう書く。
+- 期待する出力 (`tests/expected/`、`UPDATE_GOLDEN=1` で書くゴールデン) を書き直すのは、出力を変えるつもりの変更で、
+  差分を読んだ後だけにする。新しい出力が正しい理由を pull request に書く。落ちたテストを通すために書き直さない。
+- それでも落ちるなら止まって、どのチェックが落ちたかを、その出力と試したことと一緒に書く。チェックの一部だけを
+  走らせた結果は合格ではない: 何を走らせなかったかを書く。
+- 新しいテストや変えたテストは、落ちうることを確かめる: テストする対象を一度壊して落ちるのを見てから、元に戻す。
+
 ### レポートの書き方
 
 作業の記録は `docs/reports/YYYY-MM-DD-NN-<slug>.md` に英語で置く。日本語版を書くなら、同じ名前で `docs/ja/reports/` に置く。

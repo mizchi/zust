@@ -436,6 +436,20 @@ the code for the name to see what each one does.
   what is supported in [SUPPORT.md](SUPPORT.md) (a new area with a percentage gets a
   `<!-- ui:DIR -->` marker naming its tests/ui directories).
 
+### When a check fails
+
+- Make a failing check pass by fixing what it checks. Do not get a pass by skipping, deleting or weakening a test
+  (`#[ignore]`, fewer cases, a looser assertion), by taking an entry out of a baseline (`bench/rust_ui_passing.txt`,
+  `cratebench/test_passing.txt`, `cratebench/survey/passing.txt`) or by raising a ceiling or a budget
+  (`bench/kpi_ratchet.txt`, `bench/budget.txt`), unless that change is what was asked for: then say so in the pull
+  request.
+- Rewrite an expected output (`tests/expected/`, the golden files with `UPDATE_GOLDEN=1`) only for a change of output
+  you meant, after reading the diff, and say in the pull request why the new output is right: never to make a
+  failing test pass.
+- If it still fails, stop and say which check fails, with its output and what you tried. A run of part of the
+  checks is no pass: say what was left out.
+- A new or changed test has to be able to fail: break what it tests once, watch it fail, then restore it.
+
 ### Writing reports
 
 Work reports go in `docs/reports/YYYY-MM-DD-NN-<slug>.md`, in English. If you also write a Japanese version, put it
