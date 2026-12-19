@@ -120,6 +120,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 
 fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
+    let ascii = src.is_ascii();
     let mut out: Vec<Tok> = Vec::new();
     let mut raws: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -168,19 +169,23 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             continue;
         }
         let start = i;
-        // (the column is the number of chars from the line start: counted on from the previous token's position (so that long lines do not go quadratic))
-        if cline_start != line_start {
-            cline_start = line_start;
-            cpos = line_start;
-            ccol = 0;
-        }
-        while cpos < i {
-            if (b[cpos] & 0xC0) != 0x80 {
-                ccol += 1;
+        let col = if ascii {
+            (i - line_start) as u32
+        } else {
+            // Continue counting from the preceding token on this line.
+            if cline_start != line_start {
+                cline_start = line_start;
+                cpos = line_start;
+                ccol = 0;
             }
-            cpos += 1;
-        }
-        let col = ccol;
+            while cpos < i {
+                if (b[cpos] & 0xC0) != 0x80 {
+                    ccol += 1;
+                }
+                cpos += 1;
+            }
+            ccol
+        };
         let tline = line;
         // (ASCII stays a byte; it is made a char only when it is not ASCII)
         let ch = if c < 0x80 { c as char } else { src[i..].chars().next().unwrap() };
