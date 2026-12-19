@@ -1360,6 +1360,7 @@ impl Cx<'_> {
         }
         let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
         self.const_depth += 1;
+        let saved_cast_lints = std::mem::replace(&mut self.cast_lints, prog.cast_lints_of_item(c.item));
         let r = match ce {
             Expr::Block(_, _, body) if infer_locals => {
                 let ((lets, _, _), margs, texts) = crate::ast_infer::infer_const(prog, &self.env, body, want);
@@ -1379,6 +1380,7 @@ impl Cx<'_> {
             _ => self.expr(ce, want),
         }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
         self.const_depth -= 1;
+        self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         if let Some(ps) = saved_params {

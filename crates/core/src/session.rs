@@ -4418,6 +4418,11 @@ impl Session {
         });
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
+        if deny_trivial_casts != (false, false) && own_lines != 0 {
+            prog.cast_lint_dependency_items.clone_from(&ext_items);
+            // These probes contain this crate's initializers on synthetic lines.
+            prog.cast_lint_dependency_items[user_src..user].fill(false);
+        }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
@@ -20381,7 +20386,13 @@ impl Session {
         });
         let ii = a.prog.item_of[id].unwrap() as usize;
         let pf = a.prog.prelude_from as usize;
-        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32));
+        let cast_lints = if closed.is_some() {
+            a.prog.cast_lints_of_fn(id as u32)
+        } else {
+            // An open instance can inline a function or constant defined in this crate.
+            a.prog.deny_trivial_casts
+        };
+        let lint = lint_bits_for_edition(&a.prog, a.prog.edition_of_fn(id as u32), cast_lints);
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
@@ -26052,8 +26063,14 @@ impl Session {
             Some(a.items[ii as usize].hash)
         };
         let n = a.prog.names.len();
+        let cast_probe_prefix = (a.prog.deny_trivial_casts != (false, false) && !self.const_lines.is_empty())
+            .then_some(self.const_fn.as_str());
         let mut wave: Vec<u32> = (0..n)
-            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from) && !a.is_ext(i as u32))
+            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from))
+            .filter(|&i| !a.is_ext(i as u32) || cast_probe_prefix.is_some_and(|prefix| {
+                a.prog.names[i].strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok())
+                    .is_some_and(|index| index < self.const_lines.len())
+            }))
             .map(|i| i as u32)
             .collect();
         // (then, once: the program's generic fns nothing instantiated, with a placeholder type for each type
@@ -26162,7 +26179,8 @@ impl Session {
                                     // that has no size, which rustc rejects another way)
                                     // (nor a reference to a type with a Deref, whose coercion zustc does not make)
                                     // (a cycle of constants, E0391, is the constant's too)
-                                    let m = e.find("cycle detected when const-evaluating")
+                                    let cast_lint = e.find("trivial cast:").or_else(|| e.find("trivial numeric cast:"));
+                                    let other_diagnostic = e.find("cycle detected when const-evaluating")
                                         .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find(": ").filter(|_| e.ends_with("(E0133)")).map(|at| at + 2))
@@ -26190,6 +26208,8 @@ impl Session {
                                     .or_else(|| e.find("literal out of range for"))
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
+                                    // Workspace probes added for cast lints can report unrelated synthetic type errors.
+                                    let m = cast_lint.or(other_diagnostic.filter(|_| !a.is_ext(id)));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
@@ -34880,11 +34900,11 @@ fn first_accidentally_stable(src: &str, items: &[SrcItem]) -> Option<String> {
 /// The lint levels codegen checks (`#![deny(unused_must_use)]`, `trivial_casts` ..) as one byte for the cache keys: a
 /// function compiled before such a `#![deny]` was added is not reused without its check
 fn lint_bits(p: &Program) -> u16 {
-    lint_bits_for_edition(p, p.edition)
+    lint_bits_for_edition(p, p.edition, p.deny_trivial_casts)
 }
 
-fn lint_bits_for_edition(p: &Program, edition: u16) -> u16 {
-    (p.deny_must_use as u8 | (p.deny_trivial_casts.0 as u8) << 1 | (p.deny_trivial_casts.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
+fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) -> u16 {
+    (p.deny_must_use as u8 | (cast_lints.0 as u8) << 1 | (cast_lints.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
