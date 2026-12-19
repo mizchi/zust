@@ -11615,33 +11615,38 @@ impl Program {
 
     /// During inference, an inapplicable blanket method leaves the deref target available.
     pub(crate) fn infer_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        self.self_default_method_inner(sid, name, |_| true, true)
+        self.self_default_method_inner::<false>(sid, name, |_| true, true)
+    }
+
+    /// A default method that can be used as evidence about the receiver.
+    pub fn applicable_self_default_method(&self, sid: u32, name: &str) -> Option<u32> {
+        self.self_default_method_inner::<true>(sid, name, |_| true, false)
     }
 
     /// Select a default or blanket method whose obligations can hold at the receiver.
     pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
-        self.self_default_method_inner(sid, name, allowed, false)
+        self.self_default_method_inner::<false>(sid, name, allowed, false)
     }
 
-    fn self_default_method_inner(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
-        self.default_method_inner(sid, name, true, &mut allowed).or_else(|| {
+    fn self_default_method_inner<const REQUIRE: bool>(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
+        let receiver = Ty::Struct(sid);
+        let applies = |id: u32| self.blanket_applies(id, receiver);
+        self.default_method_inner(sid, name, true, |id| allowed(id) && (!REQUIRE || applies(id))).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
-            let receiver = Ty::Struct(sid);
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
-            let deref_after_failure = || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
+            let require_blanket = || REQUIRE || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
             let Some(group) = self.blanket_all.get(name) else {
-                return (allowed(preferred) && (!(placeholder || deref_after_failure()) || self.blanket_applies(preferred, receiver)))
+                return (allowed(preferred) && (!(placeholder || require_blanket()) || applies(preferred)))
                     .then_some(preferred);
             };
-            let applies = |id: u32| self.blanket_applies(id, receiver);
             let preferred_allowed = allowed(preferred);
             if preferred_allowed && applies(preferred) {
                 return Some(preferred);
             }
             let mut applicable = group.iter().copied().filter(|&id| id != preferred && allowed(id) && applies(id));
-            let fallback = || (preferred_allowed && !deref_after_failure()).then_some(preferred);
+            let fallback = || (preferred_allowed && !require_blanket()).then_some(preferred);
             match (applicable.next(), applicable.next()) {
                 (Some(id), None) => Some(id),
                 (Some(first), Some(second)) if self.has_scoped_blanket_method(name) => {
@@ -11807,7 +11812,12 @@ impl Program {
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();
         sig.has_self && self.implements(receiver, tr)
-            && self.trait_supers.get(tr).is_none_or(|bounds| bounds.iter().all(|bound| self.implements(receiver, bound)))
+            && self.trait_supers.get(tr).into_iter().flatten()
+                // The summary marker records that Clone may be implied.
+                // Its actual Clone or Copy requirement is stored separately.
+                .filter(|bound| bound.as_str() != "#Clone")
+                .chain(self.trait_marker_supers.get(tr).into_iter().flatten())
+                .all(|bound| self.implements(receiver, bound))
             && self.impl_bounds_hold(id, receiver)
     }
 

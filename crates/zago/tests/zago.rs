@@ -2457,6 +2457,55 @@ fn files_with(d: &Path, ext: &str) -> Vec<PathBuf> {
 /// `for<'de>` bounds of the closure), and a trait path call through `dyn Expected` (the prefixed trait name read as a
 /// module's)
 #[test]
+fn tokio_rwlock_write_uses_shared_arc_capture() {
+    let project = Scratch::new("tokio-rwlock-write-arc");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-rwlock-write-arc"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["sync"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+async fn bump(lock: Arc<RwLock<u32>>) -> u32 {
+    let mut guard = lock.write().await;
+    *guard += 1;
+    *guard
+}
+
+async fn bump_with_extension(lock: Arc<RwLock<u32>>) -> u32 {
+    #[allow(unused_imports)]
+    use futures::AsyncWriteExt;
+
+    let mut guard = lock.write().await;
+    *guard += 1;
+    *guard
+}
+
+fn main() {
+    let lock = Arc::new(RwLock::new(0));
+    let first = futures::executor::block_on(bump(lock.clone()));
+    let second = futures::executor::block_on(bump_with_extension(lock));
+    println!("{first} {second}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "1 2\n");
+}
+
+#[test]
 fn check_takes_serde_shapes() {
     let m = fixture("serde-shapes/Cargo.toml");
     let t = tdir("serde-shapes");
