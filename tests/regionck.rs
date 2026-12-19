@@ -24731,3 +24731,31 @@ fn part233_pin_by_target_and_names_of_shadowed_std_types() {
         ("struct Gen<T: ?Sized>(u8, T);\nstruct Thin(u8);\nfn need<T: Default>() {}\nfn run() { need::<*const Thin>(); need::<*mut Gen<u8>>(); need::<*const [u8; 2]>(); }\n#[derive(Default)]\nstruct S(*const Thin, *mut Gen<u8>);\n", None, None),
     ]);
 }
+
+#[test]
+fn part234_debug_and_clone_of_std_containers_by_their_elements() {
+    // (std's collections format and clone what they hold, `impl<T: Debug> Debug for Vec<T>`, a map its keys and
+    // values, and a Cell the copy it gets, `impl<T: Copy + Debug> Debug for Cell<T>`: a generic call's bound of
+    // `Vec<N>: Debug` or `VecDeque<N>: Clone` needs `N`'s. Option and the other value wrappers clone an argument
+    // that holds a trait object only where it clones, `Option<Box<dyn Fn()>>` does not. Each as rustc 1.97, which
+    // names the element ("`N` doesn't implement `Debug`") at the line of the call)
+    const D: &str = "use std::cell::{Cell, RefCell};\nuse std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};\nuse std::fmt::Debug;\nstruct N;\nfn need<T: Debug>() {}\n";
+    const C: &str = "use std::collections::{HashMap, HashSet, LinkedList, VecDeque};\nuse std::fmt::Debug;\nstruct N;\nfn need<T: Clone>() {}\n";
+    const NO: &str = "is not satisfied";
+    let c = |h: &str, f: &str| format!("{h}{f}");
+    let d: Vec<String> = ["Vec<N>", "HashMap<u8, N>", "BTreeMap<N, u8>", "RefCell<N>", "Cell<String>", "Option<VecDeque<N>>"]
+        .iter().map(|t| c(D, &format!("fn run() {{ need::<{t}>(); }}\n"))).collect();
+    let k: Vec<String> = ["VecDeque<N>", "HashSet<N>", "LinkedList<N>", "HashMap<u8, N>", "Option<Box<dyn Fn()>>", "Result<u8, Box<dyn std::error::Error>>"]
+        .iter().map(|t| c(C, &format!("fn run() {{ need::<{t}>(); }}\n"))).collect();
+    let d_ok = c(D, "#[derive(Debug)]\nstruct D;\nfn run() { need::<Vec<D>>(); need::<HashMap<String, Vec<u8>>>(); need::<BTreeMap<u8, D>>(); need::<Cell<u8>>(); need::<RefCell<Vec<D>>>(); need::<HashSet<&str>>(); need::<LinkedList<fn()>>(); need::<VecDeque<Box<dyn Debug>>>(); let _ = N; }\n");
+    let k_ok = c(C, "#[derive(Clone)]\nstruct C;\nfn run() { need::<VecDeque<C>>(); need::<HashSet<String>>(); need::<LinkedList<fn()>>(); need::<HashMap<u8, Vec<C>>>(); need::<Option<&dyn Debug>>(); need::<Option<fn(&u8)>>(); need::<Option<Box<fn()>>>(); let _ = N; }\n");
+    let mut cases: Vec<(&str, Option<(usize, &str)>, Option<(usize, &str)>)> = Vec::new();
+    // (d: Debug of a collection, a RefCell or a Cell whose element lacks it, also inside an Option)
+    cases.extend(d.iter().map(|s| (s.as_str(), Some((6, NO)), Some((6, NO)))));
+    // (k: Clone of a collection whose element lacks it, and of value wrappers holding a trait object)
+    cases.extend(k.iter().map(|s| (s.as_str(), Some((5, NO)), Some((5, NO)))));
+    // (and of elements that have them: the program's derives, std's types, fn pointers, objects behind a reference)
+    cases.push((&d_ok, None, None));
+    cases.push((&k_ok, None, None));
+    part118_cases(&cases);
+}

@@ -8987,7 +8987,7 @@ impl Program {
     /// `HashMap<K, V>: Eq` when K is `Eq + Hash` and V is Eq, `Range<T>: Hash` when T is, `Cell<T>: Ord` when T is
     /// `Ord + Copy`, `Rc<T>: Default` when T is. None for the program's types and the pairs this does not cover
     fn std_holder_impl(&self, sid: u32, tr: &str) -> Option<bool> {
-        if !matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default") {
+        if !matches!(tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Debug" | "Default" | "Clone") {
             return None;
         }
         let base = self.base_of(sid);
@@ -9001,6 +9001,14 @@ impl Program {
         // its own)
         let holds = match crate::prelude::unrenamed(self.structs[base as usize].name.as_str()) {
             "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList" if cmp || tr == "Hash" => args.iter().all(|&a| self.implements(a, tr)),
+            // (std's Debug and Clone of its collections ask them of what they hold, `impl<T: Debug> Debug for
+            // Vec<T>`, and a map's of its keys and values: the prelude's impls ask nothing, so a bound met through them
+            // took `Vec<N>: Debug` without `N: Debug`. The hasher's Clone is taken to hold, as in a derive)
+            "Vec" | "VecDeque" | "LinkedList" | "BTreeSet" | "HashSet" | "BinaryHeap" if matches!(tr, "Debug" | "Clone") => first(tr),
+            "BTreeMap" | "HashMap" if matches!(tr, "Debug" | "Clone") => args.iter().take(2).all(|&a| self.implements(a, tr)),
+            "RefCell" | "Wrapping" | "Saturating" if tr == "Debug" => first(tr),
+            // (a Cell formats the copy it gets: `impl<T: Copy + Debug> Debug for Cell<T>`)
+            "Cell" if tr == "Debug" => first(tr) && first("Copy"),
             // (`impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S>`, and HashSet's of T: Eq + Hash
             // and S: BuildHasher: a hasher of the program's that is no BuildHasher compares by none)
             "HashMap" if matches!(tr, "PartialEq" | "Eq") => {
@@ -9162,13 +9170,14 @@ impl Program {
             // (`#[derive(Default)]` on an enum takes its `#[default]` unit variant: no bound on the arguments)
             // (and std's value wrappers, whose derives std's are too: `Option<f64>` is no Eq, `Reverse<f64>` no Hash)
             // (an argument holding a fn or raw pointer, whose impls of these traits implements does not know all of,
-            // is taken to have it there: `Option<fn()>` is Debug and Hash)
+            // is taken to have it there: `Option<fn()>` is Debug and Hash. Not Clone, which it knows of each of them:
+            // `Option<Box<dyn Fn()>>` is no Clone, as `Box<dyn Fn()>` is not)
             let ours = || self.struct_item.get(b as usize).is_some_and(|&i| i < self.prelude_from);
             let std_wrap = || matches!(self.structs[b as usize].name.as_str(), "Option" | "Result" | "Reverse" | "Wrapping" | "Saturating" | "Bound") && self.is_prelude_struct(b);
             if b != sid && !(tr == "Default" && self.structs[b as usize].is_enum) && self.derived.get(&b).is_some_and(|ds| ds.iter().any(|d| d == tr)) && (ours() || std_wrap()) {
                 let loose = !ours();
                 return self.structs[sid as usize].args.iter().all(|&a| {
-                    matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && self.holds_pointer(a, 0)) || self.implements(a, tr)
+                    matches!(a, Ty::Array(Ty::Unit, _) | Ty::ConstArg(_)) || self.has_param(a) || (loose && tr != "Clone" && self.holds_pointer(a, 0)) || self.implements(a, tr)
                 });
             }
             // (std's NonNull orders and hashes its address, whatever it points to: the prelude's impls of the comparisons
@@ -9571,11 +9580,12 @@ impl Program {
                     || self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // Types with eq / clone methods (the prelude's String / Vec and so on; a program's own type with an impl of
-            // the trait: an inherent `fn clone` alone is no Clone. The prelude's maps, sets and wrappers compare as std
-            // bounds them, below: its `eq` of a `HashSet<u8, NoHasher>` or a `BTreeMap<u8, N>` asks nothing)
+            // the trait: an inherent `fn clone` alone is no Clone. The prelude's maps, sets and wrappers compare and
+            // clone as std bounds them, below: its `eq` of a `HashSet<u8, NoHasher>` or a `BTreeMap<u8, N>` asks
+            // nothing, nor its `clone` of a `HashMap<u8, N>`)
             Ty::Struct(sid)
                 if ((tr == "PartialEq" && self.method(sid, "eq").is_some() && self.std_holder_impl(sid, tr).is_none())
-                    || (tr == "Clone" && self.method(sid, "clone").is_some()))
+                    || (tr == "Clone" && self.method(sid, "clone").is_some() && self.std_holder_impl(sid, tr).is_none()))
                     && {
                         let b = self.base_of(sid);
                         !self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from)
