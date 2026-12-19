@@ -716,6 +716,34 @@ impl Cx<'_> {
                 self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
             }
         };
+        // (a fn item by value, `format!("{}", foo)`: its own type, `fn() {foo}`, has none of the fmt traits; std's
+        // Pointer is of fn pointers alone)
+        for pc in &pieces {
+            if let FmtPiece::Arg { arg, debug, spec } = pc
+                && let Some(e) = all.get(*arg).map(|e| strip_paren(e))
+                && matches!(e, Expr::Path(None, _))
+                && let Some(item) = self.fn_item(e)
+                && !matches!(self.peek(e), Some(t) if !matches!(t, Ty::Fn(_)))
+            {
+                let shown = self.fn_item_ty_shown(item);
+                let tr = match (debug, spec.radix) {
+                    (true, _) => "Debug",
+                    (false, 0) => "Display",
+                    (false, 1) => "LowerHex",
+                    (false, 2) => "UpperHex",
+                    (false, 3) => "Binary",
+                    (false, 4) => "Octal",
+                    (false, 5) => "LowerExp",
+                    (false, 6) => "UpperExp",
+                    _ => "Pointer",
+                };
+                let msg = match tr {
+                    "Debug" | "Display" => format!("`{shown}` doesn't implement `{tr}` (E0277)"),
+                    _ => format!("the trait bound `{shown}: {tr}` is not satisfied (E0277)"),
+                };
+                return err(SP, msg);
+            }
+        }
         // Each argument is evaluated once (without moving) and made into an address
         let mut vals: Vec<(Value, Ty, Sp)> = vec![];
         self.in_fmt_args += 1;
@@ -759,13 +787,10 @@ impl Cx<'_> {
                         _ => (v, t, pt),
                     };
                     let ptr_debug = *debug && (matches!(pt, Ty::Ptr(_, i) if !i.is_fat()) || matches!(pt, Ty::Fn(_))) && self.prog.index.contains_key("__exr_fmt_ptr");
-                    // (but a fn item's own type, `fn() {foo}`, has no Debug: only the fn pointer it coerces to has)
-                    if *debug && matches!(pt, Ty::Fn(_)) && let Some(item) = all.get(*arg).and_then(|e| {
-                        let e = strip_paren(e);
-                        self.fn_item(if let Expr::Ref(_, inner) = e { strip_paren(inner) } else { e })
-                    }) {
-                        let name = self.fn_item_shown(item);
-                        return err(asp, format!("`{} {{{name}}}` doesn't implement `Debug` (E0277)", self.prog.tn(pt)));
+                    // (but a fn item's own type, `fn() {foo}`, has no Debug: only the fn pointer it coerces to has; nor
+                    // has a value with one in it, `Some(foo)`, `[foo]`, `(foo, 1)`, a `let v = vec![foo];`)
+                    if *debug && let Some(item) = all.get(*arg).and_then(|e| self.fn_item_within(e, 0)) && self.ty_holds_fn(pt) {
+                        return err(asp, format!("`{}` doesn't implement `Debug` (E0277)", self.fn_item_ty_shown(item)));
                     }
                     // (`{:x}` / `{:X}` / `{:b}` / `{:o}` / `{:e}` / `{:E}` of a value that is no number (a float's only in
                     // `{:e}` / `{:E}`): its fmt trait's impl, the prelude's LowerHex and so on (`__p_LowerHex` where the
@@ -774,8 +799,9 @@ impl Cx<'_> {
                     // length; to a `dyn`, the address and the vtable's; of another type, its Pointer impl below)
                     let slice_ptr = matches!(t, Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) if matches!(*i, Ty::Slice(_) | Ty::Str));
                     let dyn_ptr = matches!(t, Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) if matches!(*i, Ty::Dyn(_)));
+                    // (and of a fn pointer, its address as core's `impl<F: FnPtr> Pointer for F` writes it)
                     let ptr_fmt = spec.radix == 7
-                        && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_))
+                        && matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_))
                         && (!t.is_fat()
                             || slice_ptr && self.prog.index.contains_key("__exr_fmt_fat_ptr")
                             || dyn_ptr && self.prog.index.contains_key("__exr_fmt_dyn_ptr"))
@@ -917,8 +943,15 @@ impl Cx<'_> {
                         self.call_named(h, vec![rt], &[(pv, Ty::Ref(false, intern(rt))), (f, fref)], span)?;
                         continue;
                     }
-                    // `{:e}` / `{:E}`: a number in exponent notation (the prelude's __exr_fmt_exp)
-                    if spec.radix >= 5 && (t.is_int() || t.is_float()) {
+                    // `{:e}` / `{:E}`: a number in exponent notation (the prelude's __exr_fmt_exp), also behind
+                    // references, as core's `impl<T: LowerExp> LowerExp for &T` passes it on (`{:e}` of `&1500.0` is
+                    // `1.5e3`)
+                    if matches!(spec.radix, 5 | 6) && (pt.is_int() || pt.is_float()) {
+                        let (mut v, mut t) = (v, t);
+                        while let Ty::Ref(_, i) = t {
+                            v = self.load_pointer_word(v, 0);
+                            t = *i;
+                        }
                         let ct = clif_ty(t).unwrap();
                         let x = self.load_scalar(t, ct, v, 0);
                         let up = self.b.ins().iconst(types::I8, (spec.radix == 6) as i64);
@@ -2128,6 +2161,10 @@ impl Cx<'_> {
                     return Ok(None);
                 }
             }
+        }
+        // (a Deref struct's that lacks the trait: its target's, through the ordinary lookup)
+        if self.explicit_trait.is_none() && self.peek(&**receiver).is_some_and(|t| self.deref_lacks_cmp(t, &name, trait_name)) {
+            return Ok(None);
         }
         // (E0599: a receiver that surely lacks the trait, `P` with no PartialOrd or `P<N>` of a derived one with an N
         // that has none)

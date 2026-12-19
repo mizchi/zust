@@ -208,6 +208,101 @@ fn main() {
 }
 
 #[test]
+fn cast_lints_do_not_apply_to_dependency_bodies() {
+    let project = Scratch::new("cast-lints-dependency");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "cast-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cast-lib = { path = "cast-lib" }
+
+[workspace]
+"#),
+        ("cast-lib/Cargo.toml", r#"[package]
+name = "cast-lib"
+version = "0.1.0"
+edition = "2024"
+"#),
+        ("cast-lib/src/lib.rs", r#"
+pub const POINTER: *const u8 = &7u8 as *const u8;
+
+pub fn pointer<T>(value: &mut T) -> *mut T {
+    value as *mut T
+}
+
+pub fn number<T>(_: T, value: u32) -> u32 {
+    value as u32
+}
+
+pub trait AssociatedPointer {
+    const POINTER: *const u8;
+}
+
+pub fn associated_pointer<T: AssociatedPointer>() -> *const u8 {
+    T::POINTER
+}
+"#),
+        ("src/main.rs", r#"
+#![deny(trivial_casts, trivial_numeric_casts)]
+fn main() {
+    let mut value = 7;
+    let pointer = cast_lib::pointer(&mut value);
+    assert!(!cast_lib::POINTER.is_null());
+    println!("{} {}", unsafe { *pointer }, cast_lib::number((), 9));
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("zust");
+    let (ok, _, error) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {error}");
+    let (ok, output, error) = zago(&["run", "--offline", "--locked"], &manifest, &target);
+    assert!(ok, "{error}");
+    assert_eq!(output, "7 9\n");
+
+    project.write(&[("src/main.rs", r#"
+#![deny(trivial_casts)]
+fn main() {
+    let mut value = 7;
+    let pointer = &mut value as *mut i32;
+    println!("{}", unsafe { *pointer });
+}
+"#)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial cast"), "{error}");
+
+    project.write(&[("src/main.rs", r#"
+#![deny(trivial_numeric_casts)]
+const UNUSED: u32 = 7u32 as u32;
+fn main() {}
+"#)]);
+    let (ok, _, error) = zago(&["check", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial numeric cast"), "check of unused app constant: {error}");
+
+    let app = r#"
+struct App;
+impl cast_lib::AssociatedPointer for App {
+    const POINTER: *const u8 = &7u8 as *const u8;
+}
+
+fn main() {
+    assert!(!cast_lib::associated_pointer::<App>().is_null());
+}
+"#;
+    project.write(&[("src/main.rs", app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(ok, "build before enabling the lint: {error}");
+
+    let denied_app = format!("#![deny(trivial_casts)]\n{app}");
+    project.write(&[("src/main.rs", &denied_app)]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("trivial cast"), "app constant read through a dependency generic: {error}");
+}
+
+#[test]
 fn futures_lazy_outputs_type_subsequent_callbacks() {
     let project = Scratch::new("futures-lazy-output");
     project.write(&[
@@ -2530,6 +2625,55 @@ fn files_with(d: &Path, ext: &str) -> Vec<PathBuf> {
 }
 
 /// Shapes of serde_core's that the check of a library crate (whose items its crate's name prefixes, `serde_shapes__`)
+#[test]
+fn tokio_rwlock_write_uses_shared_arc_capture() {
+    let project = Scratch::new("tokio-rwlock-write-arc");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "tokio-rwlock-write-arc"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["sync"] }
+[workspace]
+"#),
+        ("src/main.rs", r#"
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+async fn bump(lock: Arc<RwLock<u32>>) -> u32 {
+    let mut guard = lock.write().await;
+    *guard += 1;
+    *guard
+}
+
+async fn bump_with_extension(lock: Arc<RwLock<u32>>) -> u32 {
+    #[allow(unused_imports)]
+    use futures::AsyncWriteExt;
+
+    let mut guard = lock.write().await;
+    *guard += 1;
+    *guard
+}
+
+fn main() {
+    let lock = Arc::new(RwLock::new(0));
+    let first = futures::executor::block_on(bump(lock.clone()));
+    let second = futures::executor::block_on(bump_with_extension(lock));
+    println!("{first} {second}");
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "1 2\n");
+}
+
 /// once rejected: a closure in a method of an impl with a lifetime parameter (`.map(Wrapping)` asked the impl's
 /// `for<'de>` bounds of the closure), and a trait path call through `dyn Expected` (the prefixed trait name read as a
 /// module's)
