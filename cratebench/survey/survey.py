@@ -64,6 +64,11 @@ LINUX_CONSUMERS = {
     "r-efi": 'pub fn guid_tail() -> u8 {\n'
              '    let guid = r_efi::base::Guid::from_fields(0, 0, 0, 0, 0, &[10, 11, 12, 13, 14, 15]);\n'
              '    guid.as_fields().5[5]\n}\n',
+    "redox_syscall": 'use syscall::io::{Io, MmioPtr};\n'
+                     'pub fn memory_round_trip(cell: &mut u32, value: u32) -> u32 {\n'
+                     '    let mut register = unsafe { MmioPtr::new(cell) };\n'
+                     '    register.write(value);\n'
+                     '    register.read()\n}\n',
     "wasm-bindgen-shared": 'pub fn export_name() -> String {\n'
                            '    wasm_bindgen_shared::struct_function_export_name("Widget", "open")\n}\n',
     "windows-link": 'windows_link::link!("c" "C" fn abs(value: i32) -> i32);\n'

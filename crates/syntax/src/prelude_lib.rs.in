@@ -199,6 +199,16 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
     }
     a
 }
+pub fn __exr_array_each_ref<'a, T, const N: usize>(array: &'a [T; N]) -> [&'a T; N] {
+    let mut output: MaybeUninit<[&T; N]> = MaybeUninit::uninit();
+    let slots = output.as_mut_ptr() as *mut &T;
+    let mut index = 0;
+    while index < N {
+        unsafe { slots.add(index).write(&array[index]) };
+        index += 1;
+    }
+    unsafe { output.assume_init() }
+}
 // `[T; N]::map(f)`: each element moved out once, in order, into the new array
 pub fn __exr_array_map<T, const N: usize, U, F: FnMut(T) -> U>(a: [T; N], mut f: F) -> [U; N] {
     // (MaybeUninit, not ManuallyDrop: it never drops what it holds either, and selects far less of the prelude)
