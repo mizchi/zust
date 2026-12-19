@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797664141303,
+  "lastUpdate": 1797664149361,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -551066,6 +551066,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/dd3d4f9bb7de9f6687d22731a7e037456afbea18"
         },
         "date": 1797662944736,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d77078c05f50e83e7fe512aa8caa69f14b81542b",
+          "message": "Infer untyped Futures ranges from their callbacks (#2148)\n\n* Preserve open iterator types for callback inference\n\n* Keep open iterator projection out of the shared solver path\n\n* Resolve open IntoIter only at the standard projection fallback\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T15:41:31+09:00",
+          "tree_id": "5fb2e8848f374593039d48bc33cc312c725986fd",
+          "url": "https://github.com/mizchi/zust/commit/d77078c05f50e83e7fe512aa8caa69f14b81542b"
+        },
+        "date": 1797664148307,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
