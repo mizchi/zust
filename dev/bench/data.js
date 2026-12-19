@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797707321859,
+  "lastUpdate": 1797707331595,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -343528,6 +343528,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.402,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7f8ae47d309d705f29487834b6de7c740ed2bad1",
+          "message": "Keep cast lints within the crate that declares them (#2204)\n\n* Keep cast lints within the crate that declares them\n\n* Encode per-item cast lint scope in Program snapshots\n\n* Apply cast lints to the constant that owns the initializer\n\n* Keep workspace constant probes scoped to cast diagnostics\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-20T03:46:10+09:00",
+          "tree_id": "30f69bd51a0bad50edf75cec58a19d1c827a6412",
+          "url": "https://github.com/mizchi/zust/commit/7f8ae47d309d705f29487834b6de7c740ed2bad1"
+        },
+        "date": 1797707329943,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.892,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.068,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 5.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 87.575,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.534,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 3.367,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 33.56,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 695.168,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 419.73,
             "unit": "MiB"
           }
         ]
