@@ -1781,6 +1781,8 @@ pub struct Program {
     /// subjects' region codes against the fn's lifetimes and then the binder's (Pred::hr). Obligations of each call,
     /// the binder's lifetimes placeholders (regionck's rg_obligations)
     pub fn_where_hr: HashMap<u32, Vec<crate::traits::Pred>>,
+    /// PartialEq operands whose where clause holds for every outer lifetime of the left reference.
+    pub fn_ref_eq_hr: FxMap<u32, Vec<(Ty, Ty)>>,
     /// Comparison impls' eq for a right-hand type (`Vec::<PartialEq<[T;N]>>::eq`): tried when `a == b`'s types differ
     pub peq: Vec<u32>,
     /// Type aliases: name → (type parameters, body)
@@ -4324,6 +4326,7 @@ impl Program {
             opaque_ref_captures: Default::default(),
             opaque_shown: Default::default(),
             fn_where_hr: Default::default(),
+            fn_ref_eq_hr: Default::default(),
             peq: vec![],
             aliases: FxMap::default(),
             pord: vec![],
