@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797683171800,
+  "lastUpdate": 1797683180371,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -554034,6 +554034,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/027c2625a5c3900f30ef65c33401acec4af2c475"
         },
         "date": 1797679794303,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2214,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.49,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1695,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.14,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6584,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "444c8d653cdde21bf1cc0b41cd74d42893a30ce2",
+          "message": "Honor standard Borrow bounds during pinned method lookup (#2157)\n\n* Honor standard Borrow bounds during pinned method lookup\n\n* Print the recorded cause of rust-ui regressions\n\n* Limit Borrow UFCS lowering to the standard trait\n\n* Preserve inferred standard Borrow calls\n\n* Require a named Borrow import for explicit standard calls\n\n* Skip Borrow scope resolution without explicit trait calls\n\n* Resolve raw module and alias names in Borrow scopes\n\n---------\n\nCo-authored-by: Codex <codex@localhost>",
+          "timestamp": "2026-12-19T21:05:03+09:00",
+          "tree_id": "e4100ae6a2dd63fe616b1a1a70fdbdbc21da73f0",
+          "url": "https://github.com/mizchi/zust/commit/444c8d653cdde21bf1cc0b41cd74d42893a30ce2"
+        },
+        "date": 1797683179027,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
