@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797726109591,
+  "lastUpdate": 1797726118551,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -559599,6 +559599,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9298b553ed1ca5af2b884136ada3479b8b71d51b"
         },
         "date": 1797717419976,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2229,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1703,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1025c1fde243f4e07cd1946d33ee65fcba0fdbd3",
+          "message": "macro_rules: pass a forwarded ty/path fragment as one token tree; stop an endless structural == with an error (#2306)\n\n- A ty or path fragment that a transcription passes on to another macro_rules! call is one token tree there, as in rustc: konst's __choose!, and so dioxus-core, dioxus-html, dioxus-web and the crates on them, are now expanded and checked.\n- The markers are blanked in a proc macro's input (bang, attribute and derive), in exported definitions an expansion writes, and in the final text.\n- acg: an == whose comparison meets its own type again (TemplateNode holds a slice of itself), or nests past 1024 levels, is an error at the == instead of a stack overflow.\n- Edge cases left: mizchi/zust#2307.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx",
+          "timestamp": "2026-12-19T23:59:06Z",
+          "tree_id": "83715d0b068cac6ed178716839a8c295b92e337c",
+          "url": "https://github.com/mizchi/zust/commit/1025c1fde243f4e07cd1946d33ee65fcba0fdbd3"
+        },
+        "date": 1797726117092,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
