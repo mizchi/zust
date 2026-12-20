@@ -1,3 +1,13 @@
+/// A cheap negative filter for the prelude's repeated name lookups. The
+/// generated items and the selector share the same buckets. Zero is reserved
+/// for items whose selection also depends on something other than the name.
+pub fn name_bucket(name: &str) -> usize {
+    let b = name.as_bytes();
+    let n = b.len();
+    if n == 0 { return 0; }
+    (n * 181 + b[0] as usize * 67 + b[n / 2] as usize * 13 + b[n - 1] as usize) & 4095
+}
+
 /// Associated types and supertraits of standard traits with complete declarations here.
 pub const STANDARD_ASSOC_TRAITS: &[(&str, &[&str], &[&str])] = &[
     ("Deref", &["Target"], &[]),

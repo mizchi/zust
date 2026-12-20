@@ -654,6 +654,9 @@ impl Cx<'_> {
         let operand = self.operand(receiver, None, true);
         let sources = if track_sources { self.bk_frame_end_quiet() } else { vec![] };
         let (v, vt) = operand?;
+        // Unit is a completed value with no register, including a cloned
+        // generic state argument to a subsequent call.
+        if vt == Ty::Unit { return Ok(Some((None, Ty::Unit))); }
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)

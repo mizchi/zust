@@ -569,7 +569,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
     // (the scalar forms, `_ss` / `_sd`: lane 0 only. A load reads one element into a vector of zeros, a store writes
     // one; arithmetic and compares put lane 0 of the packed result into a's lanes)
     // (the low 64 bits of a 128-bit vector: stored alone, or loaded into a vector of zeros)
-    if matches!(x.op, "storel" | "loadl") && x.suffix == "epi64" {
+    if matches!((x.op, x.suffix), ("storel" | "loadl", "epi64") | ("loadu", "si64")) {
         let sh = Shape::new(Lane::I64, w);
         if x.op == "storel" {
             let e = m.simd(sh, VOp::Extract(0), &[v[1]]);

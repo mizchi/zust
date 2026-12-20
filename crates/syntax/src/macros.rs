@@ -1319,7 +1319,9 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
                     {
                         angle -= 1
                     }
-                    TokenTree::Punct(p) if p.as_char() == ';' && angle == 0 => return Some((m + 1, false)),
+                    // A top-level semicolon always ends a const or static, even
+                    // after a shift or comparison in its initializer.
+                    TokenTree::Punct(p) if p.as_char() == ';' && (semi || angle == 0) => return Some((m + 1, false)),
                     TokenTree::Group(g) if !semi && angle == 0 && g.delimiter() == Delimiter::Brace => return Some((m + 1, false)),
                     _ => {}
                 }
@@ -3813,7 +3815,7 @@ fn collect_defs(
                 usage.add(rules.get(), &name, deny_macro.then(|| location(toks[i + 2].1)).flatten(),
                     lint_sites.into_iter().map(|site| site.and_then(|site| location(body_start + site))).collect());
             }
-            let dependency_definition = dependency.is_some() || external && appended;
+            let dependency_definition = dependency.is_some() || appended;
             if dependency_definition && local.names.contains_key(&name)
                 && !local.dependency_collisions.contains(&name)
             {
@@ -4024,15 +4026,26 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     }
     // An invocation receives its input as written. A captured definition starts its textual
     // scope only if the transcriber emits it as code, where its enclosing block is then known.
-    let mut deferred_builtin = Vec::new();
-    if origins.names_builtin(text) {
-        deferred_builtin.resize(toks.len(), false);
+    let mut deferred = vec![false; toks.len()];
+    {
         let mut i = 0;
         while i + 2 < toks.len() {
             if toks[i].0 == 0 && tk(i) != b"macro_rules" && sym(i + 1, b'!') && close[i + 2] != usize::MAX
                 && !crate::lexer::is_std_macro(tk_str(i)) && std_aliases.standard_call(i, tk_str).is_none() {
                 let end = close[i + 2];
-                deferred_builtin[i + 2..=end].fill(true);
+                // A macro can select between sibling definitions passed as
+                // items, including definitions grouped in a cfg_if branch.
+                // Parenthesized token groups and those conditional branches
+                // disappear on expansion. Function and module bodies keep
+                // their own scopes, so distinguish their definitions now.
+                let mut body_end = i + 2;
+                for k in i + 3..end {
+                    if sym(k, b'{') && close[k] < end && !matches!(tk(k - 1), b"]" | b"else") {
+                        body_end = body_end.max(close[k]);
+                    } else if tk(k) == b"macro_rules" && k + 2 < end {
+                        deferred[k] = k >= body_end || builtin(tk(k + 2)).is_some();
+                    }
+                }
                 i = end + 1;
             } else { i += 1; }
         }
@@ -4043,7 +4056,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     let mut exported_builtin = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
         if toks[i].0 == 0 && !opaque[i] && tk(i) == b"macro_rules" && sym(i + 1, b'!') && toks[i + 2].0 == 0 {
-            if builtin(tk(i + 2)).is_some() && deferred_builtin[i] {
+            if deferred[i] {
                 continue;
             }
             let mut attr = i;
@@ -4062,7 +4075,9 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // import names them)
     let mut used: Vec<&[u8]> = vec![];
     let mut i = 0;
-    while i < toks.len() {
+    // A use inside the appended dependencies' definitions belongs to its
+    // expansion, never to the module containing the local macro definition.
+    while i < toks.len() && toks[i].1 < dependency_start {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
             let standard_import = (track_file || track_module_path) && {
@@ -4070,7 +4085,11 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 root < toks.len() && matches!(tk(root), b"std" | b"core")
             };
             while j < toks.len() && !sym(j, b';') {
-                if toks[j].0 == 0 && !(standard_import && matches!(builtin(tk(j)), Some("file" | "module_path"))) {
+                // Only a binding can name a local macro. A path segment in
+                // `use std::error::Error` does not import the macro `error!`.
+                if toks[j].0 == 0 && !sym(j + 1, b':')
+                    && !(standard_import && matches!(builtin(tk(j)), Some("file" | "module_path")))
+                {
                     used.push(tk(j));
                 }
                 j += 1;
@@ -5450,6 +5469,7 @@ fn expand_joined(
     }
     // (and so are the macros of a `#[macro_use] mod m { .. }`: srcmap appends a file's modules at its end, keeping
     //  that attribute, so `#[macro_use] mod macros;` at the top of lib.rs puts libc's `cfg_if!` below its uses)
+    let mut has_macro_use_extern = false;
     if text.contains("macro_use") {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
@@ -5459,6 +5479,7 @@ fn expand_joined(
         for k in 0..toks.len().saturating_sub(4) {
             if tk(k) == b"#" && tk(k + 1) == b"[" && tk(k + 2) == b"macro_use" && tk(k + 3) == b"]" {
                 let mut j = k + 4;
+                has_macro_use_extern |= tk(j) == b"extern";
                 while j < toks.len() && matches!(tk(j), b"pub") {
                     j += 1;
                 }
@@ -5644,6 +5665,16 @@ fn expand_joined(
                         && let Some(target) = local_macros.target(key, ident_start, &origins.edits)
                     {
                         return local_macros.get(target);
+                    }
+                    // The workspace appends exports of transitive dependencies as well, for
+                    // qualified calls in expansions. They do not shadow a prelude macro.
+                    if !qualified && matches!(key, "println" | "print" | "eprintln" | "eprint" | "write" | "writeln"
+                        | "format" | "format_args" | "vec" | "dbg" | "panic" | "assert" | "assert_eq" | "assert_ne"
+                        | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "matches" | "unreachable" | "todo" | "unimplemented")
+                        && macros.0.get(key).is_some_and(|r| r.0.later.is_some())
+                        && imported().is_none() && !has_macro_use_extern
+                    {
+                        return None;
                     }
                     Some(direct)
                 })
@@ -8353,7 +8384,7 @@ const VALUE: V = include!("value.rs");
     /// left the second without its cfg, a duplicate definition)
     #[test]
     fn item_fragments_split_at_each_item() {
-        let src = "macro_rules! ap { ($m:meta, $($it:item)*) => { $(#[$m] $it)* }; }\nap! { cfg(any()), pub const A: i32 = 0; pub const B: i32 = 1; pub static S: u8 = 2; pub fn f() {} }\nfn main() {}\n";
+        let src = "macro_rules! ap { ($m:meta, $($it:item)*) => { $(#[$m] $it)* }; }\nap! { cfg(any()), pub const A: i32 = 1 << 2; pub const B: i32 = 1; pub static S: u8 = 2; pub fn f() {} }\nfn main() {}\n";
         let c = crate::cfg::CfgSet { debug_assertions: true, ..Default::default() };
         let out = expand_cfg(src, Some(&c)).unwrap().unwrap();
         for n in ["A", "B", "S", "f"] {

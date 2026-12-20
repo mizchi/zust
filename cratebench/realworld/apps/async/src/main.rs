@@ -9,8 +9,8 @@
 
 use futures::channel::mpsc;
 use futures::executor::LocalPool;
-use futures::future::{BoxFuture, RemoteHandle};
-use futures::stream::{self, StreamExt};
+use futures::future::{join_all, BoxFuture, FutureExt, RemoteHandle};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::task::LocalSpawnExt;
 use futures::SinkExt;
 use std::collections::BTreeMap;
@@ -101,9 +101,6 @@ async fn run_job(job: &Job) -> Option<(String, u64)> {
 }
 
 async fn worker(id: usize, rx: Arc<Mutex<mpsc::Receiver<Job>>>, mut out: mpsc::Sender<Done>, stats: Arc<RwLock<BTreeMap<usize, u32>>>) {
-    // (the lock by reference: through the `Arc`, `stats.write()` is futures' AsyncWriteExt::write in zustc, a false
-    // E0596: extension traits shadow inherent methods (mizchi/zust#1337))
-    let stats: &RwLock<BTreeMap<usize, u32>> = &stats;
     loop {
         let job = {
             let mut guard = rx.lock().await;
@@ -163,45 +160,6 @@ async fn pool(sp: &Spawner) -> Vec<Done> {
     done
 }
 
-/// Polls every future of the list in turn until all are done, and gives their outputs in the list's order
-struct JoinList<F: Future> {
-    fs: Vec<F>,
-    out: Vec<Option<F::Output>>,
-}
-
-impl<F: Future + Unpin> Future for JoinList<F>
-where
-    F::Output: Unpin,
-{
-    type Output = Vec<F::Output>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = &mut *self;
-        let mut pending = false;
-        for (f, o) in this.fs.iter_mut().zip(this.out.iter_mut()) {
-            if o.is_none() {
-                match Pin::new(f).poll(cx) {
-                    Poll::Ready(v) => *o = Some(v),
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            return Poll::Pending;
-        }
-        Poll::Ready(this.out.drain(..).map(|o| o.unwrap()).collect())
-    }
-}
-
-fn join_list<F: Future + Unpin>(fs: Vec<F>) -> JoinList<F> {
-    let out = fs.iter().map(|_| None).collect();
-    JoinList { fs, out }
-}
-
-async fn push<T>(mut v: Vec<T>, x: T) -> Vec<T> {
-    v.push(x);
-    v
-}
-
 async fn request(id: u32) -> Result<String, String> {
     yield_now().await;
     if id % 5 == 0 {
@@ -211,15 +169,14 @@ async fn request(id: u32) -> Result<String, String> {
     }
 }
 
-// (Box::pin, not `async move { .. }.boxed()`: FutureExt::boxed's result keeps its `T` in zustc (mizchi/zust#1347))
 fn boxed_countdown(n: u32) -> BoxFuture<'static, u32> {
-    Box::pin(async move {
+    async move {
         if n == 0 {
             0
         } else {
             n + boxed_countdown(n - 1).await
         }
-    })
+    }.boxed()
 }
 
 // (futures' select, not `tokio::select!`: its expansion reaches `tokio::macros::support::poll_fn`, a path zustc does not
@@ -243,26 +200,18 @@ async fn run(sp: Spawner) {
         println!("  {} = {} (worker set {})", d.job, d.value, d.worker < 3);
     }
 
-    // (join over futures in a list, not futures' join_all: it collects them into a FuturesOrdered, whose FromIterator zustc
-    // does not find for an async fn's future yet (mizchi/zust#1347))
-    let all = join_list((1..=10).map(|i| Box::pin(request(i))).collect()).await;
+    let all = join_all((1..=10).map(request)).await;
     let ok = all.iter().filter(|r| r.is_ok()).count();
     println!("join_all: {ok} ok, {} err", all.len() - ok);
 
-    // (folded into a Vec by a function named with its type, then Result's FromIterator; and `1..=4u32`: zustc does not
-    // normalize the `Self::Item` / `Self::Ok` of StreamExt::collect and TryStreamExt::try_collect, nor infer `push`'s `T`
-    // from fold's closure type, nor the range's integer type from `then(request)` yet (mizchi/zust#1348))
-    let collected: Result<Vec<String>, String> = stream::iter(1..=4u32).then(request).fold(Vec::new(), push::<Result<String, String>>).await.into_iter().collect();
+    let collected: Result<Vec<String>, String> = stream::iter(1..=4).then(request).try_collect().await;
     println!("try_collect: {:?}", collected.map(|v| v.len()));
-    let failed: Result<Vec<String>, String> = stream::iter(1..=6u32).then(request).fold(Vec::new(), push::<Result<String, String>>).await.into_iter().collect();
+    let failed: Result<Vec<String>, String> = stream::iter(1..=6).then(request).try_collect().await;
     println!("try_collect: {:?}", failed);
 
-    // (then and fold, not map, buffered and filter: those call their closures through futures' own `FnMut1::call_mut`,
-    // which zustc takes for std's unstable `FnMut::call_mut` (mizchi/zust#1337); and `buffered` makes zustc
-    // panic while it writes its build cache (mizchi/zust#1349))
-    let squares: Vec<u32> = stream::iter(1..=8u32).then(|i| async move { i * i }).fold(Vec::new(), push::<u32>).await;
+    let squares: Vec<u32> = stream::iter(1..=8u32).map(|i| async move { i * i }).buffered(3).collect().await;
     println!("squares: {squares:?}");
-    let evens: u32 = stream::iter(1..=20u32).fold(0, |a, i| async move { if i % 2 == 0 { a + i } else { a } }).await;
+    let evens: u32 = stream::iter(1..=20u32).filter(|i| futures::future::ready(i % 2 == 0)).fold(0, |a, i| async move { a + i }).await;
     println!("fold: {evens}");
 
     println!("boxed recursion: {}", boxed_countdown(20).await);

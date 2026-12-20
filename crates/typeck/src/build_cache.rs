@@ -200,6 +200,56 @@ fn read_segment(r: &mut Rd<'_>, idx: &mut FxMap<u64, (usize, usize)>) -> bool {
     true
 }
 
+// Calls in the panic runtime and formatting code repeat the same long names
+// in every cached function. A single high byte is never a UTF-8 name, so older
+// readers reject the blob as a miss and we can still read literal names.
+// These codes are part of the cache format. Keep existing assignments stable.
+macro_rules! short_names {
+    ($($code:literal => $name:literal,)+) => {
+        fn put_name(out: &mut Vec<u8>, name: &str) {
+            let code = match name {
+                $($name => $code,)+
+                _ => return put_bytes(out, name.as_bytes()),
+            };
+            out.extend_from_slice(&[1, code]);
+        }
+
+        fn short_name(code: u8) -> Option<&'static str> {
+            match code {
+                $($code => Some($name),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+short_names! {
+    128 => "__exr_tab_uv", 129 => "__exr_err_str", 130 => "__exr_err_num",
+    131 => "__exr_write", 132 => "__exr_trap_search", 133 => "__exr_fflush",
+    134 => "__exr_panic_tail", 135 => "__exr_panic_head_at", 136 => "__exr_on_trap",
+    137 => "__exr_sigaction", 138 => "__exr_exit", 139 => "__exr_tab_file",
+    140 => "__exr_try_hook", 141 => "__exr_panic_index", 142 => "__exr_panic_fmt",
+    143 => "__exr_rt_init", 144 => "__exr_caller_file", 145 => "__exr_malloc",
+    146 => "__exr_free", 147 => "__exr_realloc", 148 => "__exr_drop_in_place",
+    149 => "__exr_display", 150 => "__exr_debug", 151 => "__exr_fmt_lit",
+    152 => "__exr_fmt_int", 153 => "__exr_fmt_str", 154 => "__exr_fmt_str_debug",
+    155 => "__exr_fmt_char_debug", 156 => "__exr_fmt_char", 157 => "__exr_fmt_bool",
+    158 => "__exr_fmt_spec", 159 => "__exr_formatter", 160 => "__exr_string_cap",
+    161 => "__exr_dbg_begin", 162 => "__exr_dbg_end", 163 => "__exr_dbg_item",
+    164 => "__exr_dbg_item_end", 165 => "__exr_memcpy", 166 => "__exr_memset",
+    167 => "__exr_pad", 168 => "__exr_escape", 169 => "__exr_fmt_ok",
+    170 => "__exr_push_unicode_escape", 171 => "__exr_char_read_u24", 172 => "__exr_needs_debug_escape",
+    173 => "__exr_decode_at", 174 => "__exr_char_properties", 175 => "__exr_debug_escape_properties",
+    176 => "__exr_debug_escape_index", 177 => "String::new", 178 => "String::push",
+    179 => "String::push_str", 180 => "String::as_str", 181 => "String::from",
+    182 => "String::with_capacity", 183 => "Vec::new", 184 => "Vec::push",
+    185 => "Vec::reserve", 186 => "Vec::with_capacity", 187 => "Vec::len",
+    188 => "Vec::pop", 189 => "Vec::as_slice", 190 => "__EXR_KIND_MSG",
+    191 => "__EXR_KIND_OFF", 192 => "__EXR_THREAD_HOOK", 193 => "__EXR_TRAP_TABLE",
+    194 => "__EXR_CALLER", 195 => "__EXR_CALLER_TAB", 196 => "__EXR_EXE_TABLE",
+    197 => "__EXR_SA", 198 => "__EXR_PANIC_DISPATCH",
+}
+
 /// A reference to a fn: an ordinary fn by name (tag 0), an instance by (original fn name, type arguments) (tag 2), an empty vtable slot (tag 6), a vtable's number entry (tag 7)
 fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
     if id == u32::MAX {
@@ -222,7 +272,7 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
         None => {
             let symbol = symbol_of(id);
             out.push(if symbol.is_some() { 10 } else { 0 });
-            put_bytes(out, prog.names[id as usize].as_bytes());
+            put_name(out, &prog.names[id as usize]);
             if let Some(symbol) = symbol {
                 put_bytes(out, symbol);
             }
@@ -235,7 +285,7 @@ fn put_func(out: &mut Vec<u8>, id: u32, prog: &Program, insts: &Insts) {
                 (true, true) => 12,
                 (false, true) => 11,
             });
-            put_bytes(out, prog.names[inst.base as usize].as_bytes());
+            put_name(out, &prog.names[inst.base as usize]);
             if let Some(symbol) = symbol {
                 put_bytes(out, symbol);
             }
@@ -268,6 +318,9 @@ fn get_name<'a>(r: &mut Rd<'a>) -> Option<&'a str> {
     let n = r.uv()? as usize;
     let s = r.d.get(r.pos..r.pos + n)?;
     r.pos += n;
+    if n == 1 && s[0] >= 128 {
+        return short_name(s[0]);
+    }
     std::str::from_utf8(s).ok()
 }
 
@@ -338,7 +391,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
             // A static by name (its number changes with the order of the items)
             Target::Static(ci) => {
                 out.push(4);
-                put_bytes(out, prog.consts[*ci as usize].name.as_bytes());
+                put_name(out, &prog.consts[*ci as usize].name);
             }
             Target::Vtable(k) => {
                 out.push(5);
@@ -372,7 +425,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
                 DataSym::Func(f) => put_func(out, f, prog, insts),
                 DataSym::Static(ci, addend) => {
                     out.push(if addend == 0 { 4 } else { 9 });
-                    put_bytes(out, prog.consts[ci as usize].name.as_bytes());
+                    put_name(out, &prog.consts[ci as usize].name);
                     if addend != 0 {
                         put_uv(out, addend as u64);
                     }
@@ -594,6 +647,27 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
 #[cfg(test)]
 mod save_tests {
     use super::BuildCache;
+
+    #[test]
+    fn runtime_names_and_literal_names_round_trip() {
+        use super::{Rd, get_name, put_bytes, put_name, short_name};
+        for code in 128..=255 {
+            let Some(name) = short_name(code) else { continue };
+            let mut encoded = vec![];
+            put_name(&mut encoded, name);
+            assert_eq!(encoded, [1, code]);
+            assert_eq!(get_name(&mut Rd { d: &encoded, pos: 0 }), Some(name));
+        }
+        for name in ["", "x", "π", "String::push", "other::push", "__exr_user_fn"] {
+            let mut literal = vec![];
+            put_bytes(&mut literal, name.as_bytes());
+            assert_eq!(get_name(&mut Rd { d: &literal, pos: 0 }), Some(name));
+            let mut encoded = vec![];
+            put_name(&mut encoded, name);
+            assert_eq!(get_name(&mut Rd { d: &encoded, pos: 0 }), Some(name));
+        }
+        assert_eq!(get_name(&mut Rd { d: &[1, 255], pos: 0 }), None);
+    }
 
     /// save writes through a tmp file of this process's own and leaves none behind; open reads back what was saved.
     /// (Two processes saving at once each rename their own complete file: formal/tla/CacheSave.tla)

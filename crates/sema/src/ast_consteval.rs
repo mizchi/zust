@@ -6,6 +6,22 @@ use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
+pub fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
+    if !matches!(t, Ty::F32 | Ty::F64) {
+        return None;
+    }
+    match name {
+        "MAX" => Some(if t == Ty::F32 { f32::MAX as f64 } else { f64::MAX }),
+        "MIN" => Some(if t == Ty::F32 { f32::MIN as f64 } else { f64::MIN }),
+        "MIN_POSITIVE" => Some(if t == Ty::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE }),
+        "EPSILON" => Some(if t == Ty::F32 { f32::EPSILON as f64 } else { f64::EPSILON }),
+        "INFINITY" => Some(f64::INFINITY),
+        "NEG_INFINITY" => Some(f64::NEG_INFINITY),
+        "NAN" => Some(f64::NAN),
+        _ => None,
+    }
+}
+
 /// A reference from within data to other data
 pub enum DRef {
     /// Anonymous data
@@ -3144,6 +3160,12 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
             Err(_) => prog.eval_const(x, 0)? as f64,
         },
         Expr::Path(None, p) => {
+            if let [ty, name] = p.segs.as_slice()
+                && let Some(ty) = Ty::prim(&ty.name)
+                && let Some(value) = float_inherent_const(ty, &name.name)
+            {
+                return Ok(value);
+            }
             let id = ident(p).ok_or("unsupported float constant")?;
             let ci = *prog.const_index.get(id).ok_or("unsupported float constant")?;
             let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;

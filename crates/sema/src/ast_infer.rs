@@ -637,7 +637,24 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None).0
+}
+
+/// infer_ctx of a fn whose result is written as an `impl Trait` (`written`): the bindings of its bounds constrain the
+/// hidden type, as rustc's (`-> impl Iterator<Item = u32> { (0..).step_by(2) }` has u32 literals)
+#[allow(clippy::too_many_arguments)]
+pub fn infer_ctx_opaque(
+    prog: &Program,
+    recv: bool,
+    params: &[(Pat, PTy)],
+    body: &Block,
+    sig: &FnSig,
+    env: &TyEnv,
+    ret: Option<Ty>,
+    written: Option<&PTy>,
+    root: Option<(u32, u32)>,
+) -> Full {
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -654,9 +671,13 @@ pub fn infer_ctx_margs(
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
     source_origin: Option<(u32, u32)>,
+    written: Option<&PTy>,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
-
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, None), root, gen_params, ordered, source_origin);
+    // (a result written with an `impl Trait` in it, `-> Option<impl Iterator<Item = u32>>` too: its bindings
+    // constrain the body's types, as the hidden type's inference has them, infer_ctx_opaque. The program's own fns
+    // only: the prelude's are written with their literals' types)
+    let written = written.filter(|ty| crate::ast_summary::has_impl(ty, 0) && root.is_some_and(|(fn_id, _)| prog.is_user_fn(fn_id)));
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -3014,12 +3035,20 @@ impl Inf<'_> {
                     t = Some(*i);
                 }
                 let root = self.find(v);
-                if let Some(length) = self.len_vars.get(&root).copied()
-                    && !elems.iter().any(|pattern| {
-                        matches!(pattern, Pat::Rest)
-                            || matches!(pattern, Pat::Ident(_, _, _, Some(rest)) if matches!(&**rest, Pat::Rest))
-                    })
+                let exact = !elems.iter().any(|pattern| {
+                    matches!(pattern, Pat::Rest)
+                        || matches!(pattern, Pat::Ident(_, _, _, Some(rest)) if matches!(&**rest, Pat::Rest))
+                });
+                // A fixed pattern determines the length of a Vec conversion through ? and map_err.
+                if exact && self.shape[root as usize].is_none()
+                    && (0..self.box_try_into.len()).any(|i| { let target = self.box_try_into[i].0; self.find(target) == root })
                 {
+                    let element = self.var();
+                    let array = self.with(Shape::Arr(element, elems.len() as u32));
+                    self.unify(v, array);
+                }
+                let root = self.find(v);
+                if exact && let Some(length) = self.len_vars.get(&root).copied() {
                     let fixed = self.known(Ty::Array(intern(Ty::Unit), elems.len() as u32));
                     self.unify(length, fixed);
                 }
@@ -4888,7 +4917,10 @@ impl Inf<'_> {
             Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
-                None if ident(p).is_some_and(|id| crate::program::const_generic_value(self.env, id).is_some()) => self.known(Ty::Usize),
+                None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {
+                    let ty = self.clo_root.and_then(|(root, _, _)| self.prog.const_generic_type(root, id));
+                    self.known(ty.unwrap_or(Ty::Usize))
+                }
                 // (a unit struct as a value: `T`, or with its arguments written, `Uwu::<N>`: that instance)
                 None if self.struct_by(p).or_else(|| self.struct_by_turbofish(p)).is_some_and(|sid| {
                     let sd = &self.prog.structs[sid as usize];
@@ -5514,7 +5546,11 @@ impl Inf<'_> {
     }
 
     fn index(&mut self, base: &Expr, ix: &Expr) -> u32 {
-        let b = self.expr(base);
+        let mut b = self.expr(base);
+        // (an Rc's or an Arc's index is what it points to's: `tokens[i..]` of a `&mut Arc<Vec<T>>` is a `[T]`)
+        while let Some(pointee) = self.rc_pointee(b) {
+            b = pointee;
+        }
         // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
         // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
         let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
@@ -7396,6 +7432,26 @@ impl Inf<'_> {
         None
     }
 
+    /// The `Box<[T]>` that r is, also behind references
+    fn box_slice_of(&mut self, r: u32) -> Option<u32> {
+        let mut x = self.find(r);
+        for _ in 0..8 {
+            match self.shape[x as usize] {
+                Some(Shape::Ref(_, i)) => x = self.find(i),
+                Some(Shape::Bx(i)) => {
+                    let i = self.find(i);
+                    return matches!(self.shape[i as usize], Some(Shape::Slc(_)) | Some(Shape::Known(Ty::Slice(_)))).then_some(x);
+                }
+                Some(Shape::Known(t)) => {
+                    let t = Self::strip_refs_ty(t);
+                    return matches!(t, Ty::Box(Ty::Slice(_))).then(|| self.known(t));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// A method n with `self` of an impl for `Box<dyn tr>` (`impl MyTrait for Box<dyn O>`), where the receiver r is
     /// such a Box (also behind references)
     fn boxed_dyn_method(&mut self, r: u32, tr: &'static String, n: &str) -> Option<u32> {
@@ -7513,7 +7569,7 @@ impl Inf<'_> {
         use crate::program::OsText;
         let Expr::Path(None, path) = crate::program::strip_parens(callee) else { return };
         let [owner @ .., method] = path.segs.as_slice() else { return };
-        if !matches!(method.name.as_str(), "new" | "from" | "default" | "with_capacity") {
+        if !matches!(method.name.as_str(), "new" | "from" | "from_vec" | "default" | "with_capacity") {
             return;
         }
         let prog = self.prog;
@@ -8410,6 +8466,25 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // A byte reader can implement the same extension trait for several
+        // integer widths. Only the error type is common to all results. Leave
+        // the success type open for constraints on the value after `?`.
+        if args.is_empty() && tf.is_empty() && named_trait.is_none()
+            && let Some(&id) = self.prog.blanket.get(n)
+            && self.prog.blanket_all.contains_key(n)
+            && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+            && let Ty::Struct(sid) = sig.ret
+            && let Some(&result) = self.prog.struct_index.get("Result")
+            && self.prog.base_of(sid) == result
+            && let [_, error] = self.prog.structs[sid as usize].args.as_slice()
+            && !self.prog.has_param(*error)
+        {
+            let error = self.known(*error);
+            let value = self.var();
+            return self.adt(result, vec![value, error]);
+        }
         // Box<[T]>::into_vec preserves T for the rest of an iterator chain.
         if n == "into_vec" && args.is_empty() && tf.is_empty()
             && let Some(item) = self.box_slice_item(r)
@@ -8455,6 +8530,12 @@ impl Inf<'_> {
         // numbers take)
         if self.named_trait.is_none() && self.has_user_seq_impls() {
             self.narrow_literal_elems(r, n);
+        }
+        // (a `Box<[T]>`'s, also behind references: std's `Clone for Box<[T]>` and the ToOwned of it give the Box, not the slice's to_vec)
+        if args.is_empty() && matches!(n, "clone" | "to_owned") {
+            if let Some(b) = self.box_slice_of(r) {
+                return b;
+            }
         }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
             return self.seq_method(r, el, n, tf, args);
@@ -8521,6 +8602,9 @@ impl Inf<'_> {
         // (a scalar method's name on a `bool` / `()`, or a non-ASCII one on a `char`, which have none of them: a trait's
         // method the program implements for it, `true.saturating_mul(3)`, as any other method)
         let not_scalar = match self.shape[root as usize] {
+            // A default trait method on a nominal receiver can have the
+            // same name as a slice method, e.g. as_ptr returning *mut Self::Raw.
+            Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)) if n == "as_ptr" => true,
             // A rigid parameter gets its methods from its bounds, even when
             // the receiver entered a closure through an inferred parameter.
             Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_placeholder(sid) => true,
@@ -9971,7 +10055,7 @@ impl Inf<'_> {
                 name.to_string()
             };
             if let Some(&id) = self.prog.index.get(&format!("{pre}{h}")) {
-                let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_bytes_mut" | "as_ptr");
+                let builtin = matches!(name, "len" | "is_empty" | "as_bytes" | "as_bytes_mut" | "as_ptr" | "as_mut_ptr");
                 if !builtin {
                     // (`s.get(range)`: Option<&str>, the range's bounds usize, as str's SliceIndex impls are; the helper takes the
                     // bounds the lowering computes)
@@ -10088,7 +10172,7 @@ impl Inf<'_> {
                 "is_empty" => self.known(Ty::Bool),
                 "as_bytes" => self.known(Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))))),
                 "as_bytes_mut" => self.known(Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8))))),
-                "as_ptr" => self.known(Ty::Ptr(false, intern(Ty::U8))),
+                "as_ptr" | "as_mut_ptr" => self.known(Ty::Ptr(name == "as_mut_ptr", intern(Ty::U8))),
                 "trim" | "trim_start" | "trim_end" => self.known(Ty::Ref(false, intern(Ty::Str))),
                 "starts_with" | "ends_with" | "contains" => self.known(Ty::Bool),
                 "get_unchecked" | "get_unchecked_mut" if avs.len() == 1 => {
@@ -10391,6 +10475,13 @@ impl Inf<'_> {
                 rv
             }
             "abs_diff" => self.var(),
+            // A deref step can expose a slice after the early sequence
+            // probe. Keep its element in the result of pointer arithmetic.
+            "as_ptr" | "as_mut_ptr" => match self.shape[root as usize] {
+                Some(Shape::Arr(el, _) | Shape::Slc(el)) => self.with(Shape::Ptr(name == "as_mut_ptr", el)),
+                Some(Shape::Known(Ty::Slice(el) | Ty::Array(el, _))) => self.known(Ty::Ptr(name == "as_mut_ptr", el)),
+                _ => self.var(),
+            },
             // (受け手の型がまだ分からない `c.len()` (chunks の要素など) も usize)
             "len" => self.known(Ty::Usize),
             // (a number's `into()`: the type its uses ask for, `let s = x.into(); .. (s, n)` as an i32 (miniz_oxide))

@@ -233,6 +233,22 @@ fn path_id(dir: &Path, name: &str, version: &str) -> String {
 /// does offline, and Cargo.lock gets the edge (cargo's own text for it); `locked` (`--locked`, `--frozen`) makes that
 /// an error, as it is in cargo. A dependency the lock has no package for needs a resolver (mizchi/zust#28)
 pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
+    load_inner(manifest_path, locked, &mut None)
+}
+
+/// Retry only a missing or stale lock. Manifest, IO and selection errors
+/// should never run Cargo. Fetch preserves versions already in a stale lock.
+pub fn load_or_prepare(manifest_path: &Path, locked: bool, prepare: impl FnOnce(&str, &str) -> R<()>) -> R<Graph> {
+    let mut action = None;
+    let result = load_inner(manifest_path, locked, &mut action);
+    if let (false, Some(command), Err(error)) = (locked, action, &result) {
+        prepare(command, error)?;
+        return load(manifest_path, locked);
+    }
+    result
+}
+
+fn load_inner(manifest_path: &Path, locked: bool, action: &mut Option<&'static str>) -> R<Graph> {
     let start_dir = manifest::normalize(manifest_path.parent().unwrap());
     // (the workspace first: this manifest's, or a parent's that has this package as a member; then the package,
     //  whose fields may be inherited from it)
@@ -263,7 +279,8 @@ pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
         _ => member_dirs.clone(),
     };
     let lock_path = ws_dir.join("Cargo.lock");
-    if !lock_path.is_file() {
+    if !lock_path.try_exists().map_err(|e| format!("{}: {e}", lock_path.display()))? {
+        *action = Some("generate-lockfile");
         return Err(format!(
             "{}: no Cargo.lock. zago has no resolver yet (mizchi/zust#28): run `cargo generate-lockfile` first",
             ws_dir.display()
@@ -294,7 +311,10 @@ pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
             .packages
             .iter()
             .position(|l| l.name == p.name && l.version == p.version && l.source.is_none())
-            .ok_or_else(|| format!("Cargo.lock does not list the member `{} v{}`: run `cargo generate-lockfile`", p.name, p.version))?;
+            .ok_or_else(|| {
+                *action = Some("fetch");
+                format!("Cargo.lock does not list the member `{} v{}`: run `cargo generate-lockfile`", p.name, p.version)
+            })?;
         let k = g.pkgs.len();
         g.pkgs.push(Pkg { id: path_id(d, &p.name, &p.version), source: None, checksum: None, m: p, member: true, missing: false });
         g.members.push(k);
@@ -341,6 +361,7 @@ pub fn load(manifest_path: &Path, locked: bool) -> R<Graph> {
                 if d.kind == DepKind::Dev && !g.pkgs[k].member || d.optional {
                     continue;
                 }
+                *action = Some("fetch");
                 return Err(format!(
                     "Cargo.lock does not resolve `{}` for `{} v{}`: run `cargo update` or `cargo generate-lockfile`",
                     d.name, g.pkgs[k].m.name, g.pkgs[k].m.version

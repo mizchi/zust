@@ -498,7 +498,7 @@ impl Cx<'_> {
             None
         };
         let newline = matches!(name, "println" | "eprintln" | "writeln");
-        let fmt_s = match args.first() {
+        let fmt_s = match args.first().map(|expr| strip_paren(expr)) {
             Some(Expr::Lit(t, _)) if matches!(lit::lit(t), Some(Lit::Str(_))) => match lit::lit(t) {
                 Some(Lit::Str(s)) => s,
                 _ => unreachable!(),

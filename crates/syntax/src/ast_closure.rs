@@ -905,6 +905,12 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         // (`c?` gives c to `Try::branch`, which takes it by value: a non-`move` async block's `child?` owns `child`
         // (tokio's `Command::output`, `async { child?.wait_with_output().await }`, #743))
         Expr::Try(x) if takes(x, caps, None) => return true,
+        // Arithmetic and bitwise operators take their operands by value.
+        // Comparisons borrow both sides, and compound assignments borrow the left.
+        Expr::Binary(op, l, r, _) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
+            && (takes(l, caps, None) || takes(r, caps, None)) => return true,
+        Expr::AssignOp(_, _, r, _) if takes(r, caps, None) => return true,
+        Expr::Unary(op, x, _) if matches!(op.as_str(), "-" | "!") && takes(x, caps, None) => return true,
         Expr::Unary(op, _, _) if op == "await" && takes(e, caps, None) => return true,
         _ => {}
     }
@@ -2200,7 +2206,7 @@ fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
 }
 
 /// An unexpanded macro can introduce an await, so it also prevents this proof.
-pub(crate) fn may_suspend(block: &Block) -> bool {
+pub fn may_suspend(block: &Block) -> bool {
     fn expr_may_suspend(expr: &Expr, depth: usize) -> bool {
         if depth == 0 || matches!(expr, Expr::Macro(..)) || matches!(expr, Expr::Unary(op, ..) if op == "await") {
             return true;

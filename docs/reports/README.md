@@ -263,3 +263,4 @@ Japanese versions are in [../ja/reports/](../ja/reports/README.md).
 | 2026-12-14 | [Trait checking, part 155: where clauses that name no parameter, unsized bindings, closure parameters and packed fields](2026-12-14-06-trait-check-155.md) |
 | 2026-12-15 | [gpui apps: the first build and the edit loop, from 10 to 3000 views](2026-12-15-01-gpui-dev-loop.md) |
 | 2026-12-17 | [Design notes: registry crates' derived data in the store](2026-12-17-01-registry-data-in-the-store.md) |
+| 2026-12-20 | [T0 compatibility in zustc and zago](2026-12-20-03-t0-compatibility.md) |

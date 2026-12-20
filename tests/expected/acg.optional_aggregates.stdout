@@ -1,0 +1,2 @@
+Some(3) Ok(3) Some(6) Ok(3)
+Err("bad")
