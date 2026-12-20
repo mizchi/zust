@@ -99,6 +99,19 @@ def render_args(args, env, turbofish=False):
         return s
     raise Unrenderable('args %s' % list(args))
 
+ATOMIC = ('std', 'sync', 'atomic', 'Atomic')
+
+def atomic_name(p, env=None):
+    """The public alias of Atomic<T>. Only the probe needs AtomicPtr's type argument."""
+    args = (p.get('args') or {}).get('angle_bracketed', {}).get('args', [])
+    inner = args[0]['type'] if args else {}
+    if 'primitive' in inner:
+        return 'std::sync::atomic::Atomic' + inner['primitive'].capitalize()
+    if 'raw_pointer' in inner:
+        arg = '<%s>' % render(inner['raw_pointer']['type'], env) if env is not None else ''
+        return 'std::sync::atomic::AtomicPtr' + arg
+    raise Unrenderable('Atomic arg')
+
 def render_path(p, env, turbofish=False):
     k, pp = pub_of(env.crate, p['id'])
     it = item(k)
@@ -106,17 +119,8 @@ def render_path(p, env, turbofish=False):
         pass
     if not path_ok(pp):
         raise Unrenderable('excluded path %s' % '::'.join(pp))
-    if tuple(pp) == ('std', 'sync', 'atomic', 'Atomic'):
-        a = p.get('args')
-        inner = a['angle_bracketed']['args'][0]['type'] if a and 'angle_bracketed' in a else None
-        if inner is None:
-            raise Unrenderable('Atomic without arg')
-        if 'primitive' in inner:
-            nm = inner['primitive']
-            return 'std::sync::atomic::Atomic' + {'bool': 'Bool'}.get(nm, nm.upper() if nm[0] in 'ui' and nm not in ('usize', 'isize') else {'usize': 'Usize', 'isize': 'Isize'}.get(nm, nm))
-        if 'raw_pointer' in inner:
-            return 'std::sync::atomic::AtomicPtr<%s>' % render(inner['raw_pointer']['type'], env)
-        raise Unrenderable('Atomic arg')
+    if tuple(pp) == ATOMIC:
+        return atomic_name(p, env)
     return '::'.join(pp) + render_args(p.get('args'), env, turbofish)
 
 def render_bounds(bounds, env):
@@ -711,6 +715,8 @@ def self_type_name(t, crate):
         return t['primitive']
     if 'resolved_path' in t:
         k, p = pub_of(crate, t['resolved_path']['id'])
+        if tuple(p) == ATOMIC:
+            return atomic_name(t['resolved_path'])
         return '::'.join(p)
     if 'slice' in t:
         return '[T]'
@@ -950,10 +956,11 @@ def gen_trait_method(e, out, skipped):
             for n, kd in type_params([tgens]):
                 if env.types.get(n) is not None:
                     targs.append(env.types[n])
+            # A dot call can resolve to an inherent method or require a trait import.
             if recv is not None:
-                mk_ = lambda t: 'recv.%s%s(%s)' % (m['name'], t, ', '.join(args))
-            else:
-                mk_ = lambda t: '<%s as %s>::%s%s(%s)' % (S, trait_name + ('<%s>' % ', '.join(targs) if targs else ''), m['name'], t, ', '.join(args))
+                args.insert(0, 'recv')
+            trait = trait_name + ('<%s>' % ', '.join(targs) if targs else '')
+            mk_ = lambda t: '<%s as %s>::%s%s(%s)' % (S, trait, m['name'], t, ', '.join(args))
             add_variants(pr, lsig, params, lets, mk_, tf, fn['header']['is_unsafe'])
         except Unrenderable as ex:
             skipped[('trait_method', str(ex)[:40])] += 1

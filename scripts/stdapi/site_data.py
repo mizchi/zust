@@ -48,8 +48,9 @@ def module_of(p):
     """std::<first module> of the item (of the implementing type for a trait impl); primitive for the built-in types."""
     a = p['api']
     if p['cat'] == 'trait_impl':
-        m = re.match(r'impl \S+? for (.*)$', a)
-        a = (m.group(1) if m else a).lstrip('&').replace("'static ", '')
+        # Trait arguments can contain spaces, as in PartialEq<&'static [U]>.
+        a = a.partition(' for ')[2]
+        a = re.sub(r"^(?:&(?:'static )?(?:mut )?)+", '', a)
     return '::'.join(a.split('::')[:2]) if a.startswith('std::') else 'primitive'
 
 
@@ -66,7 +67,7 @@ if __name__ == '__main__':
         ok = rc == 0 and not errs
         msg = '' if ok else (errs[0][2] if errs else 'zustc exited with %s' % rc)
         rows.append([p['api'], KIND[p['cat']], module_of(p), owner(p), p['since'], p['deprecated'], ok,
-                     None if ok else reason(msg), None if ok else msg, None if ok else p['variants'][valid[pid]]])
+                     None if ok else reason(msg), None if ok else msg, p['variants'][valid[pid]]])
     rows.sort(key=lambda r: (r[6], r[2], r[3], r[0]))
     head = out_of('git', 'rev-parse', 'HEAD')
     data = {

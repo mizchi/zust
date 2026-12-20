@@ -38,6 +38,8 @@ rustc stages need to run again only when the toolchains or the probes change; af
 - A probe is non-generic: type parameters are replaced by concrete types chosen from their bounds (an `Iterator` is a
   `std::vec::IntoIter<i32>`, a `Pattern` is a `char`, a closure argument is a closure). zustc does not check the body
   of a generic fn that is never called, so a generic probe would pass whatever it used.
+- Trait methods use qualified calls such as `<Vec<u8> as std::io::Write>::write(recv, buf)`. This tests the named
+  trait even when another method has the same name. The probe also requires zustc to accept that call syntax.
 - A trait impl is probed as a bound, `fn n<X: Trait<A>>() {}` called with the type. That figure is an upper bound:
   zustc does not check some of a bound's trait arguments, so `String: From<u128>` and `i32: Add<String>` pass.
 - zust's prelude takes from std what the names in a file need, so each probe is checked alone in its file.
@@ -45,5 +47,4 @@ rustc stages need to run again only when the toolchains or the probes change; af
   probe that writes `Peekable<I>` fails while `.peekable()` works; `DebugList` is the same.
 - Only the front end is tested (`zustc check`), not code generation or running.
 - Not covered: macros, OS modules other than `unix` / `linux` / `fd` / `raw` / `net`, `arch`, `intrinsics`, `simd`,
-  `f16` / `f128`, unstable items, and the items no probe rustc accepts could be written for (about 500, mostly impls
-  whose arguments are unstable types).
+  `f16` / `f128`, unstable items, and items without a probe rustc accepts (the `unverified` count in the JSON).
