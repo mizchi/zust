@@ -10852,6 +10852,9 @@ impl Cx<'_> {
         } else {
             None
         };
+        if explicit_impl.is_none() && let Expr::Path(None, path) = &**func {
+            explicit_impl = self.pick_by_where_clause(id, path);
+        }
         let alias_inherent = match alias_owner {
             Some((pattern, _)) => self.prog.alias_inherent_fn(id, pattern).map_err(|e| self.at(expr_start(func), e))?,
             None => None,
@@ -11205,6 +11208,56 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         r
+    }
+
+    /// A path call of a trait's function for a type that a where clause of the fn bounds by the trait with arguments,
+    /// among the impls of the trait with other arguments for the type: the one with the bound's arguments, as rustc's
+    /// body takes the bound (serde_with's `DurationSeconds::<FORMAT, STRICTNESS>::deserialize_as(d)` under `where
+    /// DurationSeconds<FORMAT, STRICTNESS>: DeserializeAs<'de, DurationSigned>`, beside `impl DeserializeAs<'de,
+    /// Duration> for DurationSeconds<u64, Strict>`). Of several impls with those arguments, the one for the type, else
+    /// any (in a generic body's check, the type is of placeholders, and their functions have one signature)
+    #[cold]
+    fn pick_by_where_clause(&self, id: u32, path: &Path) -> Option<u32> {
+        let prog = self.prog;
+        let s0 = &prog.sigs[id as usize];
+        if s0.has_self || prog.fn_preds.get(&self.root).is_none_or(|preds| preds.is_empty()) {
+            return None;
+        }
+        let trait_base = |c: u32| {
+            let t = prog.sigs[c as usize].impl_trait.as_deref()?;
+            let t = t.split('<').next().unwrap_or(t).trim();
+            Some(t.rsplit("::").next().unwrap_or(t))
+        };
+        let tr = trait_base(id)?;
+        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1)?;
+        let subject = self.path_self_ty(path)?;
+        let Ty::Struct(subject_sid) = subject else { return None };
+        let of_base = |c: u32| matches!(prog.sigs[c as usize].self_ty, Some(Ty::Struct(sid)) if prog.base_of(sid) == prog.base_of(subject_sid));
+        let cands: Vec<u32> = group.iter().copied().filter(|&c| !prog.sigs[c as usize].has_self && trait_base(c) == Some(tr) && of_base(c)).collect();
+        if cands.len() < 2 {
+            return None;
+        }
+        let sig = &prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
+        let mut wanted: Vec<Vec<Ty>> = vec![];
+        for (syn, qualifier, bounds) in prog.fn_preds.get(&self.root).into_iter().flatten() {
+            if prog.pred_subject(syn, qualifier, sig, &names, &types) != Some(subject) {
+                continue;
+            }
+            for (name, args) in bounds.iter().filter_map(|b| crate::ast_summary::bound_args(b)) {
+                if name.rsplit("::").next() != Some(tr) || args.is_empty() {
+                    continue;
+                }
+                let args: Option<Vec<Ty>> = args.iter().map(|a| prog.resolve_g(a, &names).ok().map(|t| prog.subst(t, &types))).collect();
+                wanted.extend(args);
+            }
+        }
+        wanted.dedup();
+        let [wanted] = &wanted[..] else { return None };
+        let with_args: Vec<u32> = cands.into_iter().filter(|c| prog.impl_fn_targs.get(c).is_some_and(|args| args == wanted)).collect();
+        let own = |c: &&u32| prog.sigs[**c as usize].self_ty.is_some_and(|st| prog.match_ty(st, subject, &mut vec![None; prog.sigs[**c as usize].generics.len()]));
+        with_args.iter().find(own).or(with_args.first()).copied().filter(|&c| c != id)
     }
 
     #[cold]

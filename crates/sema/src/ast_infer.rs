@@ -3171,6 +3171,15 @@ impl Inf<'_> {
                             self.unify(array, init);
                             array
                         }
+                        // (`let d: DurationSigned = S::deserialize_as(de)?;`: the annotation is what the `?` gives,
+                        // which tells a path call's impls apart (try_call_expected), whatever the mode)
+                        Some(init) if let Some(t) = ann.filter(|&t| !self.prog.has_param(t))
+                            && matches!(crate::program::strip_parens(init), Expr::Try(x)
+                                if matches!(crate::program::strip_parens(x), Expr::Call(f, _) if matches!(&**f, Expr::Path(None, _)))) =>
+                        {
+                            let expected = self.known(t);
+                            self.expr_expected_var(init, Some(expected))
+                        }
                         Some(init) => self.expr_expected(init, ann),
                         // (`let [b, c];`: an array of as many elements, which the bindings' uses decide)
                         None if ann_len.is_none() && ann.is_none() && let Pat::Slice(ps) = pat && !ps.iter().any(|p| matches!(p, Pat::Rest) || matches!(p, Pat::Ident(_, _, _, Some(_)))) => {
@@ -3493,7 +3502,7 @@ impl Inf<'_> {
         let previous = self.aggregate_expected;
         let site = match x {
             Expr::MethodCall(recv, ..) => Some(ExpectedSite::MethodReceiver(recv.as_ref())),
-            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::Loop(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::Closure(..) => Some(ExpectedSite::Expr(x)),
+            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(..) | Expr::Struct(..) | Expr::Block(..) | Expr::Loop(..) | Expr::If(..) | Expr::Match(..) | Expr::Call(..) | Expr::Closure(..) | Expr::Try(..) => Some(ExpectedSite::Expr(x)),
             _ => None,
         };
         self.aggregate_expected = site.zip(expected).map(|(site, v)| (site, v, self.resolve(v)));
@@ -4615,7 +4624,10 @@ impl Inf<'_> {
             Expr::Lit(t, _) => self.lit_var(t),
             Expr::Paren(x) => self.expr(x),
             Expr::Try(x) => {
-                let operand = self.expr(x);
+                let operand = match self.try_call_expected(e, x) {
+                    Some(expected) => self.expr_expected_var(x, Some(expected)),
+                    None => self.expr(x),
+                };
                 let (v, _) = self.auto_deref(operand, None);
                 let r = self.find(v);
                 let base = match self.shape[r as usize] {
@@ -6795,7 +6807,8 @@ impl Inf<'_> {
             {
                 return candidate;
             }
-            self.pick_by_trait_args(id, &avs, 0)
+            let id = self.pick_by_trait_args(id, &avs, 0);
+            self.pick_by_expected_result(id, expected)
         });
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
@@ -7213,6 +7226,67 @@ impl Inf<'_> {
         let mut fit = cands.iter().copied().filter(|&c| takes(c));
         match (fit.next(), fit.next()) {
             (Some(one), None) => one,
+            _ => id,
+        }
+    }
+
+    /// The operand a `?` whose value is expected (`let d: DurationSigned = S::deserialize_as(de)?`) is expected to be,
+    /// where it is a path call: the function's family (`Result<expected, _>` / `Option<expected>`), for
+    /// pick_by_expected_result
+    fn try_call_expected(&mut self, e: &Expr, operand: &Expr) -> Option<u32> {
+        let expected = self.aggregate_var(e)?;
+        if !matches!(crate::program::strip_parens(operand), Expr::Call(f, _) if matches!(&**f, Expr::Path(None, _))) {
+            return None;
+        }
+        let ret = self.ret;
+        let ret = self.find(ret);
+        let base = match self.shape[ret as usize] {
+            Some(Shape::Known(Ty::Struct(sid))) => self.prog.base_of(sid),
+            Some(Shape::Adt(base, _, _)) => base,
+            _ => return None,
+        };
+        let vars = match self.prog.structs[base as usize].name.as_str() {
+            "Result" => vec![expected, self.var()],
+            "Option" => vec![expected],
+            _ => return None,
+        };
+        Some(self.adt(base, vars))
+    }
+
+    /// Of a path call's impls of one trait for the type the path names that its trait's arguments tell apart (`impl
+    /// DeserializeAs<'de, Duration> for S` beside `impl DeserializeAs<'de, DurationSigned> for S`), the one whose result
+    /// the expected type takes, as rustc infers the trait's arguments from it (serde_with's `let dur: DurationSigned =
+    /// S::deserialize_as(deserializer)?`)
+    fn pick_by_expected_result(&mut self, id: u32, expected: Option<u32>) -> u32 {
+        let Some(expected) = expected else { return id };
+        let prog = self.prog;
+        let s0 = &prog.sigs[id as usize];
+        let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+        let root = self.find(expected);
+        if s0.has_self || base(id).is_none() || self.shape[root as usize].is_none() {
+            return id;
+        }
+        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+            return id;
+        };
+        // (an impl for the type the path names, or for all its instances: `impl<F, S> DeserializeAs<'de, DurationSigned>
+        // for DurationMilliSeconds<F, S>` beside `impl DeserializeAs<'de, Duration> for DurationMilliSeconds<u64, Strict>`)
+        let same_self = |s: &crate::program::FnSig| s.self_ty == s0.self_ty || match (s.self_ty, s0.self_ty) {
+            (Some(a @ Ty::Struct(x)), Some(b @ Ty::Struct(y))) if prog.base_of(x) == prog.base_of(y) => {
+                prog.match_ty(a, b, &mut vec![None; s.generics.len()]) || prog.match_ty(b, a, &mut vec![None; s0.generics.len()])
+            }
+            _ => false,
+        };
+        let cands: Vec<u32> = group.iter().copied().filter(|&c| {
+            let s = &prog.sigs[c as usize];
+            !s.has_self && same_self(s) && base(c) == base(id) && s.params.len() == s0.params.len()
+        }).collect();
+        if cands.len() < 2 || !cands.contains(&id) {
+            return id;
+        }
+        let fit: Vec<u32> = cands.into_iter().filter(|&c| self.fits(expected, prog.sigs[c as usize].ret, 0)).collect();
+        match fit[..] {
+            [one] => one,
             _ => id,
         }
     }

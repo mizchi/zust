@@ -406,6 +406,80 @@ fn main() { println!("{:?}", worker::results()); }
     assert_eq!(actual, "(31, 32)\n");
 }
 
+/// serde_with's duration impls: a library's generic impl calls a trait's function through a where clause on the type
+/// the path names (`Secs::<F, S>::de(v)` under `where Secs<F, S>: De<Signed>`), beside an impl of the trait with other
+/// arguments for an instance of that type, which comes first (`impl De<Duration> for Secs<u64, Strict>`). The bound's
+/// impl is the one called, also in the check of the generic body, whose type arguments are placeholders
+#[test]
+fn where_clause_on_a_path_type_picks_the_impl_with_its_trait_arguments() {
+    let (actual, expected) = zustc_and_rustc(
+        "where_clause_trait_args",
+        &[
+            ("ws.txt", "lib dur dur.rs edition=2021\nbin app app.rs dur edition=2021\n"),
+            ("dur.rs", r#"
+use std::marker::PhantomData;
+use std::time::Duration;
+
+#[derive(Copy, Clone, Debug)]
+pub struct Signed {
+    pub neg: bool,
+    pub d: Duration,
+}
+
+impl Signed {
+    fn checked_div(mut self, rhs: u32) -> Option<Self> {
+        self.d = self.d.checked_div(rhs)?;
+        Some(self)
+    }
+}
+
+pub trait De<T> {
+    fn de(v: i64) -> Result<T, String>;
+}
+
+pub struct Strict;
+pub struct Secs<F, S>(PhantomData<(F, S)>);
+pub struct Milli<F, S>(PhantomData<(F, S)>);
+
+impl De<Duration> for Secs<u64, Strict> {
+    fn de(v: i64) -> Result<Duration, String> {
+        u64::try_from(v).map(Duration::from_secs).map_err(|_| "negative".to_string())
+    }
+}
+
+impl De<Signed> for Secs<u64, Strict> {
+    fn de(v: i64) -> Result<Signed, String> {
+        Ok(Signed { neg: v < 0, d: Duration::from_secs(v.unsigned_abs()) })
+    }
+}
+
+impl<F, S> De<Signed> for Milli<F, S>
+where
+    Secs<F, S>: De<Signed>,
+{
+    fn de(v: i64) -> Result<Signed, String> {
+        let dur = Secs::<F, S>::de(v)?;
+        let dur = dur.checked_div(1000).ok_or_else(|| "div".to_string())?;
+        Ok(dur)
+    }
+}
+"#),
+            ("app.rs", r#"
+use dur::{De, Milli, Secs, Signed, Strict};
+use std::time::Duration;
+
+fn main() {
+    let s = <Milli<u64, Strict> as De<Signed>>::de(-3000).unwrap();
+    println!("{} {:?}", s.neg, s.d);
+    println!("{:?}", <Secs<u64, Strict> as De<Duration>>::de(5));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "true 3s\nOk(5s)\n");
+}
+
 /// tungstenite's util: an impl of a trait for `Result` under the name a `use` gives it (`use std::result::Result as
 /// StdResult;`), whose method a library's generic fn calls (`buf.read_from(&mut self.stream).no_block()`), is reached
 /// by the method's name when another crate instantiates the fn, as one written for `Result<T, E>` is

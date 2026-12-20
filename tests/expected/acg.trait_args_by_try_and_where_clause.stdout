@@ -1,0 +1,6 @@
+Ok(7s)
+Err("negative")
+Ok(7s)
+Ok((true, 3s))
+-3000 3
+Ok((true, 4s))
