@@ -13279,19 +13279,27 @@ impl Program {
         })())
     }
 
+    /// Whether the elements of an array written out can be taken without running them: literals and paths, and
+    /// tuples, arrays and struct literals of them, are taken as they are; anything else in them must evaluate
+    /// (`&[fail()]` or `[fail() as u16].len()` of a `fail` that panics is no constant, though nothing reads it)
+    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>) -> bool {
+        elements.all(|element| self.const_element_runs(element))
+    }
+
+    fn const_element_runs(&self, element: &crate::parse::Expr) -> bool {
+        use crate::parse::Expr;
+        match strip_parens(element) {
+            Expr::Lit(..) | Expr::Path(None, _) => true,
+            Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
+            Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part)),
+            Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field)),
+            computed => self.eval_t(computed, 0, None).is_ok(),
+        }
+    }
+
     /// Whether a const fn's argument is a slice or an array written out (`&[A, B]`, `[0; 4]`) or a constant's,
     /// which its body indexes and takes the `len()` of: kept as its expression for a parameter that is no integer
     /// (jiff's `UnitSet::from_slice(&[Unit::Millisecond, ..])`)
-    /// Whether the elements of an array written out can be taken without running them: each call or macro in it
-    /// evaluates (`&[fail()]` of a `fail` that panics is no argument, though the const fn does not read it)
-    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>) -> bool {
-        use crate::parse::Expr;
-        elements.all(|element| {
-            !matches!(strip_parens(element), Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Block(..))
-                || self.eval_t(element, 0, None).is_ok()
-        })
-    }
-
     fn const_sequence_argument(&self, arg: &crate::parse::Expr) -> bool {
         use crate::parse::Expr;
         let mut written = strip_parens(arg);

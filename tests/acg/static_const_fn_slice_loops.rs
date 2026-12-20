@@ -1,7 +1,7 @@
 // Statics built by const fns that loop over a slice argument (jiff's `UnitSet::from_slice`): a record local
 // reassigned by a method call in the loop, enum elements of the slice, an empty slice and `[x; n]`, a static in a
 // function, a method chained after the loop's result, loops of integer and tuple-struct locals, and slices
-// whose elements are const fn calls
+// whose elements are const fn calls, casts and arithmetic
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Unit { Year = 9, Month = 8, Week = 7, Day = 6, Hour = 5, Minute = 4, Second = 3, Millisecond = 2, Microsecond = 1, Nanosecond = 0 }
@@ -80,10 +80,14 @@ const fn sum(v: &[u8]) -> u16 {
 }
 static E: u16 = sum(&[one(), 2, 3]);
 static F: usize = [one(), 2].len();
+// (elements that compute are evaluated, and taken when they do not panic)
+static G: u16 = sum(&[one() + 1, 2 * 3, one() as u8]);
+static H: usize = [one() as u16, 2].len();
+static I: usize = [(Unit::Day, -1), (Unit::Hour, 2)].len();
 fn main() {
     println!("{:?} {:?} {:?} {:?}", CAL, NONE, EMPTY, REP);
     println!("{} {}", has_sub(UnitSet(1)), has_sub(UnitSet(8)));
     println!("{} {}", CAL.contains(Unit::Year), CAL.contains(Unit::Week));
     println!("{:?} {} {:?} {:?}", A, B, C, D);
-    println!("{} {}", E, F);
+    println!("{} {} {} {} {}", E, F, G, H, I);
 }
