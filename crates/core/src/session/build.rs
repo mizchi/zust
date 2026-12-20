@@ -2506,6 +2506,45 @@ fn parse_hex(s: &str) -> Option<u128> {
     Some(v)
 }
 
+/// Keep one other object for a binary whose own source has not changed.
+/// Undoing a dependency edit (or returning to the same line layout) can
+/// then skip the binary's entire front end. The complete build fingerprint
+/// must match, including line numbers. The linker still sees the new objects.
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str) -> R<Option<bool>> {
+    let path = op.with_extension("prev-obj");
+    // Checksum both the key and the bytes. Saving the current object is
+    // optional and must not invalidate a hit we already read.
+    let previous = std::fs::read(&path).ok();
+    let hit = previous.as_deref().and_then(|data| {
+        let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
+        let object = payload.strip_prefix(fp.as_bytes())?;
+        (checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
+    });
+    let Ok(current) = std::fs::read(op) else { return Ok(None) };
+    let changed = hit.is_some_and(|obj| obj != current.as_slice());
+    let mut record = Vec::with_capacity(old.len() + 16 + current.len());
+    record.extend_from_slice(old.as_bytes());
+    record.extend_from_slice(&current);
+    record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
+    let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
+    let Some(object) = hit else { return Ok(None) };
+    let primary = op.with_extension("fp");
+    if changed {
+        // Neither fingerprint may vouch for the replacement after an
+        // interrupted build. A subsequent build can compute .fp2 again.
+        for file in [op.with_extension("fp2"), primary.clone()] {
+            if let Err(e) = std::fs::remove_file(&file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("{}: {e}", file.display()));
+            }
+        }
+        crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))?;
+    }
+    crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
+    Ok(Some(changed))
+}
+
 /// A crate's key in the store shared by projects: its fingerprint (`.fp`: the compiler, the settings, the text, the
 /// dependencies' interfaces, nothing of the project), and the store's format
 fn store_key(fp: &str) -> String {
@@ -4144,8 +4183,11 @@ impl Session {
         }
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // caches opened above)
-        if marks.is_some() {
-            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", crates[i].name).as_str()));
+        // A check reaches a different set of dependency bodies. Keep its
+        // prediction across builds while sharing the .prog and .sum-keys files.
+        let spec = marks.as_ref().map(|p| p.with_extension("check-pspec"));
+        if let Some(path) = &spec {
+            self.prefetch_for_analysis(path.clone());
         }
         // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
         // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
@@ -4168,7 +4210,7 @@ impl Session {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
         if marks.is_some() {
-            self.spec_path = Some(out_dir.join(format!("{name}.pspec").as_str()));
+            self.spec_path = spec;
             self.chk_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{name}.check-record").as_str()));
         }
         let mut diags = self.check(&src);
@@ -4740,7 +4782,8 @@ impl Session {
                 paths[i] = std::iter::once(i).chain(all_deps(i)).any(|j| *names_paths[j].get_or_insert_with(|| loaded[j].as_ref().is_some_and(|l| names_path_env(&l.0))));
             }
         }
-        let out_s = out_dir.to_str().unwrap_or("");
+        let output_root = self.opts.workspace_output_root.clone();
+        let out_s = output_root.as_deref().unwrap_or(out_dir).to_str().unwrap_or("");
         // (each crate's features, cfgs and environment: add_crate_cfg)
         let cfg_keys: Vec<Key> = crates
             .iter()
@@ -4797,7 +4840,12 @@ impl Session {
                     h.add(portable_display(f, out_s));
                 }
             }
-            let fp = key_hex(h.finish());
+            let mut fp = key_hex(h.finish());
+            let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
+            if alternate {
+                // Only rotate the alternate object on dependency edits.
+                fp.push_str(&key_hex(text_keys[i]));
+            }
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // (a check: a crate an earlier check found no error in, with this same fingerprint, has none now. Its
@@ -4808,7 +4856,9 @@ impl Session {
                 }
                 continue;
             }
-            if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(fp_path.as_path()).is_ok_and(|old| old == fp) {
+            let prior = (!self.opts.no_cache && self.ws_diags.is_none() && op.exists())
+                .then(|| std::fs::read_to_string(fp_path.as_path()).ok()).flatten();
+            if prior.as_ref() == Some(&fp) {
                 if self.opts.time {
                     eprintln!("  {:<12} fresh", c.name);
                 }
@@ -4835,6 +4885,20 @@ impl Session {
                 } else {
                     return Err(e);
                 }
+            }
+            if alternate && let Some(old) = prior
+                && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
+                && let Some(written) = previous_binary_object(&op, &old, &fp)?
+            {
+                if self.opts.time {
+                    eprintln!("  {:<12} fresh (previous dependency interface)", c.name);
+                }
+                changed[i] = written;
+                if written {
+                    rep.objects_written += 1;
+                }
+                rep.crates.push((c.name.clone(), BuildReport::default()));
+                continue;
             }
             stale.push((i, fp));
         }
@@ -5062,9 +5126,9 @@ impl Session {
                 } else {
                     None
                 };
-                // (`line!()` is the line in the call's file: one the code `include!` put in moved the later lines of)
-                let include_lines = !map.included_code.is_empty()
-                    && (crate::macros::may_use_line_macro(&text) || crate::macros::may_use_line_macro(&dd));
+                // Expand line! in the defining file. When a generic body is
+                // instantiated downstream its line base carries the crate tag.
+                let expand_lines = crate::macros::may_use_line_macro(&text) || crate::macros::may_use_line_macro(&dd);
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 let mut rk = KeyHasher::new();
@@ -5091,10 +5155,10 @@ impl Session {
                     kh.add(&builtin_reexports);
                     rk.add(&builtin_reexports);
                 }
-                if !builtin_reexports.is_empty() || include_lines {
+                if !builtin_reexports.is_empty() || expand_lines {
                     kh.add(&map.segs);
                     // An include's call can move the physical lines without changing the text after loading.
-                    if include_lines {
+                    if expand_lines {
                         rk.add(&map.segs);
                     } else {
                         rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
@@ -5253,7 +5317,7 @@ impl Session {
                 // the last expansion's)
                 let splice_input = out_dir.join(format!("{}.prep-in", crates[i].name).as_str());
                 let can_splice = cache_expansion && !crates[i].shared;
-                let keep_lines = (include_lines || builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line))
+                let keep_lines = (expand_lines || builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line))
                     .then_some(map.segs.as_slice());
                 let mut spliced = can_splice.then(|| old_prep.as_deref().and_then(|old| {
                     let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
@@ -5310,7 +5374,7 @@ impl Session {
                     spliced_spans = own_spans;
                     own
                 } else if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !include_lines && !text.contains("module_path")
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !expand_lines && !text.contains("module_path")
                 {
                     text.to_string()
                 } else {
@@ -5320,7 +5384,7 @@ impl Session {
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
                     cfg.macro_reexports = macro_reexports;
-                    if !builtin_reexports.is_empty() || include_lines {
+                    if !builtin_reexports.is_empty() || expand_lines {
                         cfg.source_lines = map.source_lines();
                     }
                     if !builtin_reexports.is_empty() {
