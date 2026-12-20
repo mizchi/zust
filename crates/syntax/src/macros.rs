@@ -3340,7 +3340,9 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
     let mut n = 0;
     // (inside `<..>` of the head, `=` binds an associated type: `where I: Iterator<Item = T>`)
     let mut angle = 0i32;
-    while k > 0 && n < 256 {
+    // (a head can be long: combine's `impl<Input, Output, A, .., T> ChoiceParser<Input> for (A, .., T) where A:
+    // Parser<Input, Output = Output>, ..` of 20 parsers, whose `parse_mode_choice!(Input);` is an impl item)
+    while k > 0 && n < 4096 {
         k -= 1;
         n += 1;
         let t = tk(k);
