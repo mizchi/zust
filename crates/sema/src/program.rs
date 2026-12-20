@@ -11666,6 +11666,7 @@ impl Program {
         // Match the standard-library path before checking for written arguments.
         let name = match (root.name.as_str(), module.name.as_str(), rest) {
             (_, "sync", [parent, item]) if parent.name == "atomic" && item.name == "ATOMIC_USIZE_INIT" => item.name.as_str(),
+            ("std", "sync", [item]) if item.name == "ONCE_INIT" => item.name.as_str(),
             ("std", "env", [parent, item]) if parent.name == "consts" && matches!(item.name.as_str(),
                 "ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "EXE_SUFFIX" | "DLL_EXTENSION" | "EXE_EXTENSION") => item.name.as_str(),
             (_, "path", [item]) if matches!(item.name.as_str(), "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR") => item.name.as_str(),
