@@ -6090,34 +6090,35 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         same_name.entry(m.as_slice()).or_default().push((j, *c));
     }
     let mut body_close: Option<LMap<usize, usize>> = None;
+    // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
+    let close_of = |o: usize| -> Option<usize> {
+        let mut d = 0u32;
+        for j in o..toks.len() {
+            if toks[j].0 == 1 {
+                match s[toks[j].1] {
+                    b'{' => d += 1,
+                    b'}' => {
+                        d -= 1;
+                        if d == 0 {
+                            return Some(j);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    };
+    // (where each nested name is written, but as a field or a method, `.len()`: a name written outside the item's
+    // block names something else there, a variant a glob import brings in (`pub use E::*;` beside a nested
+    // `fn hoisted`, #2317), a prelude item or a local's pattern, which the item would take over at the top)
+    let mut name_uses: Option<LMap<&[u8], Vec<usize>>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
         let same = &same_name[n.as_slice()];
         // (an item of a crate's item: named from its place, whether or not another has its name here)
-        let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
-        let stable = stable_names.suffix(same, i, dup, n, *b);
-        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
-            continue;
-        }
-        // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
-        let close_of = |o: usize| -> Option<usize> {
-            let mut d = 0u32;
-            for j in o..toks.len() {
-                if toks[j].0 == 1 {
-                    match s[toks[j].1] {
-                        b'{' => d += 1,
-                        b'}' => {
-                            d -= 1;
-                            if d == 0 {
-                                return Some(j);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            None
-        };
+        let mut dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
+        let mut stable = stable_names.suffix(same, i, dup, n, *b);
         let body_close = body_close.get_or_insert_with(|| {
             let mut m = LMap::default();
             for &(open, close) in &bodies {
@@ -6125,7 +6126,33 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             }
             m
         });
-        if let Some((open, close)) = body_close.get(b).map(|&c| (*b, c)).or_else(|| close_of(*b).map(|c| (*b, c))) {
+        let mut span = None;
+        if owner_names.is_none() && stable.is_none() && !dup {
+            let uses = name_uses.get_or_insert_with(|| {
+                let mut m: LMap<&[u8], Vec<usize>> = same_name.keys().map(|&n| (n, vec![])).collect();
+                for k in 0..toks.len() {
+                    if toks[k].0 != 0
+                        || k >= 1 && is_sym(k - 1, b".") && !(k >= 2 && is_sym(k - 2, b".") && toks[k - 2].2 == toks[k - 1].1)
+                    {
+                        continue;
+                    }
+                    if let Some(v) = m.get_mut(tok(k)) {
+                        v.push(k);
+                    }
+                }
+                m
+            });
+            let at = &uses[n.as_slice()];
+            span = body_close.get(b).map(|&c| (*b, c)).or_else(|| close_of(*b).map(|c| (*b, c)));
+            if span.is_some_and(|(open, close)| at.first().is_some_and(|&k| k < open) || at.last().is_some_and(|&k| k > close)) {
+                dup = true;
+                stable = stable_names.suffix(same, i, dup, n, *b);
+            }
+        }
+        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
+            continue;
+        }
+        if let Some((open, close)) = span.or_else(|| body_close.get(b).map(|&c| (*b, c))).or_else(|| close_of(*b).map(|c| (*b, c))) {
             let mut nn = n.clone();
             // Items with the same original name in one scope can occupy separate namespaces.
             // Keep their new spelling shared so Rust resolves an identifier in its original namespace.

@@ -28565,6 +28565,7 @@ fn macro_bodies_name(src: &str, word: &str) -> bool {
 pub fn trait_short_name(tr: &str) -> &str {
     let tr = tr.split('<').next().unwrap_or(tr).trim();
     let tr = tr.path_tail().unwrap_or(tr);
+    let tr = without_hoist_suffix(tr);
     let short = tr.rsplit("__").next().unwrap_or(tr);
     // (a trait of the program's named as one of std's, `trait Read`, is renamed `__u_Read`: the name its source writes,
     // which the scopes of the source are looked up by)
@@ -28577,13 +28578,23 @@ pub fn trait_short_name(tr: &str) -> &str {
 /// trait_short_name by bytes, for what a method call asks (Program::struct_trait_hidden): the name after the last `::`
 /// or `__` of the path before any `<`, and after the `u_` of a `__u_` rename
 fn trait_short_name_bytes(tr: &str) -> &str {
-    let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
+    let tr = without_hoist_suffix(tr.find('<').map_or(tr, |i| tr[..i].trim_end()));
     let b = tr.as_bytes();
     let mut start = (1..b.len()).rev().find(|&i| b[i] == b[i - 1] && (b[i] == b':' || b[i] == b'_')).map_or(0, |i| i + 1);
     if start > 0 && b[start - 1] == b'_' && b.len() > start + 2 && b[start..].starts_with(b"u_") {
         start += 2;
     }
     &tr[start..]
+}
+
+/// A nested item's name as its source writes it, without the number the hoisting gave it (`T__h1`, `T__h1_`, a crate
+/// item's `T__h` and sixteen digits): the scopes of the source know `trait T` by that name, not by `h1`
+fn without_hoist_suffix(name: &str) -> &str {
+    let t = name.trim_end_matches('_');
+    match t.rfind("__h") {
+        Some(i) if i > 0 && t.len() > i + 3 && t[i + 3..].bytes().all(|c| c.is_ascii_digit()) => &name[..i],
+        _ => name,
+    }
 }
 
 /// A type for the drop check (Program::dropck_overflow): a type parameter of the definition the walk is in, an ADT (its
