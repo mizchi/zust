@@ -22,6 +22,9 @@
 <link rel="stylesheet" href="../style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
 <style>
+@media (min-width: 580px) {
+  #kpi-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 /* the std API section */
 .std-scroll { max-height: 420px; overflow-y: auto; }
 .std-scroll.std-list { max-height: 640px; }
@@ -342,7 +345,13 @@
       tile('Implementation / tests', `${si(S.l1.impl_lines)} / ${si(S.l1.test_lines)}`,
         `lines; ×${(S.l1.impl_lines / S.l0.impl_lines).toFixed(1)} / ×${(S.l1.test_lines / S.l0.test_lines).toFixed(1)} since the start`),
     );
-    document.getElementById('kpi-tiles').replaceChildren(...KPIS.slice(2).map(([k, n]) => { const v = S.drift(k); return tile(n, pct(v), 'against the first measurement', good(v)); }));
+    document.getElementById('kpi-tiles').replaceChildren(...KPIS.map(([k, n]) => {
+      const [first, latest] = S.kpiFL(k);
+      const unit = k.endsWith('_G') ? 'G' : 'M';
+      const count = (x) => x.toFixed(unit === 'G' ? 3 : 1) + unit;
+      const v = S.drift(k);
+      return tile(n, pct(v), count(first) + ' → ' + count(latest) + ' instructions', good(v));
+    }));
   }
 
   // ---- commits: two linked charts ----
