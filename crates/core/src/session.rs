@@ -32,6 +32,8 @@ mod const_argument_types;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
 mod build;
+#[cfg(feature = "build")]
+mod messages;
 mod dead;
 mod docattrs;
 mod dyncompat;
@@ -5968,6 +5970,14 @@ impl Session {
         });
         let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
+        #[cfg(feature = "build")]
+        if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
+            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
+            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
+            if end <= 256 * 1024 && src0[..end].contains("print") {
+                a.inl.messages = messages::candidates(&src0[..end]);
+            }
+        }
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
         }

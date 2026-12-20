@@ -242,7 +242,7 @@ fn use_trees() {
     assert_eq!(f.use_at[2], usize::MAX);
     assert_eq!(f.use_at[4], at(src, "i as", 0));
     assert_eq!(f.use_at[6], at(src, "l as", 0));
-    let p: Vec<String> = f.collect_uses(true).into_iter().map(|x| x.0).collect();
+    let p: Vec<String> = FileIndex::library(src.to_string(), vec![]).uses.into_iter().map(|x| x.0).collect();
     assert_eq!(p, s(&["k"]));
     assert_eq!(f.use_alias("E"), Some("D"));
     assert_eq!(f.use_alias("C"), None);

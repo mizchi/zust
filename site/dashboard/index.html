@@ -195,7 +195,8 @@
     <h2>Speed KPIs against the first measurement</h2>
     <p class="note">bench/kpi_log.tsv, one row per change, in instructions executed (lower is faster). The no-op build is
       left out: a stat-stamp short-circuit took it from <span id="noop-a">—</span>M to <span id="noop-b">—</span>M
-      instructions. Rows whose commit was rebased away are placed between their neighbours.</p>
+      instructions. Checks take the best of three runs and can reuse cached body summaries. The edit workloads change a
+      decimal initializer in gen5000 and a plain print literal in each crate app. Rows whose commit was rebased away are placed between their neighbours.</p>
     <div class="chart tall" id="c-kpi"></div>
     <div class="tiles small" id="kpi-tiles"></div>
   </section>

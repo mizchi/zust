@@ -1108,6 +1108,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let split_library = ctx.lib.is_some() && writer.is_none();
     let mut trap_functions = Vec::new();
     let mut used_x86_helpers = FxSet::default();
+    let messages = a.inl.emitted_messages.lock().unwrap();
+    let mut slots = Vec::new();
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -1128,7 +1130,21 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 }
             }));
             if rs.is_empty() {
-                data_names.push(anon_data(d, &mut datas));
+                // An editable message must own its data. Keep it out of
+                // the pool even if another constant has the same bytes.
+                if !messages.is_empty() && let Some(&(line, _, _)) = messages.iter().find(|&&(_, f, index)| f == uid && index == k)
+                    && let Some(text) = a.inl.messages.get(&line)
+                    && *d == acg::message_data(line, text)
+                    && blob.relocs.iter().filter(|r| matches!(r.target, Target::Data(i) if i as usize == k)).count() == 1
+                    && !blob.data_relocs.iter().any(|r| r.2 as usize == k)
+                {
+                    slots.push((line, datas.len()));
+                    let name = format!(".Lxm{}", datas.len());
+                    datas.push((name.clone(), d.clone(), vec![], false));
+                    data_names.push(name);
+                } else {
+                    data_names.push(anon_data(d, &mut datas));
+                }
                 continue;
             }
             let n = anon_ptr.entry((d.clone(), rs)).or_insert_with_key(|(_, rs)| {
@@ -1396,6 +1412,11 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             let object = if split_library {
                 trap_functions.resize(funcs.len(), false);
                 crate::minclif::write_library_object_for(machine, &funcs, &datas, &shared_thread_statics, &trap_functions)
+            } else if !slots.is_empty() {
+                let mut offsets = Vec::new();
+                let obj = crate::minclif::write_object_with_offsets(machine, &funcs, &datas, &shared_thread_statics, &mut offsets);
+                *a.inl.message_offsets.lock().unwrap() = slots.into_iter().map(|(line, index)| (line, offsets[index])).collect();
+                obj
             } else {
                 crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics)
             };
@@ -3868,6 +3889,11 @@ impl Session {
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name); so do the root file's in a
         // crate of one module whose other files are what `include!` put in)
+        if !self.opts.no_cache && !map.volatile && map.inputs.len() == 1 && src.len() >= 128 * 1024 {
+            let mut path = output.as_os_str().to_owned();
+            path.push(".front");
+            self.sel.flat_path = Some((path.into(), self.cid));
+        }
         let r = self.build(&src, output).map_err(|e| {
             if map.files.len() == 1 {
                 return e;
@@ -4407,6 +4433,10 @@ impl Session {
             }
         };
         r.items_parsed = a.n_parsed;
+        if !self.opts.no_cache && !a.inl.messages.is_empty() {
+            let slots = a.inl.message_offsets.lock().unwrap();
+            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, &slots, &obj);
+        }
         crate::session::drop_aside(a);
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
@@ -5708,6 +5738,20 @@ impl Session {
                     if self.opts.time {
                         eprintln!("  {:<12} fresh (used interface unchanged)", crates[i].name);
                     }
+                    rep.crates.push((crates[i].name.clone(), BuildReport::default()));
+                    continue;
+                }
+                if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
+                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
+                    && messages::update(&op, own, &fp, &fp2, |old| {
+                        self.precise_fp(&crates[i], old, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
+                    }).is_some()
+                {
+                    if self.opts.time {
+                        eprintln!("  {:<12} updated message data", crates[i].name);
+                    }
+                    changed[i] = true;
+                    rep.objects_written += 1;
                     rep.crates.push((crates[i].name.clone(), BuildReport::default()));
                     continue;
                 }

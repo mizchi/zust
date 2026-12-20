@@ -15,6 +15,7 @@ pub fn with_prelude(src: &str) -> R<(String, Vec<SrcItem>, usize)> {
 /// What preprocessing remembers across edits (so that LSP's didChange does not rebuild unchanged parts)
 #[derive(Default)]
 pub struct FrontMemo {
+    pub flat_path: Option<(std::path::PathBuf, u128)>,
     pub sel: crate::prelude::SelectCache,
     /// The input and result of the previous split
     pub split: Option<(String, Vec<SrcItem>)>,
@@ -193,6 +194,7 @@ fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>>
         Some(a)
     };
     let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    if count > b.len() / 38 { return None; }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let start = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
@@ -436,10 +438,156 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
     with_prelude_with_spans(src, crates, fix, cfg, cache, None)
 }
 
+/// For large standalone files which preparation leaves byte-for-byte alone,
+/// keep the split and the selected prelude. A change to a plain decimal
+/// initializer in a function cannot change identifier uses, punctuation,
+/// item boundaries or the prelude. Re-split the changed function, including
+/// its hashes. The usual analysis, type checking and codegen still apply.
+type Prepared = (String, Vec<SrcItem>, usize, usize);
+
+fn decimal_edit(old: &str, new: &str) -> Option<usize> {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let common = a.chunks_exact(64).zip(b.chunks_exact(64)).take_while(|(a, b)| a == b).count() * 64;
+    let at = common + a[common..].iter().zip(&b[common..]).take_while(|(a, b)| a == b).count();
+    let start = a[..at].iter().rposition(|c| !c.is_ascii_digit())? + 1;
+    let tail = |s: &[u8]| s[start..].iter().position(|c| !c.is_ascii_digit()).map(|k| start + k);
+    let (x, y) = (tail(a)?, tail(b)?);
+    if x == start || y == start || a[x..] != b[y..] || a[x] != b';' || !old.get(..start)?.trim_end().ends_with('=') {
+        return None;
+    }
+    Some(start)
+}
+
+fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<Prepared> {
+    use crate::key::text_key;
+    let (sum, bytes) = bytes.split_at_checked(16)?;
+    if sum != text_key(bytes).to_le_bytes() {
+        return None;
+    }
+    let (hdr, bytes) = bytes.split_at_checked(32)?;
+    if hdr[..16] != key.to_le_bytes() {
+        return None;
+    }
+    let word = |i| u32::from_le_bytes(hdr[i..i + 4].try_into().unwrap()) as usize;
+    let (len, full, user, lines) = (word(16), word(20), word(24), word(28));
+    let (text, encoded) = bytes.split_at_checked(full)?;
+    let (old, extra) = text.split_at_checked(len)?;
+    let same = old == src.as_bytes();
+    let at = if same {
+        0
+    } else {
+        decimal_edit(std::str::from_utf8(old).ok()?, src)?
+    };
+    let mut items = read_items(encoded, 0, 0, 0)?;
+    if !same {
+        let i = items.get(..user)?.iter().position(|it| it.start <= at && it.end > at)?;
+        let it = &items[i];
+        let end = (it.end + src.len()).checked_sub(len)?;
+        let body = src.get(it.start..end)?;
+        if it.kind != ItemKind::Normal
+            || !body.starts_with("fn ")
+            || !body[..at - it.start].contains('{')
+            || body.contains(['"', '\''])
+            || body.contains("//")
+            || body.contains("/*")
+        {
+            return None;
+        }
+        let mut one = lexer::split(body).ok()?;
+        if one.len() != 1 || one[0].end != body.len() || one[0].kind != ItemKind::Normal {
+            return None;
+        }
+        let next = one.pop()?;
+        let mut changed = moved(vec![next], it.start, it.line - 1, 0);
+        items[i] = changed.next()?;
+        if len != src.len() {
+            for it in &mut items[i + 1..] {
+                it.start = it.start + src.len() - len;
+                it.end = it.end + src.len() - len;
+                for (a, b) in &mut it.idents {
+                    *a = (*a as usize + src.len() - len) as u32;
+                    *b = (*b as usize + src.len() - len) as u32;
+                }
+            }
+        }
+    }
+    let mut text = String::with_capacity(src.len() + extra.len());
+    text.push_str(src);
+    text.push_str(std::str::from_utf8(extra).ok()?);
+    Some((text, items, user, lines))
+}
+
+fn write_flat(key: u128, src: &str, result: &Prepared) -> Option<Vec<u8>> {
+    let (text, items, user, lines) = result;
+    if !text.starts_with(src)
+        || (*lines == 0 && text.len() != src.len())
+        || (*lines > 0
+            && (*lines != crate::newlines::count(src.as_bytes()) + 1 || text.as_bytes().get(src.len()) != Some(&b'\n')))
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(48 + text.len());
+    bytes.extend_from_slice(&[0; 16]);
+    bytes.extend_from_slice(&key.to_le_bytes());
+    for n in [src.len(), text.len(), *user, *lines] {
+        put_u32(&mut bytes, u32::try_from(n).ok()?);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(&put_items(items)?);
+    let sum = crate::key::text_key(&bytes[16..]);
+    bytes[..16].copy_from_slice(&sum.to_le_bytes());
+    Some(bytes)
+}
+
 pub fn with_prelude_with_spans(
+    src: &str,
+    crates: &[String],
+    fix: &mut Vec<(u32, u32, i32)>,
+    cfg: Option<&crate::cfg::CfgSet>,
+    cache: &mut FrontMemo,
+    spans: Option<&mut crate::macro_spans::MacroSpans>,
+) -> R<(String, Vec<SrcItem>, usize, usize)> {
+    let flat = cache.flat_path.take().filter(|_| {
+        cache.split.is_none()
+            && cache.prep.calls() == 0
+            && spans.is_none()
+            && crates.is_empty()
+            && !src.contains('!')
+            && !src.contains('#')
+            && !src.contains("mod ")
+    });
+    let Some((path, compiler)) = flat else {
+        return prepare(src, crates, fix, cfg, cache, spans);
+    };
+    let mut h = crate::key::KeyHasher::new();
+    h.add("flat-1");
+    h.add(&compiler);
+    h.add(&crate::prep_spec::key(crates, cfg, false, false, false));
+    let key = h.finish();
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Some(result) = read_flat(&bytes, key, src)
+    {
+        if std::env::var_os("ZUSTC_SPLIT_VERIFY").is_some() {
+            let full = prepare(src, crates, fix, cfg, cache, spans)?;
+            assert!(full.0 == result.0 && same_items(&full.1, &result.1) && full.2 == result.2 && full.3 == result.3);
+        }
+        return Ok(result);
+    }
+    let result = prepare(src, crates, fix, cfg, cache, spans)?;
+    if fix.is_empty()
+        && cache.prep.module_scope_source.is_none()
+        && cache.prep.expanded_lint_source.is_none()
+        && let Some(bytes) = write_flat(key, src, &result)
+    {
+        let _ = crate::fsw::write(&path, &bytes);
+    }
+    Ok(result)
+}
+
+fn prepare(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, cache: &mut FrontMemo,
     mut spans: Option<&mut crate::macro_spans::MacroSpans>,
-) -> R<(String, Vec<SrcItem>, usize, usize)> {
+) -> R<Prepared> {
     let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
     let src_tokens = std::cell::OnceCell::new();
     // (std_renames' result predicted from the last build's record, verified beside the analysis, or found here)

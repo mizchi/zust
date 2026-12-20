@@ -2388,7 +2388,18 @@ pub fn write_object_with_weak_data_for(
     datas: &[DataDef],
     weak_data: &[String],
 ) -> Vec<u8> {
-    write_elf(machine, funcs, datas, weak_data, None)
+    write_elf(machine, funcs, datas, weak_data, None, None)
+}
+
+/// Also report the file offset of each data definition, in input order.
+pub fn write_object_with_offsets(
+    machine: Machine,
+    funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)],
+    datas: &[DataDef],
+    weak_data: &[String],
+    offsets: &mut Vec<usize>,
+) -> Vec<u8> {
+    write_elf(machine, funcs, datas, weak_data, None, Some(offsets))
 }
 
 /// Give library definitions separate sections so the linker can discard unused code, data and relocations.
@@ -2401,7 +2412,7 @@ pub fn write_library_object_for(
     trap_functions: &[bool],
 ) -> Vec<u8> {
     assert_eq!(funcs.len(), trap_functions.len());
-    write_elf(machine, funcs, datas, weak_data, Some(trap_functions))
+    write_elf(machine, funcs, datas, weak_data, Some(trap_functions), None)
 }
 
 fn elf_definition_sections<'a>(
@@ -2440,6 +2451,7 @@ fn write_elf(
     datas: &[DataDef],
     weak_data: &[String],
     trap_functions: Option<&[bool]>,
+    offsets: Option<&mut Vec<usize>>,
 ) -> Vec<u8> {
     const SYMTAB: u32 = 1;
     const STRTAB: u32 = 2;
@@ -2476,6 +2488,9 @@ fn write_elf(
     };
     let data_positions = elf_definition_sections(&mut out, &mut sections, data_name, 3, datas.iter().map(|d| d.1.as_slice()), split, 0);
 
+    if let Some(offsets) = offsets {
+        offsets.extend(data_positions.iter().map(|&(section, offset)| sections[section as usize].offset + offset as usize));
+    }
     let mut strtab = vec![0];
     // (name, info, (section, offset), size)
     let mut symbols = vec![(0u32, 0u8, (0u32, 0u64), 0u64)];

@@ -1,0 +1,95 @@
+//! Cache hits must agree with a fresh invocation on the same input.
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zust-{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .args(args)
+        .current_dir(dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("ZUSTC_SPLIT_VERIFY", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn standalone_check_revalidates_bodies_signatures_and_options() {
+    let dir = scratch("single-check");
+    let ok = "fn value() -> u32 { 42 }\nfn main() { let x: u32 = value(); }\n";
+    fs::write(dir.join("a.rs"), ok).unwrap();
+    assert!(cli(&dir, &["check", "--no-cache", "a.rs"]).status.success());
+    assert!(!dir.join("cache").exists());
+    for src in [
+        ok.to_string(),
+        ok.to_string(),
+        ok.replace("42", "false"),
+        ok.replace("-> u32", "-> i32"),
+        format!("#[cfg(feature = \"other\")] fn bad() {{ let x: bool = 1; }}\n{ok}"),
+    ] {
+        fs::write(dir.join("a.rs"), &src).unwrap();
+        for feature in ["--features=", "--features=other"] {
+            let fresh = cli(&dir, &["check", "--no-cache", feature, "a.rs"]);
+            let cached = cli(&dir, &["check", feature, "a.rs"]);
+            assert_eq!(fresh.status, cached.status, "{src}");
+            assert_eq!(fresh.stderr, cached.stderr, "{src}");
+        }
+    }
+    assert!(fs::read_dir(dir.join("cache/zust/check")).unwrap().next().is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn large_file_decimal_edits_match_full_preparation() {
+    let dir = scratch("decimal-edit");
+    let source = format!("{}fn main() {{ let n = 9; let _ = n / 2; }}\n", "\n".repeat(132_000));
+    for value in ["9", "11", "0", "false", "7"] {
+        fs::write(dir.join("a.rs"), source.replace("= 9;", &format!("= {value};"))).unwrap();
+        let cached = cli(&dir, &["a.rs", "-o", "a"]);
+        let fresh = cli(&dir, &["a.rs", "-o", "b", "--no-cache"]);
+        assert_eq!(fresh.status, cached.status, "{value}");
+        assert_eq!(fresh.stderr, cached.stderr, "{value}");
+        if value == "11" {
+            fs::write(dir.join("a.front"), b"truncated").unwrap();
+        }
+    }
+    assert!(fs::metadata(dir.join("a.front")).unwrap().len() > 132_000);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn message_edits_preserve_distinct_records_and_validate_dependencies() {
+    let dir = scratch("message-edit");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let build = |msg: &str, n: u32, hit: bool| {
+        fs::write(dir.join("app.rs"), format!("fn main() {{\n    println!(\"hello\");\n    println!(\"{msg}\");\n    println!(\"{{}}\", dep::N);\n}}\n")).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("hello\n{msg}\n{n}\n")
+        );
+    };
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 1;").unwrap();
+    build("hello", 1, false);
+    build("こんにちは", 1, true);
+    build("ok", 1, true);
+    fs::write(dir.join("out/app.messages"), "bad").unwrap();
+    build("other", 1, false);
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 2;").unwrap();
+    build("new", 2, false);
+    build(&"a".repeat(57), 2, false);
+    fs::write(dir.join("app.rs"), "fn main() {\n    println!(\"{missing}\");\n}\n").unwrap();
+    assert!(!cli(&dir, &["build", "ws.txt", "-o", "out"]).status.success());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -56,7 +56,13 @@ struct WsFile {
     idx: FileIndex,
 }
 
+fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
+    let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    (time.map_or(0, |d| d.as_nanos() as u64), md.len())
+}
+
 pub struct Server {
+    lookups: RefCell<navigate::Lookups>,
     docs: HashMap<String, Doc>,
     /// The documents opened so far (Doc::opening)
     opened: u64,
@@ -209,6 +215,7 @@ impl Server {
             lib_job: None,
             lib: vec![],
             layout: None,
+            lookups: Default::default(),
             feats: HashMap::default(),
             budget: std::env::var("ZUST_ANALYZER_MEM_MB").ok().and_then(|v| v.parse::<f64>().ok()).map(|m| (m * 1048576.0) as usize).unwrap_or(4 << 20),
             cache: RefCell::new(vec![]),
@@ -358,7 +365,11 @@ impl Server {
         let id = v.get("id").cloned();
         let p = &v["params"];
         let reply =
-            |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+            |result: Value| {
+                let mut response = json!({"jsonrpc": "2.0", "id": id});
+                response["result"] = result;
+                response.to_string()
+            };
         match method {
             "initialize" => {
                 let root = p["rootUri"]
@@ -481,6 +492,7 @@ impl Server {
             "textDocument/didClose" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let mut out = vec![publish(&uri, Value::Null, vec![])];
+                self.layout = None;
                 if self.docs.remove(&uri).is_some() && self.ws.state == WsState::On {
                     if let Some(path) = self.ws_path(&uri) {
                         self.ws.close_generation += 1;
@@ -658,6 +670,7 @@ impl Server {
     fn refresh(&mut self, with_lib: bool) {
         if with_lib {
             if let Some(j) = self.lib_job.take() {
+                self.lookups.take();
                 self.lib = j.join().unwrap_or_default();
             }
         }
@@ -669,6 +682,16 @@ impl Server {
             }
         };
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
+        // No edits or changes on disk: keep the same workspace order, file
+        // indexes and resolved names. Still stat every file on every request.
+        if let Some(layout) = &self.layout
+            && self.docs.values().all(|d| d.idx.is_some())
+            && layout.iter().all(|(p, _, _, _)| self.files.get(p).map_or_else(
+                || self.docs.keys().any(|u| uri_path(u).as_ref() == Some(p)),
+                |f| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))) {
+            return;
+        }
+        self.lookups.take();
         if self.layout.is_none() {
             self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r))) {
                 Some((_, Some((v, feats, names)))) => {
@@ -721,8 +744,7 @@ impl Server {
                     continue;
                 }
                 let Ok(md) = std::fs::metadata(&p) else { continue };
-                let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
-                let stamp = (mtime, md.len());
+                let stamp = file_stamp(&md);
                 let f = match self.files.remove(&p) {
                     Some(f) if f.stamp == stamp => f,
                     _ => {
@@ -785,12 +807,11 @@ impl Server {
             }
         }
         for (uri, f) in &ws {
-            let mut li: Option<LineIndex> = None;
             for d in &f.defs {
                 if matches!(d.kind, symbols::SymKind::Impl | symbols::SymKind::Field) || (d.container.starts_with("impl") && d.container.contains(" for ")) || !matches(&d.name) {
                     continue;
                 }
-                let ((l0, c0), (l1, c1)) = ends(f, &mut li, d.start, d.end);
+                let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
                 let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
                 hits.push((d.name.clone(), d.kind.lsp(), uri.clone(), [l0, c0, l1, c1], c));
             }
@@ -838,8 +859,19 @@ impl Server {
         if let Some(h) = held.as_ref() {
             idx[fi] = h;
         }
-        let off = offset(&idx[fi].text, line, ch)?;
-        Some(f(self, &ws, &idx, fi, off))
+        let text = &idx[fi].text;
+        let off = if text.contains('\r') {
+            offset(text, line, ch)?
+        } else {
+            let start = idx[fi].lines().start(line)?;
+            start + offset(&text[start..], 0, ch)?
+        };
+        let query = || f(self, &ws, &idx, fi, off);
+        Some(if held.is_some() || idx.iter().any(|i| i.slim && !i.lib) {
+            query()
+        } else {
+            self.lookups.borrow_mut().query(query)
+        })
     }
 
     /// textDocument/definition (refs = false) and textDocument/references (refs = true)
@@ -848,14 +880,13 @@ impl Server {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
             let out: Vec<Value> = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| json!({ "uri": u, "range": r })).collect();
-            if refs || out.len() != 1 { json!(out) } else { out.into_iter().next().unwrap() }
+            if refs || out.len() != 1 { Value::Array(out) } else { out.into_iter().next().unwrap() }
         })
         .unwrap_or(Value::Null)
     }
 
     /// List of locations → (uri, LSP range). Positions inside a slim file are turned into line and column with the re-read text (the positions of definition names are remembered by the index)
     fn ranges(&self, ws: &[(String, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(String, Value)> {
-        let mut lis: HashMap<usize, Option<LineIndex>> = HashMap::default();
         let mut held: HashMap<usize, Rc<FileIndex>> = HashMap::default();
         locs.iter()
             .map(|l| {
@@ -870,7 +901,7 @@ impl Server {
                         f = r;
                     }
                 }
-                let ((l0, c0), (l1, c1)) = ends(f, lis.entry(l.file).or_default(), l.start, l.end);
+                let ((l0, c0), (l1, c1)) = ends(f, l.start, l.end);
                 (ws[l.file].0.clone(), json!({ "start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1} }))
             })
             .collect()
@@ -881,7 +912,7 @@ impl Server {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = navigate::highlights(idx, fi, off, &load);
-            json!(srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| json!({ "range": r, "kind": 1 })).collect::<Vec<_>>())
+            Value::Array(srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| json!({ "range": r, "kind": 1 })).collect::<Vec<_>>())
         })
         .unwrap_or(Value::Null)
     }
@@ -906,7 +937,9 @@ impl Server {
             for ((u, r), (_, txt)) in srv.ranges(ws, idx, &locs).into_iter().zip(edits) {
                 changes.entry(u).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!({ "range": r, "newText": txt }));
             }
-            Ok(json!({ "changes": changes }))
+            let mut result = json!({});
+            result["changes"] = Value::Object(changes);
+            Ok(result)
         })
         .unwrap_or(Err("ファイルが分からない".into()))
     }
@@ -961,7 +994,9 @@ impl Server {
                     o
                 })
                 .collect();
-            json!({ "isIncomplete": cut, "items": items })
+            let mut result = json!({ "isIncomplete": cut });
+            result["items"] = Value::Array(items);
+            result
         })
         .unwrap_or(Value::Null)
     }
@@ -1158,11 +1193,11 @@ fn offset(text: &str, line: u32, ch: u32) -> Option<usize> {
 }
 
 /// The (line, UTF-16 column) of both ends of a..b in f. Library files keep no text, so these are what the index computed beforehand
-fn ends(f: &FileIndex, li: &mut Option<LineIndex>, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
+fn ends(f: &FileIndex, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
     if f.slim {
         return (f.lib_pos(a).unwrap_or((0, 0)), f.lib_pos(b).unwrap_or((0, 0)));
     }
-    let li = li.get_or_insert_with(|| LineIndex::new(&f.text));
+    let li = f.lines();
     (li.pos(&f.text, a), li.pos(&f.text, b))
 }
 
