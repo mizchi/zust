@@ -11,17 +11,81 @@ import ratchet
 import survey
 
 
-def row(name, status="builds", features="", first_error=""):
-    return dict(id=name, name=name, version="1.0.0", features=features, status=status, first_error=first_error)
+def row(name, status="builds", features="", first_error="", rank=1, kind="lib"):
+    return dict(id=name, name=name, version="1.0.0", features=features, status=status, first_error=first_error,
+                rank=rank, kind=kind)
+
+
+def ranked(n, failing=(), skipped=()):
+    """crates ranked 1 to n: those of `failing` do not build, those of `skipped` are proc macros without a probe"""
+    crates = {}
+    for rank in range(1, n + 1):
+        name = f"c{rank}"
+        if rank in skipped:
+            crates[name] = row(name, "skipped", rank=rank, kind="proc-macro")
+        else:
+            crates[name] = row(name, "errors" if rank in failing else "builds", rank=rank)
+    return crates
 
 
 class RatchetTests(unittest.TestCase):
     def test_tighten_keeps_old_successes_and_only_adds_builds(self):
         with TemporaryDirectory() as work:
             baseline = Path(work) / "passing.txt"
-            ratchet.tighten(baseline, {"first": row("first"), "second": row("second", "blocked")})
-            ratchet.tighten(baseline, {"first": row("first", "build-fail"), "third": row("third", features="std,alloc")})
-            self.assertEqual(ratchet.read(baseline), {"first", "third[alloc,std]"})
+            # (the top 1, then a profile after the list's top: extra.tsv's, protected once it builds)
+            ratchet.tighten(baseline, {"first": row("first"), "second": row("second", "blocked", rank=2)}, 1)
+            self.assertEqual(ratchet.load(baseline), (1, {"first"}))
+            ratchet.tighten(baseline, {"first": row("first", "build-fail"), "second": row("second", rank=2),
+                                       "third": row("third", "blocked", rank=3),
+                                       "fourth": row("fourth", features="std,alloc", rank=4)}, 3)
+            self.assertEqual(ratchet.load(baseline), (1, {"first", "fourth[alloc,std]"}))
+
+    def test_the_tier_rises_by_steps_while_every_measured_profile_builds(self):
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            crates = ranked(250, failing={230}, skipped={150})
+            ratchet.tighten(baseline, crates, 250)
+            top, passing = ratchet.load(baseline)
+            self.assertEqual(top, 200)
+            # (the tier's profiles that build, not the proc macro without a probe; past the tier, measured only)
+            self.assertEqual(passing, {f"c{rank}" for rank in range(1, 201) if rank != 150})
+            crates["c230"]["status"] = "builds"
+            ratchet.tighten(baseline, crates, 250)
+            self.assertEqual(ratchet.load(baseline)[0], 250)
+            self.assertIn("c249", ratchet.read(baseline))
+
+    def test_the_tier_never_goes_down(self):
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            ratchet.write(baseline, 200, {"c1"})
+            crates = ranked(300, failing={1, 150, 250})
+            ratchet.tighten(baseline, crates, 300)
+            self.assertEqual(ratchet.load(baseline)[0], 200)
+            self.assertIn("c1", ratchet.read(baseline))
+            self.assertNotIn("c150", ratchet.read(baseline))
+            # (what tightening keeps, the check fails on: the listed profile, and the tier's that does not build)
+            self.assertEqual(ratchet.regressions(ratchet.read(baseline), crates, 200),
+                             ["c1 1.0.0: errors", "c150 1.0.0: errors (rank 150, in the required top 200)"])
+
+    def test_a_tier_profile_that_does_not_build_fails_even_when_unlisted(self):
+        crates = ranked(150, failing={120, 140})
+        self.assertEqual(ratchet.regressions({"c1"}, crates, 130),
+                         ["c120 1.0.0: errors (rank 120, in the required top 130)"])
+        self.assertEqual(ratchet.regressions({"c1"}, crates, 100), [])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(ratchet.report({"c1"}, crates, 130))
+        self.assertIn("129/130 protected profiles build", output.getvalue())
+
+    def test_the_baseline_reads_its_tier_and_profiles(self):
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            baseline.write_text("# a comment\nname\ntop 300\nother[std]\n")
+            self.assertEqual(ratchet.load(baseline), (300, {"name", "other[std]"}))
+            baseline.write_text("name\n")
+            self.assertEqual(ratchet.load(baseline), (0, {"name"}))
+            ratchet.write(baseline, 400, {"b", "a"})
+            self.assertEqual(ratchet.load(baseline), (400, {"a", "b"}))
+            self.assertTrue(baseline.read_text().startswith("#"))
 
     def test_success_elsewhere_cannot_offset_a_regression(self):
         crates = {"old": row("old", "build-fail", first_error="link failed"), "new": row("new")}
@@ -39,6 +103,36 @@ class RatchetTests(unittest.TestCase):
             args = SimpleNamespace(base=before)
             with patch.object(survey, "PASSING", after), self.assertRaisesRegex(SystemExit, "removed.*second"):
                 survey.cmd_verify(args)
+
+    def test_verify_rejects_a_lowered_tier(self):
+        with TemporaryDirectory() as work:
+            before, after = Path(work) / "base.txt", Path(work) / "head.txt"
+            before.write_text("top 400\nfirst\n")
+            after.write_text("top 300\nfirst\n")
+            with (patch.object(survey, "PASSING", after),
+                  self.assertRaisesRegex(SystemExit, "went down from the top 400 to the top 300")):
+                survey.cmd_verify(SimpleNamespace(base=before))
+
+    def test_verify_probes_the_required_tier_and_the_listed_profiles(self):
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            baseline.write_text("top 2\nfirst\nextra[std]\n")
+            rows = [row("first"), row("second", rank=2), row("third", rank=3), row("windows", rank=2, kind="other-platform"),
+                    row("extra", features="std", rank=4)]
+            args = SimpleNamespace(base=None, work=work, parallel=1)
+            results = {r["id"]: r for r in rows[:3]} | {"extra": rows[4]}
+            results["second"] = rows[1] | {"status": "blocked"}
+            with (patch.object(survey, "PASSING", baseline),
+                  patch.object(survey, "read_list", return_value=rows),
+                  patch.object(survey, "n_top", return_value=3),
+                  patch.object(survey, "survey_work", return_value=work),
+                  patch.object(survey, "run_probes", return_value=(results, {}, 0)) as probes,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  self.assertRaises(SystemExit) as exit_code):
+                survey.cmd_verify(args)
+            probes.assert_called_once_with([rows[0], rows[1], rows[4]], work, 1, False)
+            self.assertEqual(exit_code.exception.code, 1)
+            self.assertIn("second 1.0.0: blocked (rank 2, in the required top 2)", output.getvalue())
 
     def test_verify_rejects_duplicate_protected_profiles(self):
         with TemporaryDirectory() as work:
@@ -89,6 +183,101 @@ class RatchetTests(unittest.TestCase):
             probes.assert_called_once_with([protected], work, 1, False)
             self.assertEqual(exit_code.exception.code, 1)
             self.assertIn("name[std] 1.0.0: errors", output.getvalue())
+
+
+class ReportTests(unittest.TestCase):
+    def results(self):
+        crates = ranked(250, failing={230}, skipped={150})
+        crates["extra"] = row("extra", features="std", rank=251)
+        for c in crates.values():
+            c.update(downloads=1, category="other", errors=0, blocked_by=[])
+        return dict(date="2026-12-20 00:00 UTC", commit="abc1234", seconds=60, top=250, crates=crates, packages={})
+
+    def test_the_ranks_show_the_required_tier_and_the_next(self):
+        res = self.results()
+        rt = dict(top=100, next=200, step=100, protected=1, listed=250)
+        tiers = survey.rank_tiers(res, rt)
+        self.assertEqual([(t["label"], t["measured"], t["builds"], t["ratchet"]) for t in tiers],
+                         [("1–100", 100, 100, "required"), ("101–200", 99, 99, "required from this survey"),
+                          ("201–250", 50, 49, "next: 1 of 50 to fix"), ("extra.tsv", 1, 1, "required once they build")])
+        sentence = survey.tier_sentence(res, rt)
+        self.assertIn("every measured crate of the top 200 builds (199 of 199)", sentence)
+        self.assertIn("raises it from the top 100", sentence)
+        self.assertIn("the top 250, needs 1 more of its 50", sentence)
+
+    def test_history_gains_the_tier_column(self):
+        with TemporaryDirectory() as work:
+            history, baseline = Path(work) / "history.tsv", Path(work) / "passing.txt"
+            history.write_text("# date\tcommit\tsurveyed\n2026-11-26 15:59 UTC\t5498281e\t273\n")
+            ratchet.write(baseline, 100, {"c1"})
+            with (patch.object(survey, "HISTORY", str(history)), patch.object(survey, "PASSING", baseline),
+                  patch.object(survey, "DOC", str(Path(work) / "doc.md")), patch.object(survey, "TODO", str(Path(work) / "todo.md")),
+                  contextlib.redirect_stdout(io.StringIO())):
+                derived = survey.write_report(self.results(), True)
+            lines = history.read_text().splitlines()
+            self.assertTrue(lines[0].endswith("\tpackages_with_errors\trequired_top"))
+            self.assertEqual(lines[1], "2026-11-26 15:59 UTC\t5498281e\t273")
+            self.assertEqual(lines[2].split("\t")[-1], "200")
+            self.assertEqual(derived["ratchet"], dict(top=100, next=200, step=100, protected=1, listed=250))
+            self.assertIn("## By rank", (Path(work) / "doc.md").read_text())
+
+    def test_unbuildable_and_other_platform_rows_are_not_probed(self):
+        self.assertTrue(survey.probed(row("a")))
+        self.assertFalse(survey.probed(row("b", kind="other-platform")))
+        self.assertFalse(survey.probed(row("c", kind=survey.UNBUILDABLE)))
+        self.assertTrue(survey.probed(row("wasm-bindgen", kind="other-platform")))
+
+
+class ListTests(unittest.TestCase):
+    def test_extend_keeps_the_listed_crates_and_adds_the_next_ones(self):
+        with TemporaryDirectory() as work:
+            listed, extra = Path(work) / "crates.tsv", Path(work) / "extra.tsv"
+            listed.write_text("# The top 2 crates of crates.io by recent downloads (the last 90 days) on 2026-11-26, then\n"
+                              "1\ta\t1.0.0\t90\tlib\ttext\t\n2\tb\t2.0.0\t80\tlib\tnumeric\t\n"
+                              "3\tx\t1.0.0\t5\tlib\tembedded\tstd\n4\ty\t3.0.0\t4\tlib\tembedded\t\n")
+            extra.write_text("# name, features, category, why\nx\tstd\tembedded\twhy\ny\t-\tembedded\twhy\n")
+            ranked = [dict(name=n, max_stable_version="9.0.0", recent_downloads=d)
+                      for n, d in [("a", 99), ("c", 70), ("b", 88), ("y", 60), ("d", 50)]]
+
+            def api(path):
+                if path.startswith("crates?"):
+                    return {"crates": ranked if "page=1" in path else []}
+                return {"crate": {"categories": [], "max_stable_version": "9.9.9", "recent_downloads": 1}}
+
+            with (patch.object(survey, "LIST", str(listed)), patch.object(survey, "HERE", work),
+                  patch.object(survey, "api", side_effect=api), contextlib.redirect_stdout(io.StringIO())):
+                survey.cmd_list(SimpleNamespace(top=4, extend=True))
+                spans = survey.list_spans()
+            lines = listed.read_text().splitlines()
+            # (the listed crates as they were; the next ones in the order of their downloads; y, now in the top 4 with
+            #  extra.tsv's profile, keeps its version there; x[std] keeps its version after the top 4)
+            self.assertEqual([line.split("\t")[:4] for line in lines[1:]],
+                             [["1", "a", "1.0.0", "90"], ["2", "b", "2.0.0", "80"], ["3", "c", "9.0.0", "70"],
+                              ["4", "y", "3.0.0", "60"], ["5", "x", "1.0.0", "5"]])
+            self.assertTrue(lines[0].startswith("# The top 4 crates"))
+            self.assertEqual(spans[0], (1, 2, "2026-11-26"))
+            self.assertEqual(spans[1][:2], (3, 4))
+
+
+class LockTests(unittest.TestCase):
+    def test_semver_lines(self):
+        self.assertEqual(survey.semver_line("1.2.3+spec-1.1.0"), ("1",))
+        self.assertEqual(survey.semver_line("0.4.1"), ("0", "4"))
+        self.assertEqual(survey.semver_line("0.0.3"), ("0", "0", "3"))
+
+    def test_a_probe_takes_the_lock_it_was_resolved_in(self):
+        with TemporaryDirectory() as work:
+            first, second = Path(work) / "Cargo.lock", Path(work) / "Cargo-2.lock"
+            probe = '[[package]]\nname = "probe-{}"\nversion = "0.0.0"\n'
+            first.write_text("version = 4\n\n" + probe.format("a"))
+            second.write_text("version = 4\n\n" + probe.format("b") +
+                              '\n[[package]]\nname = "probe-c"\nversion = "1.0.0"\nsource = "registry+x"\n')
+            survey.lock_probes.cache_clear()
+            self.addCleanup(survey.lock_probes.cache_clear)
+            with patch.object(survey, "LOCK", str(first)), patch.object(survey, "HERE", work):
+                self.assertEqual(survey.lock_layers(), [str(first), str(second)])
+                got = {name: survey.lock_of(row(name)) for name in "abc"}
+            self.assertEqual(got, {"a": str(first), "b": str(second), "c": str(first)})
 
 
 class WasmSurveyTests(unittest.TestCase):
@@ -183,7 +372,7 @@ class NativeMacroSurveyTests(unittest.TestCase):
         self.assertEqual(summary["C"], [probed])
         with TemporaryDirectory() as work:
             baseline = Path(work) / "passing.txt"
-            ratchet.tighten(baseline, {"displaydoc": probed})
+            ratchet.tighten(baseline, {"displaydoc": probed}, 300)
             self.assertEqual(ratchet.read(baseline), {"displaydoc"})
             result = {"displaydoc": probed | {"status": "runtime-fail"}}
             self.assertEqual(ratchet.regressions(ratchet.read(baseline), result), ["displaydoc 1.0.0: runtime-fail"])

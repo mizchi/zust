@@ -18,12 +18,31 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-20 06:46 UTC on `6f0bb17`: 301 of 301 crates build (100.0% of their downloads); 0 errors in 0 packages.
+Survey of 2026-12-20 09:31 UTC on `18c3d7f`: 540 of 887 crates build (79.8% of their downloads); 8830 errors in 350 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.7% | 12 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.9% | 7 |
+| 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 1.6% | 15 |
+| 4 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.3% | 11 |
+| 5 | unsupported expression in constant | none yet | 0.8% | 6 |
+| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.6% | 2 |
+| 7 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.6% | 2 |
+| 8 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.4% | 4 |
+| 9 | macro_rules: calls zustc's matcher rejects | none yet (closed [#258](https://github.com/mizchi/zust/issues/258)) | 0.4% | 2 |
+| 10 | type annotations needed for an empty array | none yet | 0.3% | 2 |
+| 11 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 3 |
+| 12 | false E0119: impls read as overlapping | none yet (closed [#657](https://github.com/mizchi/zust/issues/657)) | 0.3% | 5 |
 
-By issue, with its tier: no fix the survey needs has an open issue.
+By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
+
+| tier | issue | holds back | fixes | the largest |
+|---|---|---:|---:|---|
+| T2 | [#2088](https://github.com/mizchi/zust/issues/2088) | 0.2% | 1 | a captured value moved out of a closure without `move` by `x.try_into(… |
+| T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
+
+No issue yet, the next to file: mismatched types (to sort by cause) (2.7%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.9%, closed #256); a crate's own item zustc cannot find (resolution, cfg, a mac… (1.6%, closed #254); value paths zustc cannot resolve (1.3%, closed #265); unsupported expression in constant (0.8%).
 
 <!-- /crate-priorities -->
 
