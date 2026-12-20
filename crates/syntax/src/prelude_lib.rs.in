@@ -14755,6 +14755,18 @@ impl<T: ?Sized> Rc<T> {
     pub unsafe fn from_raw(ptr: *const T) -> Rc<T> {
         Rc { p: ptr as *mut T }
     }
+    // (a count more / less for the Rc that into_raw gave, as Arc's: wasm-bindgen's `Rc::increment_strong_count` of a
+    // `#[wasm_bindgen]` struct's handle)
+    pub unsafe fn increment_strong_count(ptr: *const T) {
+        let a = Rc { p: ptr as *mut T };
+        let b = a.clone();
+        __core_forget(a);
+        __core_forget(b);
+    }
+    pub unsafe fn decrement_strong_count(ptr: *const T) {
+        let a = Rc { p: ptr as *mut T };
+        drop(a);
+    }
 }
 
 impl<T: Clone> Rc<T> {
@@ -21307,6 +21319,37 @@ impl NonZero<u8> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    // (std's arithmetic of a non-zero number: generational-box's `self.generation.checked_add(1)`)
+    pub const fn checked_add(self, other: u8) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: u8) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
+    }
 }
 
 pub type NonZeroU16 = NonZero<u16>;
@@ -21325,6 +21368,36 @@ impl NonZero<u16> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn checked_add(self, other: u16) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: u16) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
     }
 }
 
@@ -21345,6 +21418,36 @@ impl NonZero<u32> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn checked_add(self, other: u32) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: u32) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
+    }
 }
 
 pub type NonZeroU64 = NonZero<u64>;
@@ -21364,6 +21467,36 @@ impl NonZero<u64> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn checked_add(self, other: u64) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: u64) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
+    }
 }
 
 pub type NonZeroU128 = NonZero<u128>;
@@ -21382,6 +21515,36 @@ impl NonZero<u128> {
     }
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
+    }
+    pub const fn checked_add(self, other: u128) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: u128) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
     }
 }
 
@@ -21415,6 +21578,36 @@ impl NonZero<usize> {
     pub const fn trailing_zeros(self) -> u32 {
         self.0.trailing_zeros()
     }
+    pub const fn checked_add(self, other: usize) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: usize) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
+    }
 }
 
 pub type NonZeroI8 = NonZero<i8>;
@@ -21433,6 +21626,48 @@ impl NonZero<i8> {
     }
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u8> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
     }
 }
 
@@ -21453,6 +21688,48 @@ impl NonZero<i16> {
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
     }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u16> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
+    }
 }
 
 pub type NonZeroI32 = NonZero<i32>;
@@ -21471,6 +21748,48 @@ impl NonZero<i32> {
     }
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u32> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
     }
 }
 
@@ -21491,6 +21810,48 @@ impl NonZero<i64> {
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
     }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u64> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
+    }
 }
 
 pub type NonZeroI128 = NonZero<i128>;
@@ -21510,6 +21871,48 @@ impl NonZero<i128> {
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
     }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u128> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
+    }
 }
 
 pub type NonZeroIsize = NonZero<isize>;
@@ -21528,6 +21931,48 @@ impl NonZero<isize> {
     }
     pub const fn wrapping_neg(self) -> Self {
         NonZero(self.0.wrapping_neg())
+    }
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn checked_pow(self, other: u32) -> Option<Self> {
+        match self.0.checked_pow(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_pow(self, other: u32) -> Self {
+        NonZero(self.0.saturating_pow(other))
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn unsigned_abs(self) -> NonZero<usize> {
+        NonZero(self.0.unsigned_abs())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
     }
 }
 

@@ -8627,7 +8627,11 @@ impl Inf<'_> {
                 return result;
             }
         }
-        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
+        // (and a Vec's `get_unchecked(i)` / `get_unchecked_mut(i)`, its slice's: the element's reference at once, for what
+        // the place is assigned (slotmap's `let slot = self.slots.get_unchecked_mut(idx); slot.version =
+        // slot.version.wrapping_add(1)`, whose `1` is the field's `u32`))
+        if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
+                || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
