@@ -13246,6 +13246,14 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
             if next.is_some_and(|q| sym(q, b'(')) {
                 continue;
             }
+            // (nor one of lifetimes only, the path to its associated fn in an expression, where the lifetimes are
+            // inferred: crypto-bigint's `<U::MontyForm as MontyForm>::Multiplier::from(params)` of `type
+            // Multiplier<'a>`)
+            if args.is_none() && tys == 0 && sym(k + 1, b':') && sym(k + 2, b':') && t.get(k + 3).is_some_and(|x| x.0 == 0)
+                && (sym(k + 4, b'(') || sym(k + 4, b':') && sym(k + 5, b':') && sym(k + 6, b'<'))
+            {
+                continue;
+            }
             let (glts, type_args) = if let Some(open) = args {
                 let Some((mut parts, _)) = angle_parts(&t, b, open) else { continue };
                 let lifetime = |q: usize| lifetime_arg(b, t[q]);

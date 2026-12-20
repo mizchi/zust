@@ -14548,12 +14548,15 @@ impl Program {
                         self.eval_const_statement_block(block, env, depth + 1, types)?;
                     }
                 }
-                Stmt::Expr(Expr::Const(block), _) if let Some(types) = types => {
-                    let mut constants: Vec<_> = types.params.iter().filter_map(|(name, ty)| {
+                // (an inline `const { .. }` sees the constants only, not the fn's locals: of a const fn evaluated
+                // without generic parameters too, crypto-bigint's `const { assert!(usize::BITS >= u32::BITS, ..) }` in
+                // the `u32_to_usize` of `Uint<{ nlimbs(64) }>`)
+                Stmt::Expr(Expr::Const(block), _) => {
+                    let mut constants: Vec<_> = types.map(|types| types.params.iter().filter_map(|(name, ty)| {
                         ty.const_argument_bits()?;
                         env.iter().find(|(local, ..)| local == name).cloned()
-                    }).collect();
-                    self.eval_const_statement_block(block, &mut constants, depth + 1, Some(types))?;
+                    }).collect()).unwrap_or_default();
+                    self.eval_const_statement_block(block, &mut constants, depth + 1, types)?;
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
@@ -16864,6 +16867,14 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let name = &p.segs[0].name;
+                // (a const parameter the environment gives, `LIMBS` of crypto-bigint's `impl<const LIMBS: usize>
+                // Uint<LIMBS> { pub const LIMBS: usize = LIMBS; }` read as `[0; Uint::<2>::LIMBS]`)
+                if let Some(bits) = env.and_then(|env| const_generic_value(env, name)) && self.const_index.get(name.as_str()).is_none() {
+                    return Ok(match want {
+                        Some(it) => (it.wrap(bits as i128), Some(it)),
+                        None => (bits as i128, None),
+                    });
+                }
                 if env.is_some() && self.const_reference_type(name).is_some() {
                     return Err("reference is not a scalar constant".into());
                 }
