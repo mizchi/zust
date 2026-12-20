@@ -5651,6 +5651,18 @@ impl Program {
                 let impl_const = |error: &str| error.strip_prefix("cannot find constant `")
                     .and_then(|rest| rest.strip_suffix('`'))
                     .is_some_and(|name| gn.contains(&name));
+                // (a bare projection of one of the impl's parameters, `const N: C::M = 4u8;` in `impl<C: O> U<C> for
+                // u16`: opaque in the impl whatever impl of O applies (rustc), so no literal is of it (E0308). Only a
+                // bound's binding of it, `C: O<M = u8>`, would name its type. The hole leaves it to the uses)
+                if names_param
+                    && let TySyn::Assoc(base, assoc) = t
+                    && let TySyn::Named(param) = &**base
+                    && gn.contains(&param.as_str())
+                    && let Some(found) = literal_type_name(e)
+                    && !header.is_some_and(|h| h.impl_generics.iter().any(|(g, bounds)| g == param && bounds.iter().any(|b| b.contains('=') && names_word(b, assoc))))
+                {
+                    return Err(format!("{}:1: mismatched types: expected associated type `{param}::{assoc}`, found `{found}` (E0308)", it.line));
+                }
                 p.consts[k].ty = match resolved {
                     // A projection stays an error. Its type is not a hole a use could fill.
                     Err(e) if hole_ok && (e.starts_with("cannot find type") || impl_const(&e)) => Ty::Param(HOLE),
@@ -28585,6 +28597,40 @@ fn trait_short_name_bytes(tr: &str) -> &str {
         start += 2;
     }
     &tr[start..]
+}
+
+/// The type of a literal const initializer as rustc's E0308 names it (`4u8`: u8, `4`: integer, `1.5`: floating-point
+/// number, `true`: bool, `'c'`: char, `"s"`: &str), None for any other expression
+fn literal_type_name(e: &str) -> Option<&'static str> {
+    let e = e.trim();
+    let e = e.strip_prefix('-').map_or(e, str::trim_start);
+    match e {
+        "true" | "false" => return Some("bool"),
+        _ if e.len() >= 3 && e.starts_with('\'') && e.ends_with('\'') => return Some("char"),
+        _ if e.len() >= 2 && e.starts_with('"') && e.ends_with('"') && !e[1..e.len() - 1].contains('"') => return Some("&str"),
+        _ => {}
+    }
+    let b = e.as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_digit) || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')) {
+        return None;
+    }
+    let radix = b.len() > 2 && b[0] == b'0' && matches!(b[1], b'x' | b'o' | b'b');
+    const INTS: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+    for suffix in INTS.iter().chain(if radix { &[][..] } else { &["f32", "f64"][..] }) {
+        if let Some(number) = e.strip_suffix(suffix)
+            && number.bytes().last().is_some_and(|c| c.is_ascii_hexdigit() || c == b'_' || c == b'.')
+        {
+            return Some(suffix);
+        }
+    }
+    let digits = |c: u8| if radix { c.is_ascii_hexdigit() || c == b'_' } else { c.is_ascii_digit() || c == b'_' };
+    if radix {
+        return b[2..].iter().all(|&c| digits(c)).then_some("integer");
+    }
+    if b.iter().all(|&c| digits(c)) {
+        return Some("integer");
+    }
+    (b.iter().filter(|&&c| c == b'.').count() == 1 && b.iter().all(|&c| digits(c) || c == b'.')).then_some("floating-point number")
 }
 
 /// A nested item's name as its source writes it, without the number the hoisting gave it (`T__h1`, `T__h1_`, a crate
