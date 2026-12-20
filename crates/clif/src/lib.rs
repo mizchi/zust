@@ -67,6 +67,59 @@ thread_local! {
     static ISA: std::cell::RefCell<Option<(Arch, bool, bool, OwnedTargetIsa)>> = const { std::cell::RefCell::new(None) };
     /// the register allocator's buffers, reused from one fn to the next (-O lowers through the ISA, not ctx.compile)
     static REGALLOC: std::cell::RefCell<regalloc2::Ctx> = std::cell::RefCell::new(regalloc2::Ctx::default());
+    static STENCILS: std::cell::RefCell<Stencils> = Default::default();
+}
+
+#[derive(Default)]
+struct Stencils {
+    seen_sizes: [u64; 32],
+    entries: FMap<u64, (ir::function::FunctionStencil, cranelift_codegen::CompiledCodeStencil)>,
+    instructions: usize,
+}
+
+/// Instantiations of a generic fn often differ only in the names of their
+/// callees. Share lowering and register allocation, binding names and source
+/// locations afresh. As in Cranelift's incremental cache, the stencil holds
+/// all inputs to code generation apart from the target and its settings.
+fn lower(ctx: &mut Context, isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<cranelift_codegen::CompiledCode, String> {
+    use std::hash::{Hash, Hasher};
+    let compile = |ctx: &mut Context| ctx.compile_stencil(isa, &mut ControlPlane::default()).map_err(|e| format!("cranelift: {e:?}"));
+    let n = ctx.func.dfg.num_insts();
+    STENCILS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        // Avoid hashing or copying one-off bodies, particularly on small
+        // incremental builds. Only record sizes seen at least twice.
+        let repeated = if let Some(word) = cache.seen_sizes.get_mut(n / 64) {
+            let bit = 1 << (n % 64);
+            let seen = *word & bit != 0;
+            *word |= bit;
+            seen
+        } else {
+            false
+        };
+        if !repeated {
+            return Ok(compile(ctx)?.apply_params(&ctx.func.params));
+        }
+        let mut hasher = minclif::FxHasher::default();
+        ctx.func.stencil.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((input, output)) = cache.entries.get(&key)
+            && *input == ctx.func.stencil
+        {
+            return Ok(output.clone().apply_params(&ctx.func.params));
+        }
+        // compile_stencil mutates the IR. Keep its input for exact comparison
+        // on a later lookup, bounding the total IR retained on each thread.
+        let input = ctx.func.stencil.clone();
+        let code = compile(ctx)?;
+        if cache.entries.len() >= 1024 || cache.instructions + n > 64 * 1024 {
+            cache.entries.clear();
+            cache.instructions = 0;
+        }
+        cache.instructions += n;
+        cache.entries.insert(key, (input, code.clone()));
+        Ok(code.apply_params(&ctx.func.params))
+    })
 }
 
 fn ty(t: Type) -> ir::Type {
@@ -130,6 +183,7 @@ fn compile_for(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], opt: bool) 
     ISA.with(|cell| {
         let mut c = cell.borrow_mut();
         if !matches!(&*c, Some((a, o, f, _)) if *a == arch && *o == opt && *f == fast_ra) {
+            STENCILS.with(|cache| *cache.borrow_mut() = Stencils::default());
             *c = Some((arch, opt, fast_ra, make_isa_for(arch, opt, fast_ra)));
         }
         let isa = &c.as_ref().unwrap().3;
@@ -1184,6 +1238,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
         let stencil = REGALLOC.with(|ra| isa.compile_function(&ctx.func, &ctx.domtree, &mut ra.borrow_mut(), false, &mut cp)).map_err(|e| format!("cranelift: {e:?}"))?;
         folded = stencil.apply_params(&ctx.func.params);
         &folded
+    } else if isa.flags().opt_level() == settings::OptLevel::None {
+        folded = lower(&mut ctx, isa)?;
+        &folded
     } else {
         ctx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("cranelift: {:?}", e.inner))?;
         ctx.compiled_code().unwrap()
@@ -1287,4 +1344,29 @@ fn x86_f16c_thunk(name: &str) -> Option<Vec<u8>> {
     }
     bytes.push(0xc3); // ret
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_stencil_resolves_each_callers_own_symbols() {
+        let caller = |name: &str| {
+            let mut fb = FunctionBuilder::new(vec![], vec![]);
+            let block = fb.create_block();
+            fb.switch_to_block(block);
+            let callee = fb.import_function(name);
+            fb.call(callee, &[], &[]);
+            fb.return_(&[]);
+            compile(&fb, &[], false).unwrap()
+        };
+        caller("first");
+        let (before, a, _) = caller("second");
+        let (after, b, _) = caller("third");
+        assert_eq!(before, after);
+        assert_eq!(a[0].name, "second");
+        assert_eq!(b[0].name, "third");
+        STENCILS.with(|cache| assert_eq!(cache.borrow().entries.len(), 1));
+    }
 }
