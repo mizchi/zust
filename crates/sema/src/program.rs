@@ -4185,7 +4185,10 @@ impl Program {
         }
         let self_ty = self.expand_impl_reference(written, &summary.impl_generics, 32)?;
         let (depth, base) = peel(&self_ty);
-        let added_refs = depth.checked_sub(peel(written).0).filter(|&n| n != 0)?;
+        // (or none, for an alias of a type that is not a named one, `type Slice<T> = [T]; impl<T> Tr for Slice<T>`
+        // (serde_with): alias_base has no name for it, so the impl takes the self type the alias writes)
+        let added_refs = depth.checked_sub(peel(written).0)
+            .filter(|&n| n != 0 || matches!(base, TySyn::Array(..) | TySyn::Slice(_) | TySyn::Ptr(..) | TySyn::FnPtr(..) | TySyn::Dyn(_)))?;
         let owner = match base {
             TySyn::App(n, args) if n == "Cow" && matches!(args.as_slice(), [TySyn::Str]) => "__CowStr".to_string(),
             TySyn::Named(n) | TySyn::App(n, _) => n.clone(),

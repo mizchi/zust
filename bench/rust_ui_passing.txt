@@ -1938,6 +1938,7 @@ compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/normalize-for-errors.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
+check-pass	coherence/pr-review-132289-1.rs
 compile-fail	coherence/skip-reporting-if-references-err.rs
 check-pass	coherence/super-traits/super-trait-knowable-1.rs
 check-pass	coherence/super-traits/super-trait-knowable-2.rs
