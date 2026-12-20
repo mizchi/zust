@@ -12541,7 +12541,11 @@ impl Cx<'_> {
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
         let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
+        let tl0 = self.temp_lets.len();
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field, inferred, alias_owner);
+        for key in self.temp_lets.split_off(tl0) {
+            self.lets.remove(&key);
+        }
         if hinted {
             self.peek_ret = None;
         }
@@ -13311,7 +13315,9 @@ impl Cx<'_> {
                         // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>)
                         let receiver = paren((*a).clone());
                         if is_opt && !self.prog.has_param(t) && let Expr::Paren(copy) = &receiver {
-                            self.lets.insert(&**copy as *const Expr as usize, t);
+                            let key = &**copy as *const Expr as usize;
+                            self.lets.insert(key, t);
+                            self.temp_lets.push(key);
                         }
                         mcall(receiver, "into_iter", vec![])
                     }

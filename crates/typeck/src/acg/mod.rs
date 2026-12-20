@@ -924,6 +924,7 @@ impl<'p> Cx<'p> {
             peek_m: 0,
             frefs: HashMap::default(),
             lets: Default::default(),
+            temp_lets: vec![],
             addr_taken: Default::default(),
             caps: vec![],
             once_env: false,
@@ -2513,6 +2514,10 @@ pub struct Cx<'p> {
     pub peek_m: usize,
     pub frefs: HashMap<u32, FuncRef>,
     pub lets: crate::ast_infer::LetTypes,
+    /// The keys of lets that a call's lowering gave to the copies it made of its arguments (`it.chain(Some(4))`'s, in
+    /// call_fn_inner): removed once the call is lowered (call_fn_mode). The copies are freed then, and another
+    /// expression made later may take one's address, whose type the entry would be
+    pub(crate) temp_lets: Vec<usize>,
     pub addr_taken: HashSet<String>,
     pub env: TyEnv,
     pub insts: &'p Mutex<Insts>,
