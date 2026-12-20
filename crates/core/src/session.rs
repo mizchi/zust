@@ -1261,8 +1261,9 @@ pub struct CrateCtx {
     pub test_harness: bool,
     /// The crate's own text as written (as loaded: its `cfg`s evaluated, a library's in its `pub mod name { .. }`),
     /// where the expansion of its dependencies' macros, done before its analysis, changed it: the text checks of the
-    /// lints rustc runs on the code as written (unused_parens, unused_imports) read it, not what an expansion made.
-    /// Its lines are those of the own text
+    /// lints rustc runs on the code as written (unused_parens, unused_imports) read it, not what an expansion made,
+    /// where it denies a lint itself (asked there: a crate that denies none pays nothing). Its lines are those of the
+    /// own text
     pub written: Option<std::sync::Arc<str>>,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
@@ -3690,7 +3691,7 @@ impl Session {
             // (a workspace crate's text as written, where its dependencies' macros were expanded in its source before:
             // the parentheses rustc looks at are the written ones, not an expansion's (`ready!(x)` as futures-core's
             // `match (x) { .. }`). On the same lines)
-            let written = self.ctx.written.clone();
+            let written = self.ctx.written.clone().filter(|w| attr_denies(w));
             let (src0, own0, offset) = match written.as_deref() {
                 Some(w) => {
                     let own_w = lib_wrap.as_deref().and_then(|p| w.strip_prefix(p)).unwrap_or(w);
@@ -3723,7 +3724,7 @@ impl Session {
         // (unused_imports: a top-level `use` whose name nothing else mentions)
         if deny_unused_imports && self.ctx.lib.is_none() {
             // (the own text as written: a workspace crate's before its dependencies' macros were expanded in it)
-            let written = self.ctx.written.clone();
+            let written = self.ctx.written.clone().filter(|w| attr_denies(w));
             let own_written = written.as_deref().unwrap_or(own_src0);
             let own_written = if own_lines == 0 { own_written } else { own_written.match_indices('\n').nth(own_lines - 1).map_or(own_written, |(k, _)| &own_written[..k]) };
             if let Some((line, col, msg)) = first_unused_import(&src, own_written, &items[..user_src], own_lines, imports_denied, warn_denied) {
