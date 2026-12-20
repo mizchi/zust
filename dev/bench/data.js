@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797782240879,
+  "lastUpdate": 1797782249028,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -346264,6 +346264,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 393.805,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "724f21314649bad1fec92a0cf46381761a9b7929",
+          "message": "Fix T0 compatibility issues in type inference, library support and zago (#2319)\n\n* Fix T0 compiler, standard library and zago compatibility issues\n\n* Keep cache sizes within existing limits, fix repr(C) tags and exercise Zip at runtime\n\n* clif: reuse equal function stencils with fresh relocation targets\n\n* zustc: reduce repeated scans of tokens, prelude names and literals\n\n* tests: track 49 additional Rust UI passes and document the T0 results\n\n* docs: add Japanese T0 report and register the translation\n\n* zustc: preserve slice pointer types after deref and scope nested macro definitions\n\n* syntax: defer macro definitions in conditional token groups until selection",
+          "timestamp": "2026-12-21T00:38:57+09:00",
+          "tree_id": "4702d2204e305593e231d842b4c0685554e2115b",
+          "url": "https://github.com/mizchi/zust/commit/724f21314649bad1fec92a0cf46381761a9b7929"
+        },
+        "date": 1797782247738,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.271,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.849,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.124,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 65.861,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.41,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.016,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.655,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 610.332,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 398.586,
             "unit": "MiB"
           }
         ]
