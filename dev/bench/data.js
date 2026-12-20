@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797773168599,
+  "lastUpdate": 1797773176777,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -465336,6 +465336,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 86.977,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9d66034df13cbfbb93776bde76f72838ce066e13",
+          "message": "Build jiff 1.1.1 and ccusage's ReadPolicy::PLAIN (#2309)\n\n* syntax: captureless closures in an inherent impl's associated constants are callbacks\n\nccusage's adapters declare `const PLAIN: Self = Self { keep: |_| false, .. }` (ReadPolicy), an\nassociated constant whose fields are fn pointers. Its closures stayed in the initializer, so a\ndependent crate that read the constant met an unknown closure of the fn it was read in. They are\nnow given bodies of their own, as a free constant's and a static's are: named by the impl's type,\nthe constant and its initializer (impls of one type for different arguments can each have a\nconstant of one name), with `Self` the impl's type. A closure that names the impl's parameters\nkeeps its place, and a trait impl's constants are left as they were.\n\nTests: tests/acg/assoc_const_closure_fn_pointers.rs (read directly, through struct update syntax,\n`Self` in a closure, a generic impl, two impls for different arguments) and tests/workspace.rs\nassociated_constant_closures_are_callbacks_in_dependents.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* zustc: build jiff 1.1.1 (ccusage's date and time crate)\n\njiff and jiff-core now build, and a program using jiff's civil, timestamp, zoned, span, strtime\nand friendly-duration APIs prints what cargo's build prints. In ccusage's `zago check -p ccusage`\nthe 39 errors of jiff and jiff-core are gone (114 errors in 31 crates -> 75 in 29); no other error\nchanged.\n\n- syntax/sema/typeck (closures): an edition 2021 closure captures a nested field path by value\n  (`.map(|ts| ts.to_zdt(self.inner.time_zone))` owns only `self.inner.time_zone`). The path is the\n  shortest one the uses go through (each other use is within it); method-call arguments count as\n  uses. The borrow checker, regionck and the closure's environment follow it field by field, so\n  E0382 / E0505 / E0509 are kept for the nested place.\n- typeck (borrowck): a local bound from a struct literal keeps each lifetime's loans apart (jiff's\n  strtime `Parser { fmt, inp: self.inp, tm: self.tm }`), as long as nothing else can give the\n  local loans (another definition, a flow, a store through a reference).\n- typeck: a static read by `.clone()` or `==` is a place, not a move (`static UTC: Abbreviation`).\n- sema (const eval), for statics built by const fns: a `&'static` returned by a match on an enum\n  argument, slice arguments looped over, record locals reassigned through method calls, enum\n  arguments, `f(..).expect(..)` / `.unwrap()` of an `Option` (a `None` is E0080), struct update\n  syntax, bool and char fields, `s.as_bytes()[i]`, and generic const fns run as the array\n  interpreter runs them (`SmallStr::<N>::array`).\n- std: `<[u8]>::utf8_chunks` (Utf8Chunks / Utf8Chunk, whose impls come only with them),\n  `u8::escape_ascii`.\n- sema: `Into` bounds written as paths (`impl Into<alloc::string::String>`).\n- typeck/sema: `Box::<str>::from(s)` takes the Box the turbofish writes, also where the argument\n  is expected as no Box (jiff-core's SmallStr with several `From` impls).\n- syntax (prep): `crate::fmt` in a workspace library's module block is the library's own module\n  where the root has none.\n\nTests: tests/acg (12 programs compared with rustc), tests/security (12 rejected programs:\nstruct literal loans, nested closure captures), tests/compile_errors (const fn panics and an out\nof bounds index as E0080, an unsatisfied path bound), and unit tests for the prelude selection and\nprep. Each was seen to fail with its fix taken out or with the previous zustc.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* zustc: fixes from review of the jiff changes\n\n- syntax: an impl's associated-constant callback is named by the impl's self type too.\n  `|| size_of::<Self>()` in both `impl Wrap<u8>` and `impl Wrap<u16>` gave both constants\n  the first one's callback (`1 1`, rustc `1 2`).\n- sema (const eval): `Some(x).expect(message())` evaluates the message whichever the variant.\n  A panic `subst` kept in a `let` initializer that runs fails the constant, though the binding\n  is not used. An array written out, as a const fn's slice argument or with `.len()`, is taken\n  only if each call or macro in its elements evaluates (`[fail()].len()` was accepted).\n- sema (closures): a method taking `self` of a receiver within the captured field moves it\n  only if it is not Copy (`s.a.c.consume()` of a `C: Copy` moved `s.a`).\n- typeck: `Box::<_>::from(\"x\")` into a `Box<str>` takes the expected type where the written\n  one has a hole.\n- syntax (prelude): the `escape_ascii` and `utf8_chunks` helpers are selected before the\n  `#![no_std]` early return, as core has both methods.\n\nTests: three compile_errors cases, a no_std prelude selection unit test, and new cases in four\nacg programs. Each fails with the fixes reverted.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: evaluate an `expect` message given by a const fn call in a constant\n\n`Some(x).expect(message())` in a static's initializer was rejected as an\nunsupported panic message whatever `message` did. The message is now\nevaluated as a `&str` when it is not a literal: a panic in it fails the\nconstant with that panic (E0080, as rustc reports it), a `None` panics\nwith the text it returns, and a `Some` with a message that does not\npanic gives its value.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: evaluate every computed element of an array a constant takes unread\n\nAn array written out as a const fn's slice argument, or one whose\n`len()` a constant takes, ran only the elements that were themselves a\ncall, method call, macro or block. `[fail() as u16].len()`,\n`[fail() + 1].len()` and `[(fail(), 1u8)].len()` were therefore\naccepted though `fail` panics (rustc: E0080). Now literals and paths,\nand tuples, arrays and struct literals of them, are taken as they are,\nand any other element must evaluate.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: a panic in an unused `let` of a const fn fails only where it runs\n\nA `let _unused: () = panic!(..)` in a const fn made the constant fail\nas soon as the statements were inlined, so a panic in an arm that the\nmatch does not pick failed too (`None => { let _: () = panic!(..); .. }`\nof a `Some`: rustc accepts it). The statements are now that panic, which\nfails where they run. The error of a panic that runs now points at the\npanic, not at the start of the body.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* syntax: name a constant's callbacks only when its initializer has a closure\n\nsummarize_const formatted the impl's self type for the callback name of\nevery inherent impl's constant, though initializer_callbacks keeps an\ninitializer without a `|` as it is. The prelude's many such constants\n(`MIN`, `MAX`, ..) made each crate's build pay for it: about 0.2% of\nthe crates KPI's edit build. A constant with no closure now keeps its\ninitializer before any name is made.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* syntax (prelude): keep the byte helper scans where they were\n\na512f68 moved the `escape_ascii` and `utf8_chunks` scans of\nselect_with_in before the `#![no_std]` early return. That changed how\nthe compiler inlined the function's set lookups: every build paid about\n0.3M instructions more (the crates KPI's edit build +0.7%), whatever its\nsource. The scans are back in their place. The early return now also\nrequires that neither method is named, so a `#![no_std]` crate that needs\nonly these helpers still gets them\n(selects_core_byte_helpers_for_no_std_crates).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: evaluate an array's elements at the depth of the constant they are in\n\nThe element check that 753418f added evaluated each element from depth\n0, so `const fn recurse() -> usize { [recurse()].len() }` evaluated it\nagain and again until zustc overflowed its stack. The depth of the\nevaluation that takes the array now goes on into its elements, so the\nrecursion ends at the depth limit and the constant is rejected (rustc:\nE0080). An element that recurses a finite number of times still\nevaluates.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: a panic within a const fn local's initializer is unsupported\n\nsubst keeps a panic macro for where it runs, and a `let` whose initializer\nis that panic becomes it (381377b). A panic somewhere inside an\ninitializer (`let _unused: [(); 1] = [panic!(\"boom\")];`) was dropped with\nthe binding when nothing read it, so the constant got a value (rustc:\nE0080). Whether it runs is not known there, so such an initializer is\nunsupported, as it was before subst kept panics.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* syntax (prelude): select the byte helpers by their names, not by scanning the text\n\n`escape_ascii` and `utf8_chunks` are now names in the prelude lookup (build.rs), so a program's identifiers add them as they add the slice helpers' names: the selection no longer searches the whole source twice on each build, and a name in a comment or a string selects nothing.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* syntax (prelude): put the byte helpers after every other item\n\n`Utf8Chunks` and `__exr_u8_escape_ascii` now end the prelude's source. Every item before them keeps the line it had, so a program that selects neither gets the same prelude text as before they were added, with no extra blank lines where they would have been.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: a const fn local with a panic within it fails only where it is evaluated\n\nA local whose initializer has a panic within it (`let _unused: [(); 1] = [panic!(\"boom\")];`) now leaves a mark that no constant evaluator knows, instead of an error. subst inlines the blocks of every arm of a match before the match picks one, so the error had made a constant fail when the panic was in an arm the match does not pick. The mark is kept like a panic: an outer local that holds it fails the same way.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: evaluate an array repeat's length at the depth of its constant\n\n`const_array_len` evaluated a repeat's length at depth 0, so `const fn recurse() -> usize { [0u8; recurse()].len() }` restarted the count on every call and overflowed the compiler's stack. The length is now evaluated at the depth of the constant it is in, as the elements are, and the constant fails as unsupported.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* sema: a const fn local whose initializer does not reach its panic is a value\n\nA local whose initializer has a panic within it that the initializer does not reach (`true || panic!(\"boom\")`, `false && ..`, the other branch of an `if`) was given the unsupported mark, so a valid constant failed. Such an initializer is now evaluated first: if the integer evaluator, which short-circuits, takes it, the local is bound as usual. One that reaches its panic (`false || panic!(\"boom\")`) still gets the mark.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n* syntax (prelude): select the byte helpers for raw method names too\n\n`c.r#escape_ascii()` and `b.r#utf8_chunks()` are spelled with `r#` in the program's identifiers, so the name lookup did not select their helpers (the text scans a181528 replaced did). The raw names are now in the lookup and select the same helpers.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iPGRdjxfT2x267SCq\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T22:07:41+09:00",
+          "tree_id": "f5bea92ab4bfd8d7c26f93155321fd466200d3bf",
+          "url": "https://github.com/mizchi/zust/commit/9d66034df13cbfbb93776bde76f72838ce066e13"
+        },
+        "date": 1797773175499,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 88,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 79.31,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 79.31,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 84.211,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.646,
             "unit": "%"
           }
         ]
