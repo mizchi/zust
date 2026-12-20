@@ -7660,8 +7660,9 @@ pub fn expand_includes_with(
     Ok(if changed { Some(out) } else { code })
 }
 
-/// The path of `include!("a")` / `include!(concat!("a", "b"))`: (path, the rest after the closing paren)
-fn include_path(after: &str) -> Option<(String, &str)> {
+/// The path of `include!("a")` / `include!(concat!("a", "b"))`: (path, the rest after the closing paren, or the
+/// closing brace of `include! {"a"}`: close)
+fn include_path(after: &str, close: char) -> Option<(String, &str)> {
     let mut t = after.trim_start();
     let concat = t.starts_with("concat!(");
     if concat {
@@ -7684,7 +7685,20 @@ fn include_path(after: &str) -> Option<(String, &str)> {
     if concat {
         t = t.strip_prefix(')')?.trim_start();
     }
-    Some((path, t.strip_prefix(')')?))
+    Some((path, t.strip_prefix(close)?))
+}
+
+/// Where an `include!` call that starts at i opens its arguments: the length to past its `(` or `{`, and whether it is
+/// braces (`include! {"file.rs"}`, an item that needs no `;`: konst, const_format). None for any other text
+fn include_open(src: &str, i: usize) -> Option<(usize, bool)> {
+    let after = &src[i + "include!".len()..];
+    let open = after.trim_start();
+    let skipped = after.len() - open.len();
+    match open.as_bytes().first() {
+        Some(b'(') => Some(("include!".len() + skipped + 1, false)),
+        Some(b'{') => Some(("include!".len() + skipped + 1, true)),
+        _ => None,
+    }
 }
 
 /// Expand `include!("file.rs")` in place. Items consume the invocation's semicolon, while expressions keep it.
@@ -7693,7 +7707,7 @@ fn include_path(after: &str) -> Option<(String, &str)> {
 fn expand_include_code(
     src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>, lines: &mut IncludeLines,
 ) -> Result<Option<String>, String> {
-    if !src.contains("include!(") {
+    if !src.contains("include!") {
         return Ok(None);
     }
     if depth > 32 {
@@ -7705,17 +7719,20 @@ fn expand_include_code(
     let mut changed = false;
     // (the line `out` ends on, and the line `src[at..]` starts on)
     let (mut out_line, mut src_line) = (1, 1);
-    while let Some(k) = src[at..].find("include!(") {
+    while let Some(k) = src[at..].find("include!") {
         let i = at + k;
         let line_start = src[..i].rfind('\n').map(|k| k + 1).unwrap_or(0);
         let skip = src[line_start..i].contains("//") || src[..i].ends_with(|c: char| c == '"' || c == '_' || c == ':' || c.is_alphanumeric());
-        let parsed = (!skip).then(|| include_path(&src[i + "include!(".len()..])).flatten();
+        let open = include_open(src, i);
+        let head = open.map_or("include!".len(), |(n, _)| n);
+        let braces = open.is_some_and(|(_, b)| b);
+        let parsed = (!skip).then_some(open).flatten().and_then(|(n, _)| include_path(&src[i + n..], if braces { '}' } else { ')' }));
         let Some((p, tail)) = parsed else {
-            let n = newlines(&src[at..i + "include!(".len()]);
-            out.push_str(&src[at..i + "include!(".len()]);
+            let n = newlines(&src[at..i + head]);
+            out.push_str(&src[at..i + head]);
             out_line += n;
             src_line += n;
-            at = i + "include!(".len();
+            at = i + head;
             continue;
         };
         let path = dir.join(&p);
@@ -7756,7 +7773,8 @@ fn expand_include_code(
             _ => code,
         };
         let end = src.len() - tail.len();
-        let stmt = tail.trim_start().starts_with(';') && crate::parse::parse_expr(&code).is_err();
+        // (braces are an item's call, which has no `;`, unless the code is an expression: `let x = include! {"e.rs"};`)
+        let stmt = (braces || tail.trim_start().starts_with(';')) && crate::parse::parse_expr(&code).is_err();
         let n = newlines(&src[at..i]);
         out.push_str(&src[at..i]);
         out_line += n;
@@ -7783,7 +7801,7 @@ fn expand_include_code(
             out_line += 1;
         }
         // (what follows the call: an item's after its `;`, an expression's from its `)`, which closes the code)
-        let resume = if stmt { end + tail.find(';').unwrap() + 1 } else { end };
+        let resume = if stmt && !braces { end + tail.find(';').unwrap() + 1 } else { end };
         let column_at = if stmt { resume } else { end - 1 };
         src_line += newlines(&src[i..resume]);
         lines.segs.push((out_line, 0, src_line));
@@ -7890,6 +7908,27 @@ const VALUE: V = include!("value.rs");
         assert!(expanded.ends_with(&format!("\n{});\n", " ".repeat(call.len()))), "{expanded:?}");
         assert_eq!(lines.files, [std::path::Path::new("items.rs"), std::path::Path::new("value.rs")]);
         assert_eq!(lines.segs, [(1, 1, 1), (2, 0, 1), (4, 2, 1), (5, 0, 2)]);
+    }
+
+    /// `include! {"file.rs"}` at item position (konst, const_format) and `include! ("file.rs");`, with a space, are
+    /// calls as `include!("file.rs");` is: an item's braces need no `;`, and braces in an expression keep it one
+    #[test]
+    fn include_with_braces_or_a_space() {
+        let read = |path: &std::path::Path| match path.to_str().unwrap() {
+            "items.rs" => Ok(b"struct V { n: u8 }\n".to_vec()),
+            "more.rs" => Ok(b"const M: u8 = 2;\n".to_vec()),
+            "value.rs" => Ok(b"V { n: 12 }\n".to_vec()),
+            other => unreachable!("{other}"),
+        };
+        let source = "include! {\"items.rs\"}\nmod m { include! (\"more.rs\"); }\nconst VALUE: V = include! {\"value.rs\"};\nfn f() {}\n";
+        let mut lines = IncludeLines::default();
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read, &mut lines).unwrap().unwrap();
+        // (what follows a call at its column: the `}` after `mod m { include! ("more.rs"); `, the `;` after the `}`)
+        let close_mod = " ".repeat("mod m { include! (\"more.rs\"); ".len()) + "}";
+        let close_expr = " ".repeat("const VALUE: V = include! {\"value.rs\"".len()) + ");";
+        let want = ["struct V { n: u8 }", "", "mod m { ", "const M: u8 = 2;", &close_mod, "const VALUE: V = (", "V { n: 12 }", &close_expr, "fn f() {}", ""];
+        assert_eq!(expanded, want.join("\n"));
+        assert_eq!(lines.files.len(), 3);
     }
 
     /// The lines and columns of the code `include!` puts in are its file's, and those after the call the including

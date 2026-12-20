@@ -8573,9 +8573,12 @@ fn rename_module_collisions_pass(
     let raw_alias_tokens = if variant_aliases {
         src.contains("r#")
     } else {
+        // (and a keyword, `pub const r#type` in two modules (dioxus-html's elements): the name the pass renames is the
+        // one token `r#type`, not its `r`)
         src.match_indices('#').any(|(at, _)| {
-            at > 0 && s[at - 1] == b'r'
-                && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
+            at > 0 && s[at - 1] == b'r' && (at < 2 || !is_ident_cont(s[at - 2]))
+                && ([b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
+                    || is_keyword(&s[at + 1..at + 1 + s[at + 1..].iter().take_while(|&&c| is_ident_cont(c)).count()]))
         })
     };
     let mut toks = tokenize_shared(s);
@@ -8776,13 +8779,16 @@ fn rename_module_collisions_pass(
             multi || inner && (std_names.iter().any(|x| x.as_slice() == n) || matches!(n, b"Result" | b"Option" | b"Vec" | b"String" | b"Box" | b"From"))
         })
     };
+    // (a raw identifier's `r#` is left out: `link__r#type` is no identifier, and `link__type`, with `__` in it, is no
+    // keyword)
+    let unraw_name = |n: &[u8]| -> usize { if n.starts_with(b"r#") { 2 } else { 0 } };
     let new_name = |m: usize, n: &[u8]| -> Vec<u8> {
         let mut v = Vec::new();
         for p in &mods[m].0 {
-            v.extend_from_slice(p);
+            v.extend_from_slice(&p[unraw_name(p)..]);
             v.extend_from_slice(b"__");
         }
-        v.extend_from_slice(n);
+        v.extend_from_slice(&n[unraw_name(n)..]);
         v
     };
     // 名前を変える定義: (スコープ, 元の名前) → 新しい名前
@@ -10275,7 +10281,10 @@ fn rename_module_collisions_pass(
         // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
-        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && format_string_arg(&toks, s, k) {
+        // (a raw string's too, `format!(r#"<meta name="{ASSET_ROOT_ENV}">"#)` (dioxus-cli-config): its braces are a
+        // format string's as a plain string's are)
+        let raw_string = |k: usize| s[toks[k].1] == b'r' && matches!(s.get(toks[k].1 + 1), Some(b'"' | b'#'));
+        if toks[k].0 == 2 && !skip[k] && (s[toks[k].1] == b'"' || raw_string(k)) && format_string_arg(&toks, s, k) {
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
