@@ -248,6 +248,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
+    let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
         // Before: `(` / `,` / `=` (not `==` etc.)
@@ -397,6 +398,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // `Box<[Box<OsStr>]>` (cc's logger.rs); not one a binding's written fn type takes, `let f: fn(u32) ->
                 // Box<dyn Error> = Box::from`, which the path's own reading checks)
                 || ty == "Box" && name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
+                // (a type parameter's, `.map(U::from)` of a `U: From<T>`: the call, whose impl the instance's types
+                // choose, std's conversions too (`String: From<&str>`, `f64: From<f32>`), which have no fn)
+                || name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
+                    && *type_param.entry(ty.to_string()).or_insert_with(|| bounded_type_param(src, ty))
                 || crate::types::Ty::prim(ty).is_some()
                 // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring); by name once, each
                 // reading of an alias scans the source)
@@ -406,12 +411,30 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 k = last + 1;
                 continue;
             }
+            // (a type's of std's blanket impls as an argument, `.map(Id::to_string)` of a Display impl /
+            // `.map(String::to_string)` / `.map(Id::to_owned)` of a Clone one: the trait's, whose call the method
+            // answers, as `.map(ToString::to_string)` is read; not of a program's own fn of the name, nor of std's
+            // other types, whose own impls answer (`Path::to_owned` gives a PathBuf))
+            let blanket = match name {
+                "to_string" => "ToString",
+                "to_owned" => "ToOwned",
+                _ => "",
+            };
+            if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
+                && (ty == "String" && name == "to_string" || ty.starts_with(|c: char| c.is_ascii_uppercase()) && declares_type(src, ty))
+                && !src.contains(&format!("fn {name}"))
+            {
+                repl.push((toks[start].1, toks[last].2, format!("(|__fv| {blanket}::{name}(__fv))")));
+                k = last + 1;
+                continue;
+            }
         }
         // (`str::parse::<u32>` as a value, `.map(str::parse::<u32>)` (cc): a closure of the method call with the
         // turbofish, whose result the turbofish's FromStr gives (the path call's is not inferred); its parameter is
-        // the path's `&str`, so a `fn(String) -> _` it is not)
+        // the path's `&str`, so a `fn(String) -> _` it is not; and without one, `.map(str::parse).collect()` into a
+        // `Vec<Result<Cmd, _>>`, the closure's call, whose FromStr the use infers as the method call's is)
         if next_ok
-            && last > k + 3
+            && last >= k + 3
             && ty == "str"
             && name == "parse"
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
@@ -674,6 +697,39 @@ fn alias_of<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &str, top_level:
             && sym(j + 2, b'=') && toks[j + 3].0 == 0
     })?;
     Some((std::str::from_utf8(tok(start + 3)).ok()?, sym(start + 4, b';')))
+}
+
+/// Whether name is declared as a bounded type parameter somewhere in src: `<U: From<T>>`, `, U: Into<f64>`, or a
+/// where clause's `where U: ..` / `, U: ..` (a type's name is never written so)
+fn bounded_type_param(src: &str, name: &str) -> bool {
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_uppercase()) || name == "Self" {
+        return false;
+    }
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices(name).any(|(i, _)| {
+        let end = i + name.len();
+        if i > 0 && word(b[i - 1]) || end < b.len() && word(b[end]) {
+            return false;
+        }
+        let after = src[end..].trim_start();
+        if !after.starts_with(':') || after.starts_with("::") {
+            return false;
+        }
+        let before = src[..i].trim_end();
+        before.ends_with('<') || before.ends_with(',') || before.ends_with("where") && !before[..before.len() - 5].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether src declares a struct, enum or union of the name (word-bounded: `struct Id(u32)`, `enum Id {`)
+fn declares_type(src: &str, name: &str) -> bool {
+    ["struct ", "enum ", "union "].iter().any(|kw| {
+        src.match_indices(&format!("{kw}{name}")).any(|(i, m)| {
+            let b = src.as_bytes();
+            (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && b.get(i + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        })
+    })
 }
 
 /// Follow simple aliases after nested items are hoisted and modules flattened.

@@ -4698,6 +4698,40 @@ impl Cx<'_> {
         }
     }
 
+    /// A let whose value may hold a reference only by a `dyn Trait` with no lifetime (`Option<Box<dyn FnOnce() +
+    /// Send>>`, borrowck::has_refs_with's elided_dyn): its guards go at the end of the let, as rustc drops them (`let
+    /// job = jobs.lock().unwrap().pop();` must not hold the lock while the job runs, nor `let last =
+    /// c.borrow_mut().pop();` the RefCell's borrow), and the rest stay to the block's end, as extend_temps keeps them
+    /// for a value that may hold a reference (a `Box::new(String::new().as_str())` made into a `Box<dyn Debug>`, which
+    /// rustc rejects (E0716), would otherwise point at a String gone)
+    pub(crate) fn extend_temps_but_guards(&mut self, t: usize) {
+        let depth = self.scopes.len() - 1;
+        let ts: Vec<Owned> = self.temps.drain(t.min(self.temps.len())..).collect();
+        let kept: Vec<bool> = ts.iter().map(|o| o.extendable && !self.guard_ty(o.ty)).collect();
+        for (&o, _) in ts.iter().zip(&kept).rev().filter(|(_, k)| !**k) {
+            self.emit_owned_drop(o);
+        }
+        for (mut o, _) in ts.into_iter().zip(kept).filter(|(_, k)| *k) {
+            o.depth = depth;
+            self.owned.push(o);
+        }
+    }
+
+    /// A guard of the prelude's, whose drop releases a lock or a borrow (`MutexGuard`, a RefCell's `Ref` / `RefMut`, a
+    /// `StdoutLock`), or a Result or an Option of one (`m.lock()`'s LockResult, `m.try_lock().ok()`)
+    fn guard_ty(&self, t: Ty) -> bool {
+        let Ty::Struct(s) = t else { return false };
+        let base = self.prog.base_of(s);
+        if !self.prog.is_prelude_struct(base) {
+            return false;
+        }
+        match self.prog.structs[base as usize].name.as_str() {
+            "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref" | "RefMut" | "PeekMut" | "StdoutLock" | "StderrLock" | "StdinLock" => true,
+            "Result" | "Option" => self.prog.structs[s as usize].args.first().is_some_and(|&a| self.guard_ty(a)),
+            _ => false,
+        }
+    }
+
     pub(crate) fn free(&mut self, p: Value) {
         if let Some(&fr) = self.prog.index.get(crate::prelude::BOX_FREE) {
             let sig = self.prog.sigs[fr as usize].clone();

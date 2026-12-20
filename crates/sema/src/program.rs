@@ -6516,6 +6516,18 @@ impl Program {
                         std::sync::Arc::new(r)
                     }),
                 });
+                // (`fn into_iter(self) -> Self::IntoIter` of an impl for a reference, SELF_PROJ_FROM: the result borrows
+                // what self borrows where the impl's own value of it names the reference's lifetime, as `type IntoIter =
+                // Iter<'a, T>` of `impl<'a, T> IntoIterator for &'a Stack<T>`; not `vec::IntoIter<i32>` or `Box<dyn
+                // Iterator<Item = i32>>`)
+                if ss.ret_from & (crate::types::SELF_PROJ_FROM | crate::types::OPAQUE_FROM) == crate::types::SELF_PROJ_FROM {
+                    let f = p.sigs.last_mut().unwrap();
+                    let borrows = f.regions.as_deref().is_some_and(|r| {
+                        r.slots.len() == f.params.len() + 1
+                            && r.slots.last().is_some_and(|ret| ret.iter().any(|c| *c < crate::types::R_STATIC && r.self_slots.contains(c)))
+                    });
+                    f.ret_from = f.ret_from & !crate::types::SELF_PROJ_FROM | borrows as u64;
+                }
                 if p.edition < 2021 {
                     let f = p.sigs.last_mut().unwrap();
                     if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
@@ -19077,6 +19089,12 @@ impl Program {
 
     /// Inference and lowering must agree on whether the closure owns a named capture.
     pub fn capture_moves_by_value(&self, closure: &crate::parse::Expr, name: &str, ty: Ty, edition: u16) -> bool {
+        // (a shared reference used only through a deref of it (`s.spawn(..)` of the `s: &Scope` of a `thread::scope(|s|
+        // ..)`, `r.len()`): from edition 2021 the closure captures `*s` by reference, the same as a copy of s, which may
+        // then outlive s itself. ClosureDef::deref gives it for a fn's parameters, whose types the summary reads)
+        if edition >= 2021 && matches!(ty, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(closure, name) {
+            return true;
+        }
         let moves_by_name = self.moved_by_name(ty);
         // IntoFuture::into_future takes its argument by value. In particular,
         // awaiting a named mutable reference consumes that reference.

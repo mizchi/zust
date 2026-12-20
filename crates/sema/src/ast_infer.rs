@@ -6126,6 +6126,30 @@ impl Inf<'_> {
             };
             return self.method_call(recv, &m.name, &vec![], &[], Default::default());
         }
+        // (`Id::to_string(&id)` / `Id::to_owned(&id)` of std's blanket impls by a type's path, which no impl's fn of
+        // the program gives: the method call, as the code generator makes it (derived_ufcs))
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [ty, m] = &p.segs[..]
+            && !p.global && m.args.is_empty()
+            && matches!(m.name.as_str(), "to_string" | "to_owned")
+            && self.prog.struct_index.contains_key(ty.name.as_str())
+            && self.fn_by(p).is_none()
+        {
+            // (to_owned's of Clone: the path's type, of the argument `&Id`, as the impl's `&Self` makes it)
+            if m.name == "to_owned" {
+                let a = self.expr(x);
+                let q = PTy::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
+                let s = self.ty_var(&q);
+                let want = self.with(Shape::Ref(false, s));
+                self.unify(a, want);
+                return s;
+            }
+            let recv = match x {
+                Expr::Ref(false, inner) => &**inner,
+                x => x,
+            };
+            return self.method_call(recv, &m.name, &vec![], &[], Default::default());
+        }
         // (`<u8 as Clone>::clone(&1)`: the literal is the self type's, as the method's `&Self` makes it in rustc; the
         // lowering's method call would leave it i32)
         if let (Expr::Path(Some(q), p), [x @ Expr::Ref(false, lit)]) = (f, args)
@@ -8750,6 +8774,22 @@ impl Inf<'_> {
                 }).or(Some(id))
             })
         });
+        // (a method with `self` of both `impl Tr for S` and `impl Tr for &S`, `(&s).into_iter()`: rustc's probe takes
+        // the reference's impl at the receiver's own step, before the struct's at the deref's (`S::__ref_m`, as the
+        // lowering calls it), also while the struct's arguments are not known yet, `Stack { items: vec![1, 2] }`)
+        if let (Some(m), Some(id), Some(s)) = (wrap, callee, sid)
+            && named_trait.is_none()
+            && !(self.prog.ref_impls.is_empty() && self.prog.ref_impl_pats.is_empty())
+            && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Struct(p)) if self.prog.base_of(*p) == self.prog.base_of(s))
+            && let Some((rid, rm)) = self.struct_ref_impl_method(s, n)
+            && rm == m
+        {
+            let avs = self.argument_vars(args, Some(rid), Some(wrap_var), tf, None, expected);
+            self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+            let r = self.apply_recv(Some(rid), avs, wrap_var);
+            self.turbofish = None;
+            return r;
+        }
         // (not a method of an impl whose bounds surely fail of the receiver's instance, `impl<T: Clone> W<T>`'s `get`
         // of a `W<N>`: the instance's own lookup, which passes over it to another impl or to none, and then to what the
         // type derefs to, as the lowering's (Program::impl_bounds_surely_fail))

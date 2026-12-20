@@ -5044,6 +5044,24 @@ impl Cx<'_> {
         // A bare unit variant such as None is a temporary receiver.
         let recv_is_place = is_place_expr(recv)
             && !matches!(strip_paren(recv), Expr::Path(None, p) if self.is_variant_path(p));
+        // (a temporary reference to a slice or an array whose method is a trait's default one of an impl for that
+        // reference, `"a\nb".as_bytes().lines()` of `impl BufRead for &[u8]`: bound by a `match`, whose method call the
+        // impl for references answers (below), as for `let r = "a\nb".as_bytes(); r.lines()`; the scrutinee's
+        // temporaries live to the statement's end, as the receiver's do)
+        if !recv_is_place && gargs.is_empty()
+            && let Some(rt @ Ty::Ref(_, Ty::Slice(_) | Ty::Array(..))) = self.peek(recv)
+            && !crate::program::Program::std_inherent(self.strip_refs(rt), method)
+            && self.prog.traits.iter().any(|(tr, ds)| ds.iter().any(|&d| self.prog.sigs[d as usize].has_body
+                && self.prog.names[d as usize].path_tail() == Some(method))
+                && !self.prog.tdb.user.contains(tr) && self.prog.ref_impl_pat_holds(rt, tr))
+        {
+            let text = format!("{recv:?}{margs:?}");
+            let n = (0..).map(|i| format!("__exr_srecv{i}")).find(|n| !text.contains(n.as_str())).unwrap_or_default();
+            let call = Expr::MethodCall(Box::new(path_expr(&n)), method.to_string(), gargs.clone(), margs.clone(), msp);
+            let arm = crate::parse::Arm { pat: Pat::Ident(false, false, n, None), pos: msp.start, guard: None, body: call };
+            let m = self.keep_expr(Expr::Match(Box::new(recv.clone()), vec![arm]));
+            return self.expr(m, expected);
+        }
         // Calling an inherent mutable method on an explicit dereference borrows
         // the target through DerefMut, before the arguments are evaluated.
         if !self.prog.deref_mut_of.is_empty()
@@ -7289,7 +7307,9 @@ impl Cx<'_> {
         if let Ty::Struct(sid) = t {
             let cd = self.prog.closure_of_struct.get(&self.prog.base_of(sid)).and_then(|f| self.prog.closures.get(f));
             if let Some(cd) = cd {
-                if let Some(k) = cd.moved.iter().position(|m| !m) {
+                // (one the instance holds by value, as typed_capture_move gives: not a borrow)
+                let args = &self.prog.structs[sid as usize].args;
+                if let Some(k) = cd.moved.iter().enumerate().position(|(k, m)| !m && !matches!(args.get(cd.n_parent + k), Some(t) if !matches!(t, Ty::Ptr(true, _)))) {
                     let n = &cd.captures[k];
                     return Err(self.at(value_pos(c), format!("closure may outlive the current function, but it borrows `{n}`, which is owned by the current function")));
                 }
@@ -14501,9 +14521,14 @@ impl Cx<'_> {
                     && sig0.ret_from >> 63 != 0
                     && !store_args.contains(&(i + skip))
                     && !self.bk_ret_from(id, i + skip)
-                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0));
+                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0)
+                        || matches!(pointee, Ty::Dyn(_)) && Self::dyn_referent_default(&sig0, i + skip));
                 // A reference result used only as an argument keeps its loans live through the call.
                 // If the callee cannot return that borrow or one held in its referent, end them there.
+                // (a referent `dyn Trait` the signature writes with no lifetime has the reference's own, which the
+                // result is said not to hold: rustls' `emit_server_kx(.., server_key.get_key(), ..) -> Result<Box<dyn
+                // ActiveKeyExchange>, Error>` holds no borrow of server_key. Not `&(dyn Debug + 'a)`, whose 'a the
+                // result may name)
                 let srcs = if independent { self.bk_frame_end_quiet() } else { self.bk_frame_end() };
                 self.bk_call_temp(&srcs, true);
             }
@@ -17673,10 +17698,15 @@ impl Cx<'_> {
                     | ("Ord", "cmp" | "max" | "min", 1)
                     | ("Hash", "hash", 1)
                     | ("Clone", "clone", 0)
+                    | ("ToString", "to_string", 0)
+                    | ("ToOwned", "to_owned", 0)
             )
             // (or a comparison impl with trait arguments, `impl<T> PartialEq<T> for X`, whose method by the bare
-            // trait's path is X's with X: the operator)
+            // trait's path is X's with X: the operator; ToString's and ToOwned's of std's blanket impls by Display and
+            // Clone, `<Id as ToString>::to_string(&id)`)
             && (self.prog.implements(qt, &tr.name)
+                || tr.name == "ToString" && self.prog.implements(qt, "Display")
+                || tr.name == "ToOwned" && self.prog.implements(qt, "Clone")
                 || match tr.args.as_slice() {
                     [] => self.prog.compares_with_self(qt, &tr.name),
                     [crate::parse::GArg::Ty(r)] => self.parse_ty(r).is_ok_and(|r| self.prog.compares_with(qt, r, &tr.name)),
@@ -17763,6 +17793,10 @@ impl Cx<'_> {
             "eq" | "ne" => "PartialEq",
             "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
             "cmp" => "Ord",
+            // (std's blanket impls' methods by the type's path, `Id::to_string(&id)` of a Display impl /
+            // `Id::to_owned(&id)` of a Clone one, which no impl's function gives: the method call too)
+            "to_string" if rest.is_empty() => "ToString",
+            "to_owned" if rest.is_empty() => "ToOwned",
             _ => return None,
         };
         if p.global || !self.prog.struct_index.contains_key(ty.name.as_str()) || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some() {
