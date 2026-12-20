@@ -1,1 +1,1 @@
-[]
+[{"pr": 2327, "title": "Infer more handler shapes: user-trait call on callables, cloned callables, bound projections", "head": "claude/axum-infer-1797771079", "base": "codex/t0-issues", "draft": false, "commit": "323d1448", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
