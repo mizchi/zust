@@ -1041,6 +1041,12 @@ pub(crate) fn expand_items_spanned(
             k = ae + 1;
             continue;
         }
+        // (the attributes after the derive, `#[a]` from x to its `]`, that name an attribute macro of a crate one of the
+        // derives is of: that derive's helpers, inert as rustc has them. wasm-bindgen's `#[wasm_bindgen]` on a struct
+        // writes `#[derive(::wasm_bindgen::__rt::BindgenedStruct)] #[wasm_bindgen(..)]`, whose second attribute the
+        // derive reads; run again, the attribute macro reports that it cannot find the crate)
+        let derive_crates: Vec<&str> = derives.iter().filter_map(|d| d.2.as_ref().map(|(l, _)| l.name.as_str())).collect();
+        let mut helpers: Vec<(usize, usize)> = vec![];
         // (a derive with an attribute macro after it on the same item: the attribute first, its output has the derive)
         if found.is_none() {
             let mut q = ae + 1;
@@ -1058,9 +1064,13 @@ pub(crate) fn expand_items_spanned(
                     }
                 }
                 // (a builtin `derive` resolves to none; an imported one is an attribute macro, and runs first too)
-                if scope.resolve(&segs, Kind::Attr).is_some() {
-                    later = true;
-                    break;
+                match scope.resolve(&segs, Kind::Attr) {
+                    Some((l, _)) if derive_crates.contains(&l.name.as_str()) => helpers.push((q, close[q + 1])),
+                    Some(_) => {
+                        later = true;
+                        break;
+                    }
+                    None => {}
                 }
                 q = close[q + 1] + 1;
             }
@@ -1128,7 +1138,14 @@ pub(crate) fn expand_items_spanned(
             if !keep.is_empty() {
                 s.push_str(&format!("#[{derive_path}({})]", keep.join(", ")));
             }
-            s.push_str(&text[e..iend]);
+            // (the item without the derives' helpers that name an attribute macro: the derives have read them, and
+            // left on the item they would run as that macro)
+            let mut at = e;
+            for &(h0, h1) in &helpers {
+                s.push_str(&text[at..toks[h0].1]);
+                at = toks[h1].2;
+            }
+            s.push_str(&text[at..iend]);
             // (on one line: comments in the item would comment out the rest of the line once its line breaks go, so
             // then the item goes as tokens, read from its lines)
             // (and so does one with a literal, whose line breaks are its own: written `\n` there)

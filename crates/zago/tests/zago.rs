@@ -2509,6 +2509,20 @@ fn wasm_bindgen_library_checks_and_builds() {
     }
 }
 
+/// `#[wasm_bindgen]` on structs checks for wasm32 however it is written: on a `pub(crate)` struct in a module of its
+/// own file, and as a path, `#[wasm_bindgen::prelude::wasm_bindgen]` (#2296). The struct's expansion is
+/// `#[derive(::wasm_bindgen::__rt::BindgenedStruct)] #[wasm_bindgen(..)]`, whose second attribute is the derive's
+/// helper: run again as the attribute macro, it reports that it cannot find the crate
+#[test]
+fn wasm_bindgen_structs_check() {
+    let manifest = fixture("wasm-bindgen-struct/Cargo.toml");
+    let target = Scratch::new("wasm-bindgen-struct");
+    let (ok, _, err) = cargo(&["fetch", "--locked", "--target", "wasm32-unknown-unknown"], &manifest, &target.0);
+    assert!(ok, "cargo fetch wasm-bindgen-struct: {err}");
+    let (ok, _, err) = zago(&["check", "--offline", "--locked", "--target", "wasm32-unknown-unknown", "-j", "2"], &manifest, &target.0);
+    assert!(ok, "zago check wasm-bindgen-struct: {err}");
+}
+
 #[test]
 fn wasm_bindgen_runs_with_node_glue() {
     let Some(cli) = std::env::var_os("ZUST_WASM_BINDGEN_CLI") else {
