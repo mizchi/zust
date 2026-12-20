@@ -4033,7 +4033,16 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             if toks[i].0 == 0 && tk(i) != b"macro_rules" && sym(i + 1, b'!') && close[i + 2] != usize::MAX
                 && !crate::lexer::is_std_macro(tk_str(i)) && std_aliases.standard_call(i, tk_str).is_none() {
                 let end = close[i + 2];
-                deferred[i + 2..=end].fill(true);
+                // A macro can select between sibling definitions passed as
+                // items. Inside separate function or module bodies the scopes
+                // already distinguish same-named macros before expansion.
+                for k in i + 3..end {
+                    if tk(k) == b"macro_rules" && k + 2 < end
+                        && (depth[k] == depth[i] + 1 || builtin(tk(k + 2)).is_some())
+                    {
+                        deferred[k] = true;
+                    }
+                }
                 i = end + 1;
             } else { i += 1; }
         }

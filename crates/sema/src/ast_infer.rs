@@ -10475,9 +10475,13 @@ impl Inf<'_> {
                 rv
             }
             "abs_diff" => self.var(),
-            // A trait can supply as_ptr on a nominal receiver. Its result
-            // depends on the impl and cannot use the predicate fallback.
-            "as_ptr" => self.var(),
+            // A deref step can expose a slice after the early sequence
+            // probe. Keep its element in the result of pointer arithmetic.
+            "as_ptr" | "as_mut_ptr" => match self.shape[root as usize] {
+                Some(Shape::Arr(el, _) | Shape::Slc(el)) => self.with(Shape::Ptr(name == "as_mut_ptr", el)),
+                Some(Shape::Known(Ty::Slice(el) | Ty::Array(el, _))) => self.known(Ty::Ptr(name == "as_mut_ptr", el)),
+                _ => self.var(),
+            },
             // (受け手の型がまだ分からない `c.len()` (chunks の要素など) も usize)
             "len" => self.known(Ty::Usize),
             // (a number's `into()`: the type its uses ask for, `let s = x.into(); .. (s, n)` as an i32 (miniz_oxide))
