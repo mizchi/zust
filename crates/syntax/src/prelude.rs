@@ -4331,9 +4331,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("strip_prefix", "__exr_slice_strip_prefix"),
         ("strip_suffix", "__exr_slice_strip_suffix"),
         // (`bytes.utf8_chunks()`, and `b.escape_ascii()` of a u8, an iterator of bytes: names build.rs adds to the
-        // lookup, as no prelude item has them)
+        // lookup, as no prelude item has them; raw too, `b.r#escape_ascii()`)
         ("utf8_chunks", "__exr_slice_utf8_chunks"),
         ("escape_ascii", "__exr_u8_escape_ascii"),
+        ("r#utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("r#escape_ascii", "__exr_u8_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -6219,6 +6221,8 @@ fn selects_core_byte_helpers_for_no_std_crates() {
     for (source, helper, expected) in [
         ("#![no_std]\npub fn f(c: u8) { c.escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
         ("#![no_std]\npub fn f(b: &[u8]) { b.utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\npub fn f(c: u8) { c.r#escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.r#utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
         ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_u8_escape_ascii", false),
         ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_slice_utf8_chunks", false),
     ] {
