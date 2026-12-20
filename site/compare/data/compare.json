@@ -64,6 +64,20 @@
  ],
  "runs": [
   {
+   "id": "zago-workspace-2026-12-20",
+   "date": "2026-12-20",
+   "commit": "e8202b0e4",
+   "machine": "16 CPUs, AMD Ryzen 7 7700 8-Core Processor; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
+   "source": "bench/realworld.py workspace --reps 3 --no-valgrind --tools cargo",
+   "url": "https://github.com/mizchi/zust/blob/e8202b0e470d1838970723f26934e9e4b660686c/bench/realworld.py",
+   "times": {
+    "workspace": {
+     "zust": {"no-op": 10.0, "app": 415.2, "edit-mod": 431.9, "check-mod": 114.9, "check-build": 179.1, "build-lib": 100.1, "build-all": 388.7},
+     "cargo": {"no-op": 38.0, "app": 462.6, "edit-mod": 804.8, "check-mod": 180.1, "check-build": 86.2, "build-lib": 187.7, "build-all": 633.9}
+    }
+   }
+  },
+  {
    "id": "zago-features-2026-12-20",
    "date": "2026-12-20",
    "commit": "2f211dafb",
