@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797782256817,
+  "lastUpdate": 1797782264754,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -562948,6 +562948,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui run-pass passing",
             "value": 2234,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1704,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "724f21314649bad1fec92a0cf46381761a9b7929",
+          "message": "Fix T0 compatibility issues in type inference, library support and zago (#2319)\n\n* Fix T0 compiler, standard library and zago compatibility issues\n\n* Keep cache sizes within existing limits, fix repr(C) tags and exercise Zip at runtime\n\n* clif: reuse equal function stencils with fresh relocation targets\n\n* zustc: reduce repeated scans of tokens, prelude names and literals\n\n* tests: track 49 additional Rust UI passes and document the T0 results\n\n* docs: add Japanese T0 report and register the translation\n\n* zustc: preserve slice pointer types after deref and scope nested macro definitions\n\n* syntax: defer macro definitions in conditional token groups until selection",
+          "timestamp": "2026-12-21T00:38:57+09:00",
+          "tree_id": "4702d2204e305593e231d842b4c0685554e2115b",
+          "url": "https://github.com/mizchi/zust/commit/724f21314649bad1fec92a0cf46381761a9b7929"
+        },
+        "date": 1797782263458,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
             "unit": "tests"
           },
           {
