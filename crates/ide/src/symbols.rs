@@ -89,7 +89,7 @@ type Tok = (u8, usize, usize);
 
 struct Scan<'a> {
     s: &'a [u8],
-    t: Vec<Tok>,
+    t: &'a [Tok],
 }
 
 impl Scan<'_> {
@@ -680,9 +680,11 @@ impl Scan<'_> {
 
 /// The tree of a source's symbols
 pub fn document_symbols(src: &str) -> Vec<Symbol> {
-    let s = src.as_bytes();
-    let t = tokenize(s);
-    let sc = Scan { s, t };
+    scan(src, &tokenize(src.as_bytes()))
+}
+
+pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
+    let sc = Scan { s: src.as_bytes(), t };
     let mut out = vec![];
     let n = sc.t.len();
     sc.items(0, n, false, &mut out);
@@ -712,13 +714,13 @@ pub struct LineIndex {
 impl LineIndex {
     pub fn new(src: &str) -> LineIndex {
         let mut starts = vec![0];
-        for (i, &c) in src.as_bytes().iter().enumerate() {
-            if c == b'\n' {
-                starts.push(i + 1);
-            }
-        }
+        zust_syntax::newlines::each(src.as_bytes(), |i| starts.push(i + 1));
         LineIndex { starts }
     }
+    pub fn start(&self, line: u32) -> Option<usize> {
+        self.starts.get(line as usize).copied()
+    }
+
     pub fn pos(&self, src: &str, at: usize) -> (u32, u32) {
         let at = at.min(src.len());
         let line = match self.starts.binary_search(&at) {
@@ -726,6 +728,9 @@ impl LineIndex {
             Err(l) => l - 1,
         };
         let ls = self.starts[line];
+        if src.as_bytes()[ls..at].is_ascii() {
+            return (line as u32, (at - ls) as u32);
+        }
         let mut col = 0u32;
         let mut i = ls;
         while i < at {

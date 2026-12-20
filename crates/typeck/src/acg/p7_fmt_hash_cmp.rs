@@ -239,6 +239,22 @@ pub(crate) fn parse_fmt(
     Ok(out)
 }
 
+/// An editable message occupies one aligned data record. The length is
+/// data too, so changing it leaves the generated instructions and every
+/// relocation unchanged. The tag keeps distinct statements from pooling.
+pub fn message_data(line: u32, text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(80);
+    bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.resize(64, 0);
+    let mut h = crate::key::KeyHasher::new();
+    h.add("message");
+    h.add(&line);
+    h.add(text);
+    bytes.extend_from_slice(&h.finish().to_le_bytes());
+    bytes
+}
+
 impl Cx<'_> {
     /// A &str constant (the address of the fat pointer)
     pub(crate) fn str_const(&mut self, s: &str) -> Value {
@@ -610,6 +626,14 @@ impl Cx<'_> {
             let message = if used[first + 1..].contains(&false) { "multiple unused formatting arguments" } else { message };
             return Err(self.at(at, message.to_owned()));
         }
+        let mut slot = None;
+        if !self.inl.messages.is_empty() && matches!(name, "print" | "println" | "eprint" | "eprintln")
+            && let [FmtPiece::Lit(text)] = &pieces[..] {
+            let line = self.origin.diagnostic_pos(self.mbase).0;
+            if self.inl.messages.get(&line) == Some(text) {
+                slot = Some(line);
+            }
+        }
         if newline {
             pieces.push(FmtPiece::Lit("\n".into()));
         }
@@ -706,7 +730,8 @@ impl Cx<'_> {
                         FmtPiece::Lit(l) => l.len(),
                         _ => 8,
                     }).sum();
-                    let n = self.b.ins().iconst(types::I64, lits.max(8) as i64);
+                    let capacity = if slot.is_some() { 64 } else { lits.max(8) };
+                    let n = self.b.ins().iconst(types::I64, capacity as i64);
                     self.call_named("__exr_string_cap", vec![Ty::Unit], &[(n, Ty::Usize)], span)?
                 } else {
                     self.call_named("String::new", vec![], &[], span)?
@@ -761,7 +786,18 @@ impl Cx<'_> {
         for pc in &pieces {
             match pc {
                 FmtPiece::Lit(s) => {
-                    let l = self.str_const(s);
+                    let l = if let Some(line) = slot.take() {
+                        let index = self.datas.len();
+                        let record = self.data_addr(message_data(line, s));
+                        let len = self.load_pointer_word(record, 0);
+                        let data = self.b.ins().iadd_imm_s(record, 8);
+                        if self.datas.len() > index {
+                            self.inl.emitted_messages.lock().unwrap().push((line, self.root, index));
+                        }
+                        self.make_fat_v(data, len)
+                    } else {
+                        self.str_const(s)
+                    };
                     self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                 }
                 FmtPiece::Arg { arg, debug, spec } => {

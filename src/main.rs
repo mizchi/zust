@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use zustc::session::{Options, Session};
 
 mod stamp;
+mod check_cache;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..]"
+        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..] [--no-cache]"
     );
     std::process::exit(2)
 }
@@ -175,7 +176,11 @@ fn main() {
         } else {
             src
         };
-        let mut s = Session::new(Options { no_cache: true, ..o });
+        let cache = if o.no_cache || map.volatile { None } else { check_cache::path(&argv) };
+        let mut s = Session::new(Options { no_cache: cache.is_none(), ..o });
+        if let Some(path) = &cache {
+            s.load_cache(path);
+        }
         // (a crate of one file: the `extern crate` items the configuring blanked, in their places in it (the loader
         // drops them when an expansion moved them))
         // (the root file's first malformed `cfg`, at its line in the combined source: other files' lines come before
@@ -196,6 +201,9 @@ fn main() {
             s.file_segs = map.segs.clone();
         }
         let diags = s.check(&src);
+        if let Some(path) = cache.filter(|_| diags.is_empty()) {
+            let _ = s.finish_standalone_check(&path);
+        }
         let root_text = std::cell::OnceCell::new();
         for d in &diags {
             // (a line of the root file: its line there (a `#[macro_use] mod` is inlined where it is declared); one of

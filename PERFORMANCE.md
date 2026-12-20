@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-20, 8bfdee5<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-20, 50a59b8<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,24 +13,32 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 158 ms | 365 ms |
-| no-op build | 0.7 ms (0.5 M) | 0.7 ms (0.5 M) |
-| build after editing one function | 18.4 ms (969.5 M) | 72.8 ms (598.1 M) |
-| `check` | 47 ms (782.4 M) | 224 ms (3857.8 M) |
+| cold build | 157 ms | 357 ms |
+| no-op build | 0.6 ms (0.5 M) | 0.6 ms (0.5 M) |
+| build after editing one function | 17.6 ms (969.7 M) | 72.1 ms (597.7 M) |
+| `check` | 47 ms (782.8 M) | 221 ms (3858.0 M) |
 | build cache on disk | 409.5 KiB | 2015.0 KiB |
 | binary | 322.4 KiB | 1556.7 KiB |
-| cold build peak RSS | 64.1 MiB | 78.3 MiB |
+| cold build peak RSS | 64.6 MiB | 79.8 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 2.42 ms / 2.00 ms / 3.99 ms / 37.59 ms / 2.78 ms |
-| startup until indexed | 614 ms |
-| peak RSS | 397.0 MiB |
+| p50: definition, hover, completion, references, rename | 2.49 ms / 1.99 ms / 4.21 ms / 36.20 ms / 2.76 ms |
+| startup until indexed | 611 ms |
+| peak RSS | 399.4 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
 visible: [bench/kpi_log.md](bench/kpi_log.md) has one row per change with its effect (Δ) and the total since the
 reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks/) has the CI numbers of every commit.
+
+The dashboard measures repeated commands. A successful standalone `check` can reuse validated body summaries in
+`$XDG_CACHE_HOME/zust/check` (default `~/.cache/zust/check`, 256 slots). Use `--no-cache` to measure a full check.
+The build cache size above measures the `.cache` file. Large standalone builds can also store the prepared source and
+item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initializer edit in an unchanged function
+structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
+its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
+still go through the compiler.
 
 ## Against rustc, every week (real crates and apps included)
 
