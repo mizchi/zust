@@ -1157,6 +1157,49 @@ impl Cx<'_> {
         Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
     }
 
+    /// Whether an argument is a reference that reaches its parameter's type under `sol` only by deref (`&mut Wrapper` for
+    /// a `&mut Raw` with `impl Deref for Wrapper { type Target = Raw; }`, `&&u8` for a `&u8`), and each other argument of
+    /// a generic parameter is of that type: what rustc coerces an argument to when the expected result decides its
+    /// input. An argument whose type is not known yet does not fit. (Not where every argument is of the type already:
+    /// there the arguments decide it as well, and inference's record of one in a generic body may be a guess)
+    pub(crate) fn args_reach_by_deref(&self, args: &[&Expr], params: &[Ty], sol: &[Option<Ty>]) -> bool {
+        let mut by_deref = false;
+        let all = args.iter().zip(params).all(|(a, &pt)| {
+            if !self.prog.has_param(pt) {
+                return true;
+            }
+            let Some(at) = self.peek(a).filter(|&t| !has_hole(self.prog, t)) else { return false };
+            let want = self.prog.partial_subst(pt, sol);
+            // (a parameter with type parameters still open: the argument's type agrees with what is solved)
+            if self.prog.has_param(want) {
+                return self.prog.match_ty(pt, at, &mut sol.to_vec());
+            }
+            if at == want {
+                return true;
+            }
+            let (Ty::Ref(wm, wi), Ty::Ref(am, mut x)) = (want, at) else { return false };
+            if wm && !am {
+                return false;
+            }
+            for step in 0..8 {
+                if *x == *wi {
+                    by_deref |= step > 0;
+                    return true;
+                }
+                x = match *x {
+                    Ty::Ref(_, i) | Ty::Box(i) => i,
+                    Ty::Struct(sid) => match self.deref_target(sid) {
+                        Some(t) => intern(t),
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+            }
+            false
+        });
+        all && by_deref
+    }
+
     /// Whether method i is of an impl of a generic trait whose trait arguments (Program::impl_fn_targs) are not the
     /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
@@ -13077,6 +13120,28 @@ impl Cx<'_> {
                             sol[i] = Some(t);
                         }
                     }
+                }
+            }
+            // (a result that is a raw pointer to a type parameter, `fn ptr_mut<B>(ptr: &mut B) -> *mut B`, or the
+            // parameter itself, `fn copy_out<W: Copy>(rk: &W) -> W`: as rustc, the parameter is solved from the expected
+            // result, and an argument for it is then deref-coerced to that (zstd-safe's `ptr_mut(&mut output)` of an
+            // OutBufferWrapper where a `*mut ZSTD_outBuffer` is wanted, #2140). Only where an argument reaches it by deref
+            // alone and every other argument that mentions the parameter is of that type, as rustc's coercion of an
+            // argument to the input the expected result gives (args_reach_by_deref); otherwise the arguments' own types
+            // decide it)
+            let ptr_or_param = match (hint, sig0.ret) {
+                (Ty::Ptr(m, _), Ty::Ptr(n, Ty::Param(_))) => m == n,
+                (_, Ty::Param(_)) => true,
+                _ => false,
+            };
+            if ptr_or_param && !self.prog.has_param(hint) && !has_hole(self.prog, hint) {
+                let mut by_ret = sol.clone();
+                let solved = self.prog.match_ty_exact(sig0.ret, hint, &mut by_ret)
+                    && by_ret.iter().enumerate().all(|(i, x)| {
+                        sol[i].is_some() || x.is_none_or(|t| !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || self.prog.fn_maybe_unsized.get(&id).is_some_and(|v| v.contains(&i)))
+                    });
+                if solved && by_ret != sol && self.args_reach_by_deref(args, &sig0.params[skip.min(sig0.params.len())..], &by_ret) {
+                    sol = by_ret;
                 }
             }
         }
