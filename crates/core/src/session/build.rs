@@ -4144,8 +4144,11 @@ impl Session {
         }
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // caches opened above)
-        if marks.is_some() {
-            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", crates[i].name).as_str()));
+        // A check reaches a different set of dependency bodies. Keep its
+        // prediction across builds while sharing the .prog and .sum-keys files.
+        let spec = marks.as_ref().map(|p| p.with_extension("check-pspec"));
+        if let Some(path) = &spec {
+            self.prefetch_for_analysis(path.clone());
         }
         // (the dependency bodies the crate's last build reached none of are left out, as build_one leaves them out
         // (session/bodies.rs): the check reads less. Only the record of a build, read, not written: the check compiles
@@ -4168,7 +4171,7 @@ impl Session {
             self.rec = self.ws_types.remove(name).unwrap_or_default();
         }
         if marks.is_some() {
-            self.spec_path = Some(out_dir.join(format!("{name}.pspec").as_str()));
+            self.spec_path = spec;
             self.chk_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{name}.check-record").as_str()));
         }
         let mut diags = self.check(&src);
@@ -5063,9 +5066,9 @@ impl Session {
                 } else {
                     None
                 };
-                // (`line!()` is the line in the call's file: one the code `include!` put in moved the later lines of)
-                let include_lines = !map.included_code.is_empty()
-                    && (crate::macros::may_use_line_macro(&text) || crate::macros::may_use_line_macro(&dd));
+                // Expand line! in the defining file. When a generic body is
+                // instantiated downstream its line base carries the crate tag.
+                let expand_lines = crate::macros::may_use_line_macro(&text) || crate::macros::may_use_line_macro(&dd);
                 // Cache the expansion, its interface, and any generated macro exports together.
                 let mut kh = KeyHasher::new();
                 let mut rk = KeyHasher::new();
@@ -5092,10 +5095,10 @@ impl Session {
                     kh.add(&builtin_reexports);
                     rk.add(&builtin_reexports);
                 }
-                if !builtin_reexports.is_empty() || include_lines {
+                if !builtin_reexports.is_empty() || expand_lines {
                     kh.add(&map.segs);
                     // An include's call can move the physical lines without changing the text after loading.
-                    if include_lines {
+                    if expand_lines {
                         rk.add(&map.segs);
                     } else {
                         rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
@@ -5254,7 +5257,7 @@ impl Session {
                 // the last expansion's)
                 let splice_input = out_dir.join(format!("{}.prep-in", crates[i].name).as_str());
                 let can_splice = cache_expansion && !crates[i].shared;
-                let keep_lines = (include_lines || builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line))
+                let keep_lines = (expand_lines || builtin_reexports.iter().any(|&(_, builtin)| builtin == crate::macros::ReexportedBuiltinMacro::Line))
                     .then_some(map.segs.as_slice());
                 let mut spliced = can_splice.then(|| old_prep.as_deref().and_then(|old| {
                     let input = std::fs::read_to_string(splice_input.as_path()).ok()?;
@@ -5311,7 +5314,7 @@ impl Session {
                     spliced_spans = own_spans;
                     own
                 } else if dd.is_empty() && !text.contains("macro_rules!") && pms.is_empty()
-                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !include_lines && !text.contains("module_path")
+                    && !crate::macros::may_use_pin_module(&text) && source_files.is_none() && !expand_lines && !text.contains("module_path")
                 {
                     text.to_string()
                 } else {
@@ -5321,7 +5324,7 @@ impl Session {
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
                     cfg.source_files = source_files;
                     cfg.macro_reexports = macro_reexports;
-                    if !builtin_reexports.is_empty() || include_lines {
+                    if !builtin_reexports.is_empty() || expand_lines {
                         cfg.source_lines = map.source_lines();
                     }
                     if !builtin_reexports.is_empty() {

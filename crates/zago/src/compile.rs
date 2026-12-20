@@ -136,7 +136,9 @@ fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
             let file = format!("{}.{ext}", c.name);
             std::fs::hard_link(previous.join(&file), units.join(file))
         };
-        for ext in ["cache", "prep", "load"] {
+        // BodyRecord validates each dependency's interface and replaces the
+        // file on write. Seed it alongside the functions compiled with it.
+        for ext in ["cache", "prep", "load", "bodies"] {
             let _ = link(ext);
         }
         if link("o").is_ok() && link("fp").is_ok() {
