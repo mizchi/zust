@@ -35,13 +35,30 @@ fn pairs() -> std::slice::Windows<'static, u16> {
     [1u16, 2, 3].windows(2)
 }
 
+// (an iterator with a `sum` of its own, which the method probe takes before Iterator's)
+struct Countdown(Vec<Wrapping<u8>>);
+
+impl Iterator for Countdown {
+    type Item = Wrapping<u8>;
+    fn next(&mut self) -> Option<Wrapping<u8>> {
+        self.0.pop()
+    }
+}
+
+impl Countdown {
+    fn sum(self) -> Wrapping<u8> {
+        Wrapping(self.0.len() as u8 * 100)
+    }
+}
+
 fn main() {
     let w: Wrapping<u8> = [Wrapping(200u8), Wrapping(100)].iter().sum();
     let p: Wrapping<u8> = [Wrapping(20u8), Wrapping(30)].into_iter().product();
     let s: Saturating<u8> = [Saturating(200u8), Saturating(100)].iter().sum();
     let q: Saturating<u16> = vec![Saturating(300u16), Saturating(300)].into_iter().product();
     let e: Wrapping<i32> = Vec::<Wrapping<i32>>::new().iter().product();
-    println!("{} {} {} {} {}", w, p, s, q, e);
+    let own: Wrapping<u8> = Countdown(vec![Wrapping(1), Wrapping(2)]).sum();
+    println!("{} {} {} {} {} {}", w, p, s, q, e, own);
 
     let cs: Vec<Result<char, String>> = ["", "a", "ab", "é", "日本", "🦀"].iter().map(|s| s.parse::<char>().map_err(|e| e.to_string())).collect();
     println!("{:?} {:?}", cs, "yz".parse::<char>().unwrap_err());

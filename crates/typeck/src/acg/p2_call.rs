@@ -7714,6 +7714,10 @@ impl Cx<'_> {
             prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from) && prog.structs[base as usize].name == name
         };
         let item = self.peek(recv).and_then(|r| prog.assoc_of(r, "Item"))?;
+        // (not an iterator of the program's whose own `sum` / `product` the method probe takes first)
+        if self.own_collect(recv, m) {
+            return None;
+        }
         if m == "sum" && std_named(sid, "Duration") {
             let helper = match item {
                 Ty::Ref(_, Ty::Struct(d)) if std_named(*d, "Duration") => "__exr_sum_duration_ref",

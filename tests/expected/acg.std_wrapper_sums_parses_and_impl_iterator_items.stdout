@@ -1,4 +1,4 @@
-44 88 255 65535 1
+44 88 255 65535 1 200
 [Err("cannot parse char from empty string"), Ok('a'), Err("too many characters in string"), Ok('é'), Err("too many characters in string"), Ok('🦀')] ParseCharError { kind: TooManyChars }
 text "/a/b" "os"
 [1, 2] [1, 2] 4
