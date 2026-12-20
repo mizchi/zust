@@ -25133,3 +25133,77 @@ fn part243_by_value_self_of_a_type_with_lifetimes() {
     // has a result that borrows what self is a borrow of)
     part118_cases(&[("use std::marker::PhantomData;\nuse std::ops::Deref;\npub struct Cursor<'a> { s: &'a [u8] }\nimpl<'a> Copy for Cursor<'a> {}\nimpl<'a> Clone for Cursor<'a> { fn clone(&self) -> Self { *self } }\nimpl<'a> Cursor<'a> {\n    pub fn ident(self) -> Option<(u8, Cursor<'a>)> { let (&b, rest) = self.s.split_first()?; Some((b, Cursor { s: rest })) }\n}\npub struct StepCursor<'c, 'a> { cursor: Cursor<'c>, _m: PhantomData<fn(Cursor<'c>) -> &'a ()> }\nimpl<'c, 'a> Deref for StepCursor<'c, 'a> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Self::Target { &self.cursor }\n}\nimpl<'c, 'a> Copy for StepCursor<'c, 'a> {}\nimpl<'c, 'a> Clone for StepCursor<'c, 'a> { fn clone(&self) -> Self { *self } }\nfn under<'c, 'a>(cursor: StepCursor<'c, 'a>) -> Option<(u8, Cursor<'c>)> {\n    if let Some((b, rest)) = cursor.ident() {\n        if b == b'_' {\n            return Some((b, rest));\n        }\n    }\n    None\n}\n", None, None)]);
 }
+
+#[test]
+fn part244_by_value_self_of_a_copy_deref_target() {
+    // (a method that takes `self` by value, found on what the receiver derefs to: a Copy target is copied out, whatever
+    // the receiver is (`rc.get()` of an `Rc<C>`, `r.unwrap()` of an `Rc<Option<u8>>`, a program's Deref to a Copy C),
+    // while a target that is not Copy is E0507 also when the receiver is Copy or a reference (13, 14, 15))
+    errors_at(r#"use std::ops::Deref;
+use std::rc::Rc;
+#[derive(Clone, Copy)]
+struct C { v: u8 }
+impl C { fn get(self) -> u8 { self.v } }
+struct W { c: C }
+impl Deref for W { type Target = C; fn deref(&self) -> &C { &self.c } }
+#[derive(Clone, Copy)]
+struct P(&'static S);
+struct S(u8);
+impl S { fn take(self) -> u8 { self.0 } }
+impl Deref for P { type Target = S; fn deref(&self) -> &S { self.0 } }
+fn a(r: Rc<Option<String>>) -> usize { r.unwrap().len() }
+fn b(p: P) -> u8 { p.take() }
+fn c(w: &Rc<String>) -> usize { w.into_bytes().len() }
+fn d(r: Rc<C>, w: W, o: Rc<Option<u8>>) -> u8 { r.get() + w.get() + (&w).get() + o.unwrap() + r.get() }
+fn main() {}
+"#, &[(13, "cannot move out of dereference of `Rc<Option<String>>`"), (14, "cannot move out of dereference of `P`"),
+        (15, "cannot move out of dereference of `Rc<String>`")], "copy deref target");
+}
+
+#[test]
+fn part244_index_of_a_deref_target() {
+    // (`v[i]` of a struct whose Deref target has the Index: `(*v)[i]`. A write or a `&mut` through a type with no
+    // DerefMut is E0596 (11, 13), and the loan of the indexed value is the struct's (12, E0505))
+    errors_at(r#"use std::ops::{Deref, Index, IndexMut};
+struct Grid { cells: Vec<u8> }
+impl Index<usize> for Grid { type Output = u8; fn index(&self, i: usize) -> &u8 { &self.cells[i] } }
+impl IndexMut<usize> for Grid { fn index_mut(&mut self, i: usize) -> &mut u8 { &mut self.cells[i] } }
+struct RO(Grid);
+impl Deref for RO { type Target = Grid; fn deref(&self) -> &Grid { &self.0 } }
+struct N(String);
+impl Deref for N { type Target = String; fn deref(&self) -> &String { &self.0 } }
+fn g() -> Grid { Grid { cells: vec![1, 2, 3] } }
+fn read(r: &RO, n: &N) -> usize { let s = &n[1..]; r[1] as usize + s.len() }
+fn a() { let mut r = RO(g()); r[0] = 5; }
+fn b() { let r = RO(g()); let x = &r[0]; drop(r); let _ = x; }
+fn c() { let mut n = N("abc".into()); let s = &mut n[1..]; s.make_ascii_uppercase(); }
+fn main() {}
+"#, &[(11, "cannot borrow data in dereference of `RO` as mutable"), (12, "cannot move out of `r` because it is borrowed"),
+        (13, "cannot borrow data in dereference of `N` as mutable")], "index of a deref target");
+}
+
+#[test]
+fn part244_copy_receiver_read_through_a_deref() {
+    // (a Copy field taken by a by-value `self` method through the overloaded deref the field access makes
+    // (`self.mutex.expect(..)` with `self: Pin<&mut Self>`, futures-util's MutexLockFuture::poll; `(*f).m`): the result
+    // holds what the receiver's local holds, not the borrow `deref(&f)` takes of it, as `let m = f.m;` does. A `&self`
+    // method's result (`f.m.as_ref()`) borrows f (12, 13), and so does a field read through the explicit deref (14))
+    errors_at(r#"use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+pub struct M { v: u8 }
+impl M { fn get(&self) -> u8 { self.v } }
+pub struct F<'a> { m: Option<&'a M>, k: usize }
+pub struct W<T>(T);
+impl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+impl<T> DerefMut for W<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
+pub fn a<'a>(mut f: Pin<&mut F<'a>>) -> u8 { let m = f.m.expect("x"); let r = m.get(); f.m = None; r + m.get() }
+pub fn b<'a>(mut f: W<F<'a>>) -> &'a M { let m = f.m.map(|x| x).unwrap(); f.m = None; m }
+pub fn c<'a>(mut f: Pin<&mut F<'a>>, g: W<F<'a>>) -> u8 { let m = (*f).m; let n = g.m.unwrap(); drop(g); f.m = None; m.unwrap().get() + n.get() }
+pub fn d<'a>(mut f: Pin<&mut F<'a>>) -> u8 { let m = f.m.as_ref(); f.m = None; m.unwrap().get() }
+pub fn e<'a>(mut f: W<F<'a>>) -> u8 { let m = f.m.as_ref(); f.m = None; m.unwrap().get() }
+pub fn h<'a>(mut f: W<F<'a>>) -> u8 { let m = (*f).m.as_ref(); f.k = 1; m.unwrap().get() }
+fn main() {}
+"#, &[(12, "cannot borrow `f` as mutable because it is also borrowed as immutable"),
+        (13, "cannot borrow `f` as mutable because it is also borrowed as immutable"),
+        (14, "cannot borrow `f` as mutable because it is also borrowed as immutable")], "copy receiver through a deref");
+}
