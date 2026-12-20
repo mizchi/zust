@@ -3223,6 +3223,9 @@ impl Cx<'_> {
                 && output.is_none_or(|want| self.prog.structs[id as usize].args.first() == Some(&want))) && known(&ty)
         });
         if let Some(name) = method {
+            if let Some(result) = output.and_then(|ty| self.blanket_result_hint(operand, ty)) {
+                return Some(result);
+            }
             // A no-argument method may still be inferred by the normal method lookup.
             // Give it a hint only when inference has resolved the whole operand.
             let resolved = resolved?;
@@ -3880,7 +3883,11 @@ impl Cx<'_> {
                 }
             }
             // (not when the program has its own `impl From<S> for Box<T>` (S a struct or a Box): that impl is the conversion)
-            let user_from = self.prog.names.iter().enumerate().any(|(i, n)| n.starts_with("Box::from") && self.prog.sigs[i].impl_trait.as_deref().is_some_and(|t| t.starts_with("From")));
+            let user_from = match (arg, expected) {
+                (Some(source), Some(target @ Ty::Box(_))) if !self.prog.has_param(source) && !self.prog.has_param(target) =>
+                    self.user_from_for_box(target, source).is_some(),
+                _ => self.prog.names.iter().enumerate().any(|(i, n)| n.starts_with("Box::from") && self.prog.sigs[i].impl_trait.as_deref().is_some_and(|t| t.starts_with("From"))),
+            };
             // (`Box::from(s)` of a `&str` into a `Box<str>`: a copy, `s.to_string().into_boxed_str()`; of a String, its
             //  bytes, `s.into_boxed_str()` (#315))
             let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
@@ -3899,7 +3906,8 @@ impl Cx<'_> {
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(v), "into_boxed_slice".into(), vec![], vec![], sp));
                 return self.expr(ne, expected).map(Some);
             }
-            if arg.is_some_and(owned) && !(user_from && matches!(arg, Some(Ty::Struct(_) | Ty::Box(_)))) {
+            let same_inner = matches!((arg, expected), (Some(source), Some(Ty::Box(inner))) if source == *inner);
+            if (same_inner || arg.is_some_and(owned)) && !(user_from && matches!(arg, Some(Ty::Struct(_) | Ty::Box(_)))) {
                 // (the `Box` segment as written, with its arguments: `Box::<u64>::from(1)`)
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                 let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone(), seg("new")], pos: p.pos };
@@ -5096,25 +5104,13 @@ impl Cx<'_> {
         self.expr(ne, expected)
     }
 
+    pub(super) fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
+        zust_sema::ast_consteval::float_inherent_const(t, name)
+    }
+
     /// `f64::MANTISSA_DIGITS` (u32) / `f32::MAX_EXP` (i32) ..
     #[cold]
     #[inline(never)]
-    pub(super) fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
-        if !matches!(t, Ty::F32 | Ty::F64) {
-            return None;
-        }
-        match name {
-            "MAX" => Some(if t == Ty::F32 { f32::MAX as f64 } else { f64::MAX }),
-            "MIN" => Some(if t == Ty::F32 { f32::MIN as f64 } else { f64::MIN }),
-            "MIN_POSITIVE" => Some(if t == Ty::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE }),
-            "EPSILON" => Some(if t == Ty::F32 { f32::EPSILON as f64 } else { f64::EPSILON }),
-            "INFINITY" => Some(f64::INFINITY),
-            "NEG_INFINITY" => Some(f64::NEG_INFINITY),
-            "NAN" => Some(f64::NAN),
-            _ => None,
-        }
-    }
-
     fn float_int_const(&mut self, t: Ty, name: &str) -> Option<V> {
         let f32t = t == Ty::F32;
         let (v, it): (i64, Ty) = match name {
@@ -5948,10 +5944,7 @@ impl Cx<'_> {
     pub(crate) fn const_generic_ty(&self, e: &Expr) -> Option<Ty> {
         let Expr::Path(None, p) = e else { return None };
         let id = ident_of(p)?;
-        let sig = self.prog.sigs.get(self.root as usize)?;
-        let (_, bs) = sig.generics.iter().find(|(n, _)| n == id)?;
-        let t = bs.iter().find_map(|b| b.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))?;
-        Ty::prim(&self.prog.const_decl(t))
+        self.prog.const_generic_type(self.root, id)
     }
 
     pub(crate) fn projected_const_parts<'a>(&self, path: &'a Path) -> Option<(&'a crate::parse::Seg, &'a crate::parse::Seg, &'a crate::parse::Seg)> {

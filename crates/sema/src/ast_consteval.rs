@@ -6,6 +6,22 @@ use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
+pub fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
+    if !matches!(t, Ty::F32 | Ty::F64) {
+        return None;
+    }
+    match name {
+        "MAX" => Some(if t == Ty::F32 { f32::MAX as f64 } else { f64::MAX }),
+        "MIN" => Some(if t == Ty::F32 { f32::MIN as f64 } else { f64::MIN }),
+        "MIN_POSITIVE" => Some(if t == Ty::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE }),
+        "EPSILON" => Some(if t == Ty::F32 { f32::EPSILON as f64 } else { f64::EPSILON }),
+        "INFINITY" => Some(f64::INFINITY),
+        "NEG_INFINITY" => Some(f64::NEG_INFINITY),
+        "NAN" => Some(f64::NAN),
+        _ => None,
+    }
+}
+
 /// A reference from within data to other data
 pub enum DRef {
     /// Anonymous data
@@ -411,6 +427,16 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
         }
         _ => None,
     }
+}
+
+/// The text of an evaluated `&str`: its (pointer, length) pair pointing at the start of anonymous data.
+fn const_str_text(data: &DataVal) -> Option<String> {
+    let [(0, DRef::Anon(contents))] = data.relocs.as_slice() else { return None };
+    if data.bytes.get(..8)?.iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let len = usize::try_from(u64::from_le_bytes(data.bytes.get(8..16)?.try_into().ok()?)).ok()?;
+    String::from_utf8(contents.bytes.get(..len)?.to_vec()).ok()
 }
 
 /// A value whose array bytes can be copied into the anonymous data of a string constant.
@@ -981,6 +1007,49 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             return write(prog, &tail, ty, v, off, depth + 1);
         }
     }
+    // (a panic the constant reaches, `None => panic!("..")` of the arm a match picks: E0080)
+    if matches!(e, Expr::Macro(..)) && let Some(error) = prog.const_macro_failure(e, depth + 1) {
+        return Err(error);
+    }
+    // (`f(..).unwrap()` / `.expect(msg)` of a const fn's `Option` of the type: its `Some`'s value, and a `None`
+    // panics (E0080); jiff-core's `ArrayStr::new(s).expect("string too big")`)
+    if matches!(ty, Ty::Struct(_) | Ty::Array(..))
+        && let Expr::MethodCall(receiver, method, generics, args, span) = e
+        && generics.is_empty()
+        && (method == "unwrap" && args.is_empty() || method == "expect" && args.len() == 1)
+        && matches!(strip_parens(receiver), Expr::Call(..))
+        && let Some(&option) = prog.struct_index.get("Option")
+        && prog.is_prelude_ty(Ty::Struct(option))
+        && let Ok(instance) = prog.instantiate(option, vec![ty])
+    {
+        let value = const_enum_value(prog, receiver, Some(Ty::Struct(instance)), depth + 1)?;
+        // (expect's message is evaluated whichever the variant: `Some(x).expect(message())` of a `message` that
+        // panics fails with its panic)
+        let message = match args.as_slice() {
+            [message] => match const_string_bytes(prog, message, depth + 1)
+                .and_then(|(kind, bytes)| (kind == ConstStringKind::Str).then(|| String::from_utf8(bytes).ok()).flatten())
+            {
+                Some(text) => Some(text),
+                None => const_str_text(&eval_at(prog, message, Ty::Ref(false, &Ty::Str), depth + 1)?),
+            },
+            _ => Some("called `Option::unwrap()` on a `None` value".to_string()),
+        };
+        let variant = |path: &Path| const_variant(prog, instance, path).map(|index| prog.structs[instance as usize].variants[index].name.clone());
+        match strip_parens(&value) {
+            Expr::Call(target, payload) if let Expr::Path(None, path) = strip_parens(target)
+                && let [payload] = payload.as_slice()
+                && variant(path).as_deref() == Some("Some") =>
+            {
+                return write(prog, payload, ty, v, off, depth + 1);
+            }
+            Expr::Path(None, path) if variant(path).as_deref() == Some("None") => {
+                let message = message.ok_or("unsupported panic message in a constant")?;
+                let at = span.start;
+                return Err(format!("{}:{}:{}:{}: evaluation panicked: {message} (E0080)", at.line, at.col + 1, at.line, at.col + 1));
+            }
+            _ => {}
+        }
+    }
     if matches!(ty, Ty::Array(..) | Ty::Struct(_)) {
         if let Expr::Match(scrutinee, arms) = e
             && let Some(result) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1)
@@ -1038,6 +1107,19 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 && let Some(initializer) = const_tuple_constructor(prog, p, args, Some(ty), depth + 1)
             {
                 return write(prog, &initializer?, ty, v, off, depth + 1);
+            }
+            // (a struct or an enum a const fn generic over a const parameter builds by statements, loops and
+            // assignments to its locals' elements: jiff-core's `SmallStr::<N>::array("UTC")`, whose
+            // `ArrayStr::new` copies the string's bytes into a `[0; N]`. Run as the array interpreter runs one)
+            if matches!(ty, Ty::Struct(_))
+                && let Some((name, function, bindings)) = generic_const_function(prog, p, ty, None)
+            {
+                let args = static_const_args(prog, name, args, depth + 1)?;
+                match run_enum_const_fn(prog, p, ty, function, &args, bindings, depth + 1) {
+                    Ok(value) => return write(prog, &value, ty, v, off, depth + 1),
+                    Err(error) if crate::program::const_eval_err(&error) => return Err(error),
+                    Err(_) => {}
+                }
             }
             let variant = matches!(ty, Ty::Struct(sid) if prog.structs[sid as usize].is_enum && const_variant(prog, sid, p).is_some());
             let name = (!variant).then(|| prog.const_fn_name(p).or_else(|| {
@@ -1348,6 +1430,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         }
                         t => (DRef::Anon(eval(prog, x, t)?), None),
                     }
+                }
+                // (a call of a const fn that gives a reference (jiff's `Designators::new(Designator::Compact)`, a
+                // `&'static Designators`): its body's tail with the arguments put in; and a `match` of a constant
+                // enum there: the arm it picks)
+                (Expr::Call(f, args), _, _) if let Expr::Path(None, p) = strip_parens(f) && let Some(name) = prog.const_fn_name(p) => {
+                    let (ps, body) = &prog.const_fns[name];
+                    let args = if p.segs.len() >= 2 { static_const_args(prog, name, args, depth + 1)? } else { args.clone() };
+                    let tail = inline_const_fn(prog, ps, body, &args)?;
+                    return write(prog, &tail, ty, v, off, depth + 1);
+                }
+                (Expr::Match(scrutinee, arms), _, _) if let Some(arm) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1) => {
+                    return write(prog, &arm?, ty, v, off, depth + 1);
                 }
                 _ => return Err("unsupported reference constant".to_string()),
             };
@@ -2005,7 +2099,8 @@ fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm]
     }
     let chunk = const_byte_first_chunk(prog, scrutinee, depth + 1);
     let ty @ Ty::Struct(sid) = chunk.as_ref().map(|(ty, _)| *ty).or_else(|| prog.const_ty_of(scrutinee)).or_else(|| {
-        let path = match scrutinee {
+        // (also in parentheses: a const fn's argument put in for its parameter, `match (Kind::A) {..}`)
+        let path = match strip_parens(scrutinee) {
             Expr::Call(function, _) => match strip_parens(function) {
                 Expr::Path(None, path) => path,
                 _ => return None,
@@ -2772,6 +2867,18 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
         match st {
             Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
                 let mut x = subst(prog, init, &env)?;
+                // (a panic subst keeps runs here, though the binding is not used (`let _unused: () = panic!("boom")`):
+                // the statements are that panic, which fails where they run, not in an arm a match does not pick)
+                if kept_const_failure(prog, strip_parens(&x)) {
+                    return Ok(strip_parens(&x).clone());
+                }
+                // (one within it (`let _unused: [(); 1] = [panic!("boom")]`) may run whether the binding is read or
+                // not: unsupported, as it was before subst kept panics, unless the initializer evaluates without it
+                // (`true || panic!("boom")`). Where they run: a mark that evaluates to no value, so that an arm a match
+                // does not pick is still a constant)
+                if nested_const_panic(prog, &x, 0) && !evaluates_past_its_panics(prog, &x) {
+                    return crate::parse::parse_expr(&format!("{UNSUPPORTED_LOCAL_MACRO}!()"));
+                }
                 if PROMOTING_REFERENCE.get() {
                     if let Some(annotation) = annotation {
                         let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
@@ -2872,6 +2979,41 @@ pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) 
 }
 
 /// e with the names bound in env replaced by their expressions (only the shapes a constant is made of)
+/// Whether a panic that [`subst`] keeps is somewhere in e other than at its root
+fn nested_const_panic(prog: &Program, e: &Expr, depth: u32) -> bool {
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |child| {
+        found = found || depth > 64 || kept_const_failure(prog, strip_parens(child)) || nested_const_panic(prog, child, depth + 1);
+    });
+    found
+}
+
+/// Whether an initializer with a panic within it evaluates all the same, as a scalar: the integer evaluator
+/// short-circuits `&&` / `||` and takes one branch of an `if`. Bounded, as the initializer may call the const fn it is in
+fn evaluates_past_its_panics(prog: &Program, e: &Expr) -> bool {
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    DEPTH.with(|level| {
+        let previous = level.get();
+        if previous >= 32 {
+            return false;
+        }
+        level.set(previous + 1);
+        let evaluates = prog.eval_t(e, 0, None).is_ok();
+        level.set(previous);
+        evaluates
+    })
+}
+
+/// The mark inline_const_stmts leaves for a local whose initializer has a panic within it: no constant evaluator knows
+/// the macro, so it fails as unsupported where it is evaluated, and only there
+const UNSUPPORTED_LOCAL_MACRO: &str = "__zust_unsupported_const_local";
+
+/// A failure subst keeps for where it is evaluated: a panic, or the mark of a local with one within it
+fn kept_const_failure(prog: &Program, e: &Expr) -> bool {
+    prog.const_macro_failure(e, 0).is_some()
+        || matches!(e, Expr::Macro(path, ..) if !path.global && matches!(path.segs.as_slice(), [seg] if seg.name == UNSUPPORTED_LOCAL_MACRO))
+}
+
 fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
     let r = |x: &Expr| subst(prog, x, env).map(Box::new);
     let all = |xs: &[Expr]| xs.iter().map(|x| subst(prog, x, env)).collect::<R<Vec<Expr>>>();
@@ -2882,6 +3024,9 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         },
         Expr::Path(..) | Expr::Lit(..) => e.clone(),
         Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
+        // (a panic of an arm, `None => panic!("invalid country code")` of jiff's `country`: kept, an error only
+        // where it is the one evaluated)
+        Expr::Macro(..) if kept_const_failure(prog, e) => e.clone(),
         Expr::Paren(x) => Expr::Paren(r(x)?),
         Expr::Ref(false, x) => Expr::Ref(false, r(x)?),
         Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
@@ -3015,6 +3160,12 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
             Err(_) => prog.eval_const(x, 0)? as f64,
         },
         Expr::Path(None, p) => {
+            if let [ty, name] = p.segs.as_slice()
+                && let Some(ty) = Ty::prim(&ty.name)
+                && let Some(value) = float_inherent_const(ty, &name.name)
+            {
+                return Ok(value);
+            }
             let id = ident(p).ok_or("unsupported float constant")?;
             let ci = *prog.const_index.get(id).ok_or("unsupported float constant")?;
             let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
@@ -3246,7 +3397,9 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     }
                     _ => return Err("unsupported array constant".to_string()),
                 },
-                Expr::Field(..) => {
+                // (of a field, and of a method's result: `s.as_bytes()[i]` of a `&str` parameter (jiff-core's
+                // `ArrayStr::new`))
+                Expr::Field(..) | Expr::MethodCall(..) => {
                     let array = put(prog, a, env)?;
                     let index = put(prog, k, env)?;
                     prog.const_index_part(&array, &index, *span, 0)?.0

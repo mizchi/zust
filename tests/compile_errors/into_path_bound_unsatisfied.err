@@ -1,0 +1,1 @@
+2:30: the trait bound `u32: Into<std :: path :: PathBuf>` is not satisfied (for `__impl0`)

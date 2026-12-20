@@ -46,8 +46,8 @@ Options:
   `exe=<name>`. Each crate's cfgs from its build script and its environment for `env!` (`CARGO_PKG_*`, `OUT_DIR`)
   are there too (`cfg=`, `env=`), and its renamed dependencies (`extern=common=crypto_common`).
 - `--filter-platform <triple>` (metadata).
-- `--locked`, `--frozen`: a Cargo.lock that needs an update (below) is an error, as in cargo. `--offline` is
-  accepted: zago never downloads.
+- `--locked` requires an up-to-date Cargo.lock. `--offline` restricts Cargo to its local cache.
+  `--frozen` combines the two flags.
 
 Output goes to `target/zust/[<triple>/]<profile>/` (`CARGO_TARGET_DIR` moves `target`), apart from cargo's own
 output. A binary is `target/zust/debug/<name>`.
@@ -71,17 +71,18 @@ output. A binary is `target/zust/debug/<name>`.
       manifest selects `default-members` (globs too), else the root package, else every member. `--features` and
       `default-run` apply to that selection.
   - The TOML parser is zago's own (`crates/zago/src/toml.rs`).
-- **Cargo.lock** (versions 1 to 4). zago has no resolver yet, so the versions are the lock's. Without a lock, zago
-  says to run `cargo generate-lockfile`. A dependency just added to a member's (or a path package's) manifest that
+- **Cargo.lock** (versions 1 to 4). On the first `build`, `run`, `check` or `test`, zago looks for Cargo on PATH
+  and runs `cargo generate-lockfile` if the lock is missing. A dependency just added to a member's (or a path package's) manifest that
   the lock lists no edge for takes the newest package of the lock that fits it, as cargo does offline, and zago
-  writes the edge into Cargo.lock as cargo would (unless `--locked`). A dependency the lock has no package for still
-  needs `cargo update`.
+  writes the edge into Cargo.lock as cargo would (unless `--locked`). When a required dependency or member is missing
+  from the lock, zago runs `cargo fetch` to update it while preserving compatible versions.
 - **Sources.**
   - Workspace members and path dependencies.
   - crates.io packages in `$CARGO_HOME/registry/src`, where `cargo fetch` puts them.
   - A package that is not downloaded (one for another platform) is read from cargo's index cache
-    (`registry/index/*/.cache`): its dependencies and features, enough for `metadata`. Building it is an error that
-    says to run `cargo fetch`.
+    (`registry/index/*/.cache`): its dependencies and features, enough for `metadata`. When a build needs its sources, zago runs
+    `cargo fetch` and reloads the graph. It reports each Cargo command on stderr. If Cargo is unavailable,
+    the diagnostic explains which command to run.
 
 ## Features, as cargo turns them on
 
@@ -125,8 +126,8 @@ A package's `build.rs` runs before its crates are built, as under cargo:
   - `rustc-cfg` and `rustc-env` go to the package's crates;
   - `warning` is printed, and `error` stops the build;
   - `metadata` (and, in the old form, any other key) goes to the dependents' scripts as `DEP_<LINKS>_<KEY>`;
-  - link instructions (`rustc-link-lib`, `rustc-link-search`, `rustc-link-arg`, `rustc-flags`) are kept, but zustc
-    does not apply them yet: a warning says so.
+  - Native builds apply plain, `static=` and `dylib=` library names from `rustc-link-lib`. Zago looks for libraries in
+    `rustc-link-search` directories before using the system linker search path. Other link directives produce a warning.
 - **When it runs again.** Its output is kept in `target/zust/<profile>/build/<package>-<hash>/run`. It runs again when
   the script changes, when cargo's variables change, or when a file or variable that `rerun-if-changed` /
   `rerun-if-env-changed` names changes. A script that prints neither runs again when any file of its package
@@ -440,8 +441,10 @@ zago test --lib parse -- --include-ignored
   `node tests/wasm/run.mjs`). A module starts no child process, so a `#[should_panic]` test runs in its module and the
   runner checks its exit code (101) and panic message. An arithmetic check traps there without a message, so
   `expected` cannot match it.
-- Not yet: doc tests and benchmarks. Where a selected library has code blocks in its docs, `zago test` says that
-  their doc tests were not run (`note: ... zago does not run doc tests yet`).
+- `zago test` also runs fenced Rust examples in library documentation. Use `zago test --doc` to run those alone
+  or `doctest = false` in `[lib]` to disable them. Filters apply to names like `src/lib.rs - example (line 3)`.
+  Compatible edition 2024 examples share a build. Each runs in a separate process.
+- Benchmarks are not supported yet.
 
 ## Not yet (mizchi/zust#28)
 
@@ -451,6 +454,5 @@ zago test --lib parse -- --include-ignored
   proc macros included since mizchi/zust#1562, and a renamed dependency, `common = { package = "crypto-common" }`, is
   the library under that name in its dependent only: `extern=` in the workspace file, as rustc's `--extern common=..`.)
 - **Other sources:** git dependencies, other registries, source replacement.
-- **No `[patch]`, no resolver of its own, no downloads, no `doc`.** A package needs a `Cargo.lock` (`cargo
-  generate-lockfile`). zago does not read `[patch]`: a package that it replaces with a path is found only when a path
+- **No `[patch]`, no resolver of its own, no `doc`.** zago does not read `[patch]`: a package that it replaces with a path is found only when a path
   dependency on that directory was read first, and is otherwise an error ("no directory for the path package").

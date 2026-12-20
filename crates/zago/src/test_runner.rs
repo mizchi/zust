@@ -316,35 +316,10 @@ fn run_one(exe: &Path, dir: &Path, name: &str, ignored: bool, harness: bool, sho
     (outcome, out, err)
 }
 
-/// The code blocks of a library's doc comments that rustdoc would run as doc tests: those of its root file and of
-/// the files of its `mod x;` declarations (`x.rs`, `x/mod.rs`, `#[path]`), whose info string is empty or names only
-/// rust and rustdoc's test attributes (not `ignore`, nor another language)
-pub fn doc_code_blocks(root: &Path) -> usize {
-    let mut n = 0;
-    let mut seen = std::collections::BTreeSet::new();
-    // (a file, and whether its modules' files are beside it: the root, a `mod.rs` and a `#[path]` file)
-    let mut todo = vec![(root.to_path_buf(), true)];
-    while let Some((file, beside)) = todo.pop() {
-        // (a file once, however its path is spelled: `#[path = "a/../lib.rs"]` in a cfg'd-out `mod` names the root
-        //  again. The spelling stays for its modules' paths, which rustc reads beside the path as written)
-        let Ok(identity) = std::fs::canonicalize(&file) else { continue };
-        if !seen.insert(identity) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        n += doc_code_blocks_in(&text);
-        let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
-        let dir = if beside { parent.clone() } else { file.with_extension("") };
-        for (name, path) in mod_decls(&text) {
-            match path {
-                Some(p) => todo.push((parent.join(p), true)),
-                None if dir.join(format!("{name}.rs")).is_file() => todo.push((dir.join(format!("{name}.rs")), false)),
-                None => todo.push((dir.join(&name).join("mod.rs"), true)),
-            }
-        }
-    }
-    n
-}
+mod docs;
+pub use docs::{doc_code_blocks, run_docs};
+#[cfg(test)]
+use docs::doc_code_blocks_in;
 
 /// The `mod x;` declarations at the top of a file (line by line, as they are written), with their `#[path = ".."]`.
 /// One inside braces (an inline `mod a { mod b; }`, whose file is `a/b.rs`) is left out
@@ -451,58 +426,6 @@ fn braces(line: &str) -> i64 {
         i += 1;
     }
     d
-}
-
-fn doc_code_blocks_in(text: &str) -> usize {
-    // (the open fence: its character, `` ` `` or `~`, and its length)
-    let mut open: Option<(u8, usize)> = None;
-    let mut n = 0;
-    // (inside a `/** .. */` or `/*! .. */` comment)
-    let mut block = false;
-    for line in text.lines() {
-        let l = line.trim_start();
-        let doc = if block {
-            let (body, end) = match l.split_once("*/") {
-                Some((b, _)) => (b, true),
-                None => (l, false),
-            };
-            block = !end;
-            body.trim_start().strip_prefix('*').unwrap_or(body)
-        } else if let Some(d) = l.strip_prefix("///").filter(|d| !d.starts_with('/')).or_else(|| l.strip_prefix("//!")) {
-            d
-        } else if let Some(d) = l.strip_prefix("/**").filter(|d| !d.starts_with(['*', '/'])).or_else(|| l.strip_prefix("/*!")) {
-            match d.split_once("*/") {
-                Some((b, _)) => b,
-                None => {
-                    block = true;
-                    d
-                }
-            }
-        } else {
-            continue;
-        };
-        let t = doc.trim();
-        let Some(&c) = t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~')) else { continue };
-        let len = t.bytes().take_while(|&x| x == c).count();
-        if len < 3 {
-            continue;
-        }
-        let info = &t[len..];
-        if let Some((oc, on)) = open {
-            // (closed by the same character, at least as many, and nothing after them)
-            if oc == c && len >= on && info.trim().is_empty() {
-                open = None;
-            }
-            continue;
-        }
-        open = Some((c, len));
-        let runs = info.split([',', ' ']).map(str::trim).all(|a| {
-            matches!(a, "" | "rust" | "should_panic" | "no_run" | "compile_fail" | "test_harness" | "standalone_crate")
-                || a.starts_with("edition")
-        });
-        n += runs as usize;
-    }
-    n
 }
 
 /// What a run did: each test that ran, (label, name, passed), in the order they finished; and how many were skipped

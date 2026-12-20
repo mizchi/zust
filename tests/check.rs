@@ -12643,3 +12643,24 @@ fn main() {
     let diagnostics = check(&nonempty);
     assert!(diagnostics.iter().any(|d| d.msg.contains("NoDefault") && d.msg.contains("Default")), "{diagnostics:?}");
 }
+
+#[test]
+fn adapter_errors_name_the_prelude_instead_of_a_nonexistent_source_line() {
+    let source = "fn main() { let _: Vec<_> = std::iter::from_fn(|| Some(1)).rev().collect(); }";
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 1 && d.msg.contains("<zustc prelude>") && d.msg.contains("next_back")), "{diagnostics:?}");
+}
+
+#[test]
+fn scoped_threads_keep_borrows_until_scope_exit() {
+    for (body, message) in [
+        ("let mut v = vec![1]; std::thread::scope(|s| { s.spawn(|| v.push(2)); s.spawn(|| v.push(3)); });", "cannot borrow"),
+        ("std::thread::scope(|s| { let a = String::from(\"a\"); s.spawn(|| a.len()); });", "does not live long enough"),
+        ("let h = std::thread::scope(|s| s.spawn(|| 1)); h.join().unwrap();", "lifetime may not live long enough"),
+        ("let a = std::rc::Rc::new(1u32); std::thread::scope(|s| { s.spawn(move || *a); });", "Send"),
+    ] {
+        let src = format!("fn main() {{ {body} }}");
+        let diagnostics = Session::new(Options::default()).check(&src);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{src}: {diagnostics:?}");
+    }
+}

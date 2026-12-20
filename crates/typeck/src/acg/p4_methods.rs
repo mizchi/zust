@@ -128,7 +128,11 @@ impl Cx<'_> {
             refs += 1;
             recv_ty = Some(*inner);
         }
-        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(recv_ty, Some(Ty::Array(..))) {
+        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
+            && (matches!(recv_ty, Some(Ty::Array(..)))
+                || matches!(strip_paren(mc_recv), Expr::MethodCall(array, m, g, a, _)
+                    if m == "clone" && g.is_empty() && a.is_empty() && matches!(self.peek(array), Some(Ty::Array(..)))))
+        {
             let mut array = mc_recv.clone();
             for _ in 0..refs {
                 array = Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(array))), crate::parse::Span::default());
@@ -225,7 +229,12 @@ impl Cx<'_> {
             // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
             "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             // (`[u8]::is_ascii`, data-encoding's `output.is_ascii()`)
+            "trim_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii", false)),
+            "trim_ascii_start" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii_start", false)),
+            "trim_ascii_end" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii_end", false)),
             "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
+            // (`[u8]::utf8_chunks`, jiff's strtime printer)
+            "utf8_chunks" if self.slice_recv(mc_recv) => Some(("__exr_slice_utf8_chunks", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -654,6 +663,17 @@ impl Cx<'_> {
                 return Ok(r);
             }
             t if t.is_int() || t == Ty::Bool || t == Ty::Char => {
+                // (`b.escape_ascii()` of a u8: the prelude's `__exr_u8_<m>`)
+                if t == Ty::U8 && self.prog.index.contains_key(&format!("__exr_u8_{name}")) {
+                    let (v, vt) = self.expr(&*mc_recv, None)?;
+                    let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
+                    let mut vt = vt;
+                    while let Ty::Ref(_, i) = vt {
+                        v = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), v, 0);
+                        vt = *i;
+                    }
+                    return self.helper_method("__exr_u8_", &name, mc, (v, Ty::U8));
+                }
                 let r = self.int_method(mc, t)?;
                 // `is_alphabetic` / `to_digit` etc. of char: the prelude's `__exr_char_<m>`
                 if r.is_none() && t == Ty::Char && self.prog.index.contains_key(&format!("__exr_char_{name}")) {
@@ -1049,7 +1069,7 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
-        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut" | "as_mut_ptr");
         // A receiver such as `self.0` can be a `str` place with DST metadata.
         let mc_recv = if self.is_string_deref(mc_recv) || self.peek(mc_recv) == Some(Ty::Str) {
             self.keep_expr(Expr::Ref(mutable, Box::new(mc_recv.clone())))
@@ -1121,9 +1141,9 @@ impl Cx<'_> {
                 self.check_unsafe_op("as_bytes_mut", expr_start(mc))?;
                 (Some(fat), Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8)))))
             }
-            "as_ptr" => (
+            "as_ptr" | "as_mut_ptr" if mc_args.is_empty() && mc_tf.is_empty() => (
                 Some(self.load_pointer_word(fat, 0)),
-                Ty::Ptr(false, intern(Ty::U8)),
+                Ty::Ptr(mutable, intern(Ty::U8)),
             ),
             "starts_with" | "ends_with"
                 if let [pattern] = mc_args.as_slice()

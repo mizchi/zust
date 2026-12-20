@@ -2312,7 +2312,17 @@ impl UseScopes<'_> {
         let root = path.next()?;
         let mut target = match root {
             "::" => path.next().filter(|name| standard_root(name)).map(|_| ModuleTarget::Standard)?,
-            "crate" => ModuleTarget::Local(Some(0)),
+            // (a workspace's library is in `pub mod name { .. }` (the session's load): `crate::fmt::Write` in it is
+            // that block's `fmt`, not std's (jiff's own `fmt::Write`), where the root has no module of the name)
+            "crate" => {
+                let wrapper = self.enclosing_blocks(i).filter(|&(_, module)| module).last().map(|(slot, _)| slot);
+                match (path.peek(), wrapper) {
+                    (Some(&first), Some(slot)) if self.module_at(0, first).is_none() && self.module_at(slot, first).is_some() => {
+                        ModuleTarget::Local(Some(slot))
+                    }
+                    _ => ModuleTarget::Local(Some(0)),
+                }
+            }
             "self" | "super" => {
                 let mut modules = self.enclosing_blocks(i).filter_map(|(slot, module)| module.then_some(slot));
                 let current = modules.next().unwrap_or(0);
@@ -3460,6 +3470,21 @@ mod tests {
         let standard = "fn g(_: ::std::sync::mpsc::Sender<u8>, _: std::sync::mpsc::Receiver<u8>) {}\n";
         let want = "fn g(_: ::std::sync::mpsc::__Sndr<u8>, _: std::sync::mpsc::__Rcvr__<u8>) {}\n";
         assert_eq!(super::std_renames(&format!("{foreign}{standard}")), Some(format!("{foreign}{want}")));
+    }
+
+    /// A workspace's library is in `pub mod name { .. }`: `crate::fmt` in it is the library's own module where the root
+    /// has none (jiff's `use crate::{Error, fmt::Write};` was renamed to std's), and std's `fmt` when the library
+    /// re-exports it
+    #[test]
+    fn std_renames_library_crate_paths() {
+        let own = "pub mod jiff { pub mod fmt { pub trait Write {} pub mod buffer { use crate::{Error, fmt::Write}; fn f<W: Write>(w: W) {} } \
+                   impl<W: core::fmt::Write> Write for W {} } pub struct Error; }\n";
+        let want = "pub mod jiff { pub mod fmt { pub trait Write {} pub mod buffer { use crate::{Error, fmt::Write}; fn f<W: Write>(w: W) {} } \
+                    impl<W: core::fmt::__FWr> Write for W {} } pub struct Error; }\n";
+        assert_eq!(super::std_renames(own).as_deref(), Some(want));
+        let reexport = "pub mod lib { pub use core::fmt; mod a { use crate::fmt::Write; impl Write for X {} } }\n";
+        let want = "pub mod lib { pub use core::fmt; mod a { use crate::fmt::__FWr; impl __FWr for X {} } }\n";
+        assert_eq!(super::std_renames(reexport).as_deref(), Some(want));
     }
 
     #[test]

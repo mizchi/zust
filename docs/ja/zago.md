@@ -41,7 +41,8 @@ zago run
   ビルドスクリプトが与える cfg と、`env!` の環境 (`CARGO_PKG_*`、`OUT_DIR`) もそこに付く (`cfg=`、`env=`)。名前を変えた
   依存も (`extern=common=crypto_common`)。
 - `--filter-platform <triple>` (metadata)。
-- `--locked`、`--offline`、`--frozen` は受け付ける。zago はいつも Cargo.lock をそのまま使い、何もダウンロードしない。
+- `--locked` は Cargo.lock の作成や更新が必要ならエラーにする。`--offline` は Cargo のローカルキャッシュだけを使う。
+  `--frozen` は両方を指定した場合と同じ。
 
 出力は `target/zust/[<triple>/]<profile>/` に置き (`CARGO_TARGET_DIR` で `target` が変わる)、cargo 自身の出力とは
 分ける。バイナリは `target/zust/debug/<名前>`。
@@ -64,14 +65,16 @@ zago run
       `default-members` (グロブも)、なければ根のパッケージ、それもなければすべてのメンバーを選ぶ。`--features` と
       `default-run` はその選んだものに効く。
   - TOML のパーサは zago 自身のもの (`crates/zago/src/toml.rs`)。
-- **Cargo.lock** (バージョン 1 から 4)。zago にはまだリゾルバがないので、版は lock のもの。lock がなければ、
-  `cargo generate-lockfile` を実行するよう言う。
+- **Cargo.lock** (バージョン 1 から 4)。初回の `build`、`run`、`check`、`test` で lock がなければ、
+  PATH 上の Cargo で `cargo generate-lockfile` を実行する。lock にあるパッケージで新しい依存を満たせば
+  zago が依存関係を書き足す。必要なパッケージやメンバーがなければ `cargo fetch` で lock を更新する。
 - **ソース。**
   - ワークスペースのメンバーと path の依存。
   - `$CARGO_HOME/registry/src` にある crates.io のパッケージ (`cargo fetch` がそこに置く)。
   - ダウンロードされていないパッケージ (別のプラットフォームのもの) は、cargo の index のキャッシュ
-    (`registry/index/*/.cache`) から、その依存と feature を読む。`metadata` にはそれで足りる。それをビルドするのは
-    エラーで、`cargo fetch` を実行するよう言う。
+    (`registry/index/*/.cache`) から、その依存と feature を読む。`metadata` にはそれで足りる。ビルドにソースが必要なら
+    `cargo fetch` を実行してグラフを読み直す。実行する Cargo コマンドは標準エラーに表示する。
+    Cargo が見つからなければ必要なコマンドをエラーに示す。
 
 ## feature の有効にし方は cargo と同じ
 
@@ -115,8 +118,8 @@ zago run
   - `rustc-cfg` と `rustc-env` は、パッケージのクレートに渡す;
   - `warning` は出し、`error` はビルドを止める;
   - `metadata` (古い形では、ほかのキーすべて) は、依存する側のスクリプトに `DEP_<LINKS>_<キー>` として渡す;
-  - リンクの指示 (`rustc-link-lib`、`rustc-link-search`、`rustc-link-arg`、`rustc-flags`) は取っておくが、zustc は
-    まだ使わない: 警告でそう言う。
+  - ネイティブビルドでは `rustc-link-lib` のライブラリ名を、指定なし、`static=`、`dylib=` の各形式で受け付ける。
+    `rustc-link-search` のディレクトリから探し、見つからなければシステムのリンカーに渡す。未対応の指示は警告する。
 - **もう一度実行するとき。** 出力は `target/zust/<profile>/build/<パッケージ>-<ハッシュ>/run` に取っておく。スクリプトが
   変わったとき、cargo の変数が変わったとき、`rerun-if-changed` / `rerun-if-env-changed` が名指しするファイルか変数が
   変わったときに、もう一度実行する。どちらも出さないスクリプトは、cargo と同じく、パッケージのどれかのファイルが
@@ -408,7 +411,11 @@ zago test --lib parse -- --include-ignored
   `node tests/wasm/run.mjs`)。モジュールは子プロセスを起こせないので、`#[should_panic]` のテストはモジュールの中で動き、
   ランナーがその終了コード (101) と panic のメッセージを確かめる。そこでは算術の検査はメッセージなしで trap するので、
   `expected` はそれに合わない。
-- まだのもの: doc テストとベンチマーク。
+- `zago test` はライブラリのドキュメントにある Rust のコードブロックも実行する。doc テストだけを実行するには
+  `zago test --doc` を使う。無効にするには `[lib]` に `doctest = false` を指定する。
+  `src/lib.rs - example (line 3)` のような名前で絞り込める。edition 2024 でまとめてビルドできる例は
+  1 つの実行ファイルにし、実行時には例ごとにプロセスを分ける。
+- ベンチマークは未対応。
 
 ## まだのもの (mizchi/zust#28)
 
@@ -418,6 +425,5 @@ zago test --lib parse -- --include-ignored
   mizchi/zust#1562 からビルドできる。名前を変えた依存 `common = { package = "crypto-common" }` は、それを使うクレートの
   中でだけその名前のライブラリになる: ワークスペースのファイルの `extern=`。rustc の `--extern common=..` と同じ。)
 - **ほかのソース:** git の依存、ほかのレジストリ、ソースの置き換え。
-- **`[patch]`、自前のリゾルバ、ダウンロード、`doc` はない。** パッケージには `Cargo.lock` が要り (`cargo
-  generate-lockfile`)、zago は `[patch]` を読まない。`[patch]` でパスに置き換えたパッケージは、そのディレクトリへの
+- **`[patch]`、自前のリゾルバ、`doc` はない。** zago は `[patch]` を読まない。`[patch]` でパスに置き換えたパッケージは、そのディレクトリへの
   パス依存を先に読んでいた場合にだけ見つかり、それ以外はエラーになる ("no directory for the path package")。

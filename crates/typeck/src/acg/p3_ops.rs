@@ -36,7 +36,7 @@ fn block_type_keys(block: &crate::parse::Block, keys: &mut Vec<usize>) {
     }
 }
 
-fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
+pub(crate) fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
     keys.push(expr as *const Expr as usize);
     match expr {
         Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => block_type_keys(block, keys),
@@ -59,7 +59,7 @@ fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
     }
 }
 
-fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
+pub(crate) fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
     debug_assert_eq!(original.len(), copied.len());
     for (from, to) in original.into_iter().zip(copied) {
         if let Some(&ty) = types.get(&from) {
@@ -1285,6 +1285,17 @@ impl Cx<'_> {
                 _ => lowered,
             };
             let (left_ty, right_ty) = (operand_ty(left, lt), operand_ty(right, rt));
+            // A written PartialEq::ne overrides the default negation of eq.
+            if op == "!=" && let Some(methods) = self.prog.fns_named("ne") {
+                let candidates: Vec<_> = methods.iter().copied().filter(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).rsplit("::").next() == Some("PartialEq"))
+                        && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                }).collect();
+                if !candidates.is_empty() && let Some(v) = self.trait_bin(&candidates, l, left_ty, r, right_ty, SP)? {
+                    return Ok(v);
+                }
+            }
             if (left_ty != lt || right_ty != rt) && left_ty != right_ty
                 && let Some(equal) = self.trait_eq(l, left_ty, r, right_ty, SP)?
             {
@@ -3381,6 +3392,14 @@ impl Cx<'_> {
                 }
             }
         }
+        // (`t[i]` / `t[a..]` of a reference to an Rc or an Arc, `t: &mut Arc<Vec<T>>` (zust's lexer): through the
+        // reference first, `(*t)[i]`, and then the pointer's Deref below, as rustc's autoderef does)
+        if let Some(Ty::Ref(_, inner)) = self.peek(e)
+            && self.prog.rc_receiver(self.strip_refs(*inner)).is_some()
+        {
+            let d = self.keep_expr(Expr::Unary("*".into(), Box::new(paren(e)), crate::parse::Span::default()));
+            return self.indexable_as(d, expected_element);
+        }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
         if let Some(d) = self.user_deref(e) {
@@ -3508,6 +3527,33 @@ impl Cx<'_> {
         Expr::Unary("*".into(), Box::new(paren(&place)), Default::default())
     }
 
+    /// `t[k]` / `t[a..]` of an Rc, an Arc or a Box (through references) of a value that is not a Vec (a String, a
+    /// HashMap, a VecDeque): the place it points to, `**t`, typed, which is indexed then, as rustc's autoderef does
+    /// (`&t[1..]` of a `&Arc<String>`, `t[&k]` of an `Rc<HashMap<K, V>>`). A Vec's is indexable_as's. With the
+    /// place, the Rc's or the Arc's base (None for a Box), which has no DerefMut.
+    pub(crate) fn pointee_place(&mut self, b: &Expr) -> Option<(&'static Expr, Option<u32>)> {
+        let ty = self.peek(b)?;
+        let (inner, rc) = self.pointee_of(ty)?;
+        let d = self.keep_expr(Self::boxed_place(b, ty));
+        self.lets.insert(d as *const Expr as usize, inner);
+        Some((d, rc))
+    }
+
+    /// What pointee_place reaches through a type: the pointee and the Rc's or the Arc's base
+    pub(crate) fn pointee_of(&self, ty: Ty) -> Option<(Ty, Option<u32>)> {
+        let (inner, rc) = match self.strip_refs(ty) {
+            Ty::Box(i) if !i.is_unsized() => (*i, None),
+            t => {
+                let (base, inner) = self.prog.rc_receiver(t)?;
+                (inner, Some(base))
+            }
+        };
+        match inner {
+            Ty::Struct(sid) if self.vec_fields(sid).is_none() => Some((inner, rc)),
+            _ => None,
+        }
+    }
+
     /// Borrow a subslice through a range expression or a pair of bounds.
     pub(crate) fn slice_range(&mut self, base: &Expr, rg: &Expr, m: bool) -> R<V> {
         // `&s[a..b]` (String / &str): cuts at byte positions, panics if not on a char boundary
@@ -3520,6 +3566,15 @@ impl Cx<'_> {
             let boxed = self.keep_expr(Self::boxed_place(base, ty));
             self.lets.insert(boxed as *const Expr as usize, *inner);
             return self.slice_range(boxed, rg, m);
+        }
+        // (`&t[1..]` of a `&Arc<String>` / a `&Box<String>`: the String's range)
+        if let Some((d, rc)) = self.pointee_place(base) {
+            // (a `&mut` range of an Rc's or an Arc's shared value: rustc's E0596)
+            if let (true, Some(rc)) = (m, rc) {
+                let n = &self.prog.structs[rc as usize].name;
+                return err(expr_start(base), format!("cannot borrow data in an `{n}` as mutable (E0596)"));
+            }
+            return self.slice_range(d, rg, m);
         }
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");

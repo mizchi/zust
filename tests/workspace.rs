@@ -988,7 +988,7 @@ fn rustc_build(crates: &[zustc::session::CrateSpec], rs: &Path) {
     let rlib = |n: &str| rs.join(format!("lib{n}.rlib"));
     for c in crates {
         let mut cmd = Command::new("rustc");
-        cmd.args(["--edition", "2021", "-Awarnings", "--crate-name", &c.name]).arg(&c.root).arg("-L").arg(rs);
+        cmd.arg("--edition").arg(c.edition.unwrap_or(2021).to_string()).args(["-Awarnings", "--crate-name", &c.name]).arg(&c.root).arg("-L").arg(rs);
         if c.lib {
             cmd.args(["--crate-type", "rlib"]).arg("-o").arg(rlib(&c.name));
         } else {
@@ -3058,4 +3058,172 @@ pub fn run() -> u32 { ().run() * 10 + ().run2() }
     );
     assert_eq!(actual, expected);
     assert_eq!(actual, "21\n");
+}
+
+/// An inherent impl's associated constant whose fields are captureless closures as fn pointers (ccusage's
+/// `ReadPolicy::PLAIN` in its adapters' common crate), read by the dependents directly and through a generic fn of
+/// the library that fills the rest of a struct from it: each closure is a callback of its own, not an "unknown closure"
+/// of the fn the constant is read in
+#[test]
+fn associated_constant_closures_are_callbacks_in_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "associated_constant_closures",
+        &[
+            ("ws.txt", "lib policy policy.rs edition=2021\nbin app app.rs policy edition=2021\n"),
+            ("policy.rs", r#"
+#[derive(Clone, Copy)]
+pub struct ReadPolicy {
+    pub capacity: usize,
+    pub keep_tail: fn(u32) -> bool,
+    pub interrupted: fn(&str) -> String,
+    pub stage: bool,
+}
+
+impl ReadPolicy {
+    pub const PLAIN: Self = Self {
+        capacity: 8,
+        keep_tail: |_| false,
+        interrupted: |reason| format!("rejected: {reason}"),
+        stage: false,
+    };
+}
+
+pub fn read(policy: ReadPolicy, line: u32) -> String {
+    format!("{} {} {} {}", policy.capacity, (policy.keep_tail)(line), (policy.interrupted)("torn"), policy.stage)
+}
+
+pub fn read_file(mut fold: impl FnMut(u32)) -> String {
+    fold(3);
+    read(ReadPolicy { stage: true, ..ReadPolicy::PLAIN }, 3)
+}
+"#),
+            ("app.rs", r#"
+use policy::ReadPolicy;
+fn main() {
+    let mut lines = 0;
+    println!("{}", policy::read_file(|line| lines += line));
+    println!("{}", policy::read(ReadPolicy { capacity: 16, ..ReadPolicy::PLAIN }, 1));
+    println!("{} {}", lines, (ReadPolicy::PLAIN.keep_tail)(2));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "8 false rejected: torn true\n16 false rejected: torn false\n3 false\n");
+}
+
+#[test]
+fn bare_library_imports_start_at_the_library_root() {
+    for (edition, import) in [(2015, "Ext"), (2015, "::Ext"), (2015, "{Ext}"), (2024, "self::super::Ext")] {
+        let spec = format!("lib ext ext.rs edition={edition}\nbin app app.rs ext edition={edition}\n");
+        let lib = format!(r#"
+mod imp {{
+    use {import};
+    impl Ext for u32 {{ fn twice(&self) -> u32 {{ *self * 2 }} }}
+}}
+pub trait Ext {{ fn twice(&self) -> u32; }}
+"#);
+        let (actual, expected) = zustc_and_rustc("library_root_use", &[
+            ("ws.txt", &spec),
+            ("ext.rs", &lib),
+            ("app.rs", r#"extern crate ext; use ext::Ext; fn main() { println!("{}", 21u32.twice()); }"#),
+        ]);
+        assert_eq!(actual, expected, "edition {edition}, use {import}");
+    }
+}
+
+#[test]
+fn transitive_macro_export_does_not_shadow_println() {
+    let (actual, expected) = zustc_and_rustc("indirect_println", &[
+        ("ws.txt", "lib inner inner.rs edition=2021\nlib dep dep.rs inner edition=2021\nbin app app.rs dep edition=2021\n"),
+        ("inner.rs", r#"#[macro_export] macro_rules! println { () => { std::println!("inner") }; }"#),
+        ("dep.rs", "pub fn f() { inner::println!(); }"),
+        ("app.rs", r#"fn main() { dep::f(); println!("outer"); }"#),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn each_version_has_its_own_extern_crate_self_alias() {
+    let lib = r#"
+extern crate self as syn;
+pub mod parse { pub struct ParseStream(pub u8); }
+mod child {
+    use syn::parse::ParseStream;
+    pub fn scan(x: ParseStream) -> u8 { x.0 }
+}
+pub fn get() -> u8 { child::scan(parse::ParseStream(21)) }
+"#;
+    let (actual, expected) = zustc_and_rustc("two_versions_self", &[
+        ("ws.txt", "lib v_old old.rs edition=2021\nlib v_new new.rs edition=2021\nbin app app.rs v_old v_new edition=2021\n"),
+        ("old.rs", lib),
+        ("new.rs", &lib.replace("(21)", "(42)")),
+        ("app.rs", r#"fn main() { println!("{} {}", v_old::get(), v_new::get()); }"#),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn cfg_disabled_logging_macro_keeps_its_local_definition() {
+    let (actual, expected) = zustc_and_rustc("disabled_log_macro", &[
+        ("ws.txt", "lib tracing tracing.rs edition=2021\nlib outer outer.rs tracing edition=2021\nlib client client.rs outer edition=2021\nbin app app.rs client edition=2021\n"),
+        ("tracing.rs", r#"
+#[macro_export]
+macro_rules! error {
+    ($($arg:tt)+) => {{ use $crate::field::{error, display}; let _: DefaultCallsite = (); }};
+}
+"#),
+        ("outer.rs", "pub fn f() {}"),
+        ("client.rs", r#"
+use std::error::Error;
+#[macro_use] mod trace;
+macro_rules! cfg_proto { ($($item:item)*) => { $($item)* }; }
+cfg_proto! { mod proto; }
+pub fn run() { proto::run(); }
+"#),
+        ("trace.rs", r#"
+macro_rules! error {
+    ($($arg:tt)+) => { #[cfg(feature = "tracing")] { tracing::error!($($arg)+); } }
+}
+"#),
+        ("proto.rs", r#"pub fn run() { error!("unused"); }"#),
+        ("app.rs", r#"fn main() { client::run(); println!("ok"); }"#),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn dyn_error_formatting_across_crates_with_different_downcast_usage() {
+    let (actual, expected) = zustc_and_rustc("error_slots", &[
+        ("ws.txt", "lib report report.rs edition=2021\nbin app app.rs report edition=2021\n"),
+        ("report.rs", r#"
+use std::error::Error;
+pub fn show(e: &(dyn Error + 'static)) {
+    let _ = e.downcast_ref::<std::num::ParseIntError>();
+    println!("{} {:?}", e, e);
+}
+"#),
+        ("app.rs", r#"
+use std::error::Error;
+#[derive(Debug)]
+struct Demo;
+impl std::fmt::Display for Demo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "message") }
+}
+impl Error for Demo {}
+fn main() { report::show(&Demo); }
+"#),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn extension_impl_in_raw_named_library_module_is_visible() {
+    let (actual, expected) = zustc_and_rustc("raw_impl_mod", &[
+        ("ws.txt", "lib ext ext.rs edition=2015\nbin app app.rs ext edition=2024\n"),
+        ("ext.rs", "mod r#impl; pub trait Ext<T> { fn has(&self, key: &T) -> bool; }"),
+        ("impl.rs", "use Ext; impl<T: PartialEq> Ext<T> for Option<T> { fn has(&self, key: &T) -> bool { self.as_ref() == Some(key) } }"),
+        ("app.rs", r#"use ext::Ext; fn main() { println!("{}", Some("hi").has(&"hi")); }"#),
+    ]);
+    assert_eq!(actual, expected);
 }

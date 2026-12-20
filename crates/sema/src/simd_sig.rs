@@ -254,6 +254,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
     let mem = if x.suffix.starts_with("si") { Ty::Vec(x.bits) } else { lt };
     let scalar = matches!(x.suffix, "ss" | "sd");
     match x.op {
+        "loadu" if x.suffix == "si64" && x.bits == 128 => Some((vec![pc(Ty::U8)], Ty::Vec(128))),
         "loadu" | "load" if lane_suffix => Some((vec![pc(mem)], Ty::Vec(x.bits))),
         "lddqu" if matches!((x.bits, x.suffix), (128, "si128") | (256, "si256")) => Some((vec![pc(mem)], Ty::Vec(x.bits))),
         "maskload" if lane_suffix => Some((vec![pc(mem), V(x.bits)], Ty::Vec(x.bits))),

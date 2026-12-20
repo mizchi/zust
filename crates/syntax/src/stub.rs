@@ -709,9 +709,14 @@ pub fn items(src: &str) -> Vec<StubItem> {
         let anonymous = id(j, b"const") && t(j + 1) == b"_";
         let is_pub = visible || anonymous
             || !(["fn", "struct", "enum", "union", "trait", "type", "const", "static", "use", "async", "unsafe"].iter().any(|w| id(j, w.as_bytes())) && !id(j + 1, b"impl"));
-        if id(j, b"mod") && toks.get(j + 1).is_some_and(|x| x.0 == 0) && sym(j + 2, b'{') {
-            k = j + 3;
-            continue;
+        if id(j, b"mod") {
+            // The lexer splits a raw module name (mod r#impl) into three
+            // tokens. Its contents must be reachable by trait and type name.
+            let name = if id(j + 1, b"r") && sym(j + 2, b'#') { j + 3 } else { j + 1 };
+            if toks.get(name).is_some_and(|x| x.0 == 0) && sym(name + 1, b'{') {
+                k = name + 2;
+                continue;
+            }
         }
         // The end of an item: `;` or the body's `}` (const / static / use / type go up to the `;`)
         // (`const fn` / `const unsafe fn` / `const async fn` / `const extern "C" fn` are fns)

@@ -15,7 +15,7 @@ settings page_size=25 flags=2 rates=2
 customers: 648 bytes, 968 pretty, checksum 02db86af0aed1493
 products: 473 bytes, 784 pretty, checksum dcfc42fd9c063f16
 orders: 945 bytes, 1786 pretty, checksum 1c689bf224913c7b
-commands: 318 bytes, 632 pretty, checksum 61ec2cc155ad7cd3
+commands: 330 bytes, 578 pretty, checksum 540ccffc89d79a01
 settings: 160 bytes, 270 pretty, checksum a7c987463ea77663
 warehouses: 115 bytes, 233 pretty, checksum e31e89519ca93018
 page: 986 bytes, 2036 pretty, checksum 98890778f263cd9d

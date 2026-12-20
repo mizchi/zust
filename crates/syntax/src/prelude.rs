@@ -707,6 +707,14 @@ pub fn str_method_name(name: &str) -> &str {
     }
 }
 
+/// The exact helper for a str method. A probe must not pick the alternate
+/// closure or character overload by its shorter suffix.
+pub fn str_helper(method: &str) -> Option<&'static str> {
+    let suffix = str_method_name(method);
+    let key = suffix.strip_suffix("_fn").or_else(|| suffix.strip_suffix("_char")).unwrap_or(suffix);
+    helper_suffixes().get(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
+}
+
 /// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
 fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
     static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
@@ -1131,7 +1139,7 @@ const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
     "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
-    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
+    "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "Scope", "ScopedJoinHandle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
@@ -1141,8 +1149,8 @@ const SHADOWABLE: &[&str] = &[
     "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
-    "Wake",
+    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
+    "Wake", "Utf8Chunks", "Utf8Chunk",
     // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
     "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
     "DLL_EXTENSION", "EXE_SUFFIX", "EXE_EXTENSION",
@@ -2359,7 +2367,7 @@ fn has_env_mutation(source: &str) -> bool {
 #[inline]
 fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
-    let tokens = crate::lexer::tokenize(bytes);
+    let tokens = crate::lexer::tokenize_shared(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
     let function_at = |i: usize| {
         text(i) == function || (text(i) == b"r" && text(i + 1) == b"#" && text(i + 2) == function
@@ -3362,6 +3370,18 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             {
                 names.push(BOOL_PARSE);
             }
+            // (and so for char: `parse::<char>()` / `char::from_str(..)` / ParseCharError / `let c: char = s.parse()?`,
+            // CHAR_PARSE; and for String (an OsString is one here), STRING_PARSE. The program's other uses of them,
+            // `Vec<char>` in a lexer, a String field, do not bring them)
+            let parsed = |parse_text: &mut Option<bool>| (a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                || bytes[b as usize..].starts_with(b"::from_str")
+                || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str(")));
+            if (*n == "char" && parsed(&mut parse_text) || *n == "ParseCharError") && !names.contains(&CHAR_PARSE) {
+                names.push(CHAR_PARSE);
+            }
+            if matches!(*n, "String" | "OsString") && !names.contains(&STRING_PARSE) && parsed(&mut parse_text) {
+                names.push(STRING_PARSE);
+            }
             if *n == "bool" {
                 continue;
             }
@@ -3478,6 +3498,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         })
     {
         need.insert(BOOL_PARSE);
+    }
+    // (char's FromStr, CHAR_PARSE, by an item's own text above; and for the program's own generic parse,
+    // `fn read<T: FromStr>(s: &str) -> T { s.parse().unwrap() }` called for a `char` in another item: where the
+    // program's own text names FromStr, it parses, and its text has the word `char` (not anyhow's `write_char`))
+    // (and so for String, STRING_PARSE, which every such program names)
+    if !(need.contains(&CHAR_PARSE) && need.contains(&STRING_PARSE))
+        && (need.contains("parse") || need.contains("from_str"))
+        && sc.has_own("FromStr")
+    {
+        need.insert(STRING_PARSE);
+        if sc.any_at_by_part("the word char", "char", &|t, at| {
+            let b = t.as_bytes();
+            let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+            !(at > 0 && word(&b[at - 1])) && !b.get(at + 4).is_some_and(word)
+        }) {
+            need.insert(CHAR_PARSE);
+        }
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
@@ -4027,6 +4064,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("OsStrExt") && type_function_path(&mut sc, "OsStrExt", "as_bytes") {
         need.insert("__exr_os_str_as_bytes");
+    }
+    if sc.has("from_vec") && sc.has("OsString") {
+        need.extend(["__exr_os_string_from_vec", "__exr_os_string_into_vec", "into_bytes"]);
     }
     if need.contains("into_vec") && need.contains("OsString") {
         need.extend(["__exr_os_string_into_vec", "into_bytes"]);
@@ -4600,6 +4640,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("ends_with", "__exr_slice_ends_with"),
         ("strip_prefix", "__exr_slice_strip_prefix"),
         ("strip_suffix", "__exr_slice_strip_suffix"),
+        // (`bytes.utf8_chunks()`, and `b.escape_ascii()` of a u8, an iterator of bytes: names build.rs adds to the
+        // lookup, as no prelude item has them; raw too, `b.r#escape_ascii()`)
+        ("utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("escape_ascii", "__exr_u8_escape_ascii"),
+        ("r#utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("r#escape_ascii", "__exr_u8_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -4658,6 +4704,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("to_owned", "__exr_slice_to_vec"),
         ("eq_ignore_ascii_case", "__exr_slice_eq_ignore_ascii_case"),
         ("is_ascii", "__exr_slice_is_ascii"),
+        ("trim_ascii", "__exr_slice_trim_ascii"),
+        ("trim_ascii_start", "__exr_slice_trim_ascii_start"),
+        ("trim_ascii_end", "__exr_slice_trim_ascii_end"),
+        ("trim_ascii", "__exr_str_trim_ascii"),
+        ("trim_ascii_start", "__exr_str_trim_ascii_start"),
+        ("trim_ascii_end", "__exr_str_trim_ascii_end"),
+        ("floor_char_boundary", "__exr_str_floor_char_boundary"),
+        ("ceil_char_boundary", "__exr_str_ceil_char_boundary"),
     ] {
         if need.contains(m) {
             need.insert(f);
@@ -4698,6 +4752,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // A collect into String uses push_str when the elements are &str / String
     if need.contains("collect") && need.contains("String") {
         need.extend(["push_str", "as_str"]);
+    }
+    // Scoped joins use an Arc and mutex guards even when only scope and spawn
+    // appear in user code.
+    if need.contains("scope") || need.contains("spawn_scoped") {
+        need.extend(["Scope", "ScopedJoinHandle", "Arc", "Mutex", "lock", "clone", "take", "join", "pop", "push"]);
     }
     // Rc and Arc call the methods (and reach the fields: `arc.field`) of their deref target
     if need.contains("Rc") || need.contains("Arc") {
@@ -4767,6 +4826,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("cycle") {
         need.extend(["Cycle", "__exr_clone"]);
     }
+    if need.contains("set_hook") || need.contains("take_hook") {
+        need.extend(FMT_NAMES.iter().copied());
+        need.extend(["PanicHookInfo", "RwLock", "read", "write", "Deref", "deref", "deref_mut", "take", "Any", "String", "Display", "fmt", "as_str"]);
+    }
     if need.contains("PanicInfo") && sc.has("track_caller") && need.contains("location") {
         need.extend(["__exr_swap_panic_caller", "__exr_swap_wasm_panic_caller"]);
     }
@@ -4784,6 +4847,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("sum") || need.contains("product")) && (sc.has_text(".sum") || sc.has_text(".product")) {
         if need.contains("Duration") && need.contains("sum") {
             need.extend(["__exr_sum_duration", "__exr_sum_duration_ref"]);
+        }
+        // (into a Wrapping or a Saturating, std's Sum and Product impls of them)
+        for (w, sum, product) in [
+            ("Wrapping", ["__exr_sum_wrapping", "__exr_sum_wrapping_ref"], ["__exr_product_wrapping", "__exr_product_wrapping_ref"]),
+            ("Saturating", ["__exr_sum_saturating", "__exr_sum_saturating_ref"], ["__exr_product_saturating", "__exr_product_saturating_ref"]),
+        ] {
+            if need.contains(w) {
+                if need.contains("sum") {
+                    need.extend(sum);
+                }
+                if need.contains("product") {
+                    need.extend(product);
+                }
+            }
         }
         // (into an Option or a Result: by the call's turbofish, statement or block, see sum_into_option_at)
         let src = sc.src;
@@ -4813,6 +4890,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         && sc.any("fs_copy", &has_fs_copy)
     {
         need.insert("__exr_fs_copy");
+    }
+    if sc.has("copy") && sc.has("io") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
+        need.extend(["__exr_io_copy", "Read", "Write", "read", "write_all", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
     if env_path {
@@ -4918,8 +4998,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
     }
     // Select the trait for implicit `len` calls on iterator adapters without also selecting range impls.
-    let zip_len = need.contains("len") && (need.contains("zip") || need.contains("Zip"));
-    let adapter_len_only = (btree_into_len || zip_len) && !need.contains("ExactSizeIterator");
+    let adapter_len = need.contains("len") && ["zip", "Zip", "peekable", "Peekable"].iter().any(|n| need.contains(n));
+    let adapter_len_only = (btree_into_len || adapter_len) && !need.contains("ExactSizeIterator");
     if adapter_len_only {
         need.insert("ExactSizeIterator");
     }
@@ -4940,7 +5020,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // `Bytes` beside `Read`, which names R's bound; and Read's `bytes()` makes one, which a field or a local named
     // `bytes` is no reason for: BYTES_CALL. No search of the source: this is on the way of every build)
     // A bound on BufReader selects its BufRead impl even without a direct call.
-    if need.contains("BufReader") && need.contains("BufRead") {
+    if need.contains("Cursor") && (need.contains("Read") || need.contains("BufRead")) {
+        need.extend(["Read", "read"]);
+    }
+    if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
@@ -5693,6 +5776,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // `write_str`. Every impl has it and the trait's defaults call it, so it comes with the trait (#148). In the
         // loop, as the trait can come in through another prelude item too)
         // (`dyn Any` (a panic's payload): the trait, whose one member is type_id, which the name alone would not bring)
+        // A generic function making a dyn Error may be instantiated in a different
+        // crate from the caller. Keep all slots before Display and Debug stable.
+        if need.contains("Error") {
+            let before = need.len();
+            need.extend(["__err_mark", "description", "source", "__err_type_id"]);
+            changed |= need.len() != before;
+        }
         if !need.contains("__enumerate_back") && need.contains("Enumerate") && enumerate_back {
             changed = true;
             need.insert("__enumerate_back");
@@ -5819,8 +5909,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert("div_assign");
             }
         }
-        for &i in PRELUDE_NON_HEADER_INDICES {
-            if chosen[i] {
+        // Most prelude items will never be requested. Test their precomputed
+        // bucket first and keep the exact name check for all potential matches.
+        // Dependencies selected below can make more names live in this pass.
+        let mut buckets = [false; 4096];
+        buckets[0] = true;
+        for n in &need {
+            buckets[crate::prelude_names::name_bucket(n)] = true;
+        }
+        for &(index, bucket) in PRELUDE_NON_HEADER_INDICES {
+            let i = index as usize;
+            if !buckets[bucket as usize] || chosen[i] {
                 continue;
             }
             let (it, name, core_only) = &all[i];
@@ -5892,7 +5991,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // (the Error trait for the prelude's own `impl Error for IoError ..`)
                     && !(name.as_deref() == Some("__err_mark") && need.contains("Error"))
                     // (Error methods where the program calls or defines them)
-                    && !name.as_deref().is_some_and(|n| matches!(n, "source" | "description") && need.contains("Error") && need.contains(n))
+                    && !name.as_deref().is_some_and(|n| matches!(n, "source" | "description" | "__err_type_id") && need.contains("Error") && need.contains(n))
                 {
                     continue;
                 }
@@ -5930,6 +6029,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         // (make_mut clones the value: codegen calls __exr_clone for it, which the rule before this loop
                         // took only from a `clone` of the program's own)
                         if k == 2 {
+                            buckets[crate::prelude_names::name_bucket("__exr_clone")] = true;
                             need.insert("__exr_clone");
                         }
                     }
@@ -5996,10 +6096,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if need.contains("__exr_seq_eq") && owner(h as usize).is_none_or(|o| need.contains(o)) {
                         chosen[i] = true;
                         changed = true;
-                        need.extend(it.dependencies.iter().copied());
+                        need.extend(it.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                         if !chosen[h as usize] {
                             chosen[h as usize] = true;
-                            need.extend(all[h as usize].0.dependencies.iter().copied());
+                            need.extend(all[h as usize].0.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                         }
                     }
                     continue;
@@ -6111,7 +6211,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let declaration_only = adapter_len_only && !need.contains("size_hint")
                     && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
                         if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
-                need.extend(it.dependencies.iter().copied());
+                need.extend(it.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                 if declaration_only {
                     need.remove("size_hint");
                 }
@@ -6119,7 +6219,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if !chosen[h as usize] {
                         chosen[h as usize] = true;
                         let hit = &all[h as usize].0;
-                        need.extend(hit.dependencies.iter().copied());
+                        need.extend(hit.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                     }
                 }
             }
@@ -6555,6 +6655,39 @@ fn selects_os_str_from_bytes_only_for_its_callers() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert_eq!(select(source, &items).contains("fn __exr_os_str_of_bytes"), expected, "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_utf8_chunks_only_for_its_callers() {
+    // (their impls belong to them (build.rs's prelude_impl_owner): not every program that iterates gets them)
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        ("use std::collections::HashMap; fn f() { let mut m = HashMap::new(); m.insert(1, 2); for x in m.iter() {} }", false),
+        (r#"fn f() { for c in b"a\xff".utf8_chunks() { c.valid(); } }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("Iterator for Utf8Chunks"), expected, "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_core_byte_helpers_for_no_std_crates() {
+    // (core has `u8::escape_ascii` and `<[u8]>::utf8_chunks`: a `#![no_std]` crate that needs nothing else gets them;
+    // their names in a comment or a string are no call)
+    for (source, helper, expected) in [
+        ("#![no_std]\npub fn f(c: u8) { c.escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\npub fn f(c: u8) { c.r#escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.r#utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_u8_escape_ascii", false),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_slice_utf8_chunks", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains(helper), expected, "{source}");
     }
 }
 
