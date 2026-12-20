@@ -5947,7 +5947,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
                     // brings neither function)
-                    Some("current_dir" | "set_current_dir" | "current_exe") => *env_text.get_or_insert_with(|| {
+                    Some("current_dir" | "set_current_dir" | "current_exe" | "home_dir") => *env_text.get_or_insert_with(|| {
                         sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
                     Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => {

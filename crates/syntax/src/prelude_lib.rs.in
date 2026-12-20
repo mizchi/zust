@@ -32069,6 +32069,37 @@ pub fn __core_current_dir() -> Result<PathBuf, IoError> {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn __exr_getuid() -> u32;
+    #[link_name = "getpwuid_r"]
+    fn __exr_getpwuid_r(uid: u32, pwd: *mut u64, buf: *mut u8, buflen: usize, result: *mut *mut u64) -> i32;
+}
+
+// `env::home_dir()`: $HOME when it is set and not empty, else the user's passwd entry, getpwuid_r(3) (glibc's `struct
+// passwd` on a 64-bit target: pw_dir is its fifth word), as std's
+pub fn __core_home_dir() -> Option<PathBuf> {
+    if let Some(s) = __exr_env_var_os("HOME") && !s.is_empty() {
+        return Some(PathBuf { s });
+    }
+    let mut pwd = [0u64; 6];
+    let mut buf: Vec<u8> = Vec::new();
+    buf.resize(1024, 0u8);
+    loop {
+        let mut result: *mut u64 = core::ptr::null_mut();
+        let r = unsafe { __exr_getpwuid_r(__exr_getuid(), pwd.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut result) };
+        if r == 34 && buf.len() < 1 << 20 {
+            let n = buf.len() * 2;
+            buf.resize(n, 0u8);
+            continue;
+        }
+        if r != 0 || result.is_null() || pwd[4] == 0 {
+            return None;
+        }
+        return Some(PathBuf { s: String::from(__exr_cstr::<()>(pwd[4] as usize as *const u8)) });
+    }
+}
+
 // `env::set_current_dir(path)`: chdir(2)
 pub fn __core_set_current_dir<P>(path: P) -> Result<(), IoError> {
     if __exr_has_nul::<()>(path.__as_bytes()) {
