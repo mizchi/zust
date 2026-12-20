@@ -2506,6 +2506,45 @@ fn parse_hex(s: &str) -> Option<u128> {
     Some(v)
 }
 
+/// Keep one other object for a binary whose own source has not changed.
+/// Undoing a dependency edit (or returning to the same line layout) can
+/// then skip the binary's entire front end. The complete build fingerprint
+/// must match, including line numbers. The linker still sees the new objects.
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str) -> R<Option<bool>> {
+    let path = op.with_extension("prev-obj");
+    // Checksum both the key and the bytes. Saving the current object is
+    // optional and must not invalidate a hit we already read.
+    let previous = std::fs::read(&path).ok();
+    let hit = previous.as_deref().and_then(|data| {
+        let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
+        let object = payload.strip_prefix(fp.as_bytes())?;
+        (checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
+    });
+    let Ok(current) = std::fs::read(op) else { return Ok(None) };
+    let changed = hit.is_some_and(|obj| obj != current.as_slice());
+    let mut record = Vec::with_capacity(old.len() + 16 + current.len());
+    record.extend_from_slice(old.as_bytes());
+    record.extend_from_slice(&current);
+    record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
+    let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
+    let Some(object) = hit else { return Ok(None) };
+    let primary = op.with_extension("fp");
+    if changed {
+        // Neither fingerprint may vouch for the replacement after an
+        // interrupted build. A subsequent build can compute .fp2 again.
+        for file in [op.with_extension("fp2"), primary.clone()] {
+            if let Err(e) = std::fs::remove_file(&file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("{}: {e}", file.display()));
+            }
+        }
+        crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))?;
+    }
+    crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
+    Ok(Some(changed))
+}
+
 /// A crate's key in the store shared by projects: its fingerprint (`.fp`: the compiler, the settings, the text, the
 /// dependencies' interfaces, nothing of the project), and the store's format
 fn store_key(fp: &str) -> String {
@@ -4801,7 +4840,12 @@ impl Session {
                     h.add(portable_display(f, out_s));
                 }
             }
-            let fp = key_hex(h.finish());
+            let mut fp = key_hex(h.finish());
+            let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
+            if alternate {
+                // Only rotate the alternate object on dependency edits.
+                fp.push_str(&key_hex(text_keys[i]));
+            }
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // (a check: a crate an earlier check found no error in, with this same fingerprint, has none now. Its
@@ -4812,7 +4856,9 @@ impl Session {
                 }
                 continue;
             }
-            if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(fp_path.as_path()).is_ok_and(|old| old == fp) {
+            let prior = (!self.opts.no_cache && self.ws_diags.is_none() && op.exists())
+                .then(|| std::fs::read_to_string(fp_path.as_path()).ok()).flatten();
+            if prior.as_ref() == Some(&fp) {
                 if self.opts.time {
                     eprintln!("  {:<12} fresh", c.name);
                 }
@@ -4839,6 +4885,20 @@ impl Session {
                 } else {
                     return Err(e);
                 }
+            }
+            if alternate && let Some(old) = prior
+                && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
+                && let Some(written) = previous_binary_object(&op, &old, &fp)?
+            {
+                if self.opts.time {
+                    eprintln!("  {:<12} fresh (previous dependency interface)", c.name);
+                }
+                changed[i] = written;
+                if written {
+                    rep.objects_written += 1;
+                }
+                rep.crates.push((c.name.clone(), BuildReport::default()));
+                continue;
             }
             stale.push((i, fp));
         }

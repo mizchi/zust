@@ -2894,11 +2894,23 @@ fn workspace_cache_tracks_lines_in_generic_dependency_panics() {
         ("src/main.rs", "fn main() { dep::fail(42u32); }\n"),
         ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
     ]);
-    for (padding, line) in [("", 5), ("\n", 6), ("\n\n", 7), ("", 5)] {
+    for (padding, line, reused) in [
+        ("", 5, false), ("\n", 6, false), ("", 5, true), ("\n", 6, true),
+        ("\n\n", 7, false), ("", 5, false), ("\n\n", 7, false),
+    ] {
+        // The last transition would hit the saved layout, except that
+        // its record has been truncated. It must compile again.
+        if line == 7 {
+            let prior = files_with(&target, "app.prev-obj").pop().unwrap();
+            let mut bytes = std::fs::read(&prior).unwrap();
+            bytes.pop();
+            std::fs::write(prior, bytes).unwrap();
+        }
         let src = format!("pub fn helper() {{\n{padding}}}\npub fn fail<T>(_: T) {{\n    helper();\n    panic!(\"line {{}}\", line!());\n}}\n");
         p.write(&[("dep/src/lib.rs", &src)]);
-        let (ok, _, err) = zago(&["build", "--offline"], &p.0.join("Cargo.toml"), &target);
+        let (ok, _, err) = zago(&["build", "--offline", "--time"], &p.0.join("Cargo.toml"), &target);
         assert!(ok, "{err}");
+        assert_eq!(err.contains("fresh (previous dependency interface)"), reused, "{err}");
         let (ok, _, err) = run(&mut Command::new(target.join("zust/debug/app")));
         assert!(!ok && err.contains(&format!("lib.rs:{line}:")) && err.contains(&format!("line {line}")), "{err}");
     }
