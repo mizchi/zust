@@ -170,6 +170,8 @@ impl<'p> Cx<'p> {
         let s_env = std::mem::replace(&mut self.env, env);
         let s_caps = std::mem::replace(&mut self.caps, caps);
         let s_root = std::mem::replace(&mut self.root, root);
+        // Generic associated calls in the expanded body use the callee's concrete substitutions.
+        let s_concrete = std::mem::replace(&mut self.concrete_generic_inst, self.prog.sigs[root as usize].is_generic());
         let s_cast_lints = std::mem::replace(&mut self.cast_lints, self.prog.cast_lints_of_fn(root));
         let s_closure_body = std::mem::replace(&mut self.closure_body, root != body_id);
         let s_edition = std::mem::replace(&mut self.edition, self.prog.edition_of_fn(root));
@@ -228,6 +230,7 @@ impl<'p> Cx<'p> {
         self.env = s_env;
         self.caps = s_caps;
         self.root = s_root;
+        self.concrete_generic_inst = s_concrete;
         self.cast_lints = s_cast_lints;
         self.closure_body = s_closure_body;
         self.edition = s_edition;

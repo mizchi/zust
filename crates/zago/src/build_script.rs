@@ -64,6 +64,14 @@ fn static_archive_name(instruction: &str) -> Option<String> {
     (!name.is_empty() && !name.contains([':', '/', '\\'])).then(|| format!("lib{name}.a"))
 }
 
+// Only accept a library name. Other rustc link kinds and modifiers
+// need target-specific handling and must never become driver options.
+fn library_name(instruction: &str) -> Option<&str> {
+    let value = instruction.strip_prefix("rustc-link-lib=")?;
+    let name = value.strip_prefix("dylib=").unwrap_or(value);
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))).then_some(name)
+}
+
 fn native_search(instruction: &str) -> Option<&str> {
     let value = instruction.strip_prefix("rustc-link-search=")?;
     match value.split_once('=') {
@@ -77,9 +85,21 @@ impl Output {
     pub fn native_archives(&self, package_dir: &Path) -> Vec<PathBuf> {
         let dirs: Vec<_> = self.link.iter().filter_map(|directive| native_search(directive))
             .map(|path| package_dir.join(path)).collect();
-        self.link.iter().filter_map(|directive| static_archive_name(directive)).map(|name| {
-            dirs.iter().map(|dir| dir.join(&name)).find(|path| path.is_file())
-                .unwrap_or_else(|| format!("-l:{name}").into())
+        self.link.iter().filter_map(|directive| {
+            if let Some(name) = static_archive_name(directive) {
+                return Some(dirs.iter().map(|dir| dir.join(&name)).find(|path| path.is_file())
+                    .unwrap_or_else(|| format!("-l:{name}").into()));
+            }
+            let name = library_name(directive)?;
+            // A plain -l prefers shared objects to archives within each directory.
+            let plain = !directive.contains("=dylib=");
+            let file = dirs.iter().find_map(|dir| {
+                let so = dir.join(format!("lib{name}.so"));
+                if so.is_file() { return Some(so); }
+                let archive = dir.join(format!("lib{name}.a"));
+                (plain && archive.is_file()).then_some(archive)
+            });
+            Some(file.unwrap_or_else(|| format!("-l{name}").into()))
         }).collect()
     }
 }
@@ -846,7 +866,7 @@ fn parse(text: &str, pk: &Package, out_dir: &Path, fresh: bool) -> R<Output> {
     }
     if fresh {
         let unapplied: Vec<_> = o.link.iter().filter(|directive| {
-            static_archive_name(directive).is_none() && native_search(directive).is_none()
+            static_archive_name(directive).is_none() && library_name(directive).is_none() && native_search(directive).is_none()
         }).map(String::as_str).collect();
         if !unapplied.is_empty() {
             eprintln!("warning: {}@{}: link instructions of its build script are not applied yet: {}", pk.name, pk.version, unapplied.join(", "));

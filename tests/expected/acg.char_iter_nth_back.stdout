@@ -1,0 +1,3 @@
+Some('l')
+Some((4, 'l'))
+Some((1, 'é')) Some((0, 'a')) None

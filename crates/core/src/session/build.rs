@@ -161,7 +161,19 @@ impl Session {
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
         }
+        // A format call can reach every fmt impl by name. Follow the prelude's
+        // implementations through relocations and vtables instead, so a Display
+        // call alone doesn't compile the Unicode tables for Debug.
+        let prelude_fmt = |i: usize| {
+            a.prog.item_of[i].is_some_and(|ii| ii >= a.prog.prelude_from)
+                && matches!(a.prog.sigs[i].impl_trait.as_deref(), Some("Display" | "Debug"))
+        };
         let mut live = a.prog.reachable(&a.refs);
+        for (i, seen) in live.iter_mut().enumerate() {
+            if *seen && prelude_fmt(i) {
+                *seen = false;
+            }
+        }
         if a.archive {
             for (id, seen) in live.iter_mut().enumerate() {
                 *seen |= a.archive_fn(id);
@@ -339,7 +351,7 @@ impl Session {
                 stack.extend((0..a.prog.names.len() as u32).filter(|&i| matches!(a.prog.sigs[i as usize].impl_trait.as_deref(), Some("Display" | "Debug"))));
             }
             while let Some(i) = stack.pop() {
-                if std::mem::replace(&mut live[i as usize], true) {
+                if prelude_fmt(i as usize) || std::mem::replace(&mut live[i as usize], true) {
                     continue;
                 }
                 if a.is_ext(i) {
@@ -1074,7 +1086,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         if c.item >= prog.prelude_from
             && matches!(c.name.as_str(),
                 "__EXR_MAIN_THREAD" | "__EXR_MAIN_CTX" | "__EXR_TLS_KEY" | "__EXR_TLS_READY"
-                    | "__EXR_NEXT_TID" | "__EXR_TLS_NEXT" | "__EXR_THREAD_HOOK" | "__EXR_ONCE_HOOK" | "__EXR_PANICKED")
+                    | "__EXR_NEXT_TID" | "__EXR_TLS_NEXT" | "__EXR_THREAD_HOOK" | "__EXR_ONCE_HOOK" | "__EXR_PANICKED"
+                    | "__EXR_PANIC_DISPATCH" | "__EXR_PANIC_HOOK" | "__EXR_HOOK_ONCE" | "__EXR_HOOK_KEY")
         {
             shared_thread_statics.push(symbol.clone());
         }
@@ -2193,7 +2206,12 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
             display: w[2].to_string(),
             native_archives: w[3..].iter().filter_map(|part| part.strip_prefix("native-archive=")).map(|path| {
                 let path = ws_unescape(path);
-                if path.starts_with("-l:") { path.into() } else { dir.join(path) }
+                if path.starts_with("-l:") || path.strip_prefix("-l").is_some_and(|s| !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))) {
+                    path.into()
+                } else {
+                    dir.join(path)
+                }
             }).collect(),
             lib: w[0] == "lib",
             edition,

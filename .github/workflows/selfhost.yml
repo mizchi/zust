@@ -42,7 +42,8 @@ jobs:
   minclif:
     name: Self-host minclif
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # (with the build cache evicted, the seed compiler alone takes 3m40s to past 5m on a runner)
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

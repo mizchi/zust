@@ -18,7 +18,7 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-20 13:28 UTC on `9d66034`: 301 of 301 crates build (100.0% of their downloads); 0 errors in 0 packages.
+Survey of 2026-12-20 15:55 UTC on `724f213`: 301 of 301 crates build (100.0% of their downloads); 0 errors in 0 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
@@ -136,7 +136,7 @@ obligations, dyn coercions and auto traits (reports: [part 1](docs/reports/2026-
 
 These cannot happen today. Each case fails as soon as zustc gets the API, and must then become a test of the CVE's
 behavior: `cve_2020_36323_join_borrow` (join over a `Borrow<str>` of the program's), `cve_2021_28875_read_to_end`
-(a `Read` impl of the program's), `cve_2021_28876_28878_zip_both_ends` (`Zip::next_back`) and `cve_2021_29922_ip_octal`
+(a `Read` impl of the program's) and `cve_2021_29922_ip_octal`
 (`std::net`). The full table is
 [tests/security/cves.txt](tests/security/cves.txt).
 

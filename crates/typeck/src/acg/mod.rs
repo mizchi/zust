@@ -1030,6 +1030,7 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
     let (owner, method) = match prog.names[body_id as usize].as_str() {
         "FlatMap::next" => ("FlatMap", "next"),
         "Flatten::next" => ("Flatten", "next"),
+        "Flatten::next_back" => ("Flatten", "next_back"),
         "FlatMap::drop" => ("FlatMap", "drop"),
         "Flatten::drop" => ("Flatten", "drop"),
         _ => return None,
@@ -1045,24 +1046,58 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
         _ => return None,
     };
     if inner != storage {
-        if method != "next" {
+        if method == "drop" {
             return None;
         }
+        // The two ends share the remaining inner iterator after the outer one is empty.
+        let (active, exhausted) = match (owner, method) {
+            ("Flatten", "next_back") => ("back", "match &mut self.cur { Some(c) => c.next_back(), None => None }"),
+            ("Flatten", _) => ("cur", "match &mut self.back { Some(b) => b.next(), None => None }"),
+            _ => ("cur", "None"),
+        };
         let body = format!("loop {{
-            if let Some(inner) = &mut self.cur {{
-                if let Some(item) = inner.__flat_next(&mut self.cursor) {{ return Some(item); }}
+            if let Some(inner) = &mut self.{active} {{
+                if let Some(item) = inner.{method}() {{ return Some(item); }}
             }}
-            match self.iter.next() {{
-                Some(item) => self.cur = Some(IntoIterator::into_iter({update})),
-                None => return None,
+            match self.iter.{method}() {{
+                Some(item) => self.{active} = Some(IntoIterator::into_iter({update})),
+                None => return {exhausted},
             }}
         }}");
         let mut item = f.clone();
         item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(&body).ok()?, false)];
         return Some(item);
     }
-    // Take the whole Result out so that the next call cannot yield its Ok value again.
     let Ty::Struct(inner) = inner else { return None };
+    if method == "next_back" && prog.is_flat_collection(prog.base_of(*inner)) {
+        // Option and Result yield at most one item. Vec stores the front in reverse
+        // order for pop(), so undo that ordering when the two ends meet.
+        let body = match prog.structs[prog.base_of(*inner) as usize].name.as_str() {
+            "Option" => "loop { match self.iter.next_back() {
+                Some(Some(item)) => return Some(item), Some(None) => (), None => return None
+            } }",
+            "Result" => "loop { match self.iter.next_back() {
+                Some(Ok(item)) => return Some(item), Some(Err(_)) => (), None => return None
+            } }",
+            "Vec" => "loop {
+                if let Some(b) = &mut self.back {
+                    if let Some(x) = b.pop() { return Some(x); }
+                }
+                match self.iter.next_back() {
+                    Some(a) => self.back = Some(a),
+                    None => match self.cur.take() {
+                        Some(mut c) => { c.reverse(); self.back = Some(c); }
+                        None => return None,
+                    },
+                }
+            }",
+            _ => return None,
+        };
+        let mut item = f.clone();
+        item.block.stmts = vec![Stmt::Expr(crate::parse::parse_expr(body).ok()?, false)];
+        return Some(item);
+    }
+    // Take the whole Result out so that the next call cannot yield its Ok value again.
     if prog.struct_index.get("Result") != Some(&prog.base_of(*inner)) {
         return None;
     }
@@ -7050,11 +7085,18 @@ impl Cx<'_> {
                 if matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(b, ix)) => {
                 let Expr::Index(b, ix, _) = strip_paren(x) else { unreachable!() };
                 let mut t = self.peek(b)?;
-                while let Ty::Ref(_, i) = t {
-                    if t.is_fat() {
-                        break;
-                    }
-                    t = *i;
+                loop {
+                    t = match t {
+                        Ty::Ref(_, i) if !t.is_fat() => *i,
+                        // (and through a Box of a sized value or an Rc's / Arc's Deref: `b[1..].first()` of a
+                        // `Box<Vec<u8>>`, `t[1..].len()` of an `Arc<Vec<u8>>` or an `Rc<[u8]>`, the range of what it
+                        // points to)
+                        Ty::Box(i) if !i.is_unsized() => *i,
+                        t => match self.prog.rc_receiver(t) {
+                            Some((_, inner)) => inner,
+                            None => break,
+                        },
+                    };
                 }
                 let m = *m;
                 // (a struct's own `Index` for the range: what its `index` gives)
@@ -7855,6 +7897,17 @@ pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
 /// Fill each written underscore from the corresponding part of the initializer, preserving
 /// concrete types and mutability even when the initializer disagrees with them.
 fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
+    if let (Ty::Ref(m, w), Ty::Ref(_, i)) = (written, inferred)
+        && matches!(w, Ty::Ref(..))
+    {
+        return Ty::Ref(m, intern(fill_let_holes(prog, *w, *i)));
+    }
+    if let (Ty::Ref(m, Ty::Dyn(w)), Ty::Ref(_, Ty::Dyn(i))) = (written, inferred)
+        && let (Some((lhs, result)), Some((rhs, _))) = (w.split_once("->"), i.split_once("->"))
+        && lhs == rhs && result.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "_")
+    {
+        return Ty::Ref(m, intern(Ty::Dyn(i)));
+    }
     if !has_hole(prog, written) || prog.has_param(inferred) { return written; }
     let inner = |w: &Ty, i: &Ty| intern(fill_let_holes(prog, *w, *i));
     match (written, inferred) {

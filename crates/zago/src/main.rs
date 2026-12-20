@@ -34,6 +34,7 @@ options:
   --proc-macro-compiler <c>      auto (zustc first on Linux x86-64 debug builds), zustc or rustc
   --time                         zustc's timings
   --filter-platform <triple>     (metadata) only the dependencies of that platform
+  --doc                          (test) only the selected libraries' doc tests
   --lib / --test <name>          (test) only the lib's unit tests / that integration test (also --bin <name>,
                                  --bins, --tests)
   --no-run                       (test) build the tests, do not run them
@@ -45,7 +46,8 @@ options:
     $XDG_CACHE_HOME/zust/store (~/.cache/zust/store); ZUST_STORE_MAX=<size> (2G) is its budget
   --locked / --frozen       fail where Cargo.lock lacks a dependency the manifests declare (zago adds it otherwise,
                             when the lock has a package that fits)
-  --offline is accepted: zago never downloads";
+  --offline                 pass --offline to Cargo for lock resolution and source fetching
+  --frozen                  combine --locked and --offline";
 
 fn die(m: &str) -> ! {
     eprintln!("error: {m}");
@@ -147,12 +149,14 @@ fn main() {
     // (`zago test`: the test name before `--`, which targets, --no-run, fail-fast)
     let mut test_filter: Vec<String> = vec![];
     let mut only: Vec<String> = vec![];
+    let mut docs_only = false;
     let mut no_run = false;
     let mut fail_fast = false;
     // (`-p` / `--package`, `--workspace`: the members to build in place of the default selection)
     let mut packages: Vec<String> = vec![];
     let mut workspace = false;
     let mut locked = false;
+    let mut offline = false;
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| die(&format!("`{name}` needs a value")));
         match a.as_str() {
@@ -188,8 +192,14 @@ fn main() {
                     die("only `--format-version 1` exists");
                 }
             }
-            "--locked" | "--frozen" => locked = true,
-            "--offline" | "-q" | "--quiet" => {}
+            "--locked" => locked = true,
+            "--offline" => offline = true,
+            "--frozen" => {
+                locked = true;
+                offline = true;
+            }
+            "-q" | "--quiet" => {}
+            "--doc" if cmd == "test" || cmd == "t" => docs_only = true,
             "--lib" if cmd == "test" || cmd == "t" => only.push("(lib)".into()),
             "--bins" if cmd == "test" || cmd == "t" => only.push("(bin ".into()),
             // (cargo's `--tests`: every target that has tests, unit tests too)
@@ -210,9 +220,35 @@ fn main() {
         }
     }
     let path = resolve::find_manifest(manifest.as_deref()).unwrap_or_else(|e| die(&e));
-    let mut g = resolve::load(&path, locked).unwrap_or_else(|e| die(&e));
-    if !packages.is_empty() || workspace {
-        g.select(&packages, workspace).unwrap_or_else(|e| die(&e));
+    let builds = matches!(cmd.as_str(), "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t");
+    o.test = matches!(cmd.as_str(), "test" | "t");
+    let prepare = |action: &str, original: &str| {
+        let mut cargo = std::process::Command::new("cargo");
+        cargo.arg(action).arg("--manifest-path").arg(&path);
+        if offline { cargo.arg("--offline"); }
+        if locked { cargo.arg("--locked"); }
+        eprintln!("    Running `cargo {action}` for {}", path.display());
+        match cargo.status() {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("`cargo {action}` failed ({s})")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(original.to_string()),
+            Err(e) => Err(format!("running `cargo {action}`: {e}")),
+        }
+    };
+    let select = |mut graph: resolve::Graph| {
+        if !packages.is_empty() || workspace {
+            graph.select(&packages, workspace).unwrap_or_else(|e| die(&e));
+        }
+        graph
+    };
+    let graph = if builds { resolve::load_or_prepare(&path, locked, prepare) } else { resolve::load(&path, locked) };
+    let mut g = select(graph.unwrap_or_else(|e| die(&e)));
+    if builds && g.pkgs.iter().any(|p| p.missing) {
+        let (_, _, _, active) = compile::active_packages(&g, &o).unwrap_or_else(|e| die(&e));
+        if let Err(missing) = active.check_sources(&g) {
+            prepare("fetch", &missing).unwrap_or_else(|e| die(&e));
+            g = select(resolve::load(&path, locked).unwrap_or_else(|e| die(&e)));
+        }
     }
     match cmd.as_str() {
         "build" | "b" => {
@@ -274,8 +310,13 @@ fn main() {
             std::process::exit(st.code().unwrap_or(101));
         }
         "test" | "t" => {
-            o.test = true;
-            o.test_targets = only.clone();
+            if docs_only && (!only.is_empty() || no_run) {
+                die("`--doc` cannot be combined with other test targets or `--no-run`");
+            }
+            if docs_only && !compile::selection(&g).iter().any(|&i| g.pkgs[i].m.lib.is_some()) {
+                die("no library targets found");
+            }
+            o.test_targets = if docs_only { vec!["(doc)".into()] } else { only.clone() };
             let t0 = std::time::Instant::now();
             let built = compile::build(&g, &o).unwrap_or_else(|e| die(&e));
             eprintln!("    Finished `{}` profile in {:.2}s (zustc)", if o.release { "release" } else { "dev" }, t0.elapsed().as_secs_f64());
@@ -321,23 +362,13 @@ fn main() {
                     s => ro.filters.push(s.to_string()),
                 }
             }
-            let sum = zago::test_runner::run(&exes, &ro, &built.out_dir.join("test-times")).unwrap_or_else(|e| die(&e));
-            // (cargo also runs the libraries' doc tests, and zago does not yet: say so where a library's docs have
-            //  code blocks, so that a doc test is not taken for one that passed)
-            if only.is_empty() && !ro.list {
-                for m in compile::selection(&g) {
-                    let p = &g.pkgs[m].m;
-                    let Some(lib) = &p.lib else { continue };
-                    let raw = zago::manifest::read(&p.manifest_path).ok();
-                    let doctest = raw.as_ref().and_then(|t| zago::toml::get(t, &["lib", "doctest"])).and_then(|v| v.as_bool());
-                    let n = if doctest == Some(false) { 0 } else { zago::test_runner::doc_code_blocks(&lib.path) };
-                    if n > 0 {
-                        let blocks = if n == 1 { "code block" } else { "code blocks" };
-                        eprintln!("note: `{}` has {n} {blocks} in its docs: zago does not run doc tests yet (mizchi/zust#28)", p.name);
-                    }
-                }
+            let units_ok = docs_only || zago::test_runner::run(&exes, &ro, &built.out_dir.join("test-times"))
+                .unwrap_or_else(|e| die(&e)).ok();
+            let mut ok = units_ok;
+            if only.is_empty() && (units_ok || !ro.fail_fast) {
+                ok &= zago::test_runner::run_docs(&g, &o, &built, &ro).unwrap_or_else(|e| die(&e)).ok();
             }
-            std::process::exit(if sum.ok() { 0 } else { 101 });
+            std::process::exit(if ok { 0 } else { 101 });
         }
         "metadata" => {
             let host = Target::host();

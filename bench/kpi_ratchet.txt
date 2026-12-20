@@ -9,22 +9,22 @@ no-op build	0.367	2	3dd2cb28
 edit one fn	518.452	0.5	f70ba546
 check	3867.527	0.5	f70ba546
 cache	2015.0	0.5	405e422d
-LSP session	9.7657	1	4f8489ca
+LSP session	9.6486	1	724f2131
 traits check	1173.561	0.5	f70ba546
 traits edit	282.033	0.5	c969e061
 crates no-op	2.992	2	cbb49bf7
-crates edit	240.048	0.5	c969e061
+crates edit	235.417	0.5	724f2131
 patterns check	753.442	0.5	35cbb523
 patterns edit	220.163	0.5	76cc39dd
 rw errors no-op	6.185	2	f70ba546
-rw errors edit-app	258.458	0.5	b4defb5d
-rw errors edit-type	324.082	0.5	f70ba546
+rw errors edit-app	252.836	0.5	724f2131
+rw errors edit-type	319.952	0.5	724f2131
 rw derive no-op	9.318	2	f70ba546
-rw derive edit-app	8464.65	0.5	b4defb5d
-rw derive edit-type	2125.079	0.5	c15b2075
+rw derive edit-app	8155.096	0.5	724f2131
+rw derive edit-type	2085.489	0.5	724f2131
 rw async no-op	17.983	2	f70ba546
 rw async edit-app	3972.191	0.5	a6928188
 rw async edit-type	1869.313	0.5	a6928188
 rw service no-op	32.025	2	f70ba546
-rw service edit-app	6860.68	0.5	f70ba546
+rw service edit-app	6717.758	0.5	724f2131
 rw service edit-type	2669.663	0.5	f70ba546

@@ -271,7 +271,7 @@ fn blank_comments(s: &str) -> String {
     let mut out = b.to_vec();
     let mut i = 0;
     while i < b.len() {
-        if let Some(e) = raw_str_end(b, i) {
+        if b[i] == b'r' && let Some(e) = raw_str_end(b, i) {
             i = e;
             continue;
         }
@@ -643,10 +643,8 @@ fn use_tree_bits(toks: &[&str], k: &mut usize, prefix: &mut Vec<String>, module:
 /// Where the string or char literal at b[i] ends (past it): `"..."`, `b'{'`, `'\n'`; None for anything else (a
 /// lifetime `'a`)
 fn literal_end(b: &[u8], i: usize) -> Option<usize> {
-    if let Some(e) = raw_str_end(b, i) {
-        return Some(e);
-    }
     match b[i] {
+        b'r' => raw_str_end(b, i),
         b'"' => {
             let mut j = i + 1;
             while j < b.len() && b[j] != b'"' {
@@ -22379,6 +22377,21 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
                 let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
                 return format!("{line}:{column}: {message}");
             }
+            // The synthetic line base used for prelude instances is not a
+            // position in the caller's source. Identify the model explicitly.
+            if ii >= a.prog.prelude_from as usize && a.prelude_line0 > 0 && it.line >= a.prelude_line0 {
+                let d = Diagnostic::parse(&e);
+                let name = &a.prog.names[body as usize];
+                // Check mode also tries speculative instances with placeholder types.
+                // Keep their type errors out of source diagnostics as before.
+                let report = !a.inl.check_only || d.msg.starts_with("no method named");
+                if report && d.line > PRELUDE_LINE as usize {
+                    return format!("in <zustc prelude>:{}:{} (`{name}`): {}", d.line - PRELUDE_LINE as usize, d.col, d.msg);
+                }
+                if report && !acg::has_loc(&e) {
+                    return format!("in <zustc prelude> (`{name}`): {e}");
+                }
+            }
             if acg::has_loc(&e) {
                 return untag_lines(&e, shift);
             }
@@ -26472,6 +26485,10 @@ impl Session {
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
+            // Pattern positions are measured after qualifying imported variants.
+            if x.msg.ends_with("(E0408)") {
+                x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
+            }
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
                     x.line = l;
@@ -27438,13 +27455,16 @@ fn const_err_line(e: String, src: &str, a: &Analysis) -> String {
 
 /// Where the literal or comment at b[i] ends (past it): a string or char literal (literal_end), `//` to the line's
 /// end, `/* .. */` (nested); None for anything else
+#[inline]
 fn literal_or_comment_end(b: &[u8], i: usize) -> Option<usize> {
-    if let Some(e) = literal_end(b, i) {
-        return Some(e);
+    match b[i] {
+        b'"' | b'\'' | b'r' => literal_end(b, i),
+        b'/' => comment_end(b, i),
+        _ => None,
     }
-    if b[i] != b'/' {
-        return None;
-    }
+}
+
+fn comment_end(b: &[u8], i: usize) -> Option<usize> {
     match b.get(i + 1) {
         Some(b'/') => Some(b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p)),
         // (`/* .. /* .. */ .. */` nests)
