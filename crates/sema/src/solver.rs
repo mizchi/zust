@@ -291,6 +291,11 @@ impl<'p> Solver<'p> {
                 let mut pv = vec![];
                 self.known_g(t, &mut pv)
             }
+            Ty::Dyn(s) if Self::open_callable_result(s) => {
+                let v = self.with(Shape::Known(t));
+                self.dyn_param_args(v, s, &mut vec![]);
+                v
+            }
             t => self.with(Shape::Known(t)),
         }
     }
@@ -854,6 +859,15 @@ impl<'p> Solver<'p> {
                     }
                 }
             }
+            // An array of callback objects equates their result holes.
+            // Each closure can determine different parameters of the result.
+            (Some(Shape::Known(Ty::Dyn(x))), Some(Shape::Known(Ty::Dyn(y))))
+                if x == y && Self::open_callable_result(x) => {
+                if let Some((st, n)) = self.dyn_signature_vars(a) {
+                    self.dyn_fn_unify(b, st, n);
+                }
+                self.link(a, b);
+            }
             (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
             // (a callee's `dyn clam<A>` given a `dyn clam<isize>`: A is isize, `f(d, c.x)` with `fn f<A>(x: Box<dyn
             // clam<A>>, a: A)` then types the literal of c.x)
@@ -1232,6 +1246,42 @@ impl<'p> Solver<'p> {
             self.unify(v, f);
         }
     }
+    // An impl for a callback wrapper can expose one component of its
+    // callback's future, e.g. ServiceFn<F> where F: FnMut(Request) -> Fut
+    // and Fut: Future<Output = Result<Response, Error>>. Preserve the open
+    // variables so the caller's Error binding reaches an async block's Ok.
+    fn callback_future_projection(&mut self, base: u32, start: u32, tr: &str, args: &[Ty], name: &str) -> Option<u32> {
+        let p = self.prog;
+        let mut defs = p.assocs.iter().filter(|a| a.name == name && a.trait_name == tr
+            && matches!(a.self_ty, Ty::Struct(s) if p.base_of(s) == base));
+        let (Some(def), None) = (defs.next(), defs.next()) else {return None};
+        let Ty::Struct(sid) = def.self_ty else {return None};
+        let [Ty::Param(cb)] = p.structs[sid as usize].args.as_slice() else {return None};
+        let Ty::Param(slot) = def.value else {return None};
+        let bounds = p.assoc_callable_bounds(def);
+        let (_, Some(parameters), Ty::Param(fut)) = bounds.iter().find(|(k, params, _)| k == cb && params.is_some())? else {return None};
+        let (_, _, Ty::Struct(output_id)) = bounds.iter().find(|(k, params, _)| k == fut && params.is_none())? else {return None};
+        let output = &p.structs[*output_id as usize];
+        let index = output.args.iter().position(|&ty| ty == Ty::Param(slot))?;
+        let formals = def.trait_args.as_ref()?;
+        let mut sol = vec![None;def.ngen];
+        if args.len() != formals.len() || !formals.iter().zip(args).all(|(&a,&b)| p.match_ty_exact(a,b,&mut sol)) {
+            return None;
+        }
+        let callback = self.adt_args[start as usize];
+        let (inputs, future) = self.callable(callback, parameters.len())?;
+        let value = self.future_output_var(future)?;
+        let root = self.find(value);
+        let Some(Shape::Adt(actual, first, len)) = self.shape[root as usize] else {return None};
+        if actual != p.base_of(*output_id) || len as usize != output.args.len() {return None;}
+        let mut vars: Vec<_> = sol.into_iter().map(|ty|ty.map(|ty|self.known(ty))).collect();
+        for (&parameter, input) in parameters.iter().zip(inputs) {
+            let expected = self.known_g(parameter, &mut vars);
+            self.unify(expected,input);
+        }
+        Some(self.adt_args[first as usize + index])
+    }
+
     /// Keep unresolved receiver arguments rigid while matching the impl, then
     /// reconnect the selected associated type to their inference variables.
     pub(crate) fn projection_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
@@ -1242,6 +1292,12 @@ impl<'p> Solver<'p> {
                 Some(Shape::Known(Ty::Ref(_, target) | Ty::Box(target))) => return Some(self.known(*target)),
                 _ => {}
             }
+        }
+        if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
+            && !self.known_in_full(root, 0)
+            && let Some(projected) = self.callback_future_projection(base, start, tr, trait_args, name)
+        {
+            return Some(projected);
         }
         let closure = match self.shape[root as usize] {
             Some(Shape::Clo(..)) => true,
@@ -1529,8 +1585,9 @@ impl<'p> Solver<'p> {
                 // The associated type can be the still-open result of an adapter's callback.
                 if let Ty::Param(output) = value
                     && pv.get(output as usize) == Some(&None)
-                    && let [(input, Some(parameters), result)] = prog.assoc_callable_bounds(def)
-                    && *result == value
+                    && let [(input, Some(parameters), pattern)] = prog.assoc_callable_bounds(def)
+                    && (*pattern == value || standard_future && matches!(pattern, Ty::Struct(sid)
+                        if prog.structs[*sid as usize].args.as_slice() == [value]))
                     && defs.next().is_none()
                     && vars.len() == sargs.len()
                     && sargs.iter().enumerate().all(|(i, ty)| matches!(ty, Ty::Param(_)) && !sargs[..i].contains(ty))
@@ -1543,7 +1600,9 @@ impl<'p> Solver<'p> {
                                 && self.resolve(expected).zip(self.resolve(arg)).is_some_and(|(expected, arg)| expected == arg)
                     })
                 {
-                    pv[output as usize] = Some(result);
+                    // A polling callback returns Poll<T> while its Future's Output is T.
+                    let expected = self.known_g(*pattern, &mut pv);
+                    self.unify(expected, result);
                 }
                 if standard_future || tr.is_none() && name == "Output" && def.trait_name == "Future"
                     && !prog.user_traits.contains("Future")
@@ -2534,9 +2593,30 @@ impl<'p> Solver<'p> {
         array
     }
 
+    fn open_callable_result(s: &str) -> bool {
+        s.contains('_') && s.split_once("->").is_some_and(|(_, output)|
+            output.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "_"))
+    }
+
+    fn dyn_signature_vars(&mut self, object: u32) -> Option<(u32, u32)> {
+        let root = self.find(object);
+        (0..self.dyn_fn_args.len()).find_map(|i| {
+            let (o, st, n) = self.dyn_fn_args[i];
+            (self.find(o) == root).then_some((st, n))
+        })
+    }
+
     fn resolve0(&mut self, v: u32) -> Option<Ty> {
         let r = self.find(v);
         match self.shape[r as usize] {
+            Some(Shape::Known(Ty::Dyn(s))) if Self::open_callable_result(s) => {
+                let principal = crate::types::dyn_autos(s).0;
+                let (inputs, _) = principal.split_once("->")?;
+                let (st, n) = self.dyn_signature_vars(r)?;
+                let ret = self.resolve(self.adt_args[(st + n) as usize])?;
+                let output = self.prog.dyn_src(ret, "")?;
+                Some(Ty::Dyn(crate::types::intern_str(&format!("{inputs}-> {output}{}", &s[principal.len()..]))))
+            }
             Some(Shape::Known(t)) => Some(t),
             Some(Shape::Ref(m, i)) => Some(Ty::Ref(m, intern(self.resolve(i)?))),
             Some(Shape::Bx(i)) => Some(Ty::Box(intern(self.resolve(i)?))),
@@ -3028,13 +3108,7 @@ impl<'p> Solver<'p> {
     #[cold]
     #[inline(never)]
     fn dyn_fn_unify(&mut self, object: u32, st: u32, n: u32) -> bool {
-        let r = self.find(object);
-        let Some((ost, on)) = (0..self.dyn_fn_args.len()).find_map(|i| {
-            let (o, ost, on) = self.dyn_fn_args[i];
-            (self.find(o) == r).then_some((ost, on))
-        }) else {
-            return false;
-        };
+        let Some((ost, on)) = self.dyn_signature_vars(object) else { return false };
         if on == n {
             for i in 0..=n {
                 let (p, q) = (self.adt_args[(st + i) as usize], self.adt_args[(ost + i) as usize]);
@@ -3796,7 +3870,7 @@ impl<'p> Solver<'p> {
                 let Some(var) = var else { continue };
                 for bound in bounds {
                     if !self.hint_as_ref_slice(var, bound) {
-                        self.hint_impl(var, bound.split('<').next().unwrap_or(bound).trim(), 1);
+                        self.hint_impl(var, bound.split('<').next().unwrap_or(bound).trim(), depth + 1);
                     }
                 }
             }
@@ -3887,8 +3961,21 @@ impl<'p> Solver<'p> {
         for (g, (_, bounds)) in gs.iter().enumerate() {
             let Some(Some(gv)) = pv.get(g).copied() else { continue };
             for b in bounds {
-                if !self.hint_as_ref_slice(gv, b) {
-                    self.hint_impl(gv, b.split('<').next().unwrap_or(b).trim(), depth + 1);
+                if self.hint_as_ref_slice(gv, b) {
+                    continue;
+                }
+                let tr = b.split('<').next().unwrap_or(b).trim();
+                // Keep the arguments of the chosen impl's bound. For example, `Cur<V>: Src`
+                // may require `V: View<[u8]>`, fixing the element of a still-open Vec.
+                if prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
+                    && let Some((_, args)) = crate::ast_summary::bound_args(b)
+                    && !args.is_empty() && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
+                    && let Some(types) = args.iter().map(|t| prog.resolve_g(t, &[]).ok()).collect::<Option<Vec<_>>>()
+                {
+                    let vars: Vec<_> = types.into_iter().map(|t| self.known(t)).collect();
+                    self.hint_impl_args(gv, tr, &vars, None, depth + 1);
+                } else {
+                    self.hint_impl(gv, tr, depth + 1);
                 }
             }
         }
@@ -3960,6 +4047,7 @@ impl<'p> Solver<'p> {
         let r = self.find(v);
         let x = match self.shape[r as usize] {
             Some(Shape::Arr(x, _) | Shape::Slc(x)) => x,
+            Some(Shape::Adt(base, start, 1)) if self.is_vec(base) => self.adt_args[start as usize],
             _ => return false,
         };
         if self.resolve(x).is_some() {

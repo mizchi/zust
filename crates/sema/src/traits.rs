@@ -4163,10 +4163,9 @@ impl Cx<'_> {
                         Ans::Yes => {
                             builtin = true;
                             if pred.tr != "Future" && async_no_suspend
-                                && let Ty::Fn(actual) = subject
                                 && let Some(formal) = self.db.callable_signatures.get(&clause.item)
                             {
-                                callable_output = Some((formal.ret, actual));
+                                callable_output = Some((formal.ret, subject));
                             }
                             discharged.push(index);
                             continue;
@@ -4257,7 +4256,8 @@ impl Cx<'_> {
                     let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
                         return Err(());
                     };
-                    for &parameter in &actual.params {
+                    let (inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    for parameter in inputs {
                         match self.auto_goal(parameter, &pred.tr, &[]) {
                             Ans::Yes => {}
                             Ans::No => excluded = true,
@@ -5677,7 +5677,11 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
-        if matches!(tr, "Copy" | "Clone") && matches!(t, Ty::Fn(_)) && raw.trim() == tr {
+        if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
+            && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
+                if self.p.closure_of_struct.get(&self.p.base_of(sid))
+                    .is_some_and(|id| self.p.closures[id].captures.is_empty())))
+        {
             return Ans::Yes;
         }
         if matches!(tr, "Fn" | "FnMut" | "FnOnce")

@@ -369,6 +369,8 @@ pub struct Bk {
     pub no_loan_src: bool,
     /// Hidden locals holding the loans of the arguments of the calls being lowered (live until the call)
     pub call_temps: Vec<u32>,
+    /// A scoped thread may use its captures until the enclosing callback returns.
+    scoped_children: Vec<u32>,
     pub zst: u32,
     /// Line of the item (positions in messages are absolute)
     pub origin: super::ItemOrigin,
@@ -2015,6 +2017,7 @@ impl Bk {
                 changed = false;
                 for b in (0..n).rev() {
                     out.fill(0);
+                    for &child in &self.scoped_children { set(&mut out, child); }
                     for &s in succ(b) {
                         for (o, x) in out.iter_mut().zip(&live_in[row(s)]) {
                             *o |= x;
@@ -3522,7 +3525,7 @@ impl Cx<'_> {
         let mut srcs = self.bk_frame_end_quiet();
         // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
         // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
-        if self.bk_any_confined() && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
+        if (self.bk_any_confined() || !self.bk.iter_items.is_empty()) && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
             self.bk.scrut_fields = None;
             srcs = srcs.into_iter().filter_map(|s| match s {
                 Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
@@ -3761,11 +3764,29 @@ impl Cx<'_> {
     /// local (Bk::iter_items) the loop's `next()` results hold when they cannot hold a closure: `for &arg in
     /// args.iter().filter(|a| show(self.use_long, a)) { v.push(arg) }` then `self.f(&mut ..)` (clap's write_args)
     pub(crate) fn bk_iter_items(&mut self, name: &str, srcs: &[Src]) {
-        if !self.bk_on() || !self.bk_any_confined() {
+        if !self.bk_on() {
             return;
         }
         let Some(it) = self.bk_local_of(name) else { return };
-        let items: Vec<Src> = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
+        // The loop keeps the exclusive borrow of an iterator until it
+        // finishes. Iterator::Item can borrow the input the iterator holds,
+        // but its lifetime cannot come from the call to next(&mut self).
+        let borrowed = match self.bk.locals[it as usize].ty {
+            Ty::Ref(true, inner @ Ty::Struct(_)) if self.prog.implements(*inner, "Iterator") => Some(*inner),
+            _ => None,
+        };
+        if borrowed.is_none() && !self.bk_any_confined() {
+            return;
+        }
+        let items: Vec<Src> = srcs.iter().copied().filter_map(|s| {
+            if let (Some(ty), Src::Loan(loan)) = (borrowed, s) {
+                let lo = &self.bk.loans[loan as usize];
+                if lo.mutable && lo.place.proj.is_empty() && self.bk.locals[lo.place.local as usize].ty == ty {
+                    return Some(Src::Local(lo.place.local));
+                }
+            }
+            self.bk_unconfined(s)
+        }).collect();
         if items.len() == srcs.len() && items.iter().zip(srcs).all(|(a, b)| a == b) {
             return;
         }
@@ -6771,6 +6792,20 @@ impl Cx<'_> {
         self.bk_ev(Ev::Bind(id, true));
         self.bk_ev(Ev::Def(id, srcs.to_vec()));
         self.bk.call_temps.push(id);
+    }
+
+    // A scoped thread is still joined if the caller discards its handle.
+    // Keep its closure's loans live independently of the handle's last use.
+    pub(crate) fn bk_scoped_child(&mut self, closure: &Expr) {
+        if !self.bk_on() { return; }
+        let mut sources = vec![];
+        self.bk_direct(closure, &mut sources);
+        if sources.is_empty() { return; }
+        let id = self.bk.locals.len() as u32;
+        self.bk.locals.push(Local { name: TEMP.into(), ty: Ty::Unit, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, sources));
+        self.bk.scoped_children.push(id);
     }
 
     /// What the callee of a call holds (the locals read for it, the loans made for it), held until the call ends

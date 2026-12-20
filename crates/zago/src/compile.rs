@@ -418,7 +418,9 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     Ok(artifact)
 }
 
-fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
+/// Use the same target, feature and dev-dependency selection for the CLI's
+/// source check as for compilation. Inactive packages may be absent.
+pub fn active_packages(g: &Graph, o: &BuildOpts) -> R<(Target, Target, Vec<usize>, resolve::Resolved)> {
     let host = Target::host();
     let target = match &o.target {
         Some(t) => Target::by_triple(t).ok_or_else(|| format!("unknown target `{t}` (x86_64-unknown-linux-gnu, wasm32-unknown-unknown)"))?,
@@ -439,6 +441,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             only: Some(selected.clone()),
         },
     );
+    Ok((host, target, selected, r))
+}
+
+fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
+    let (host, target, selected, r) = active_packages(g, o)?;
     r.check_sources(g)?;
     // (the target side, dependencies first)
     let mut order: Vec<Node> = vec![];
@@ -1068,7 +1075,7 @@ fn pm_reach(g: &Graph, r: &resolve::Resolved, n: Node, memo: &mut BTreeMap<Node,
 /// A node's normal dependencies, as zustc's workspace names them (the library names), and those it renames: (the
 /// name it uses, the library's name), rustc's `--extern common=..` (`common = { package = "crypto-common" }`)
 /// (`dev`: the dev-dependencies too, for a test crate)
-fn deps_of(g: &Graph, r: &resolve::Resolved, lib_names: &BTreeMap<usize, String>, n: Node, dev: bool) -> (Vec<String>, Vec<(String, String)>) {
+pub(crate) fn deps_of(g: &Graph, r: &resolve::Resolved, lib_names: &BTreeMap<usize, String>, n: Node, dev: bool) -> (Vec<String>, Vec<(String, String)>) {
     let mut out: Vec<String> = vec![];
     let mut aliases: Vec<(String, String)> = vec![];
     for &(ei, t) in &r.nodes[&n].edges {
@@ -1159,7 +1166,7 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 }
 
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
-fn session_opts(o: &BuildOpts) -> R<Options> {
+pub(crate) fn session_opts(o: &BuildOpts) -> R<Options> {
     // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
     let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), exits_after: o.exits_after, ..Options::default() };
     if let Some(j) = o.jobs {

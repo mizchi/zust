@@ -8222,6 +8222,9 @@ fn renames_std(src: &str) -> bool {
             }
             let stmt = &r[..r.find(';').unwrap_or(r.len())];
             let words = || stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            if words().any(|w| !numeric_module_consts(w.as_bytes()).is_empty()) {
+                return true;
+            }
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
@@ -8429,7 +8432,19 @@ fn standard_type_export(module: &[u8], lowered: &[u8]) -> Option<&'static [u8]> 
     })
 }
 
+fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
+    match module {
+        b"f32" | b"f64" => &["RADIX", "MANTISSA_DIGITS", "DIGITS", "EPSILON", "MIN", "MIN_POSITIVE", "MAX",
+            "MIN_EXP", "MAX_EXP", "MIN_10_EXP", "MAX_10_EXP", "NAN", "INFINITY", "NEG_INFINITY", "consts"],
+        b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" => &["MIN", "MAX"],
+        _ => &[],
+    }
+}
+
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
+    if numeric_module_consts(module).iter().any(|c| c.as_bytes() == name) {
+        return if name == b"consts" { NS_TYPE } else { NS_VALUE };
+    }
     match (module, name) {
         (b"fmt", b"Error") => NS_ANY,
         (b"std" | b"core", b"fmt") => NS_TYPE,
@@ -8858,6 +8873,34 @@ fn rename_module_collisions_pass(
             ext_alias.insert((root, alias.as_bytes()), t);
         }
     }
+    // (the innermost `{` around each token, and the `}` of each `{`)
+    let mut block_of: Vec<usize> = vec![usize::MAX; toks.len()];
+    let mut close_at: LMap<usize, usize> = LMap::default();
+    let mut open_st: Vec<usize> = vec![];
+    for (k, b) in block_of.iter_mut().enumerate() {
+        *b = open_st.last().copied().unwrap_or(usize::MAX);
+        if is_sym(k, b'{') {
+            open_st.push(k);
+        } else if is_sym(k, b'}') {
+            if let Some(o) = open_st.pop() {
+                close_at.insert(o, k);
+            }
+        }
+    }
+    // cfg lowers `extern crate self as name` to `use self as name`. Each
+    // library has its own extern prelude, even when the same package occurs
+    // at two versions under distinct workspace names.
+    if !crates.is_empty() {
+        let text = |k: usize| &s[toks[k].1..toks[k].2];
+        for k in 0..toks.len().saturating_sub(4) {
+            if toks[k].0 != 0 || text(k) != b"use" || text(k + 1) != b"self" || text(k + 2) != b"as"
+                || toks[k + 3].0 != 0 || text(k + 3) == b"_" || text(k + 4) != b";" { continue; }
+            let scope = scope_of(k);
+            if scope != usize::MAX && scope == crate_root(scope) && block_of[k] == mods[scope].1 {
+                ext_alias.insert((scope, text(k + 3)), scope);
+            }
+        }
+    }
     // (the module path a path from the extern prelude of the crate of scope `from` names: `common::block` →
     //  `crypto_common::block`)
     // (as the module it names, if one: Some(None) where the path is the crate's but no module)
@@ -8881,6 +8924,10 @@ fn rename_module_collisions_pass(
             rest = &rest[1..];
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
+            while rest.first().is_some_and(|x| x.as_slice() == b"super") {
+                base = trie.parent(base);
+                rest = &rest[1..];
+            }
         } else if rest.first().is_some_and(|x| x.as_slice() == b"super") {
             // Follow explicit parent scopes before looking for imported modules there.
             while rest.first().is_some_and(|x| x.as_slice() == b"super") {
@@ -8953,6 +9000,7 @@ fn rename_module_collisions_pass(
     let mut walked: Vec<(Vec<(Vec<Vec<u8>>, Vec<u8>)>, Vec<usize>)> = Vec::new();
     let mut glob_uses = Vec::new();
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
+    let mut explicit_module_imports = LSet::default();
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
     let mut named_atomic_imports = LSet::default();
     // (those written `pub use`: a glob of the module brings them)
@@ -8960,20 +9008,6 @@ fn rename_module_collisions_pass(
     // (a `use` in a block (a fn body) names the module in that block only: (its `{`, its `}`, the name, the module))
     let mut block_alias: Vec<(usize, usize, Vec<u8>, usize, usize)> = vec![];
     let mut atomic_module_aliases = LSet::default();
-    // (the innermost `{` around each token, and the `}` of each `{`)
-    let mut block_of: Vec<usize> = vec![usize::MAX; toks.len()];
-    let mut close_at: LMap<usize, usize> = LMap::default();
-    let mut open_st: Vec<usize> = vec![];
-    for (k, b) in block_of.iter_mut().enumerate() {
-        *b = open_st.last().copied().unwrap_or(usize::MAX);
-        if is_sym(k, b'{') {
-            open_st.push(k);
-        } else if is_sym(k, b'}') {
-            if let Some(o) = open_st.pop() {
-                close_at.insert(o, k);
-            }
-        }
-    }
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
     let mut deferred_module_imports = Vec::new();
@@ -9018,6 +9052,9 @@ fn rename_module_collisions_pass(
             }
             if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
+                if block == own || !close_at.contains_key(&block) {
+                    explicit_module_imports.insert((sc, local.clone()));
+                }
                 if let Some(m) = (if lead { resolve_lead(sc, path) } else { resolve_mod(sc, path) }).filter(|&m| importable_module(sc, m)) {
                     match close_at.get(&block) {
                         // (and its module: a `mod` declared in the block does not see it)
@@ -9673,6 +9710,18 @@ fn rename_module_collisions_pass(
         // Qualify the atomic hint and its module when a std glob brings that name into this scope.
         // An item or an explicit import in the same scope takes precedence over the glob.
         let explicit_count = items.len();
+        for i in 0..explicit_count {
+            let (path, local) = &items[i];
+            if local != b"*" || path.len() != 2 || !matches!(path[0].as_slice(), b"std" | b"core") { continue; }
+            let module = path[1].clone();
+            let root = path[0].clone();
+            for &name in numeric_module_consts(&module) {
+                let child = name.as_bytes().to_vec();
+                if !use_names_of.contains(&(sc, child.clone())) && !def_set.contains(&(sc, child.clone())) {
+                    items.push((vec![root.clone(), module.clone(), child.clone()], child));
+                }
+            }
+        }
         if uses_atomic {
             let glob_items: Vec<_> = items.iter().filter_map(|(path, local)| {
                 if local != b"*" || !path.first().is_some_and(|p| matches!(p.as_slice(), b"std" | b"core")) { return None; }
@@ -9742,9 +9791,11 @@ fn rename_module_collisions_pass(
             if local.as_slice() == b"*" {
                 // Module globs were resolved above. Enum globs in a block must be
                 // qualified while their lexical bounds are still available.
-                if !variant_names.is_empty() && let Some((start, end)) = in_block && !path.is_empty() {
+                if !variant_names.is_empty() && !path.is_empty() {
                     if let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k)) {
-                        block_globs.entry((start, end, sc)).or_default().push(m);
+                        if let Some((start, end)) = in_block {
+                            block_globs.entry((start, end, sc)).or_default().push(m);
+                        }
                     } else {
                         pending_variants.push((sc, k, in_block, path, local.clone(), local));
                     }
@@ -9788,6 +9839,11 @@ fn rename_module_collisions_pass(
                     let hoisted_atomic = !use_lead(k) && name.starts_with(b"atomic__h") && local_atomic_type(sc, k, name).is_some();
                     if standard_crate || hoisted_atomic {
                         add(local, name.clone(), NS_TYPE);
+                    } else if let root = crate_root(sc) && root != usize::MAX && sc != root
+                        && let Some(nn) = renamed_in(root, name)
+                    {
+                        // A bare 2015 import, including `use ::X;`, starts inside the library's wrapper.
+                        add(local, nn, def_ns.get(&(root, name.clone())).copied().unwrap_or(NS_ANY) & want);
                     }
                 }
                 continue;
@@ -9835,7 +9891,13 @@ fn rename_module_collisions_pass(
             //  `type Result<T>` too, which it shadows there (at a module's level the two are an E0255))
             // (and std::os::unix::net's `SocketAddr`, by its module's two names: std::net's is the one the bare name is)
             let unix_addr = matches!(mpath, [.., unix, net] if unix == b"unix" && net == b"net") && name[0] == b"SocketAddr";
-            let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else { std_shadows(&mpath[mpath.len() - 1], &name[0]) };
+            // The bare fallback for mathematical constants is f64. Preserve
+            // the width of an explicit import, including a block-local use.
+            let math_const = matches!(mpath, [root, module, constants]
+                if matches!(root.as_slice(), b"std" | b"core") && matches!(module.as_slice(), b"f32" | b"f64")
+                    && constants == b"consts");
+            let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else if math_const { NS_VALUE }
+                else { std_shadows(&mpath[mpath.len() - 1], &name[0]) };
             let clash = def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & shadow_ns != 0);
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {
@@ -10045,6 +10107,11 @@ fn rename_module_collisions_pass(
                         if glob && block_imports.iter().any(|i| i.0 == o && i.2 == local && i.5 & ns != 0) { return; }
                         block_imports.push((o, c, local.clone(), qualified.clone(), sc, ns));
                     } else {
+                        if glob && (explicit_module_imports.contains(&(sc, local.clone()))
+                            || def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & ns != 0)
+                            || import_ns.get(&(sc, local.clone())).is_some_and(|&d| d & ns != 0)) {
+                            return;
+                        }
                         import_ns.insert((sc, local.clone()), ns);
                         imports.push((sc, local.clone(), qualified.clone()));
                     }

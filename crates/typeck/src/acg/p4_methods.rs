@@ -120,7 +120,11 @@ impl Cx<'_> {
         let _ = (mc_name, mc_tf, mc_args);
         let name = mc_name.to_string();
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
-        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(self.peek(mc_recv), Some(Ty::Array(..))) {
+        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
+            && (matches!(self.peek(mc_recv), Some(Ty::Array(..)))
+                || matches!(strip_paren(mc_recv), Expr::MethodCall(array, m, g, a, _)
+                    if m == "clone" && g.is_empty() && a.is_empty() && matches!(self.peek(array), Some(Ty::Array(..)))))
+        {
             let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
             // (the closure's types that inference gave the written one, by its address and its parameters' (the
             // return type from the expected array: `let r: [u32; 2] = a.map(|_| mk())`), now the copy's)
@@ -210,6 +214,9 @@ impl Cx<'_> {
             // (`[u8]::eq_ignore_ascii_case`, chrono's scan.rs)
             "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             // (`[u8]::is_ascii`, data-encoding's `output.is_ascii()`)
+            "trim_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii", false)),
+            "trim_ascii_start" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii_start", false)),
+            "trim_ascii_end" if self.slice_recv(mc_recv) => Some(("__exr_slice_trim_ascii_end", false)),
             "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
             // (`[u8]::utf8_chunks`, jiff's strtime printer)
             "utf8_chunks" if self.slice_recv(mc_recv) => Some(("__exr_slice_utf8_chunks", false)),
@@ -1047,7 +1054,7 @@ impl Cx<'_> {
                 return self.expr(e, Some(Ty::Bool)).map(Some);
             }
         }
-        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut");
+        let mutable = matches!(mc_name.as_str(), "make_ascii_uppercase" | "make_ascii_lowercase" | "as_bytes_mut" | "as_mut_ptr");
         // A receiver such as `self.0` can be a `str` place with DST metadata.
         let mc_recv = if self.is_string_deref(mc_recv) || self.peek(mc_recv) == Some(Ty::Str) {
             self.keep_expr(Expr::Ref(mutable, Box::new(mc_recv.clone())))
@@ -1119,9 +1126,9 @@ impl Cx<'_> {
                 self.check_unsafe_op("as_bytes_mut", expr_start(mc))?;
                 (Some(fat), Ty::Ref(true, intern(Ty::Slice(intern(Ty::U8)))))
             }
-            "as_ptr" => (
+            "as_ptr" | "as_mut_ptr" if mc_args.is_empty() && mc_tf.is_empty() => (
                 Some(self.load_pointer_word(fat, 0)),
-                Ty::Ptr(false, intern(Ty::U8)),
+                Ty::Ptr(mutable, intern(Ty::U8)),
             ),
             "starts_with" | "ends_with"
                 if let [pattern] = mc_args.as_slice()

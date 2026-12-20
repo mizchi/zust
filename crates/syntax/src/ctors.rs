@@ -146,7 +146,8 @@ pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
 pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
-    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct");
+    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct")
+        || src.contains("Some as") || src.contains("Ok as") || src.contains("Err as");
     if !quick {
         return None;
     }
@@ -249,6 +250,33 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
+        // A qualified slice or str method used as a value needs its receiver
+        // type even in a binding without an expected fn type.
+        if is_sym(k, b'<') && !skip[k] && (is_sym(k - 1, b'(') || is_sym(k - 1, b',') || is_sym(k - 1, b'='))
+            && k + 5 < toks.len() && (is_sym(k + 1, b'[') || tok(k + 1) == b"str")
+        {
+            let mut end = k + 2;
+            if is_sym(k + 1, b'[') {
+                while end < toks.len() && !is_sym(end, b']') && !is_sym(end, b';') {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if end + 4 < toks.len() && is_sym(end, b'>') && is_sym(end + 1, b':') && is_sym(end + 2, b':')
+                && matches!(tok(end + 4), b")" | b"," | b";")
+                && let Ok(method) = std::str::from_utf8(tok(end + 3))
+                && (if is_sym(k + 1, b'[') {
+                    matches!(method, "to_vec" | "to_owned" | "len" | "is_empty" | "first" | "last" | "iter" | "as_ptr")
+                } else {
+                    STR_UNARY.contains(&method) || method == "to_owned"
+                })
+            {
+                let ty = &src[toks[k + 1].1..toks[end - 1].2];
+                repl.push((toks[k].1, toks[end + 3].2, format!("(|__fv: &{ty}| __fv.{method}())")));
+                k = end + 4;
+                continue;
+            }
+        }
         if toks[k].0 != 0 || skip[k] {
             k += 1;
             continue;
@@ -293,6 +321,13 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             {
                 k = j;
             }
+        }
+        // A resolved import can name the variant as crate::Enum::Variant.
+        if tok(k) == b"crate" && k + 6 < toks.len() && is_sym(k + 1, b':') && is_sym(k + 2, b':')
+            && is_sym(k + 4, b':') && is_sym(k + 5, b':') && toks[k + 3].0 == 0 && toks[k + 6].0 == 0
+            && first_of(&String::from_utf8_lossy(tok(k + 3)), &String::from_utf8_lossy(tok(k + 6))).is_some()
+        {
+            k += 3;
         }
         // `A::B` or `B`
         let (ty, name, last) = if k + 3 < toks.len() && is_sym(k + 1, b':') && is_sym(k + 2, b':') && toks[k + 3].0 == 0 {
@@ -416,8 +451,16 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // (an uppercase name first; a flattened one only when it has a `_`: most names are neither)
         let upper = |n: &str| n.starts_with(|c: char| c.is_ascii_uppercase());
         let ctor_name = upper(&name)
+            // Qualified generated variants such as Choice::_0 are checked
+            // against the enum declaration below, just like named variants.
+            || (!ty.is_empty() && name.starts_with('_'))
             || (name.as_bytes().contains(&b'_') && name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..])));
-        if !next_ok || !ctor_name {
+        // An inferred cast in argument position takes its function pointer
+        // type from the same context as the noncapturing constructor closure.
+        let inferred_cast = (is_sym(p, b'(') || is_sym(p, b','))
+            && (is_sym(last + 3, b')') || is_sym(last + 3, b','))
+            && tok(last + 1) == b"as" && tok(last + 2) == b"_";
+        if !(next_ok || inferred_cast) || !ctor_name {
             k += 1;
             continue;
         }
@@ -437,7 +480,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             continue;
         }
         let (ty, name) = if self_variant || self_struct {
-            if self_struct && !call_argument {
+            if self_struct && !call_argument && !(eq && !alias_value(p)) {
                 k += 1;
                 continue;
             }
@@ -504,9 +547,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             continue;
         };
         let xs: Vec<String> = (0..n).map(|i| format!("__c{i}")).collect();
-        let path = String::from_utf8_lossy(&s[toks[k].1..toks[last].2]).into_owned();
-        repl.push((toks[k].1, toks[last].2, format!("|{}| {path}({})", xs.join(", "), xs.join(", "))));
-        k = last + 1;
+        let path = String::from_utf8_lossy(&s[toks[start].1..toks[last].2]).into_owned();
+        let end = if inferred_cast { last + 2 } else { last };
+        repl.push((toks[start].1, toks[end].2, format!("|{}| {path}({})", xs.join(", "), xs.join(", "))));
+        k = end + 1;
     }
     if repl.is_empty() {
         return None;
@@ -561,7 +605,11 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
     let mut out = vec![];
     let mut j = 0;
     while j < toks.len() {
-        if toks[j].0 == 0 && tok(j) == b"impl".as_slice() {
+        // Argument and return position impl Trait do not introduce a new Self.
+        if toks[j].0 == 0 && tok(j) == b"impl".as_slice()
+            && (j == 0 || !matches!(tok(j - 1), b":" | b"," | b"(" | b"=" | b"<" | b"&")
+                && !(j >= 2 && sym(j - 2, b'-') && sym(j - 1, b'>')))
+        {
             // (the type's name: after `for` when there is one, else the first name past the generics)
             let (mut name, mut depth, mut m) = (None, 0i32, j + 1);
             while m < toks.len() && !(depth == 0 && sym(m, b'{')) && !sym(m, b';') {
