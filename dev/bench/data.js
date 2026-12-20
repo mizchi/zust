@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797726090927,
+  "lastUpdate": 1797726100576,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -344212,6 +344212,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 367.633,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1025c1fde243f4e07cd1946d33ee65fcba0fdbd3",
+          "message": "macro_rules: pass a forwarded ty/path fragment as one token tree; stop an endless structural == with an error (#2306)\n\n- A ty or path fragment that a transcription passes on to another macro_rules! call is one token tree there, as in rustc: konst's __choose!, and so dioxus-core, dioxus-html, dioxus-web and the crates on them, are now expanded and checked.\n- The markers are blanked in a proc macro's input (bang, attribute and derive), in exported definitions an expansion writes, and in the final text.\n- acg: an == whose comparison meets its own type again (TemplateNode holds a slice of itself), or nests past 1024 levels, is an error at the == instead of a stack overflow.\n- Edge cases left: mizchi/zust#2307.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx",
+          "timestamp": "2026-12-19T23:59:06Z",
+          "tree_id": "83715d0b068cac6ed178716839a8c295b92e337c",
+          "url": "https://github.com/mizchi/zust/commit/1025c1fde243f4e07cd1946d33ee65fcba0fdbd3"
+        },
+        "date": 1797726099298,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 3.23,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.426,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.951,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 64.334,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 10.769,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.539,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 20.345,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 697.1,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 369.609,
             "unit": "MiB"
           }
         ]
