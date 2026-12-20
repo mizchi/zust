@@ -3198,10 +3198,17 @@ impl Cx<'_> {
                 let sig = &self.prog.sigs[id as usize];
                 let mut sol = vec![None; sig.generics.len()];
                 match sig.self_ty {
-                    Some(st) if self.prog.match_ty(st, t, &mut sol) => match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
-                        Some(v) => v,
-                        None => self.prog.structs[sid as usize].args.clone(),
-                    },
+                    Some(st) if self.prog.match_ty(st, t, &mut sol) => {
+                        // (a parameter that only a bound's binding names: T of `impl<T: ?Sized, W: DerefMut<Target = T>>
+                        // Deref for GenerationalRefMut<W>` (dioxus), the Target of the W the receiver gives)
+                        if sol.contains(&None) {
+                            self.solve_assoc_bounds(sig, &mut sol);
+                        }
+                        match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
+                            Some(v) => v,
+                            None => self.prog.structs[sid as usize].args.clone(),
+                        }
+                    }
                     _ => self.prog.structs[sid as usize].args.clone(),
                 }
             }

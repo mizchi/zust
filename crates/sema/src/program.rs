@@ -21567,6 +21567,18 @@ impl Program {
             // (`<String as Deref>::Target` is str, `<Vec<T> as Deref>::Target` is [T]: their Deref is the compiler's)
             ("Target", Ty::Struct(sid)) if self.structs[sid as usize].name == "String" && self.structs[sid as usize].base.is_none() => Some(Ty::Str),
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
+            // (the prelude's guards, `RefMut<T>` / `Ref<T>`: their Deref is an inherent `deref`, whose result is the
+            // Target. `impl<T, W: DerefMut<Target = T>> Deref for GenerationalRefMut<W>` (dioxus) takes T from it)
+            ("Target", Ty::Struct(sid)) if self.struct_item.get(self.base_of(sid) as usize).is_none_or(|&i| i >= self.prelude_from) => {
+                let id = self.method(sid, "deref")?;
+                let sig = &self.sigs[id as usize];
+                let Ty::Ref(false, target) = sig.ret else { return None };
+                if sig.impl_trait.is_some() || !sig.has_self {
+                    return None;
+                }
+                let target = self.subst(*target, &self.structs[sid as usize].args);
+                (!self.has_param(target)).then_some(target)
+            }
             _ => None,
         }
     }
