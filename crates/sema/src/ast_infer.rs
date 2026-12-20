@@ -8730,6 +8730,15 @@ impl Inf<'_> {
                 return self.seq_method(rv, el, n, tf, args);
             }
         }
+        // (a Vec's slice method with no Vec method of its own, `v.split_at_mut(n)` of a `vec![0; n]` (dioxus-core's
+        // `lis_with(.., predecessors, starts)`): the slice's, whose halves carry the element to a later use)
+        if callee.is_none() && hops == 0 && args.len() == 1
+            && matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut")
+            && sid.is_some_and(|s| self.is_vec(self.prog.base_of(s)))
+            && let Some(el) = self.elem_of(rv)
+        {
+            return self.seq_method(rv, el, n, tf, args);
+        }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
         // W<u8> ..`, either's `Either<&L, &R>` / `Either<&mut L, &mut R>`): the one whose self type the receiver is.
         // A partially known receiver can select an impl when its shape rules out all others.)
