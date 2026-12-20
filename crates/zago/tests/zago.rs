@@ -302,6 +302,68 @@ fn main() {
     assert!(!ok && error.contains("trivial cast"), "app constant read through a dependency generic: {error}");
 }
 
+/// A registry dependency's lints fail nothing, as cargo's `--cap-lints allow` (hyper-util's `#![deny(unused)]`): its crate
+/// is `cap-lints=allow` in the workspace, and neither the package's own crates nor a path dependency's are. Under
+/// `#![deny(unused)]`, an import of a dependency's macro or type is used where the package writes its name
+/// (`use anyhow::bail;` with `bail!(..)`, `use log::Level;`)
+#[test]
+fn registry_dependency_lints_are_capped() {
+    let project = Scratch::new("cap-lints");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "cap-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "=1.0.105"
+log = "=0.4.35"
+helper = { path = "helper" }
+
+[workspace]
+"#),
+        ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("helper/src/lib.rs", "#![deny(unused)]\npub fn answer() -> u32 { 42 }\n"),
+        ("src/main.rs", r#"#![deny(unused)]
+use anyhow::bail;
+use log::Level;
+
+fn check(x: u32) -> anyhow::Result<u32> {
+    if x > 100 {
+        bail!("too big: {x}");
+    }
+    Ok(x)
+}
+
+fn main() {
+    println!("{:?} {} {:?}", check(helper::answer()).ok(), check(500).is_err(), Level::Info);
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    std::fs::copy(repo().join("cratebench/survey/Cargo.lock"), project.0.join("Cargo.lock")).unwrap();
+    let (ok, _, error) = cargo(&["fetch"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo fetch: {error}");
+    let (ok, expected, error) = cargo(&["run", "-q", "--offline"], &manifest, &project.0.join("cargo"));
+    assert!(ok, "cargo run: {error}");
+    let target = project.0.join("zust");
+    let (ok, output, error) = zago(&["run", "--offline", "-v"], &manifest, &target);
+    assert!(ok, "{error}");
+    assert_eq!(output, expected);
+    let ws = std::fs::read_to_string(target.join("zust/debug/zago-ws.txt")).unwrap();
+    let capped = |name: &str| {
+        let line = ws.lines().find(|l| l.split_whitespace().nth(1) == Some(name)).unwrap_or_else(|| panic!("{name}:\n{ws}"));
+        line.split_whitespace().any(|w| w == "cap-lints=allow")
+    };
+    assert!(capped("anyhow") && capped("log"), "{ws}");
+    assert!(!capped("helper") && !capped("cap-app"), "{ws}");
+
+    // (the package's own lints still fail it)
+    project.write(&[("src/main.rs", "#![deny(unused)]\nuse log::Level;\nfn main() {}\n")]);
+    let (ok, _, error) = zago(&["build", "--offline"], &manifest, &target);
+    assert!(!ok && error.contains("unused import: `log::Level`"), "{error}");
+}
+
 #[test]
 fn futures_lazy_outputs_type_subsequent_callbacks() {
     let project = Scratch::new("futures-lazy-output");
