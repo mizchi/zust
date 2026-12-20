@@ -4034,13 +4034,16 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
                 && !crate::lexer::is_std_macro(tk_str(i)) && std_aliases.standard_call(i, tk_str).is_none() {
                 let end = close[i + 2];
                 // A macro can select between sibling definitions passed as
-                // items. Inside separate function or module bodies the scopes
-                // already distinguish same-named macros before expansion.
+                // items, including definitions grouped in a cfg_if branch.
+                // Parenthesized token groups and those conditional branches
+                // disappear on expansion. Function and module bodies keep
+                // their own scopes, so distinguish their definitions now.
+                let mut body_end = i + 2;
                 for k in i + 3..end {
-                    if tk(k) == b"macro_rules" && k + 2 < end
-                        && (depth[k] == depth[i] + 1 || builtin(tk(k + 2)).is_some())
-                    {
-                        deferred[k] = true;
+                    if sym(k, b'{') && close[k] < end && !matches!(tk(k - 1), b"]" | b"else") {
+                        body_end = body_end.max(close[k]);
+                    } else if tk(k) == b"macro_rules" && k + 2 < end {
+                        deferred[k] = k >= body_end || builtin(tk(k + 2)).is_some();
                     }
                 }
                 i = end + 1;
