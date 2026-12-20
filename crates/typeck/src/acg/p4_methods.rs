@@ -420,6 +420,38 @@ impl Cx<'_> {
         if matches!(rt, Ty::Slice(_) | Ty::Str) {
             rt = Ty::Ref(false, intern(rt));
         }
+        // (and through Boxes and std's Rc and Arc, `b.to_uppercase()` of a `Box<String>` or an `Rc<String>`: the String's
+        // place, `(*b)`, one deref for each reference, Box and Rc on the way, is the receiver of its `as_str()` below)
+        // (the cheap tests first, of the struct's base b: this runs at each method call of a struct)
+        let rc_string = |s: u32| {
+            self.prog.structs[s as usize].args.first().copied()
+                .filter(|a| matches!(a, Ty::Struct(x) if self.std_struct_name(*x) == "String"))
+                .filter(|_| self.prog.self_method(s, &name).is_none())
+        };
+        // (or a struct of the program's whose Deref reaches a String, `Logged<String>`'s `to_uppercase()`, of no
+        // method of the name of its own: rustc's probe goes on through the deref)
+        let user_deref = |s: u32, b: u32| {
+            let user = self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from);
+            (user && self.prog.has_deref(b) && self.prog.self_method(s, &name).is_none() && self.prog.self_default_method(s, &name).is_none())
+                .then(|| self.deref_target(s))
+                .flatten()
+        };
+        let (mut string_rt, mut layers, mut boxed) = (rt, 0, false);
+        loop {
+            let next = match string_rt {
+                Ty::Ref(_, i) if !string_rt.is_fat() => Some((*i, false)),
+                Ty::Box(i) if !string_rt.is_fat() => Some((*i, true)),
+                Ty::Struct(s) if layers < 8 => {
+                    let b = self.prog.base_of(s);
+                    if self.prog.is_prelude_rc(b) { rc_string(s) } else { user_deref(s, b) }.map(|a| (a, true))
+                }
+                _ => None,
+            };
+            let Some((inner, owner)) = next else { break };
+            string_rt = inner;
+            boxed |= owner;
+            layers += 1;
+        }
         while let Ty::Ref(_, i) = rt {
             if rt.is_fat() {
                 break;
@@ -427,7 +459,8 @@ impl Cx<'_> {
             rt = *i;
         }
         // Methods of String that String itself does not have (split etc.) are &str's methods
-        if let Ty::Struct(sid) = rt {
+        if let st @ Ty::Struct(sid) = if boxed { string_rt } else { rt } {
+            let rt = st;
             let sd = &self.prog.structs[sid as usize];
             let str_method = crate::prelude::str_method_name(&name);
             if sd.base.is_none()
@@ -449,7 +482,17 @@ impl Cx<'_> {
                             && self.prog.self_default_method(sid, &name)
                                 .is_some_and(|candidate| self.blanket_holds_of(candidate, rt)))))
             {
-                let r = &*mc_recv;
+                let deref_recv;
+                let r = if boxed {
+                    let mut place = Expr::Paren(Box::new(mc_recv.clone()));
+                    for _ in 0..layers {
+                        place = Expr::Unary("*".into(), Box::new(place), crate::parse::Span::default());
+                    }
+                    deref_recv = place;
+                    &deref_recv
+                } else {
+                    &*mc_recv
+                };
                 if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }

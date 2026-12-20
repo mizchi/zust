@@ -7635,7 +7635,10 @@ impl Cx<'_> {
             let p = field.into_iter().flat_map(|field| field.split('.'))
                 .fold(p, |p, part| Expr::Field(Box::new(p), part.to_owned(), Default::default()));
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
-            if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) {
+            // (one the instance holds by value where the summary did not say so (typed_capture_move): its type's
+            // regions, not a loan of the local)
+            let typed_move = !matches!(args.get(cd.n_parent + i), None | Some(Ty::Ptr(true, _)));
+            if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) && !typed_move {
                 let r = self.rg.var();
                 if derefs.is_empty() {
                     // (the borrow is the closure's; it is reported where the body uses it first, as rustc does)

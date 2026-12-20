@@ -1176,19 +1176,38 @@ pub fn is_view(prog: &Program, sid: u32) -> bool {
     VIEWS.contains(&prog.structs[b as usize].name.as_str()) && prog.struct_item.get(b as usize).is_some_and(|&i| i >= prog.prelude_from)
 }
 
+/// Whether a trait object's text names a lifetime other than `'static` and those its `for<..>` binds: `dyn Fn() + 'a`,
+/// `dyn Iterator<Item = &'a str>`; not `dyn Fn() -> &'static str` or `dyn for<'x> Fn(&'x str)`
+fn dyn_names_lifetime(n: &str) -> bool {
+    let bound: Vec<&str> = n.trim_start().strip_prefix("for<").and_then(|r| r.split_once('>')).map_or(vec![], |(ls, _)| ls.split(',').map(str::trim).collect());
+    n.match_indices('\'').any(|(i, _)| {
+        let name: String = n[i..].chars().take_while(|c| *c == '\'' || c.is_alphanumeric() || *c == '_').collect();
+        name != "'static" && !bound.contains(&name.as_str())
+    })
+}
+
 /// Whether a value of type t may hold a reference (and so a loan)
 pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
+    has_refs_with(prog, t, false)
+}
+
+/// has_refs, where elided_dyn: a trait object whose type names no lifetime (`Box<dyn FnOnce() + Send>`) holds none,
+/// as its default object lifetime outside an expression is `'static`. For what a let's value may borrow of its
+/// initializer's temporaries: `let job = jobs.lock().unwrap().pop();` drops the guard at the `;`, as rustc does
+pub fn has_refs_with(prog: &Program, t: Ty, elided_dyn: bool) -> bool {
     // (the structs already answered: a few, so a list)
     // (dyn_static: inside a field of a prelude struct that names no type or lifetime parameter, where a trait object
     // written anywhere is `'static` (`Command`'s `Vec<Box<dyn FnMut() -> .. + Send + Sync>>`))
-    fn go(prog: &Program, t: Ty, seen: &mut Vec<u32>, memo: &mut Vec<(u32, bool)>, dyn_static: bool) -> bool {
+    // (ELIDED_DYN a constant: has_refs, at most calls, is the walk it was)
+    fn go<const ELIDED_DYN: bool>(prog: &Program, t: Ty, seen: &mut Vec<u32>, memo: &mut Vec<(u32, bool)>, dyn_static: bool) -> bool {
+        let go = go::<ELIDED_DYN>;
         match t {
             Ty::Ref(..) => true,
             Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(prog, *i, seen, memo, dyn_static),
             // (a trait object holds what it was made of, unless its type says it is `'static`: `dyn Any` (whose
             // trait has `'static` for a supertrait, as a panic's payload, `Box<dyn Any + Send>`) or one written
             // `+ 'static`)
-            Ty::Dyn(n) => !dyn_static && !static_dyn_text(n),
+            Ty::Dyn(n) => !dyn_static && !static_dyn_text(n) && !(ELIDED_DYN && !dyn_names_lifetime(n)),
             Ty::Param(_) => true,
             Ty::Struct(sid) => {
                 // (a recursive type: what it holds is what the rest of it holds)
@@ -1250,7 +1269,11 @@ pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
             _ => false,
         }
     }
-    go(prog, t, &mut vec![], &mut vec![], false)
+    if elided_dyn {
+        go::<true>(prog, t, &mut vec![], &mut vec![], false)
+    } else {
+        go::<false>(prog, t, &mut vec![], &mut vec![], false)
+    }
 }
 
 fn at(origin: super::ItemOrigin, sp: Sp) -> String {
@@ -5551,6 +5574,16 @@ impl Cx<'_> {
         let m = self.bk_opaque_mask(id, sig.ret_from).unwrap_or(sig.ret_from);
         // (not known: say no, so that a borrow is never kept alive by a guess)
         m != 0 && i < 63 && m >> i & 1 == 1
+    }
+
+    /// Whether parameter k is a reference to a trait object written with no lifetime (`&dyn SigningKey`): the object
+    /// lifetime is the reference's own, so what the object holds reaches the result only where the reference's does.
+    /// A signature with no regions names no lifetime at all
+    pub(crate) fn dyn_referent_default(sig: &crate::program::FnSig, k: usize) -> bool {
+        sig.regions.as_deref().is_none_or(|rs| {
+            rs.slots.len() == sig.params.len() + 1
+                && rs.slots.get(k).is_some_and(|cs| matches!(cs.as_slice(), [_, crate::types::R_DYN_DEFAULT]))
+        })
     }
 
     /// Whether what an argument passed by value for parameter k holds cannot flow into the result, by the callee's

@@ -22593,6 +22593,21 @@ impl<K, V, S> HashMap<K, V, S> {
             None
         }
     }
+    // (std's `remove_entry`: the stored key with the value)
+    pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
+        if self.len == 0 {
+            return None;
+        }
+        let (i, found) = self.find(k);
+        if !found {
+            return None;
+        }
+        unsafe {
+            self.st.add(i).write(2);
+        }
+        self.len -= 1;
+        unsafe { Some((self.__ks().add(i).read(), self.__vs().add(i).read())) }
+    }
     pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
         if self.len == 0 {
             return None;
@@ -24828,6 +24843,16 @@ impl<T> VecDeque<T> {
     }
     pub fn iter_mut(&mut self) -> DqIterMut<T> {
         DqIterMut { d: self as *mut VecDeque<T>, i: 0, n: self.len }
+    }
+    // (`d.partition_point(pred)`: std's search of the two slices, the back one where its first element is in the
+    // first part)
+    pub fn partition_point<P: FnMut(&T) -> bool>(&self, mut pred: P) -> usize {
+        let (front, back) = self.as_slices();
+        let in_back = match back.first() {
+            Some(v) => pred(v),
+            None => false,
+        };
+        if in_back { __exr_slice_partition_point(back, pred) + front.len() } else { __exr_slice_partition_point(front, pred) }
     }
     pub fn into_iter(self) -> DqIntoIter<T> {
         DqIntoIter { d: self }

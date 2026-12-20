@@ -1450,7 +1450,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         self_ty: owner.filter(|_| !is_trait).map(|o| o.self_ty.clone()),
         export: false,
         panic_handler: false,
-        ret_from: ret_from(sig, self_ty),
+        // (self_lts only of an impl for a reference, whose `self` is the reference: a self type with lifetimes by value
+        // (syn's `Cursor<'a>`, Copy) holds what it holds, which a receiver through a deref (`cursor.ident()` of a
+        // `StepCursor`) would give as a borrow of the local)
+        ret_from: ret_from(sig, self_ty, &owner.filter(|o| !o.is_trait && matches!(o.self_ty, TySyn::Ref(..))).and_then(|o| o.regions.as_deref())
+            .map(|r| r.self_slots.iter().filter_map(|&c| r.lts.get(c as usize).cloned()).collect::<Vec<_>>()).unwrap_or_default()),
         opaque_static: match &sig.ret {
             Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
             // (`-> &'a impl Trait` with no lifetime bound: Program::opaque_ref_captures, which its callers' region
@@ -4069,6 +4073,23 @@ fn names_self(t: &PTy, depth: u32) -> bool {
     }
 }
 
+/// Whether a type has an `impl Trait`, a macro or `_` in it, whose lifetimes the written type does not show (`dyn
+/// Trait` shows its own)
+fn hides_type(t: &PTy) -> bool {
+    match t {
+        PTy::Impl(_) | PTy::Macro(_) | PTy::Infer => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => hides_type(i),
+        PTy::Tuple(ts) => ts.iter().any(hides_type),
+        PTy::Fn(ps, r, _) => ps.iter().any(hides_type) || hides_type(r),
+        PTy::Path(q, p) => q.as_deref().is_some_and(hides_type) || p.segs.iter().any(|s| {
+            s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if hides_type(t)))
+                || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().chain(r.as_deref()).any(hides_type))
+        }),
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if hides_type(&PTy::Path(None, p.clone())))),
+        PTy::Never => false,
+    }
+}
+
 /// Lifetimes in a type (`'_` and elided `&` count as "elided")
 fn lifetimes(t: &PTy, out: &mut Vec<String>, elided: &mut bool, opaque: &mut bool) {
     match t {
@@ -4157,7 +4178,8 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 
 /// SigSyn::ret_from: the elision rules (`&self` methods return borrows of self, else the only argument with
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
-fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
+/// (self_lts: the lifetimes an impl's self type names, `'a` of `impl<'a, T> IntoIterator for &'a Stack<T>`)
+fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String]) -> u64 {
     const KNOWN: u64 = 1 << 63;
     // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
     // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
@@ -4184,6 +4206,16 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
     let Some(ret) = &sig.ret else { return KNOWN };
     let (mut rl, mut relided, mut opaque) = (vec![], false, false);
     lifetimes(ret, &mut rl, &mut relided, &mut opaque);
+    // (a result `dyn Trait` is no hidden type: `-> Box<dyn Fn() -> usize + 'a>` borrows what 'a is, `+ '_` is elided,
+    // and `Box<dyn Error>`, whose object lifetime is 'static, borrows nothing. Not known before, so that `let g =
+    // mk(&String::from(..))` was not E0716 and `drop(s)` while `g = mk(&s)` lives not E0505)
+    if opaque && !hides_type(ret) {
+        opaque = false;
+        if rl.iter().any(|l| l == "'_") {
+            rl.retain(|l| l != "'_");
+            relided = true;
+        }
+    }
     if opaque {
         return opaque_from(sig);
     }
@@ -4218,6 +4250,21 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
             if rl.contains(l) && l != "'static" {
                 mask |= 1 << i;
             }
+        }
+    }
+    // (`self` by value of an impl for a reference, `impl<'a, T> IntoIterator for &'a Stack<T>`'s `fn into_iter(self)
+    // -> Iter<'a, T>`: the result holds what self holds, as `(&s).into_iter()` and `for x in &s` borrow s while their
+    // items live. `-> Self::IntoIter` does as the impl's `type IntoIter` says (SELF_PROJ_FROM): not
+    // `vec::IntoIter<i32>` or `Box<dyn Iterator<Item = i32>>`, which hold nothing of self)
+    if !self_lts.is_empty()
+        && let Some(PTy::Path(None, p)) = &sig.recv_ty
+        && let [seg] = p.segs.as_slice()
+        && seg.name == "Self"
+    {
+        if self_lts.iter().any(|l| l != "'static" && rl.contains(l)) {
+            mask |= 1;
+        } else if matches!(ret, PTy::Path(None, rp) if rp.segs.len() == 2 && rp.segs[0].name == "Self" && rp.segs[0].args.is_empty() && rp.segs[1].args.is_empty()) {
+            mask |= crate::types::SELF_PROJ_FROM;
         }
     }
     if relided {

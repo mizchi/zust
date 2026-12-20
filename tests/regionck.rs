@@ -25024,3 +25024,112 @@ fn part242_std_sums_of_wrappers_parses_boxed_slices_and_impl_iterator_items() {
         ("use std::num::Saturating;\nfn f(v: &[Saturating<i8>]) -> Saturating<i8> {\n    v.iter().sum()\n}\n", Some((3, "a value of type `Saturating<i8>` cannot be made by summing an iterator over elements of type `&Saturating<i8>`")), Some((3, "a value of type `Saturating<i8>` cannot be made by summing an iterator over elements of type `&Saturating<i8>`"))),
     ]);
 }
+
+#[test]
+fn part243_scoped_threads() {
+    // (std::thread::scope's spawns: a closure's borrows last to the end of the scope's body, as rustc's `F: 'scope`
+    // makes them, so a second mutable borrow (b1) or another use (b2, b7) meets them; what it captures by reference must
+    // be Sync (b3, b4) and what it moves in Send (b6), as `F: Send`; a borrow of a local of the body's own outlives it
+    // (b5, rustc's E0373). Disjoint halves, shared reads, a move of a Copy value, nested spawns (whose closures capture
+    // the `s: &Scope` they use through a deref as a copy of it, edition 2021's `*s`) and a Mutex are accepted (a1-a5).
+    // Each at rustc 1.97's line in both editions)
+    const BOTH: &str = "cannot borrow `v` as mutable more than once at a time";
+    const SHARE: &str = "cannot use `v` because it was mutably borrowed";
+    const RCS: &str = "<*mut Rc<i32>, ()>: Send` is not satisfied";
+    const REFCELL: &str = "<*mut RefCell<i32>, ()>: Send` is not satisfied";
+    const E0373: &str = "`local` does not live long enough";
+    const RCSEND: &str = "<Rc<i32>, i32>: Send` is not satisfied";
+    part118_cases(&[
+        ("fn f() -> usize {\n    let mut v = vec![1];\n    std::thread::scope(|s| {\n        s.spawn(|| v.push(2));\n        s.spawn(|| v.push(3));\n    });\n    v.len()\n}\n", Some((5, BOTH)), Some((5, BOTH))),
+        ("fn f() -> usize {\n    let mut v = vec![1];\n    std::thread::scope(|s| {\n        s.spawn(|| v.push(2));\n        v.len()\n    })\n}\n", Some((5, SHARE)), Some((5, SHARE))),
+        ("use std::rc::Rc;\nfn f() {\n    let r = Rc::new(1);\n    std::thread::scope(|s| { s.spawn(|| { let _c = r.clone(); }); });\n}\n", Some((4, RCS)), Some((4, RCS))),
+        ("use std::cell::RefCell;\nfn f() {\n    let c = RefCell::new(1);\n    std::thread::scope(|s| { s.spawn(|| *c.borrow_mut() += 1); });\n}\n", Some((4, REFCELL)), Some((4, REFCELL))),
+        ("fn f() {\n    std::thread::scope(|s| {\n        let mut local = vec![1];\n        s.spawn(|| local.push(2));\n    });\n}\n", Some((4, E0373)), Some((4, E0373))),
+        ("use std::rc::Rc;\nfn f() {\n    let r = Rc::new(1);\n    std::thread::scope(|s| { s.spawn(move || *r + 1); });\n}\n", Some((4, RCSEND)), Some((4, RCSEND))),
+        ("fn f() -> usize {\n    let mut v = vec![1];\n    std::thread::scope(|s| {\n        let h = s.spawn(|| v.push(2));\n        v.push(3);\n        h.join().unwrap();\n    });\n    v.len()\n}\n", Some((5, SHARE)), Some((5, SHARE))),
+        ("fn f() -> Vec<i32> {\n    let mut v = vec![1, 2, 3, 4];\n    std::thread::scope(|s| {\n        let (a, b) = v.split_at_mut(2);\n        s.spawn(|| a[0] += 1);\n        s.spawn(|| b[1] += 1);\n    });\n    v.push(5);\n    v\n}\n", None, None),
+        ("fn f() -> usize {\n    let v = vec![1, 2];\n    let n = std::thread::scope(|s| {\n        let h1 = s.spawn(|| v.len());\n        let h2 = s.spawn(|| v.iter().sum::<i32>() as usize);\n        let w = &v;\n        h1.join().unwrap() + h2.join().unwrap() + w.len()\n    });\n    n + v.len()\n}\n", None, None),
+        ("fn f() -> usize {\n    let mut v = vec![1];\n    std::thread::scope(|s| {\n        s.spawn(|| v.push(2));\n    });\n    v.push(3);\n    let x = 5;\n    let mut y = 0;\n    std::thread::scope(|s| { s.spawn(move || x + 1); y += 1; });\n    v.len() + y\n}\n", None, None),
+        ("use std::sync::atomic::{AtomicUsize, Ordering};\nfn f() -> usize {\n    let hits = AtomicUsize::new(0);\n    let mut out = vec![0; 2];\n    let data = [1, 2, 3, 4];\n    std::thread::scope(|s| {\n        for (o, c) in out.iter_mut().zip(data.chunks(2)) {\n            let hits = &hits;\n            s.spawn(move || { *o = c.iter().sum(); hits.fetch_add(1, Ordering::SeqCst); s.spawn(move || hits.fetch_add(1, Ordering::SeqCst)); });\n        }\n    });\n    out[0] + out[1] + hits.load(Ordering::SeqCst)\n}\n", None, None),
+        ("use std::sync::Mutex;\nfn f() -> i32 {\n    let m = Mutex::new(0);\n    let g = std::sync::Arc::new(3);\n    std::thread::scope(|s| {\n        for _ in 0..3 { s.spawn(|| *m.lock().unwrap() += *g); }\n    });\n    m.into_inner().unwrap()\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part243_user_into_iterator_for_references() {
+    // (a program's own `impl IntoIterator for &'a S` next to `impl IntoIterator for S`: `(&s).into_iter()` takes the
+    // reference's impl, and its result borrows s where the impl's own IntoIter names 'a (`slice::Iter<'a, T>`), so a
+    // move of s while it lives is E0505; not where it holds nothing of s. And parses that part 242's gates of char's
+    // and String's FromStr missed. Each as rustc 1.97 in both editions)
+    const B: &str = "cannot move out of `s` because it is borrowed";
+    part118_cases(&[
+        // (b1: the iterator of `(&s).into_iter()`; b2: the items collected from it; b3: a loop's items; b4: by the trait's path)
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> usize {\n    let s = Stack { items: vec![1, 2] };\n    let it = (&s).into_iter();\n    let o = s;\n    it.count() + o.items.len()\n}\n", Some((7, B)), Some((7, B))),
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> usize {\n    let s = Stack { items: vec![1, 2] };\n    let r: Vec<&i32> = (&s).into_iter().collect();\n    let o = s;\n    r.len() + o.items.len()\n}\n", Some((7, B)), Some((7, B))),
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> usize {\n    let s = Stack { items: vec![1, 2] };\n    let mut r = vec![];\n    for x in &s { r.push(x); }\n    let o = s;\n    r.len() + o.items.len()\n}\n", Some((8, B)), Some((8, B))),
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> usize {\n    let s = Stack { items: vec![1, 2] };\n    let r: Vec<&i32> = IntoIterator::into_iter(&s).collect();\n    let o = s;\n    r.len() + o.items.len()\n}\n", Some((7, B)), Some((7, B))),
+        // (b5: a method of a trait's impl for `&'a S` whose result names 'a)
+        ("struct S { v: Vec<i32> }\ntrait Tr { type I; fn g(self) -> Self::I; }\nimpl<'a> Tr for &'a S { type I = std::slice::Iter<'a, i32>; fn g(self) -> std::slice::Iter<'a, i32> { self.v.iter() } }\nfn f() -> usize {\n    let s = S { v: vec![1, 2] };\n    let it = (&s).g();\n    let o = s;\n    it.count() + o.v.len()\n}\n", Some((7, B)), Some((7, B))),
+        // (a1: the iterator used up before the move; a2: a loop's sum; a3: copied items; a4, a5: an IntoIter that holds
+        // nothing of the reference, `vec::IntoIter<i32>` and `Box<dyn Iterator<Item = i32>>`; a6: a trait's Out, a Vec)
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> usize {\n    let s = Stack { items: vec![1, 2] };\n    let n = (&s).into_iter().count();\n    let o = s;\n    n + o.items.len()\n}\n", None, None),
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> i32 {\n    let s = Stack { items: vec![1, 2] };\n    let mut t = 0;\n    for x in &s { t += x; }\n    let o = s;\n    t + o.items.len() as i32\n}\n", None, None),
+        ("struct Stack<T> { items: Vec<T> }\nimpl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::vec::IntoIter<T>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter() } }\nimpl<'a, T> IntoIterator for &'a Stack<T> { type Item = &'a T; type IntoIter = std::slice::Iter<'a, T>; fn into_iter(self) -> Self::IntoIter { self.items.iter() } }\nfn f() -> Vec<i32> {\n    let s = Stack { items: vec![1, 2] };\n    let v: Vec<i32> = (&s).into_iter().copied().collect();\n    let o = s;\n    drop(o);\n    v\n}\n", None, None),
+        ("struct O { v: Vec<i32> }\nimpl<'a> IntoIterator for &'a O { type Item = i32; type IntoIter = std::vec::IntoIter<i32>; fn into_iter(self) -> Self::IntoIter { self.v.clone().into_iter() } }\nfn f() -> usize {\n    let s = O { v: vec![1, 2] };\n    let it = (&s).into_iter();\n    let o = s;\n    it.count() + o.v.len()\n}\n", None, None),
+        ("struct O { v: Vec<i32> }\nimpl<'a> IntoIterator for &'a O { type Item = i32; type IntoIter = Box<dyn Iterator<Item = i32>>; fn into_iter(self) -> Self::IntoIter { Box::new(self.v.clone().into_iter()) } }\nfn f() -> usize {\n    let s = O { v: vec![1, 2] };\n    let it = (&s).into_iter();\n    let o = s;\n    it.count() + o.v.len()\n}\n", None, None),
+        ("struct S { v: Vec<u32> }\ntrait Tr { type Out; fn g(self) -> Self::Out; }\nimpl<'a> Tr for &'a S { type Out = Vec<u32>; fn g(self) -> Self::Out { self.v.clone() } }\nfn f() -> usize {\n    let s = S { v: vec![4] };\n    let x = (&s).g();\n    let o = s;\n    x.len() + o.v.len()\n}\n", None, None),
+        // (p1: a parse with a space before its `()`, into a bool, a char and a String; p2: into aliases of char and String)
+        ("fn f(s: &str) -> (bool, char, String) { (s.parse ().unwrap(), s.parse ().unwrap(), s.parse ().unwrap()) }\n", None, None),
+        ("type Letter = char;\ntype Name = String;\nfn f(s: &str) -> (Letter, Name) { (s.parse().unwrap(), s.parse().unwrap()) }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part243_dyn_results_borrow_their_lifetimes() {
+    // (a fn whose result is a `dyn Trait` with the lifetime of an argument, `-> Box<dyn Fn() -> usize + 'a>` (b1, b4),
+    // `+ '_` (b2, b5), inside an Option (b3): the result borrows the argument, so a temporary passed to it is dropped
+    // while borrowed (E0716) and a move of the local while the result lives is E0505. A result with no lifetime,
+    // `Box<dyn Fn() -> usize>` / `Box<dyn Debug>`, borrows nothing (a2, a3), and the borrow ends with the result (a1).
+    // Each at rustc 1.97's line in both editions)
+    const E0716: &str = "temporary value dropped while borrowed";
+    const MOVE_S: &str = "cannot move out of `s` because it is borrowed";
+    const MOVE_T: &str = "cannot move out of `t` because it is borrowed";
+    part118_cases(&[
+        ("fn mk<'a>(s: &'a String) -> Box<dyn Fn() -> usize + 'a> { Box::new(move || s.len()) }\nfn f() -> usize {\n    let g = mk(&String::from(\"xyz\"));\n    g()\n}\n", Some((3, E0716)), Some((3, E0716))),
+        ("fn mk(s: &String) -> Box<dyn Fn() -> usize + '_> { Box::new(move || s.len()) }\nfn f() -> usize {\n    let g = mk(&String::from(\"xyz\"));\n    g()\n}\n", Some((3, E0716)), Some((3, E0716))),
+        ("fn mk<'a>(s: &'a String) -> Option<Box<dyn Fn() -> usize + 'a>> { Some(Box::new(move || s.len())) }\nfn f() -> usize {\n    let g: Option<Box<dyn Fn() -> usize + '_>> = mk(&String::from(\"xyz\"));\n    g.unwrap()()\n}\n", Some((3, E0716)), Some((3, E0716))),
+        ("fn mk<'a>(s: &'a String) -> Box<dyn Fn() -> usize + 'a> { Box::new(move || s.len()) }\nfn f() -> usize {\n    let s = String::from(\"xyz\");\n    let g = mk(&s);\n    drop(s);\n    g()\n}\n", Some((5, MOVE_S)), Some((5, MOVE_S))),
+        ("struct S { v: Vec<i32> }\nimpl S {\n    fn it(&self) -> Box<dyn Iterator<Item = &i32> + '_> { Box::new(self.v.iter()) }\n    fn owned(&self) -> Box<dyn Iterator<Item = i32>> { Box::new(self.v.clone().into_iter()) }\n    fn shown(&self) -> Box<dyn std::fmt::Debug> { Box::new(self.v.len()) }\n}\nfn f() -> usize {\n    let t = S { v: vec![1, 2] };\n    let it = t.it();\n    let o = t;\n    it.count() + o.v.len()\n}\n", Some((10, MOVE_T)), Some((10, MOVE_T))),
+        ("fn mk<'a>(s: &'a String) -> Box<dyn Fn() -> usize + 'a> { Box::new(move || s.len()) }\nfn f() -> usize {\n    let s = String::from(\"xyz\");\n    let g = mk(&s);\n    let n = g();\n    drop(g);\n    drop(s);\n    n\n}\n", None, None),
+        ("fn mk(s: &str) -> Box<dyn Fn() -> usize> { let n = s.len(); Box::new(move || n) }\nfn f() -> usize {\n    let h = mk(&String::from(\"abc\"));\n    h()\n}\n", None, None),
+        ("struct S { v: Vec<i32> }\nimpl S {\n    fn it(&self) -> Box<dyn Iterator<Item = &i32> + '_> { Box::new(self.v.iter()) }\n    fn owned(&self) -> Box<dyn Iterator<Item = i32>> { Box::new(self.v.clone().into_iter()) }\n    fn shown(&self) -> Box<dyn std::fmt::Debug> { Box::new(self.v.len()) }\n}\nfn f() -> usize {\n    let t = S { v: vec![1, 2] };\n    let n = t.it().count();\n    let it = t.owned();\n    let d = t.shown();\n    let o = t;\n    n + it.count() + format!(\"{:?}\", d).len() + o.v.len()\n}\n", None, None),
+    ]);
+}
+
+#[test]
+fn part243_reference_results_to_dyn_parameters() {
+    // (a call's `&` result passed where a parameter is `&dyn Trait` with no lifetime written (rustls'
+    // `emit_server_kx(.., server_key.get_key(), ..) -> Result<Box<dyn ActiveKeyExchange>, Error>`): the object's lifetime
+    // is the reference's, so its borrow reaches the result only where the signature says the reference's does. Not
+    // there (the first three), the borrow ends at the call; where the result names the object's lifetime
+    // (`&(dyn Debug + 'a)` to `Box<dyn Debug + 'a>`) or the reference's, it is returned (E0515). Each at rustc 1.97's
+    // line in both editions)
+    const E0515: &str = "cannot return a reference to a local variable: `s` is dropped when the function returns (E0515)";
+    part118_cases(&[
+        ("trait Sign { fn x(&self) -> u8; }\nstruct Ck { key: Box<dyn Sign> }\nstruct Active<'a> { key: &'a Ck }\nimpl Active<'_> {\n    fn get_key(&self) -> &dyn Sign { &*self.key.key }\n}\nfn emit(k: &dyn Sign, r: &u8) -> Result<Box<dyn std::fmt::Debug>, ()> { Ok(Box::new(k.x() + r)) }\nfn handle(key: Active<'_>) -> Result<Box<dyn std::fmt::Debug + 'static>, ()> {\n    let kx = emit(key.get_key(), &1)?;\n    Ok(kx)\n}\n", None, None),
+        ("use std::fmt::Debug;\nfn emit(x: &dyn Debug) -> Box<dyn Debug> { Box::new(format!(\"{x:?}\")) }\nfn f(s: String) -> Box<dyn Debug + 'static> {\n    let b = emit(s.as_bytes().first().unwrap());\n    b\n}\n", None, None),
+        ("use std::fmt::Debug;\nstruct H<'a>(&'a String);\nimpl H<'_> {\n    fn get(&self) -> &dyn Debug { self.0 }\n}\nfn mk(x: &dyn Debug, _y: &u8) -> Box<dyn Debug> { Box::new(format!(\"{x:?}\")) }\nfn f() -> Box<dyn Debug + 'static> {\n    let s = String::from(\"x\");\n    let h = H(&s);\n    let b = mk(h.get(), &1);\n    drop(s);\n    b\n}\n", None, None),
+        ("use std::fmt::Debug;\nfn id<T: ?Sized>(x: &T) -> &T { x }\nfn f<'a>(_x: &(dyn Debug + 'a)) -> Box<dyn Debug + 'a> { Box::new(1u8) }\nfn g() -> Box<dyn Debug + 'static> {\n    let s = String::from(\"x\");\n    let v: Vec<&str> = vec![s.as_str()];\n    let b = f(id(&v));\n    b\n}\n", Some((8, E0515)), Some((8, E0515))),
+        ("use std::fmt::Debug;\nfn pick(x: &dyn Debug) -> &dyn Debug { x }\nfn g() -> &'static dyn Debug {\n    let s = String::from(\"x\");\n    let b = pick(s.as_bytes().first().unwrap());\n    b\n}\n", Some((6, E0515)), Some((6, E0515))),
+        ("use std::fmt::Debug;\nfn pick<'r>(x: &'r dyn Debug, _y: &u8) -> Box<dyn Debug + 'r> { Box::new(x) }\nfn g() -> Box<dyn Debug + 'static> {\n    let s = String::from(\"x\");\n    let b = pick(s.as_bytes().first().unwrap(), &1);\n    b\n}\n", Some((6, E0515)), Some((6, E0515))),
+    ]);
+}
+
+#[test]
+fn part243_by_value_self_of_a_type_with_lifetimes() {
+    // (a `self` by value of an impl for a type with lifetimes that is no reference (syn's `impl<'a> Cursor<'a>`, Copy):
+    // its result holds what self holds, not a borrow of self, so called through a deref (`cursor.ident()` of a
+    // `StepCursor`) it borrows no local. Only an impl for a reference (`impl<'a, T> IntoIterator for &'a Stack<T>`)
+    // has a result that borrows what self is a borrow of)
+    part118_cases(&[("use std::marker::PhantomData;\nuse std::ops::Deref;\npub struct Cursor<'a> { s: &'a [u8] }\nimpl<'a> Copy for Cursor<'a> {}\nimpl<'a> Clone for Cursor<'a> { fn clone(&self) -> Self { *self } }\nimpl<'a> Cursor<'a> {\n    pub fn ident(self) -> Option<(u8, Cursor<'a>)> { let (&b, rest) = self.s.split_first()?; Some((b, Cursor { s: rest })) }\n}\npub struct StepCursor<'c, 'a> { cursor: Cursor<'c>, _m: PhantomData<fn(Cursor<'c>) -> &'a ()> }\nimpl<'c, 'a> Deref for StepCursor<'c, 'a> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Self::Target { &self.cursor }\n}\nimpl<'c, 'a> Copy for StepCursor<'c, 'a> {}\nimpl<'c, 'a> Clone for StepCursor<'c, 'a> { fn clone(&self) -> Self { *self } }\nfn under<'c, 'a>(cursor: StepCursor<'c, 'a>) -> Option<(u8, Cursor<'c>)> {\n    if let Some((b, rest)) = cursor.ident() {\n        if b == b'_' {\n            return Some((b, rest));\n        }\n    }\n    None\n}\n", None, None)]);
+}

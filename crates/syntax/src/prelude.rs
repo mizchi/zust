@@ -1150,7 +1150,7 @@ const SHADOWABLE: &[&str] = &[
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
-    "Wake", "Utf8Chunks", "Utf8Chunk",
+    "Wake", "Utf8Chunks", "Utf8Chunk", "Scope", "ScopedJoinHandle",
     // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
     "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
     "DLL_EXTENSION", "EXE_SUFFIX", "EXE_EXTENSION",
@@ -3266,6 +3266,24 @@ fn seq_accessor_option(need: &mut crate::fxhash::FxSet<&str>) {
     }
 }
 
+/// Whether `type X = ty;` is at at (t's `type ` there): an alias whose whole value is ty
+fn alias_of(t: &str, at: usize, ty: &str) -> bool {
+    if at > 0 && (t.as_bytes()[at - 1].is_ascii_alphanumeric() || t.as_bytes()[at - 1] == b'_') {
+        return false;
+    }
+    let rest = t[at + 5..].trim_start();
+    let name = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+    let Some(value) = rest[name..].trim_start().strip_prefix('=') else { return false };
+    name > 0 && value.trim_start().strip_prefix(ty).is_some_and(|after| after.trim_start().starts_with(';'))
+}
+
+/// Whether an item's text has a parse whose type is inferred, `.parse()` (`.parse ()` too), or a call of `from_str`
+fn parses_inferred(t: &str) -> bool {
+    // (`contains` first: its search of a short pattern is the fast one, and most items have none)
+    let call_after = |pat: &str| t.contains(pat) && t.match_indices(pat).any(|(i, _)| t[i + pat.len()..].trim_start().starts_with('('));
+    call_after(".parse") || call_after("from_str")
+}
+
 pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache) -> String {
     select_with_in(user_src, user_items, cache, None)
 }
@@ -3364,7 +3382,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if (*n == "bool"
                 && ((a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
                     || bytes[b as usize..].starts_with(b"::from_str")
-                    || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str("))))
+                    || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(parses_inferred)))
                 || *n == "ParseBoolError")
                 && !names.contains(&BOOL_PARSE)
             {
@@ -3375,7 +3393,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // `Vec<char>` in a lexer, a String field, do not bring them)
             let parsed = |parse_text: &mut Option<bool>| (a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
                 || bytes[b as usize..].starts_with(b"::from_str")
-                || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str(")));
+                || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(parses_inferred));
             if (*n == "char" && parsed(&mut parse_text) || *n == "ParseCharError") && !names.contains(&CHAR_PARSE) {
                 names.push(CHAR_PARSE);
             }
@@ -3514,6 +3532,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             !(at > 0 && word(&b[at - 1])) && !b.get(at + 4).is_some_and(word)
         }) {
             need.insert(CHAR_PARSE);
+        }
+    }
+    // (a parse into an alias of char or String, `type Letter = char;`: the alias's item names the type, and the item
+    // that parses names the alias)
+    if (need.contains("parse") || need.contains("from_str")) && !(need.contains(&CHAR_PARSE) && need.contains(&STRING_PARSE)) {
+        for (key, ty, mark) in [("an alias of char", "char", CHAR_PARSE), ("an alias of String", "String", STRING_PARSE)] {
+            if !need.contains(&mark) && sc.any_at_by_part(key, "type ", &|t, at| alias_of(t, at, ty)) {
+                need.insert(mark);
+            }
         }
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on

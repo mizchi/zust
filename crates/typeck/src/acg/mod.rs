@@ -5801,8 +5801,10 @@ impl Cx<'_> {
                     // (as for a plain let: what the bindings may borrow (a `ref` binding, a reference in the value)
                     // lives to the end of the block, the rest is dropped here: `let (n, _) = (c.borrow().len(), 0);`)
                     let before_extension = self.owned.len();
-                    if extends_temps(init) || self.bk_ty(place.ty()).1 {
+                    if extends_temps(init) || self.bk_ty(place.ty()).1 && borrowck::has_refs_with(self.prog, place.ty(), true) {
                         self.extend_temps(t0);
+                    } else if self.bk_ty(place.ty()).1 {
+                        self.extend_temps_but_guards(t0);
                     } else if format!("{pat:?}").contains("Ident(true") {
                         // (a `ref` binding keeps the value it refers to, not the statement's other temporaries:
                         // `let ref x = f(&t());` drops t()'s at the `;`)
@@ -6308,9 +6310,13 @@ impl Cx<'_> {
                     // (rustc drops a let initializer's temporaries at the end of the statement, unless the initializer
                     // extends them (`let r = &f();`, `let p: *const S = &S::new();`). zustc also keeps them when the
                     // bound value may hold a reference, which rustc rejects when it borrows a temporary (E0716) and
-                    // zustc does not see yet. A RefCell guard in `let n = *c.borrow();` must not outlive the let)
-                    if extends_temps(init) || self.bk_ty(ty).1 {
+                    // zustc does not see yet. A RefCell guard in `let n = *c.borrow();` must not outlive the let, nor
+                    // a Mutex guard in `let job = jobs.lock().unwrap().pop();` of `Box<dyn FnOnce() + Send>` jobs
+                    // (extend_temps_but_guards))
+                    if extends_temps(init) || self.bk_ty(ty).1 && borrowck::has_refs_with(self.prog, ty, true) {
                         self.extend_temps(t0);
+                    } else if self.bk_ty(ty).1 {
+                        self.extend_temps_but_guards(t0);
                     } else {
                         self.drop_temps(t0);
                     }
