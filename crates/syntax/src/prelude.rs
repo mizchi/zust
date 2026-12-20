@@ -856,7 +856,13 @@ fn open_range(src: &str) -> bool {
         while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
             k -= 1;
         }
-        k < i && k > 0 && b[k - 1] == b'('
+        // (`(&a..)` / `(*p..)`: a borrowed or a dereferenced start)
+        let mut p = k;
+        while k < i && p > 0 && matches!(b[p - 1], b'&' | b'*') {
+            p -= 1;
+        }
+        // (`((0, "x")..)` / `(v.len()..)` / `(a[1]..)`: a written start that ends in a bracket or a quote)
+        k < i && p > 0 && b[p - 1] == b'(' || k == i && i > 0 && matches!(b[i - 1], b')' | b']' | b'"' | b'\'')
     })
 }
 
@@ -4564,8 +4570,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
     }
-    if need.contains("BTreeMap") && (sc.has(".range(") || sc.has(".range::<")) {
+    if (need.contains("BTreeMap") || need.contains("BTreeSet")) && (sc.has(".range(") || sc.has(".range::<")) {
         need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound"]);
+        if need.contains("BTreeSet") {
+            need.extend(["__bs_find_borrowed", "Borrow", "borrow", "__SetHeapIter"]);
+        }
     }
     if need.contains("rotate_left") || need.contains("rotate_right") {
         need.extend(["rotate_left", "__rev_range", "swap"]);
@@ -4969,7 +4978,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
-        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"].iter().any(|n| need.contains(n)) {
+        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "LinkedList"].iter().any(|n| need.contains(n)) {
             need.insert("copied");
         }
         if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
@@ -5573,17 +5582,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
-        // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`: Add and AddAssign, for a program with a Cow and a `+`)
-        if !cow_add && need.contains("__CowStr") && sc.has("+") {
+        // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`: Add and AddAssign, for a program with a Cow and a `+` or a
+        // `+=` of a string literal or a reference, as a Cow's right-hand side is written. Not for every `+`: a crate's
+        // dependencies name Cow in their signatures)
+        if !cow_add && need.contains("__CowStr") && (sc.has("Cow") || sc.has("_lossy"))
+            && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op))
+        {
             cow_add = true;
             changed = true;
             op_impls.extend(["Add", "AddAssign"]);
             need.extend(["__cow_str_add", "add", "add_assign"]);
         }
-        // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, or of two `&HashSet`s
-        // held in names, `a & b`: for a program with a set and one of the four written as a binary operator)
+        // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`: for a program with a
+        // set and one of the four written with a borrow on the right. Not for any `-`: a crate's dependencies name the
+        // sets in their signatures)
         if !set_ops && (need.contains("HashSet") || need.contains("BTreeSet"))
-            && [" & ", " | ", " - ", " ^ ", "& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op))
+            && ["& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op))
         {
             set_ops = true;
             changed = true;

@@ -5957,12 +5957,21 @@ impl Cx<'_> {
                             .filter(|t| !t.is_unsized()),
                     };
                     // (assert_eq! の展開: 右の値の型は左と同じ)
+                    // (nor a `vec!` of string literals: `assert_eq!(v, vec!["a"])` of a `v: Vec<String>` compares with
+                    // a `Vec<&str>`, by `impl PartialEq<Vec<U>> for Vec<T>`)
+                    let str_lit = |e: &Expr| matches!(strip_paren(e), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Str(_))));
                     let hintable = |e: &Expr| {
                         let e = match e {
                             Expr::Ref(_, x) => strip_paren(x),
                             e => e,
                         };
-                        !matches!(e, Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Str(_))))
+                        let str_items = |body: &Expr| matches!(body, Expr::Array(items) if items.iter().any(str_lit));
+                        let str_vec = matches!(e, Expr::Macro(p, g, _) if p.segs.len() == 1 && p.segs[0].name == "vec"
+                            && match self.macro_args_of(g).and_then(|a| a.first().copied()) {
+                                Some(body) => str_items(body),
+                                None => crate::ast_closure::vec_body_in(g, self.mbase).is_some_and(|body| str_items(&body)),
+                            });
+                        !str_lit(e) && !str_vec
                     };
                     let other = match name.as_str() {
                         "__exr_r" => Some("__exr_l"),

@@ -1925,11 +1925,20 @@ impl<T, U, const N: usize> PartialEq<[U; N]> for [T; N] {
         __exr_seq_eq(self, other)
     }
 }
-// (std's `impl PartialEq<Vec<U>> for VecDeque<T>`, and those of `&[U]`, `&mut [U]`, `[U; N]` and `&[U; N]`: the two
-// halves of the ring against the other's elements in order)
+// (std's `impl PartialEq<Vec<U>> for VecDeque<T>`, and those of `&[U]`, `&mut [U]`, `[U; N]` and `&[U; N]`: the
+// ring's elements in order against the other's)
 fn __exr_dq_seq_eq<T, U>(a: &VecDeque<T>, b: &[U]) -> bool {
-    let (x, y) = a.as_slices();
-    x.len() + y.len() == b.len() && __exr_seq_eq(x, &b[..x.len()]) && __exr_seq_eq(y, &b[x.len()..])
+    if a.len != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len {
+        if unsafe { !(*a.dq_at(i) == b[i]) } {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 impl<T, U> PartialEq<Vec<U>> for VecDeque<T> {
     fn eq(&self, other: &Vec<U>) -> bool {
@@ -23108,8 +23117,12 @@ impl<K, V> BTreeMap<K, V> {
         let end = <R as RangeBounds<Q>>::end_bound(&range);
         match (start, end) {
             (Bound::Excluded(start), Bound::Excluded(end)) => {
-                if __exr_cmp::<&Q>(&start, &end) >= 0 {
-                    panic!("range start and end are equal and excluded or start is greater than end");
+                let c = __exr_cmp::<&Q>(&start, &end);
+                if c == 0 {
+                    panic!("range start and end are equal and excluded in BTreeMap");
+                }
+                if c > 0 {
+                    panic!("range start is greater than range end in BTreeMap");
                 }
             }
             (Bound::Included(start) | Bound::Excluded(start), Bound::Included(end) | Bound::Excluded(end)) => {
@@ -23997,6 +24010,65 @@ impl<T> BTreeSet<T> {
         let (i, _) = self.bs_find(x);
         BTreeSet { v: self.v.split_off(i) }
     }
+    fn __bs_find_borrowed<Q: ?Sized + Ord>(&self, key: &Q) -> (usize, bool) where T: Borrow<Q> {
+        let mut lo = 0;
+        let mut hi = self.v.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let stored: &T = unsafe { &*self.v.ptr.add(mid) };
+            let borrowed: &Q = Borrow::borrow(stored);
+            let c = __exr_cmp::<&Q>(&borrowed, &key);
+            if c == 0 {
+                return (mid, true);
+            } else if c < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, false)
+    }
+    // (the elements within the range, in order, as std's: a slice of the sorted elements)
+    pub fn range<Q: ?Sized + Ord, R: RangeBounds<Q>>(&self, range: R) -> __SetHeapIter<'_, T, false> where T: Borrow<Q> {
+        let start = <R as RangeBounds<Q>>::start_bound(&range);
+        let end = <R as RangeBounds<Q>>::end_bound(&range);
+        match (start, end) {
+            (Bound::Excluded(start), Bound::Excluded(end)) => {
+                let c = __exr_cmp::<&Q>(&start, &end);
+                if c == 0 {
+                    panic!("range start and end are equal and excluded in BTreeSet");
+                }
+                if c > 0 {
+                    panic!("range start is greater than range end in BTreeSet");
+                }
+            }
+            (Bound::Included(start) | Bound::Excluded(start), Bound::Included(end) | Bound::Excluded(end)) => {
+                if __exr_cmp::<&Q>(&start, &end) > 0 {
+                    panic!("range start is greater than range end in BTreeSet");
+                }
+            }
+            _ => {}
+        }
+        let len = self.v.len;
+        let lo = match start {
+            Bound::Included(key) => self.__bs_find_borrowed(key).0,
+            Bound::Excluded(key) => {
+                let (index, found) = self.__bs_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Unbounded => 0,
+        };
+        let hi = match end {
+            Bound::Included(key) => {
+                let (index, found) = self.__bs_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Excluded(key) => self.__bs_find_borrowed(key).0,
+            Bound::Unbounded => len,
+        };
+        let part: &[T] = if lo < hi { unsafe { core::slice::from_raw_parts(self.v.ptr.add(lo), hi - lo) } } else { &[] };
+        __SetHeapIter { inner: part.iter(), borrow: PhantomData }
+    }
 }
 
 impl<T> __FromIter for BTreeSet<T> {
@@ -24351,6 +24423,80 @@ impl<T> VecDeque<T> {
             i += 1;
         }
     }
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
+        let n = self.len;
+        let mut i = 0;
+        while i < n {
+            let mut x = self.pop_front().unwrap();
+            if f(&mut x) {
+                self.push_back(x);
+            } else {
+                drop(x);
+            }
+            i += 1;
+        }
+    }
+    // (the first n elements moved to the back, and the last n to the front, one at a time)
+    pub fn rotate_left(&mut self, n: usize) {
+        if n > self.len {
+            panic!("assertion failed: n <= self.len()");
+        }
+        let mut i = 0;
+        while i < n {
+            let x = self.pop_front().unwrap();
+            self.push_back(x);
+            i += 1;
+        }
+    }
+    pub fn rotate_right(&mut self, n: usize) {
+        if n > self.len {
+            panic!("assertion failed: n <= self.len()");
+        }
+        let mut i = 0;
+        while i < n {
+            let x = self.pop_back().unwrap();
+            self.push_front(x);
+            i += 1;
+        }
+    }
+    pub fn split_off(&mut self, at: usize) -> VecDeque<T> {
+        if at > self.len {
+            panic!("`at` out of bounds");
+        }
+        let mut o = VecDeque::new();
+        while self.len > at {
+            o.push_front(self.pop_back().unwrap());
+        }
+        o
+    }
+    // (the element at i, with the last element, or the first, moved into its place)
+    pub fn swap_remove_back(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
+            return None;
+        }
+        let last = self.len - 1;
+        if i != last {
+            self.swap(i, last);
+        }
+        self.pop_back()
+    }
+    pub fn swap_remove_front(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
+            return None;
+        }
+        if i != 0 {
+            self.swap(i, 0);
+        }
+        self.pop_front()
+    }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, mut f: F) {
+        if n < self.len {
+            self.truncate(n);
+        }
+        while self.len < n {
+            self.push_back(f());
+        }
+    }
 }
 
 // (a clone of its own buffer, each element cloned: a copy of the fields would share the buffer, and both would free it)
@@ -24363,6 +24509,14 @@ impl<T: Clone> VecDeque<T> {
             i += 1;
         }
         d
+    }
+    pub fn resize(&mut self, n: usize, v: T) {
+        if n < self.len {
+            self.truncate(n);
+        }
+        while self.len < n {
+            self.push_back(v.clone());
+        }
     }
 }
 
@@ -24605,6 +24759,27 @@ impl<T> LinkedList<T> {
         while let Some(x) = other.d.pop_front() {
             self.d.push_back(x);
         }
+    }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
+        self.d.extend(it)
+    }
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.d.front_mut()
+    }
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.d.back_mut()
+    }
+    pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+        if at > self.d.len() {
+            panic!("Cannot split off at a nonexistent index");
+        }
+        LinkedList { d: self.d.split_off(at) }
+    }
+}
+
+impl<T: PartialEq> LinkedList<T> {
+    pub fn contains(&self, x: &T) -> bool {
+        self.d.contains(x)
     }
 }
 

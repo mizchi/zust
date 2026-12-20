@@ -2078,11 +2078,37 @@ impl<'p> Solver<'p> {
                     Some(Shape::Ref(_, referent)) => referent,
                     _ => endpoint,
                 };
-                let root = self.find(endpoint);
-                if self.shape[root as usize].is_none() && self.int_lit[root as usize] {
-                    self.unify(endpoint, query);
+                self.unify_endpoint_lits(endpoint, query, 0);
+            }
+        }
+    }
+
+    /// The integer literals of a range's endpoint take the query's types: the endpoint itself (`2..` of a
+    /// `BTreeSet<u16>`), or one in a tuple of it (`(0, "x")..` of a `BTreeMap<(usize, &str), _>`), at the same place in
+    /// the query's tuple. Nothing else of the endpoint is unified, so a mismatch is left to the bound's check
+    fn unify_endpoint_lits(&mut self, endpoint: u32, query: u32, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let root = self.find(endpoint);
+        match self.shape[root as usize] {
+            None if self.int_lit[root as usize] => self.unify(endpoint, query),
+            Some(Shape::Adt(base, start, len)) if self.prog.is_tuple(base) => {
+                let q = self.find(query);
+                let parts: Vec<u32> = match self.shape[q as usize] {
+                    Some(Shape::Adt(qb, qs, ql)) if qb == base && ql == len => (qs..qs + ql).map(|i| self.adt_args[i as usize]).collect(),
+                    Some(Shape::Known(Ty::Struct(sid))) if self.prog.base_of(sid) == base && self.prog.structs[sid as usize].args.len() == len as usize => {
+                        let args = self.prog.structs[sid as usize].args.clone();
+                        args.into_iter().map(|t| self.known(t)).collect()
+                    }
+                    _ => return,
+                };
+                for (i, part) in parts.into_iter().enumerate() {
+                    let e = self.adt_args[start as usize + i];
+                    self.unify_endpoint_lits(e, part, depth + 1);
                 }
             }
+            _ => {}
         }
     }
 

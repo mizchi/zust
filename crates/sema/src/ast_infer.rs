@@ -519,6 +519,9 @@ struct Inf<'p> {
     try_ret_defaults: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
+    /// An integer's `try_into()` in a program with its own `impl TryFrom<..> for X`: the success and error variables,
+    /// and TryFromIntError. The destination selects the error type: X's impl's `Error`, or TryFromIntError
+    int_try_into: Vec<(u32, u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
     /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
     ptr_casts: Vec<(u32, u32)>,
@@ -800,6 +803,7 @@ fn infer_block(
         try_errs: vec![],
         try_ret_defaults: vec![],
         char_try_into: vec![],
+        int_try_into: vec![],
         ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
@@ -999,6 +1003,16 @@ fn infer_block(
                 s.unify(error, known);
             }
         }
+    }
+    for (dst, error, int_error) in std::mem::take(&mut s.int_try_into) {
+        let own = match s.resolve(dst) {
+            Some(t @ Ty::Struct(sid)) if s.prog.struct_item.get(s.prog.base_of(sid) as usize).is_some_and(|&i| i < s.prog.prelude_from) => {
+                s.prog.assoc_of(t, "Error")
+            }
+            _ => None,
+        };
+        let known = s.known(own.unwrap_or(Ty::Struct(int_error)));
+        s.unify(error, known);
     }
     s.finish_try_errs();
     s.finish_gen_fns();
@@ -9266,6 +9280,33 @@ impl Inf<'_> {
                     }
                     return self.known(Ty::Unit);
                 }
+                // (a set's, a deque's or a map's element known, and the argument's items a literal's type still:
+                // `s.extend([2, 3])` on a `HashSet<u64>` are u64s, and `m.extend(vec![(1, 2)])` on a `BTreeMap<u8, u16>`
+                // `(u8, u16)`s, by `I: IntoIterator<Item = T>`. The call is then the method's, as any other)
+                if matches!(bn.as_str(), "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList" | "HashMap" | "BTreeMap")
+                    && self.prog.struct_item.get(self.prog.base_of(b) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                {
+                    let root = self.find(rv);
+                    let args: Vec<u32> = match self.shape[root as usize] {
+                        Some(Shape::Adt(_, st, l)) => self.adt_vars_of(st, l),
+                        Some(Shape::Known(Ty::Struct(s))) => {
+                            let a = self.prog.structs[s as usize].args.clone();
+                            a.into_iter().map(|t| self.known(t)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let elem = if bn.ends_with("Map") {
+                        match (args.first().and_then(|&k| self.resolve(k)), args.get(1).and_then(|&v| self.resolve(v))) {
+                            (Some(k), Some(v)) => self.prog.instantiate(self.prog.tuple_base(2), vec![k, v]).ok().map(|t| self.known(Ty::Struct(t))),
+                            _ => None,
+                        }
+                    } else {
+                        args.first().copied().filter(|&ev| self.resolve(ev).is_some())
+                    };
+                    if let Some(ev) = elem {
+                        self.extend_literal_items(avs[0], ev);
+                    }
+                }
             }
         }
         if callee.is_none() {
@@ -10173,6 +10214,18 @@ impl Inf<'_> {
             "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {
                     let t = self.var();
+                    // (into a type of the program's with its own `impl TryFrom<u32> for Even`: that impl's error, once
+                    // the target is known, `let e: Result<Even, _> = 8u32.try_into()`)
+                    let prog = self.prog;
+                    let own_impl = prog.sigs.iter().enumerate().any(|(id, sig)| {
+                        sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == Some("TryFrom"))
+                            && prog.item_of.get(id).copied().flatten().is_some_and(|i| i < prog.prelude_from)
+                    });
+                    if own_impl {
+                        let e = self.var();
+                        self.int_try_into.push((t, e, eb));
+                        return self.adt(rb, vec![t, e]);
+                    }
                     let e = self.known(Ty::Struct(eb));
                     self.adt(rb, vec![t, e])
                 }

@@ -11569,6 +11569,13 @@ impl Cx<'_> {
         if self.user_code && matches!(sig.self_ty, Some(Ty::Struct(_))) && let Some(e) = self.unmet_key_bound(id, &sig, &args) {
             return err(span, e);
         }
+        // (a BTreeMap's or a BTreeSet's `range` of a range of another type than the key borrows as: E0277, `R:
+        // RangeBounds<K>` as rustc's inference takes Q from the key)
+        if self.user_code && self.prog.names[id as usize].rsplit(':').next() == Some("range") && let Some(e) = self.unmet_range_borrow(&sig, &args) {
+            // (at the range, as rustc's)
+            let at = expressions.and_then(|(es, skip, _)| 1usize.checked_sub(skip).and_then(|i| es.get(i)).map(|&e| expr_start(e)));
+            return Err(self.at(at.unwrap_or(SP), e));
+        }
         // (std's Iterator::max / min / cmp of an item, and its collect into a set, a map or a heap of a key, that surely
         // lacks Ord / Eq / Hash: unmet_item_bound)
         if self.user_code && sig.trait_of.as_deref() == Some("Iterator")
