@@ -3502,27 +3502,31 @@ impl Cx<'_> {
                 // (`&mut` for a `&mut self` method of the slice: `v[1..].first_mut()`, `v.get_mut(a..b)` as `v[..].get_mut(a..b)`)
                 // (not when a trait the program implements for the slice has a `&self` method of the name, which the
                 // shared autoref reaches before the `&mut` one: `s[1..].first_mut()` with `impl Shared for [u8]`)
-                let shared_trait = || {
+                // (whether the slice's method of the name from a trait the program implements takes `&mut self`)
+                let trait_receiver = || {
                     let st = match self.peek(recv).map(|t| self.strip_refs(t)) {
                         Some(Ty::Slice(e)) | Some(Ty::Array(e, _)) => Ty::Slice(e),
-                        _ => return false,
+                        _ => return None,
                     };
                     let prog = self.prog;
-                    let Some(id) = prog.prim_self_method(st, method) else { return false };
+                    let id = prog.prim_self_method(st, method)?;
                     let sig = &prog.sigs[id as usize];
-                    if !matches!(sig.params.first(), Some(Ty::Ref(false, _))) {
-                        return false;
-                    }
+                    let Some(Ty::Ref(m, _)) = sig.params.first() else { return None };
                     // The name lookup can return a blanket method before checking its
-                    // impl. It only wins the shared autoref if the slice implements it.
+                    // impl. It only takes the autoref if the slice implements it.
                     if matches!(sig.self_ty, Some(Ty::Param(_))) || prog.blanket_method(method) == Some(id) {
-                        return sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
-                            .and_then(|name| prog.tdb.select_by_self(prog, st, name.split('<').next()?.trim()))
-                            .is_some();
+                        sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                            .and_then(|name| prog.tdb.select_by_self(prog, st, name.split('<').next()?.trim()))?;
                     }
-                    true
+                    Some((*m, st))
                 };
-                let m = crate::program::Program::slice_mut_self(method) && !shared_trait();
+                // (and `&mut` for a trait's `&mut self` method of a name `[T]` has no method of: combine's
+                // `self[..].parse_first(input, state)` of `impl<P> ChoiceParser for [P]`)
+                let m = match trait_receiver() {
+                    Some((false, _)) => false,
+                    Some((true, st)) if !crate::program::Program::std_inherent(st, method) => true,
+                    _ => crate::program::Program::slice_mut_self(method),
+                };
                 let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(strip_paren(recv).clone()))), method.clone(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 let ne = self.keep_expr(ne);
                 return self.method_call(ne, expected);
@@ -8872,6 +8876,13 @@ impl Cx<'_> {
             let inherent_first = crate::program::Program::std_inherent(st, method) && mutable == crate::program::Program::mut_self_inherent(st, method);
             // (not one that takes the receiver by reference, `impl Read for &[u8]`'s `read(&mut self)`, when a trait's
             // default method for `&[T]` takes it as it is: object's `ReadRef::read(self)`, an earlier probe step)
+            // (nor when `impl Tr for [T]` has it with the receiver's own reference, `&self` at a `&[T]`: rustc's probe
+            // takes that one at the by-value step, before the autoref that reaches `impl Tr for &[T]`'s `&self`.
+            // combine's `(**self).from_utf8()` in `impl StrLike for &[u8]` is the slice's, not a recursion)
+            let slice_first = || self.prog.prim_self_method(st, method).is_some_and(|id| {
+                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(m, Ty::Slice(_))) if *m == mutable)
+                    && self.prog.sigs[id as usize].has_self && self.self_fits(id, st)
+            });
             let own = self.prog.index.get(&f).copied().filter(|_| !inherent_first).filter(|&id| {
                 !mutable || !self.prog.overloads.contains_key(&f)
                     && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(true, Ty::Slice(_))) | Ty::Ref(true, Ty::Slice(_))))
@@ -8889,12 +8900,29 @@ impl Cx<'_> {
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(d, Some((v, vt)), &args, tf, expected, SP).map(Some);
             }
-            if let Some(id) = own {
+            if let Some(id) = own.filter(|&id| !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))) || !slice_first()) {
                 let a0 = match self.prog.sigs[id as usize].params.first() {
                     Some(Ty::Ref(m, Ty::Ref(..))) => Expr::Ref(*m, Box::new(recv.clone())),
                     _ => recv.clone(),
                 };
                 let mut args = vec![a0];
+                args.extend(margs.iter().cloned());
+                let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
+                return self.expr(&c, expected).map(Some);
+            }
+        }
+        // (and its `&self` / `&mut self` at a receiver of that reference to the slice, `(&s).m()` of `s: &[T]`: the
+        // method's own receiver type, which rustc's probe takes at the by-value step)
+        if let Ty::Ref(outer, slice_ref @ Ty::Ref(inner, Ty::Slice(_))) = t
+            && self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method)
+        {
+            let f = format!("__slice::__ref_{method}");
+            if let Some(&id) = self.prog.index.get(&f)
+                && !self.prog.overloads.contains_key(&f)
+                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(o, Ty::Ref(i, Ty::Slice(_)))) if *o == outer && *i == *inner)
+                && self.self_fits(id, *slice_ref)
+            {
+                let mut args = vec![recv.clone()];
                 args.extend(margs.iter().cloned());
                 let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
                 return self.expr(&c, expected).map(Some);
@@ -9259,7 +9287,11 @@ impl Cx<'_> {
             if !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))) {
                 return Ok(None);
             }
-            let recv = if t == Ty::Str && self.is_string_deref(recv) {
+            // (and any other deref to an unsized place, the method borrows it: combine's `(**self).from_utf8()` of
+            // `impl StrLike for Vec<u8>`, `**self` the `[u8]` the Vec derefs to, and of `impl StrLike for &[u8]`)
+            let deref_place = || matches!(t, Ty::Str | Ty::Slice(_)) && matches!(strip_paren(recv), Expr::Unary(op, inner, _)
+                if op == "*" && !matches!(self.peek(inner), None | Some(Ty::Ptr(..))));
+            let recv = if t == Ty::Str && self.is_string_deref(recv) || deref_place() {
                 let mutable = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
                 self.keep_expr(Expr::Ref(mutable, Box::new(recv.clone())))
             } else {

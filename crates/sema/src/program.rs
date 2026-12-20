@@ -28044,7 +28044,16 @@ impl Program {
     }
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
-        let resolved = self.fn_by_p_inner(p, self_sid);
+        // (not a program's trait method for str of the name of one of str's own functions, combine's `impl StrLike for
+        // str { fn from_utf8(&self) .. }` beside `str::from_utf8(self)`: str's inherent fn, and the `std::str` module's,
+        // come before a trait's (below, as `core::str::from_utf8`))
+        let str_function = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            matches!(p.segs.as_slice(), [ty, f] if ty.name == "str" && !ty.args && !p.global
+                && matches!(f.name.as_str(), "from_utf8" | "from_utf8_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut"))
+                && (sig.trait_of.is_some() || sig.impl_trait.is_some())
+        };
+        let resolved = self.fn_by_p_inner(p, self_sid).filter(|&id| !str_function(id));
         if resolved.is_none() && self.std_os_string_alias
             && let [prefix @ .., owner, method] = p.segs.as_slice()
             && owner.name == "OsString" && method.name == "from_vec" && !owner.args && !method.args
