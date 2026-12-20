@@ -2107,6 +2107,16 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
     }
 
     #[test]
+    fn a_parenthesized_type_after_a_reference_is_renamed() {
+        // (pin-project's `&'pin (Field)`: the `'pin (` is a reference's, not a call's)
+        let src = "mod pp { pub struct W { pub id: u32 } pub struct R<'a> { pub w: &'a (W), pub v: &'a mut (W), pub x: &(W), pub y: (W, u8) } }\n";
+        let out = flatten_modules_in(src, &["pp".to_string()]).unwrap();
+        for want in ["w: &'a (pp__W)", "v: &'a mut (pp__W)", "x: &(pp__W)", "y: (pp__W, u8)"] {
+            assert!(out.contains(want), "missing `{want}`: {out}");
+        }
+    }
+
+    #[test]
     fn nested_crate_items_keep_their_names_without_outer_docs() {
         let documented = "struct dep__S; #[doc = \"API\"] impl dep__S { #[doc = \"entry\"] fn run<T>(arg: T) { fn helper() {} helper(); } }";
         let interface = "struct dep__S; impl dep__S { fn run<T>(arg: T) { fn helper() {} helper(); } }";
@@ -12255,6 +12265,19 @@ fn type_place_before(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
             if sym(j, b';') || sym(j, b'{') || sym(j, b'}') || sym(j, b'=') || sym(j, b'(') {
                 return false;
             }
+        }
+    }
+    // (a parenthesized type after a reference, `&'a (T)` (pin-project's projections): its `'a (` is no call)
+    if sym(p, b'(') && p >= 1 {
+        let mut r = p - 1;
+        if id(r, b"mut") && r >= 1 {
+            r -= 1;
+        }
+        if lt(r) && r >= 1 {
+            r -= 1;
+        }
+        if sym(r, b'&') && r >= 1 && after(r - 1) {
+            return true;
         }
     }
     // (`&T`, `&mut T`, `&'a T`, `&'a mut T`)
