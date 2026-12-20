@@ -1010,9 +1010,33 @@ impl Cx<'_> {
             };
             let rm = format!("__ref_{m}");
             if !m.is_empty() && self.prog.method(*sid, &rm).is_some() {
+                let (sid, lt) = (*sid, self.peek(left));
                 let ne = mcall(paren(left), &rm, vec![right.clone()]);
                 let ne = self.keep_expr(ne);
-                return self.expr(ne, expected);
+                let r = self.expr(ne, expected);
+                // (E0369 at the operator where a std impl's bound fails: `&a | &b` of `BTreeSet<f64>`, whose
+                // `impl BitOr for &BTreeSet<T>` needs `T: Ord`; the bound's error is reported at the receiver `&a`)
+                if let Err(msg) = &r
+                    && self.user_code
+                    && msg.contains("is not satisfied (for `")
+                    && let Some(lt) = lt
+                    && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&ii| ii >= self.prog.prelude_from)
+                    && super::expr_start(left).line != 0
+                    && msg.starts_with(&self.at(super::expr_start(left), String::new()))
+                {
+                    let show = |t: Ty| crate::traits::hide_default_hasher(&self.prog.tn(t).replace('#', "").replace("__u_", ""));
+                    let (l, r) = (show(lt), self.peek(right).map_or("_".to_string(), show));
+                    let msg = match op {
+                        "+" => format!("cannot add `{r}` to `{l}`"),
+                        "-" => format!("cannot subtract `{r}` from `{l}`"),
+                        "*" => format!("cannot multiply `{l}` by `{r}`"),
+                        "/" => format!("cannot divide `{l}` by `{r}`"),
+                        "%" => format!("cannot calculate the remainder of `{l}` divided by `{r}`"),
+                        _ => format!("no implementation for `{l} {op} {r}`"),
+                    };
+                    return Err(self.at(self.op_pos(e), format!("{msg} (E0369)")));
+                }
+                return r;
             }
             // (`&a == &b` with `impl PartialEq for &X`: that impl's eq, `(&a).eq(&&b)`, not X's fields)
             // (only PartialEq's `eq` for `&X` (another trait's `eq` gets the same name), and both sides `&X`)

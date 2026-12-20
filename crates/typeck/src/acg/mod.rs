@@ -6638,6 +6638,7 @@ impl Cx<'_> {
                 "min" | "max" | "clamp" | "pow" | "abs" | "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_pow" | "wrapping_add"
                     | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "wrapping_pow" | "rem_euclid" | "div_euclid" | "div_ceil"
                     | "next_multiple_of" | "next_power_of_two" | "rotate_left" | "rotate_right" | "swap_bytes" | "reverse_bits"
+                    | "midpoint" | "saturating_div"
             ) {
                 if let Some(t) = self.peek(r).map(|t| self.strip_refs(t)).filter(|t| t.is_int()) {
                     return Some(t);
@@ -6958,6 +6959,8 @@ impl Cx<'_> {
                 if t.is_int() || t.is_float() {
                     return match name.as_str() {
                         "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "leading_ones" | "trailing_ones" => Some(Ty::U32),
+                        "ilog" | "ilog2" | "ilog10" if t.is_int() => Some(Ty::U32),
+                        "midpoint" | "saturating_div" if t.is_int() => Some(t),
                         "unsigned_abs" => Some(crate::ast_infer::unsigned_of(t)),
                         "is_power_of_two" | "is_positive" | "is_negative" | "is_nan" | "is_finite" | "is_infinite" | "is_sign_negative"
                         | "is_sign_positive" => Some(Ty::Bool),
