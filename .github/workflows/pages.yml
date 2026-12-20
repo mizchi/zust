@@ -3,6 +3,7 @@ name: Pages
 # The site on GitHub Pages (served from the gh-pages branch):
 #   /            site/index.html, an introduction to zust; its latest numbers are from /benchmarks/' data
 #   /dashboard/  site/dashboard/, the development retrospective; its data comes from scripts/retro/extract.py
+#                (its std API coverage section reads site/dashboard/stdapi.json, written by scripts/stdapi and committed)
 #   /crates/     site/crates/, which crates zustc builds; its data is cratebench/survey/results.json and history.tsv,
 #                which the Crate survey workflow commits
 #   /compare/    site/compare/, zust against rustc, blaze and forge; its data is committed in site/compare/data/
