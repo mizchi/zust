@@ -3378,6 +3378,13 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         if toks[k].0 == 1 && (t == b";" || t == b"{" || t == b"}") {
             return false;
         }
+        // (a raw name, `mod r#struct {` (const-serialize): a name, not the keyword it spells; stepped over with its `r#`)
+        if toks[k].0 == 0 && k >= 2 && toks[k - 1].0 == 1 && b[toks[k - 1].1] == b'#' && toks[k - 1].2 == toks[k].1
+            && toks[k - 2].0 == 0 && tk(k - 2) == b"r" && toks[k - 2].2 == toks[k - 1].1
+        {
+            k -= 2;
+            continue;
+        }
         // (`extern "C" { .. }`: foreign items. `extern "C" fn f() {` meets `fn` first, going back)
         // (an `impl` that starts an item: not `impl Trait` in a type, `fn f() -> impl Display { m!() * 3 }`)
         let impl_head = || k == 0 || (toks[k - 1].0 == 1 && matches!(tk(k - 1), b";" | b"{" | b"}" | b"]")) || (toks[k - 1].0 == 0 && matches!(tk(k - 1), b"unsafe" | b"default"));
