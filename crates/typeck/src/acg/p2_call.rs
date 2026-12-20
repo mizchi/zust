@@ -2956,8 +2956,11 @@ impl Cx<'_> {
         // (a slice's or str's method through a Box, Rc or Arc of a struct that derefs to it, `r.split_at(1)` of an `r:
         // &Arc<ZeroizeBoxSlice>` with `Deref<Target = [u8]>` (aws-lc-rs's hkdf): the struct's place, `(**r).split_at(1)`,
         // as rustc's autoderef reaches the slice through both. Not a method of the pointer's own or of the struct's, nor
-        // a `&mut self` one through an Rc or an Arc, which has no DerefMut)
+        // a `&mut self` one through an Rc or an Arc, which has no DerefMut. Nor those the autoderef of the method call
+        // lowers itself, with the loan of the receiver the result holds: `len`, `is_empty`, `as_ptr` and a str's
+        // `as_bytes`)
         if self.explicit_trait.is_none()
+            && !matches!(method.as_str(), "len" | "is_empty" | "as_ptr" | "as_bytes")
             && let Some(ty) = self.peek(recv)
             && let pointer = self.strip_refs(ty)
             && let Some(inner @ Ty::Struct(sid)) = match pointer {
@@ -2966,6 +2969,9 @@ impl Cx<'_> {
                 _ => None,
             }
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            // (an impl of Deref: not an inherent `fn deref(&self) -> &str`, which no autoderef takes)
+            && self.prog.method(sid, "deref").is_some_and(|d| self.prog.sigs[d as usize].impl_trait.as_deref()
+                .is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("Deref")))
             && self.prog.prim_method(pointer, method).is_none()
             && !matches!(pointer, Ty::Struct(rc) if self.prog.self_method(rc, method).is_some() || self.prog.self_default_method(rc, method).is_some())
             && self.prog.self_method(sid, method).is_none()
