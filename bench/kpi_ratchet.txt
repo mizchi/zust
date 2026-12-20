@@ -23,8 +23,8 @@ rw derive no-op	9.318	2	f70ba546
 rw derive edit-app	8464.65	0.5	b4defb5d
 rw derive edit-type	2125.079	0.5	c15b2075
 rw async no-op	17.983	2	f70ba546
-rw async edit-app	4001.008	0.5	f70ba546
-rw async edit-type	1896.708	0.5	f70ba546
+rw async edit-app	3972.191	0.5	a6928188
+rw async edit-type	1869.313	0.5	a6928188
 rw service no-op	32.025	2	f70ba546
 rw service edit-app	6860.68	0.5	f70ba546
 rw service edit-type	2669.663	0.5	f70ba546
