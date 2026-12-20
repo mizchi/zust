@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797745545658,
+  "lastUpdate": 1797745555697,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -344668,6 +344668,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 368.695,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ec4f03e39902b329c1b043318617c99fc24bd9e6",
+          "message": "Lay out Option with its payload's niche, as rustc does (#2284) (#2300)\n\n* Lay out Option with its payload's niche, as rustc does (#2284)\n\nAn Option whose payload has bit patterns no value takes stores None in\none of them, and Some as the payload alone: the niche of a fieldless\nenum's discriminant or an enum's tag, a bool, a char, and such a scalar\nin a struct's field or an array's element (none through a union, a\npacked struct or the std cells, as UnsafeCell hides it). None takes the\nvalue rustc 1.97's Niche::reserve picks: the one nearer zero as a signed\ninteger (usize::MAX past tracing-core's LevelInner, -1 for a char), 2\npast a 0..=1 range. tracing-core 0.1.37's LevelFilter(Option<Level>) is\nthen a usize, and its `transmute(LevelFilter::OFF)` constant builds.\n\n- sema: StructDef::niche (offset, scalar, None's bits); enum_layout\n  takes the payload's niche (niche_range) for the prelude Option, and\n  relayout_instances redoes the outer layouts when a niche changes.\n- acg: load_tag compares the scalar with None's bits; store_tag writes\n  them for None and nothing for Some. The default glue writes None\n  after its zeros (zeros are a Some there), zeroable and the constant\n  patterns' discriminants read the niche, and the select of two tuple\n  constructors leaves such an Option alone.\n- consteval: a static data's None writes the niche; an integer constant\n  that transmutes another constant (tracing-core's OFF_USIZE, read by\n  `static MAX_LEVEL: AtomicUsize = AtomicUsize::new(..)`) is evaluated\n  from the constant's bytes.\n\nPointer niches (Option<&T>, Option<Box<T>>, NonZero) are left for later.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Bound recursive niche lookup and compact its layout metadata\n\n* Use the target width for pointer-sized enum tags\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T14:26:16+09:00",
+          "tree_id": "a28516e39f64c91ed53bd81765fb130746450bfb",
+          "url": "https://github.com/mizchi/zust/commit/ec4f03e39902b329c1b043318617c99fc24bd9e6"
+        },
+        "date": 1797745553940,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 3.244,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 2.649,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.672,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 73.513,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 11.822,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 3.016,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 21.886,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 772.362,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 368.633,
             "unit": "MiB"
           }
         ]
