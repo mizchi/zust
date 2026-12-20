@@ -5392,7 +5392,8 @@ fn expand_joined(
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
-    let mut usage = (module_discovery_marker.is_none() && unused::Usage::enabled(src)).then(unused::Usage::default);
+    let mut usage = (module_discovery_marker.is_none() && !cfg.is_some_and(|c| c.cap_lints) && unused::Usage::enabled(src))
+        .then(unused::Usage::default);
     if usage.is_some() {
         origins.track_macro_usage = true;
         origins.spans = Some(origins.spans.take().unwrap_or_else(|| MacroSpans::new(edition)).with_locations());

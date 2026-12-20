@@ -355,6 +355,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     });
     // The generated wrapper carries the input crate's identity across target directories.
@@ -615,6 +616,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
+            cap_lints: false,
             test: false,
         });
     }
@@ -726,6 +728,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 proc_macro: artifact,
                 proc_macro_key,
                 shared: false,
+                cap_lints: false,
                 test: false,
             });
         }
@@ -769,6 +772,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             proc_macro_key: None,
             // (a registry package's sources do not change: its crate may come from the store shared by projects)
             shared: pk.source.is_some(),
+            // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
+            cap_lints: pk.source.is_some(),
             test: false,
         });
     }
@@ -833,6 +838,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 proc_macro: None,
                 proc_macro_key: None,
                 shared: false,
+                cap_lints: pk.source.is_some(),
                 test: false,
             });
         }
@@ -934,6 +940,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     proc_macro: None,
                     proc_macro_key: None,
                     shared: false,
+                    cap_lints: pk.source.is_some(),
                     test: t.harness,
                 });
                 labels.push((crates.len() - 1, label, t.harness, t.name.clone()));
@@ -1123,6 +1130,9 @@ fn ws_text_in(crates: &[CrateSpec], redact: bool) -> String {
         }
         if c.test {
             e.push_str(" test=true");
+        }
+        if c.cap_lints {
+            e.push_str(" cap-lints=allow");
         }
         // (a dependency under another name: `extern=common=crypto_common`, in its place)
         let deps: Vec<String> = c
