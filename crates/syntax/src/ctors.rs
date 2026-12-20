@@ -250,9 +250,16 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
+        // Before: `(` / `,` / `=` (not `==` etc.)
+        let p = k - 1;
+        // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
+        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>')) {
+            k += 1;
+            continue;
+        }
         // A qualified slice or str method used as a value needs its receiver
         // type even in a binding without an expected fn type.
-        if is_sym(k, b'<') && !skip[k] && (is_sym(k - 1, b'(') || is_sym(k - 1, b',') || is_sym(k - 1, b'='))
+        if is_sym(k, b'<') && !skip[k] && matches!(s[toks[p].1], b'(' | b',' | b'=')
             && k + 5 < toks.len() && (is_sym(k + 1, b'[') || tok(k + 1) == b"str")
         {
             let mut end = k + 2;
@@ -278,13 +285,6 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             }
         }
         if toks[k].0 != 0 || skip[k] {
-            k += 1;
-            continue;
-        }
-        // Before: `(` / `,` / `=` (not `==` etc.)
-        let p = k - 1;
-        // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
-        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>')) {
             k += 1;
             continue;
         }

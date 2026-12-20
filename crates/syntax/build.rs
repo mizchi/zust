@@ -87,6 +87,7 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
     let mut lookup_names = Vec::new();
+    let mut buckets = Vec::new();
     for it in &items {
         let header = match it.kind {
             lexer::ItemKind::ImplMember(h) => Some(&items[h as usize]),
@@ -108,6 +109,10 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
             || name.is_some_and(|name| name.starts_with("__exr_fnptr") || name.starts_with("__exr_fnref"));
         let more_than_name = special_name || header.is_some_and(|item| {
             is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
+        });
+        buckets.push(match name {
+            Some(n) if !more_than_name && n != "size_hint" => prelude_names::name_bucket(n),
+            _ => 0,
         });
         let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
         let kind = match it.kind {
@@ -140,10 +145,10 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
-    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[usize] = &[\n");
+    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[(u16, u16)] = &[\n");
     for (index, item) in items.iter().enumerate() {
         if !matches!(item.kind, lexer::ItemKind::ImplHeader | lexer::ItemKind::TraitHeader) {
-            write!(out, "{index},").unwrap();
+            write!(out, "({index},{}),", buckets[index]).unwrap();
         }
     }
     out.push_str("];\n");

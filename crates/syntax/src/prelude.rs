@@ -2367,7 +2367,7 @@ fn has_env_mutation(source: &str) -> bool {
 #[inline]
 fn has_module_function(source: &str, module: &[u8], function: &[u8]) -> bool {
     let bytes = source.as_bytes();
-    let tokens = crate::lexer::tokenize(bytes);
+    let tokens = crate::lexer::tokenize_shared(bytes);
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, at, end)| &bytes[at..end]);
     let function_at = |i: usize| {
         text(i) == function || (text(i) == b"r" && text(i + 1) == b"#" && text(i + 2) == function
@@ -4891,7 +4891,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.insert("__exr_fs_copy");
     }
-    if sc.has("copy") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
+    if sc.has("copy") && sc.has("io") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
         need.extend(["__exr_io_copy", "Read", "Write", "read", "write_all", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
@@ -5909,8 +5909,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert("div_assign");
             }
         }
-        for &i in PRELUDE_NON_HEADER_INDICES {
-            if chosen[i] {
+        // Most prelude items will never be requested. Test their precomputed
+        // bucket first and keep the exact name check for all potential matches.
+        // Dependencies selected below can make more names live in this pass.
+        let mut buckets = [false; 4096];
+        buckets[0] = true;
+        for n in &need {
+            buckets[crate::prelude_names::name_bucket(n)] = true;
+        }
+        for &(index, bucket) in PRELUDE_NON_HEADER_INDICES {
+            let i = index as usize;
+            if !buckets[bucket as usize] || chosen[i] {
                 continue;
             }
             let (it, name, core_only) = &all[i];
@@ -6020,6 +6029,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         // (make_mut clones the value: codegen calls __exr_clone for it, which the rule before this loop
                         // took only from a `clone` of the program's own)
                         if k == 2 {
+                            buckets[crate::prelude_names::name_bucket("__exr_clone")] = true;
                             need.insert("__exr_clone");
                         }
                     }
@@ -6086,10 +6096,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if need.contains("__exr_seq_eq") && owner(h as usize).is_none_or(|o| need.contains(o)) {
                         chosen[i] = true;
                         changed = true;
-                        need.extend(it.dependencies.iter().copied());
+                        need.extend(it.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                         if !chosen[h as usize] {
                             chosen[h as usize] = true;
-                            need.extend(all[h as usize].0.dependencies.iter().copied());
+                            need.extend(all[h as usize].0.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                         }
                     }
                     continue;
@@ -6201,7 +6211,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let declaration_only = adapter_len_only && !need.contains("size_hint")
                     && (hint_declaration || matches!(it.kind, ItemKind::TraitMember(h)
                         if name.as_deref() == Some("len") && gated_trait(h as usize) == Some("ExactSizeIterator")));
-                need.extend(it.dependencies.iter().copied());
+                need.extend(it.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                 if declaration_only {
                     need.remove("size_hint");
                 }
@@ -6209,7 +6219,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if !chosen[h as usize] {
                         chosen[h as usize] = true;
                         let hit = &all[h as usize].0;
-                        need.extend(hit.dependencies.iter().copied());
+                        need.extend(hit.dependencies.iter().copied().inspect(|n| buckets[crate::prelude_names::name_bucket(n)] = true));
                     }
                 }
             }

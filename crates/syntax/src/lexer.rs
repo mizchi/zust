@@ -96,16 +96,34 @@ fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
     }
 }
 
-/// The bytes an identifier starts with (letters, `_`, and every byte from 0x80 on) and goes on with (those and the
-/// digits), a bit for each byte value: one look instead of the range checks, which the tokenizer asks of every byte
-const IDENT_START: [u64; 4] = [0, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
-const IDENT_CONT: [u64; 4] = [0x03ff_0000_0000_0000, 0x07ff_fffe_87ff_fffe, u64::MAX, u64::MAX];
+// Classify each byte once. A digit continues an identifier but starts a
+// one-byte symbol. Non-ASCII bytes are identifier bytes in either position.
+const IDENT: u8 = 1;
+const DIGIT: u8 = 2;
+const SPACE: u8 = 4;
+const LITERAL: u8 = 3;
+const BYTE_CLASS: [u8; 256] = {
+    let mut classes = [0; 256];
+    let mut i = 0;
+    while i < classes.len() {
+        let c = i as u8;
+        classes[i] = match c {
+            b'b' | b'c' | b'r' => LITERAL,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | 128..=255 => IDENT,
+            b'0'..=b'9' => DIGIT,
+            _ if c.is_ascii_whitespace() => SPACE,
+            _ => 0,
+        };
+        i += 1;
+    }
+    classes
+};
 
 fn is_ident_start(c: u8) -> bool {
-    (IDENT_START[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+    matches!(BYTE_CLASS[c as usize], IDENT | LITERAL)
 }
 fn is_ident_cont(c: u8) -> bool {
-    (IDENT_CONT[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+    matches!(BYTE_CLASS[c as usize], IDENT | DIGIT | LITERAL)
 }
 
 /// The number of `\n` in b (newlines::count: 32 bytes at a time)
@@ -3080,16 +3098,29 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     let mut close = vec![usize::MAX; toks.len()];
     let mut brace_of = vec![usize::MAX; toks.len()];
     let mut st: Vec<usize> = vec![];
+    let mut brace = usize::MAX;
+    let mut enums = Vec::new();
+    let mut uses = Vec::new();
     for k in 0..toks.len() {
-        brace_of[k] = st.iter().rev().find(|&&o| is_sym(o, b'{')).copied().unwrap_or(usize::MAX);
+        brace_of[k] = brace;
         if toks[k].0 != 1 {
+            if is_id(k, b"enum") {
+                enums.push(k);
+            } else if is_id(k, b"use") {
+                uses.push(k);
+            }
             continue;
         }
         match s[toks[k].1] {
-            b'(' | b'[' | b'{' => st.push(k),
+            b'(' | b'[' => st.push(k),
+            b'{' => {
+                brace = k;
+                st.push(k);
+            }
             b')' | b']' | b'}' => {
                 if let Some(o) = st.pop() {
                     close[o] = k;
+                    brace = brace_of[o];
                 }
             }
             _ => {}
@@ -3099,8 +3130,8 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     let mut variants: Vec<(&[u8], &[u8], usize, bool)> = vec![];
     let mut enum_decls = vec![];
     let mut enum_bodies: Vec<(usize, usize)> = vec![];
-    for k in 0..toks.len().saturating_sub(2) {
-        if !(is_id(k, b"enum") && toks[k + 1].0 == 0) {
+    for k in enums {
+        if k + 2 >= toks.len() || toks[k + 1].0 != 0 {
             continue;
         }
         let Some(o) = (k + 2..toks.len()).find(|&q| is_sym(q, b'{') || is_sym(q, b';')).filter(|&q| is_sym(q, b'{')) else { continue };
@@ -3146,8 +3177,8 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     // (and a block's explicit imports, `use B::X;` / `use m::{X, Y as Z};`: (its `{`, the name), which shadow a glob's
     // name in that block and the blocks inside it)
     let mut explicit: Vec<(usize, &[u8])> = vec![];
-    for k in 0..toks.len() {
-        if !is_id(k, b"use") || (k >= 1 && is_sym(k - 1, b'.')) {
+    for k in uses {
+        if k >= 1 && is_sym(k - 1, b'.') {
             continue;
         }
         let o = brace_of[k];
@@ -3534,7 +3565,7 @@ impl Kept {
 }
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
-const TOKENIZED_MIN: usize = 1 << 16;
+const TOKENIZED_MIN: usize = 1 << 13;
 const TOKENIZED_KEEP: usize = 2;
 
 /// The tokens of s: (kind, start, end), kind 0 an identifier, 1 a one-byte symbol, 2 a literal
@@ -3631,10 +3662,22 @@ pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
 fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
     let n = s.len();
     let c = s[i];
-    if c.is_ascii_whitespace() {
+    let class = BYTE_CLASS[c as usize];
+    if class == SPACE {
         i += 1;
-        while i < n && s[i].is_ascii_whitespace() { i += 1; }
+        while i < n && BYTE_CLASS[s[i] as usize] == SPACE { i += 1; }
         return (i, None);
+    }
+    if (class == LITERAL || c == b'"') && let Some(end) = string_lit(s, i) {
+        return (end, Some((2, i, end)));
+    }
+    if matches!(class, IDENT | LITERAL) {
+        let st = i;
+        i += 1;
+        while i < n && is_ident_cont(s[i]) {
+            i += 1;
+        }
+        return (i, Some((0, st, i)));
     }
     if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
         return (newline_from(s, i), None);
@@ -3656,17 +3699,6 @@ fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
             }
         }
         return (i, None);
-    }
-    if let Some(end) = string_lit_at(s, i) {
-        return (end, Some((2, i, end)));
-    }
-    if is_ident_start(c) {
-        let st = i;
-        i += 1;
-        while i < n && is_ident_cont(s[i]) {
-            i += 1;
-        }
-        return (i, Some((0, st, i)));
     }
     if c == b'\'' {
         // 文字リテラル (ライフタイムは識別子の続きとして読む)
@@ -8877,6 +8909,7 @@ fn rename_module_collisions_pass(
     let mut block_of: Vec<usize> = vec![usize::MAX; toks.len()];
     let mut close_at: LMap<usize, usize> = LMap::default();
     let mut open_st: Vec<usize> = vec![];
+    let text = |k: usize| &s[toks[k].1..toks[k].2];
     for (k, b) in block_of.iter_mut().enumerate() {
         *b = open_st.last().copied().unwrap_or(usize::MAX);
         if is_sym(k, b'{') {
@@ -8886,17 +8919,15 @@ fn rename_module_collisions_pass(
                 close_at.insert(o, k);
             }
         }
-    }
-    // cfg lowers `extern crate self as name` to `use self as name`. Each
-    // library has its own extern prelude, even when the same package occurs
-    // at two versions under distinct workspace names.
-    if !crates.is_empty() {
-        let text = |k: usize| &s[toks[k].1..toks[k].2];
-        for k in 0..toks.len().saturating_sub(4) {
-            if toks[k].0 != 0 || text(k) != b"use" || text(k + 1) != b"self" || text(k + 2) != b"as"
-                || toks[k + 3].0 != 0 || text(k + 3) == b"_" || text(k + 4) != b";" { continue; }
+        // cfg lowers `extern crate self as name` to `use self as name`. Each
+        // library has its own extern prelude, even when the same package occurs
+        // at two versions under distinct workspace names.
+        if !crates.is_empty() && is_id(k, b"use") && k + 4 < toks.len()
+            && text(k + 1) == b"self" && text(k + 2) == b"as"
+            && toks[k + 3].0 == 0 && text(k + 3) != b"_" && text(k + 4) == b";"
+        {
             let scope = scope_of(k);
-            if scope != usize::MAX && scope == crate_root(scope) && block_of[k] == mods[scope].1 {
+            if scope != usize::MAX && scope == crate_root(scope) && *b == mods[scope].1 {
                 ext_alias.insert((scope, text(k + 3)), scope);
             }
         }

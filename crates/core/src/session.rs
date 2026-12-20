@@ -271,7 +271,7 @@ fn blank_comments(s: &str) -> String {
     let mut out = b.to_vec();
     let mut i = 0;
     while i < b.len() {
-        if let Some(e) = raw_str_end(b, i) {
+        if b[i] == b'r' && let Some(e) = raw_str_end(b, i) {
             i = e;
             continue;
         }
@@ -643,10 +643,8 @@ fn use_tree_bits(toks: &[&str], k: &mut usize, prefix: &mut Vec<String>, module:
 /// Where the string or char literal at b[i] ends (past it): `"..."`, `b'{'`, `'\n'`; None for anything else (a
 /// lifetime `'a`)
 fn literal_end(b: &[u8], i: usize) -> Option<usize> {
-    if let Some(e) = raw_str_end(b, i) {
-        return Some(e);
-    }
     match b[i] {
+        b'r' => raw_str_end(b, i),
         b'"' => {
             let mut j = i + 1;
             while j < b.len() && b[j] != b'"' {
@@ -27457,13 +27455,16 @@ fn const_err_line(e: String, src: &str, a: &Analysis) -> String {
 
 /// Where the literal or comment at b[i] ends (past it): a string or char literal (literal_end), `//` to the line's
 /// end, `/* .. */` (nested); None for anything else
+#[inline]
 fn literal_or_comment_end(b: &[u8], i: usize) -> Option<usize> {
-    if let Some(e) = literal_end(b, i) {
-        return Some(e);
+    match b[i] {
+        b'"' | b'\'' | b'r' => literal_end(b, i),
+        b'/' => comment_end(b, i),
+        _ => None,
     }
-    if b[i] != b'/' {
-        return None;
-    }
+}
+
+fn comment_end(b: &[u8], i: usize) -> Option<usize> {
     match b.get(i + 1) {
         Some(b'/') => Some(b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p)),
         // (`/* .. /* .. */ .. */` nests)
