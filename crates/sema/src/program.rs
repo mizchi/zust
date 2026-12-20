@@ -12903,7 +12903,9 @@ impl Program {
 
     /// The prelude layout and element type for flattening borrowed sequences.
     pub fn flatten_ref_layout(&self, item: Ty) -> Option<(u32, Ty)> {
-        let Ty::Ref(_, referent) = item else { return None };
+        // (shared references only: an `&mut Vec<T>`'s elements are gone through by its iter_mut, as std's `IntoIterator
+        // for &mut Vec<T>` (flat_into_iter), so that they can be written, `m.values_mut().flatten()`)
+        let Ty::Ref(false, referent) = item else { return None };
         let element = match *referent {
             Ty::Slice(element) | Ty::Array(element, _) => *element,
             Ty::Struct(sid) => {
@@ -21084,7 +21086,19 @@ impl Program {
 
     /// The concrete iterator to store when an adapter flattens an IntoIterator value.
     fn flat_into_iter(&self, source: Ty) -> Option<Ty> {
-        if self.user_traits.contains("IntoIterator") || self.flat_collection_item(source).is_some() {
+        if self.flat_collection_item(source).is_some() {
+            return None;
+        }
+        // (a reference to one of std's collections, an Option or a Result, `opts.iter().flatten()` of a
+        // `Vec<Option<T>>`, `maps.iter().flatten()`, `v.iter_mut().flatten()`: std's `IntoIterator for &C` / `&mut C`,
+        // the iterator `for x in &c` goes through. No program implements IntoIterator for those)
+        if let Ty::Ref(_, Ty::Struct(sid)) = source
+            && self.struct_item.get(self.base_of(*sid) as usize).is_some_and(|&item| item >= self.std_items_from)
+            && self.method(*sid, "next").is_none()
+        {
+            return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| iter != source);
+        }
+        if self.user_traits.contains("IntoIterator") {
             return None;
         }
         // (an array (`[Cow::Borrowed(""), s.into()]`, darling's path_to_string): std's `IntoIterator for [T; N]`, its
@@ -22121,8 +22135,13 @@ impl Program {
             }
             // (`&Vec<T>` / `&mut Vec<T>`: what `for x in &v` iterates, when the collection's own into_iter takes it by
             // value; a collection's into_iter of `&self` is its own)
+            // (a prelude collection's into_iter the program does not call is left out of the prelude: std's takes the
+            // collection by value, as Option's / VecDeque's)
             Ty::Ref(m, Ty::Struct(sid)) => {
-                let by_value = self.method(*sid, "into_iter").is_some_and(|id| !matches!(self.sigs[id as usize].params.first(), Some(Ty::Ref(..))));
+                let by_value = match self.method(*sid, "into_iter") {
+                    Some(id) => !matches!(self.sigs[id as usize].params.first(), Some(Ty::Ref(..))),
+                    None => self.struct_item.get(self.base_of(*sid) as usize).is_some_and(|&item| item >= self.std_items_from),
+                };
                 let own = if !by_value {
                     "into_iter"
                 } else if m {

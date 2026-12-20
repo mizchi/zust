@@ -4681,11 +4681,16 @@ impl Cx<'_> {
         if method == "into_iter" && margs.is_empty() {
             if let Some(Ty::Ref(mt, Ty::Struct(sid))) = self.peek(recv) {
                 let sid = *sid;
-                let by_value = self.prog.method(sid, "into_iter").is_some_and(|id| !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))));
                 // (the `&mut` one only of the prelude's collections: a program's Copy type with `into_iter(self)` beside
                 // `iter_mut(&mut self)` has no `impl IntoIterator for &mut S`, and `(&mut s).into_iter()` is its own
                 // into_iter of a copy, by the method lookup below)
                 let prelude = self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                // (a prelude collection whose own into_iter the program does not call, left out of the prelude: std's
+                // takes it by value, `IntoIterator::into_iter(item)` of the `&Option<T>` a flatten goes through)
+                let by_value = match self.prog.method(sid, "into_iter") {
+                    Some(id) => !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))),
+                    None => prelude && self.prog.method(sid, "next").is_none() && self.prog.method(sid, if mt { "iter_mut" } else { "iter" }).is_some(),
+                };
                 if by_value && (!mt || prelude) {
                     // (`&mut Vec<T>`: its iter_mut, as std's `impl IntoIterator for &mut Vec<T>`)
                     let m = if mt {

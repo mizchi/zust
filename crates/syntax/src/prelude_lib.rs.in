@@ -496,6 +496,10 @@ impl<T> Option<T> {
     pub fn iter(&self) -> OptIter<&T> {
         OptIter { v: self.as_ref() }
     }
+    // (`o.iter_mut()`, and what `for x in &mut o` / `v.iter_mut().flatten()` go through)
+    pub fn iter_mut(&mut self) -> OptIter<&mut T> {
+        OptIter { v: self.as_mut() }
+    }
     pub fn into_iter(self) -> OptIter<T> {
         OptIter { v: self }
     }
@@ -862,6 +866,9 @@ impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> __ResultIter<'_, T> {
         __ResultIter { inner: OptIter { v: self.as_ref().ok() } }
+    }
+    pub fn iter_mut(&mut self) -> OptIter<&mut T> {
+        OptIter { v: self.as_mut().ok() }
     }
     pub fn into_iter(self) -> OptIter<T> {
         OptIter { v: self.ok() }
@@ -7212,6 +7219,17 @@ fn __exr_ilog10<G>(n: u128) -> u32 {
     let mut k = 0;
     while v >= 10 {
         v /= 10;
+        k += 1;
+    }
+    k
+}
+
+// (`n.ilog(b)` of an n of 1 or more and a base of 2 or more: how many times n divides by b)
+fn __exr_ilog<G>(n: u128, b: u128) -> u32 {
+    let mut v = n;
+    let mut k = 0;
+    while v >= b {
+        v /= b;
         k += 1;
     }
     k
@@ -22900,6 +22918,18 @@ impl<T, S> HashSet<T, S> {
         }
         true
     }
+    pub fn is_superset(&self, o: &HashSet<T, S>) -> bool {
+        o.is_subset(self)
+    }
+    pub fn is_disjoint(&self, o: &HashSet<T, S>) -> bool {
+        let mut a = self.m.keys();
+        while let Some(x) = a.next() {
+            if o.m.contains_key(x) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub struct SetIntoIter<T> {
@@ -22933,25 +22963,25 @@ fn __exr_hset_of<T: Clone, S>(it: IntoIter<&T>) -> HashSet<T, S> {
     }
     s
 }
-impl<T: Clone, S> BitAnd<&HashSet<T, S>> for &HashSet<T, S> {
+impl<T: Eq + Hash + Clone, S> BitAnd<&HashSet<T, S>> for &HashSet<T, S> {
     type Output = HashSet<T, S>;
     fn bitand(self, o: &HashSet<T, S>) -> HashSet<T, S> {
         __exr_hset_of(self.intersection(o))
     }
 }
-impl<T: Clone, S> BitOr<&HashSet<T, S>> for &HashSet<T, S> {
+impl<T: Eq + Hash + Clone, S> BitOr<&HashSet<T, S>> for &HashSet<T, S> {
     type Output = HashSet<T, S>;
     fn bitor(self, o: &HashSet<T, S>) -> HashSet<T, S> {
         __exr_hset_of(self.union(o))
     }
 }
-impl<T: Clone, S> Sub<&HashSet<T, S>> for &HashSet<T, S> {
+impl<T: Eq + Hash + Clone, S> Sub<&HashSet<T, S>> for &HashSet<T, S> {
     type Output = HashSet<T, S>;
     fn sub(self, o: &HashSet<T, S>) -> HashSet<T, S> {
         __exr_hset_of(self.difference(o))
     }
 }
-impl<T: Clone, S> BitXor<&HashSet<T, S>> for &HashSet<T, S> {
+impl<T: Eq + Hash + Clone, S> BitXor<&HashSet<T, S>> for &HashSet<T, S> {
     type Output = HashSet<T, S>;
     fn bitxor(self, o: &HashSet<T, S>) -> HashSet<T, S> {
         __exr_hset_of(self.symmetric_difference(o))
@@ -23765,25 +23795,25 @@ fn __exr_bset_of<T: Clone>(it: IntoIter<&T>) -> BTreeSet<T> {
     }
     BTreeSet { v }
 }
-impl<T: Clone> BitAnd<&BTreeSet<T>> for &BTreeSet<T> {
+impl<T: Ord + Clone> BitAnd<&BTreeSet<T>> for &BTreeSet<T> {
     type Output = BTreeSet<T>;
     fn bitand(self, o: &BTreeSet<T>) -> BTreeSet<T> {
         __exr_bset_of(self.intersection(o))
     }
 }
-impl<T: Clone> BitOr<&BTreeSet<T>> for &BTreeSet<T> {
+impl<T: Ord + Clone> BitOr<&BTreeSet<T>> for &BTreeSet<T> {
     type Output = BTreeSet<T>;
     fn bitor(self, o: &BTreeSet<T>) -> BTreeSet<T> {
         __exr_bset_of(self.union(o))
     }
 }
-impl<T: Clone> Sub<&BTreeSet<T>> for &BTreeSet<T> {
+impl<T: Ord + Clone> Sub<&BTreeSet<T>> for &BTreeSet<T> {
     type Output = BTreeSet<T>;
     fn sub(self, o: &BTreeSet<T>) -> BTreeSet<T> {
         __exr_bset_of(self.difference(o))
     }
 }
-impl<T: Clone> BitXor<&BTreeSet<T>> for &BTreeSet<T> {
+impl<T: Ord + Clone> BitXor<&BTreeSet<T>> for &BTreeSet<T> {
     type Output = BTreeSet<T>;
     fn bitxor(self, o: &BTreeSet<T>) -> BTreeSet<T> {
         __exr_bset_of(self.symmetric_difference(o))
@@ -24446,6 +24476,16 @@ impl<T> VecDeque<T> {
         if n > self.len {
             panic!("assertion failed: n <= self.len()");
         }
+        // (in the shorter direction, as std's: `O(min(n, len - n))` moves)
+        if n <= self.len - n { self.__rotate_front_to_back(n) } else { self.__rotate_back_to_front(self.len - n) }
+    }
+    pub fn rotate_right(&mut self, n: usize) {
+        if n > self.len {
+            panic!("assertion failed: n <= self.len()");
+        }
+        if n <= self.len - n { self.__rotate_back_to_front(n) } else { self.__rotate_front_to_back(self.len - n) }
+    }
+    fn __rotate_front_to_back(&mut self, n: usize) {
         let mut i = 0;
         while i < n {
             let x = self.pop_front().unwrap();
@@ -24453,10 +24493,7 @@ impl<T> VecDeque<T> {
             i += 1;
         }
     }
-    pub fn rotate_right(&mut self, n: usize) {
-        if n > self.len {
-            panic!("assertion failed: n <= self.len()");
-        }
+    fn __rotate_back_to_front(&mut self, n: usize) {
         let mut i = 0;
         while i < n {
             let x = self.pop_back().unwrap();

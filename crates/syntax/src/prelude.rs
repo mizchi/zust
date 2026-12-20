@@ -2733,6 +2733,38 @@ impl<'a> PreludeScan<'a> {
         after.contains(&src[z..], p).unwrap_or_else(|| found(&src[z..]))
     }
 
+    /// Whether the program's own text (as has_own reads it) has one of `ops` between two operands written without
+    /// spaces, `a|b`, `x-1`: a word character, `)` or `]` before it, and a word character, `(` or `&` after it (not a
+    /// doubled one, `&&`, `||`). Not in a line comment or a string that starts on the same line: `// pseudo-random`,
+    /// `"utf-8"`. Not inlined: select_with_in calls it for few programs, and its loops inlined there cost every program
+    /// some instructions
+    #[inline(never)]
+    fn has_own_unspaced_op(&mut self, ops: &[u8]) -> bool {
+        let src = self.src.as_bytes();
+        let ranges = match &self.part {
+            Some(part) => [(0, part.a), (part.z, src.len())],
+            None => [(0, src.len()), (0, 0)],
+        };
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        // (the text of the line before `i`: a `//` in it, or an odd count of the quotes not escaped)
+        let in_comment_or_string = |i: usize| {
+            let line = &src[memchr::memrchr(b'\n', &src[..i]).map_or(0, |n| n + 1)..i];
+            memchr::memmem::find(line, b"//").is_some()
+                || line.iter().enumerate().filter(|&(k, &b)| b == b'"' && (k == 0 || line[k - 1] != b'\\')).count() % 2 == 1
+        };
+        ranges.iter().any(|&(lo, hi)| {
+            ops.iter().any(|&op| {
+                memchr::memchr_iter(op, &src[lo..hi]).any(|k| {
+                    let i = lo + k;
+                    i > 0 && i + 1 < src.len() && {
+                        let (before, after) = (src[i - 1], src[i + 1]);
+                        before != op && after != op && (word(before) || before == b')' || before == b']') && (word(after) || after == b'(' || after == b'&')
+                    } && !in_comment_or_string(i)
+                })
+            })
+        })
+    }
+
     /// Whether the source is one has_text indexes (any_text_match then finds its matches as fast as `any` reads it)
     fn large(&self) -> bool {
         self.src.len() >= 1 << 14
@@ -4349,6 +4381,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("flat_map") || need.contains("flatten") {
         need.extend(["__flat_prep", "__flat_next", "__Flat", "reverse", "pop", "take"]);
+        // (references to collections, Options and Results are gone through by their iter / iter_mut, as std's
+        // `IntoIterator for &C`: `m.values().flatten()` of `Option` values names neither)
+        need.insert("iter");
+        if sc.has("values_mut") {
+            need.insert("iter_mut");
+        }
     }
     // A flattened array is traversed by its owning iterator.
     if (need.contains("flat_map") || need.contains("flatten")) && !need.contains("__ArrayIntoIter") {
@@ -4595,7 +4633,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
     }
     if need.contains("rotate_left") || need.contains("rotate_right") {
-        need.extend(["rotate_left", "__rev_range", "swap"]);
+        need.extend(["rotate_left", "__rev_range", "swap", "__rotate_front_to_back", "__rotate_back_to_front"]);
     }
     if sc.has(".or_default()") {
         need.extend(["or_default", "__exr_default"]);
@@ -4896,6 +4934,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (it divides a u128, so the 128-bit division with it, also for a u32 receiver)
     if sc.has("ilog10") {
         need.extend(["__exr_ilog10", "__exr_udiv128"]);
+    }
+    // (`n.ilog(b)` / `n.checked_ilog(b)`: the same in any base)
+    if sc.has("ilog(") || sc.has("ilog (") {
+        need.extend(["__exr_ilog", "__exr_udiv128"]);
     }
     let isqrt = sc.has("isqrt");
     if isqrt {
@@ -5616,18 +5658,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, and of two references,
         // `a | b` with `a: &HashSet<T>`: for a program whose own text names a set (an alias's name too, `FxHashSet`) and
-        // has one of the four between two operands, as the operands' types are not known from the text. A crate's
-        // dependencies' text (serde's names the sets and has these operators) opens it only by one with a borrow on the
-        // right, as a generic body there may take a set's)
+        // has one of the four between two operands, spaced or not (`a|b`), as the operands' types are not known from
+        // the text. A crate's dependencies' text (serde's names the sets and has these operators) opens it only by one
+        // with a borrow on the right, as a generic body there may take a set's)
         if !set_ops && (need.contains("HashSet") || need.contains("BTreeSet"))
             && (((sc.has_own("HashSet") || sc.has_own("BTreeSet"))
-                && [" & ", " | ", " - ", " ^ ", "& &", "| &", "- &", "^ &"].iter().any(|op| sc.has_own(op)))
+                && ([" & ", " | ", " - ", " ^ ", "& &", "| &", "- &", "^ &"].iter().any(|op| sc.has_own(op))
+                    || sc.has_own_unspaced_op(b"&|-^")))
                 || ["& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op)))
         {
             set_ops = true;
             changed = true;
             op_impls.extend(["BitAnd", "BitOr", "Sub", "BitXor"]);
-            need.extend(["__set_ops", "bitand", "bitor", "sub", "bitxor"]);
+            // (with std's bounds on the keys: Eq and Hash of a HashSet's, Ord of a BTreeSet's)
+            need.extend(["__set_ops", "bitand", "bitor", "sub", "bitxor", "Eq", "Hash", "Ord"]);
         }
         if !wrap_bits && need.contains("Wrapping") {
             wrap_bits = true;
