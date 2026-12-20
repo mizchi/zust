@@ -26,8 +26,23 @@ fn standalone_check_revalidates_bodies_signatures_and_options() {
     fs::write(dir.join("a.rs"), ok).unwrap();
     assert!(cli(&dir, &["check", "--no-cache", "a.rs"]).status.success());
     assert!(!dir.join("cache").exists());
+    assert!(cli(&dir, &["check", "a.rs"]).status.success());
+    let entry = fs::read_dir(dir.join("cache/zust/check"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::File::open(&entry)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(cli(&dir, &["check", "a.rs"]).status.success());
+    assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    fs::write(&entry, b"bad header").unwrap();
+    assert!(cli(&dir, &["check", "a.rs"]).status.success());
+    assert!(fs::metadata(&entry).unwrap().len() > 10);
     for src in [
-        ok.to_string(),
         ok.to_string(),
         ok.replace("42", "false"),
         ok.replace("-> u32", "-> i32"),
@@ -41,7 +56,6 @@ fn standalone_check_revalidates_bodies_signatures_and_options() {
             assert_eq!(fresh.stderr, cached.stderr, "{src}");
         }
     }
-    assert!(fs::read_dir(dir.join("cache/zust/check")).unwrap().next().is_some());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -55,7 +69,14 @@ fn large_file_decimal_edits_match_full_preparation() {
         let fresh = cli(&dir, &["a.rs", "-o", "b", "--no-cache"]);
         assert_eq!(fresh.status, cached.status, "{value}");
         assert_eq!(fresh.stderr, cached.stderr, "{value}");
+        if value == "9" {
+            fs::copy(dir.join("a.front"), dir.join("first.front")).unwrap();
+        }
         if value == "11" {
+            assert_eq!(
+                fs::read(dir.join("first.front")).unwrap(),
+                fs::read(dir.join("a.front")).unwrap()
+            );
             fs::write(dir.join("a.front"), b"truncated").unwrap();
         }
     }
@@ -86,6 +107,14 @@ fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     build("ok", 1, true);
     fs::write(dir.join("out/app.messages"), "bad").unwrap();
     build("other", 1, false);
+    build("updated", 1, true);
+    // An intact record for the wrong object must never authorize an update.
+    let obj = dir.join("out/app.o");
+    let mut data = fs::read(&obj).unwrap();
+    data.push(0);
+    fs::write(obj, data).unwrap();
+    build("recompiled", 1, false);
+    build("updated again", 1, true);
     fs::write(dir.join("dep.rs"), "pub const N: u32 = 2;").unwrap();
     build("new", 2, false);
     build(&"a".repeat(57), 2, false);

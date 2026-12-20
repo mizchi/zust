@@ -12,7 +12,7 @@ mod check_cache;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..]"
+        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..] [--no-cache]"
     );
     std::process::exit(2)
 }
@@ -202,7 +202,7 @@ fn main() {
         }
         let diags = s.check(&src);
         if let Some(path) = cache.filter(|_| diags.is_empty()) {
-            let _ = s.save_cache(&path);
+            let _ = s.finish_standalone_check(&path);
         }
         let root_text = std::cell::OnceCell::new();
         for d in &diags {

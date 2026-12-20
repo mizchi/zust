@@ -1550,6 +1550,16 @@ impl Session {
         }
     }
 
+    /// Finish a standalone check. Keep an unchanged cache in place. The
+    /// command exits here, so it never needs copies of the on-disk entries
+    /// transferred to the in-memory cache for a subsequent build.
+    pub fn finish_standalone_check(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if self.fresh.is_empty() {
+            return Ok(0);
+        }
+        self.save_cache_keep(path)
+    }
+
     /// 今回使ったエントリだけを書く
     pub fn save_cache(&mut self, path: &std::path::Path) -> Result<usize, String> {
         // (今回使ったものはディスクの上の古い表にしかなくてもメモリに移す: 書いたファイルを開き直さないので)
