@@ -6425,10 +6425,12 @@ impl Cx<'_> {
         }
         // (E0507: a method that takes `self` by value, found on what the receiver derefs to (`Rc::new(v).into_iter()`,
         // `MyBox(v).into_iter()` with MyBox's Deref): it would move the value out from behind the deref, which only gives
-        // a reference)
-        if via_deref && self.user_code && self.prog.sigs[id as usize].has_self && !matches!(self.prog.sigs[id as usize].params[0], Ty::Ref(..) | Ty::Ptr(..)) && !self.strict_copy(p0t) {
+        // a reference. A Copy value is copied out instead: `rc.get()` of an `Rc<C>` with `C: Copy`, whatever the
+        // receiver is (a Copy `W` or a `&W` moves no more out of what W derefs to))
+        if via_deref && self.user_code && self.prog.sigs[id as usize].has_self && !matches!(self.prog.sigs[id as usize].params[0], Ty::Ref(..) | Ty::Ptr(..)) && !self.strict_copy(st) {
             let rt = self.peek(recv).map(|t| self.strip_refs(t)).unwrap_or(recv_ty);
-            return err(SP, format!("cannot move out of dereference of `{}` (E0507)", self.prog.tn(rt)));
+            // (at the receiver, the place moved out of, as rustc's)
+            return Err(self.at(expr_start(recv), format!("cannot move out of dereference of `{}` (E0507)", self.prog.tn(rt))));
         }
         // (`self` by value out of a capture held by value (`move || foo.unwrap()`): the value moves to a temporary
         // and the capture's slot becomes empty)
@@ -6479,6 +6481,22 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            // (a Copy receiver taken by value, copied out through an overloaded deref the field access makes
+            // (`self.mutex.expect(..)` with `self: Pin<&mut Self>`, futures-util's MutexLockFuture::poll): what the
+            // place's local holds, not the borrow `deref(&self)` takes of it, as a read of that field (Cx::expr's
+            // deref_field_root))
+            if ev.is_none() && recv_is_place && derefs == 0 && !matches!(bk_recv_ty, Ty::Ref(..)) && self.bk_ty(st).0
+                && self.bk.frames.len() == recv_mark.0
+                && let Some(local) = self.deref_field_root(recv)
+            {
+                let refs = self.bk.locals[local as usize].refs;
+                if let Some(frame) = self.bk.frames.last_mut().filter(|f| f.len() >= recv_mark.1) {
+                    frame.truncate(recv_mark.1);
+                    if refs {
+                        frame.push(borrowck::Src::Local(local));
+                    }
+                }
+            }
             if referent_only && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
                 && let Some(at) = recv_mark.0.checked_sub(1)
             {

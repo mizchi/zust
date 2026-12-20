@@ -3278,6 +3278,49 @@ impl Cx<'_> {
         Some(d)
     }
 
+    /// `*e.deref()` (`*e.deref_mut()` for a mutable place) and what it reaches, for `e[i]` / `&e[a..]` of a struct with
+    /// no indexing of its own whose Deref target has some (a program's `impl Deref for View` to a `Grid` with `impl
+    /// Index<usize>` or to a `String`, the prelude's `RefMut<Grid>` of `c.borrow_mut()[1] = 9`): rustc's autoderef of
+    /// the indexed value. Not a Vec, an Rc / Arc, a String or a Pin, which their own paths index
+    pub(crate) fn deref_for_index(&self, e: &Expr, mutable: bool) -> Option<(Expr, Ty)> {
+        let Ty::Struct(sid) = self.strip_refs(self.peek(e)?) else { return None };
+        let base = self.prog.base_of(sid);
+        if self.vec_fields(sid).is_some() || self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some()
+            || self.prog.rc_receiver(Ty::Struct(sid)).is_some() || self.builtin_string(Ty::Struct(sid)) || self.prog.structs[base as usize].name == "Pin"
+        {
+            return None;
+        }
+        let target = self.deref_target(sid).filter(|t| !t.is_unsized())?;
+        let m = if mutable && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+        Some((Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()), target))
+    }
+
+    /// Whether t has an Index of its own, or reaches one through the Derefs deref_for_index takes (`V<V<G>>` of
+    /// `impl<T> Deref for V<T> { type Target = T; }`)
+    pub(crate) fn index_through_deref(&self, t: Ty, depth: u32) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        if self.vec_fields(sid).is_some() {
+            return false;
+        }
+        if self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some() {
+            return true;
+        }
+        let base = self.prog.base_of(sid);
+        depth < 8 && self.prog.rc_receiver(t).is_none() && !self.builtin_string(t) && self.prog.structs[base as usize].name != "Pin"
+            && self.deref_target(sid).is_some_and(|target| !target.is_unsized() && self.index_through_deref(target, depth + 1))
+    }
+
+    /// Whether t is a String or a Vec, or reaches one through the Derefs deref_for_index takes, for `&t[a..]`
+    fn range_through_deref(&self, t: Ty, depth: u32) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        if self.builtin_string(t) || self.vec_fields(sid).is_some() {
+            return true;
+        }
+        let base = self.prog.base_of(sid);
+        depth < 8 && self.prog.method(sid, "index").is_none() && self.prog.rc_receiver(t).is_none() && self.prog.structs[base as usize].name != "Pin"
+            && self.deref_target(sid).is_some_and(|target| !target.is_unsized() && self.range_through_deref(target, depth + 1))
+    }
+
     pub(crate) fn builtin_string(&self, t: Ty) -> bool {
         matches!(t, Ty::Struct(sid) if self.std_struct_name(sid) == "String")
     }
@@ -3578,6 +3621,19 @@ impl Cx<'_> {
         }
         let is_string = matches!(bt, Some(Ty::Struct(sid))
             if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String");
+        // (`&s[1..3]` of a struct whose Deref is to a String or a Vec (`impl Deref for Name { type Target = String; }`):
+        // the target's range)
+        if !is_string
+            && let Some((d, target)) = self.deref_for_index(base, m)
+            && self.range_through_deref(target, 0)
+        {
+            if m && !matches!(&d, Expr::Unary(_, c, _) if matches!(&**c, Expr::MethodCall(_, n, ..) if n == "deref_mut")) {
+                return err(expr_start(base), format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(bt.unwrap())));
+            }
+            let d = self.keep_expr(d);
+            self.lets.insert(d as *const Expr as usize, target);
+            return self.slice_range(d, rg, m);
+        }
         if matches!(base_ty, Some(Ty::Struct(_)))
             && let Some((method, trait_name, ret)) = self.unsized_deref_method(base, m)
             && matches!(ret, Ty::Ref(mut_ref, Ty::Str | Ty::Slice(_)) if !m || mut_ref)

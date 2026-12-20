@@ -1024,6 +1024,34 @@ impl Cx<'_> {
                 }
                 self.place_inner(ix, expected)
             }
+            // (`v[i]` of a struct with no indexing of its own whose Deref target has an Index (a program's `impl Deref
+            // for View` to a `Grid` with `impl Index<usize>`, `c.borrow_mut()[1] = 9` of a `RefCell<Grid>`): `(*v)[i]`,
+            // as rustc's autoderef does)
+            Expr::Index(b, k, span) if !matches!(&**k, Expr::Range(..))
+                && let Some((d, target)) = self.deref_for_index(b, self.bk.place_mut && self.index_read != e as *const Expr as usize)
+                && self.index_through_deref(target, 0) =>
+            {
+                // (a place written or borrowed `&mut` through a type with no DerefMut: E0596)
+                if self.bk.place_mut && self.index_read != e as *const Expr as usize
+                    && !matches!(&d, Expr::Unary(_, c, _) if matches!(&**c, Expr::MethodCall(_, n, ..) if n == "deref_mut"))
+                {
+                    let shown = self.peek(b).map(|t| self.prog.tn(self.strip_refs(t))).unwrap_or_default();
+                    return err(err_pos(e), format!("cannot borrow data in dereference of `{shown}` as mutable (E0596)"));
+                }
+                let ix = self.keep_expr(Expr::Index(Box::new(d), k.clone(), *span));
+                let Expr::Index(nb, nk, _) = ix else { unreachable!() };
+                self.lets.insert(&**nb as *const Expr as usize, target);
+                // (the copies have the types only the original inference result records)
+                for (from, to) in [(e, ix), (&**k, &**nk)] {
+                    if let Some(t) = self.peek(from) {
+                        self.lets.insert(to as *const Expr as usize, t);
+                    }
+                }
+                if self.index_read == e as *const Expr as usize {
+                    self.index_read = ix as *const Expr as usize;
+                }
+                self.place_inner(ix, expected)
+            }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
             Expr::Index(b, k, span)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
@@ -1172,6 +1200,15 @@ impl Cx<'_> {
     /// A field reached through an overloaded dereference of an owned place.
     pub(crate) fn deref_field_root(&self, e: &Expr) -> Option<u32> {
         let Expr::Field(base, field, _) = strip_paren(e) else { return None };
+        // (the deref written out: `(*f).m` with `f: Pin<&mut F>`)
+        if let Expr::Unary(op, x, _) = strip_paren(base)
+            && op == "*"
+            && let Some(Ty::Struct(sid)) = self.peek(x)
+            && self.prog.method(sid, "deref").is_some()
+        {
+            let (place, _) = self.bk_place(x)?;
+            return (place.owned_len_pub() == place.proj.len()).then_some(place.local);
+        }
         let mut ty = self.peek(base)?;
         while let Ty::Box(inner) = ty {
             ty = *inner;
@@ -1815,7 +1852,8 @@ impl Cx<'_> {
         if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
             && ws != gs
             // (only to an unsized argument: most structs expected are not these)
-            && matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+            && (matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+                || matches!(self.prog.structs[ws as usize].args.first(), Some(&w) if w.is_dst_struct()))
         {
             let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
             // (and `NonNull<T>` → `NonNull<dyn Trait>`, one pointer the pair replaces: anyhow's `Ref::from_raw(NonNull::
@@ -1838,6 +1876,13 @@ impl Cx<'_> {
                     (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
                         let p = self.load_pointer_word(v, 0);
                         let fat = self.make_fat(p, n as i64);
+                        return Ok((Some(fat), want));
+                    }
+                    // (`Rc<W<A>>` → `Rc<W<dyn Tr>>` of a struct whose last field is unsized: the pair with the
+                    // tail's vtable or length, as a Box's (`Rc<RefCell<dyn Obs>>`))
+                    (Some(w), Some(g)) if w.is_dst_struct() && let Some(m) = self.unsize_tail(w, g) => {
+                        let p = self.load_pointer_word(v, 0);
+                        let fat = self.make_unsized(p, m, expr_start(e))?;
                         return Ok((Some(fat), want));
                     }
                     _ => {}
