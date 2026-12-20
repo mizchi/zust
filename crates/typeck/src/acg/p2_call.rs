@@ -17243,6 +17243,12 @@ impl Cx<'_> {
                     continue;
                 }
                 // (at the receiver: an error of the call (a bound of the method's) is the method call's)
+                // (a trait of the program's: the bound's trait arguments, without its associated type constraints, which
+                // a qualified path does not take: `<Ctx as DecClosure>::call` of `F: DecClosure<Size = u8>`, not the first
+                // impl's `call` that the lookup by name takes when the path does not parse (cipher's BlockCtx, whose
+                // `call` of four traits aes's `f.call(&backend)` picks by `impl BlockCipherDecClosure<BlockSize = U16>`).
+                // A constrained bound of std's, `I: Iterator<Item = u8>`, is left to that lookup)
+                let b = &if self.prog.user_traits.contains(tr) { without_assoc_constraints(b) } else { b.to_string() };
                 let bound = if b.contains('<') && b.split('<').next().unwrap_or(b).trim() == tr {
                     let names: Vec<_> = gens.iter().map(|g| g.0.as_str()).collect();
                     let types: Vec<_> = gens.iter().map(|g| self.env.params.iter().find(|p| p.0 == g.0).map_or(Ty::Unit, |p| p.1)).collect();
@@ -19360,5 +19366,40 @@ fn returned_closures<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
             }
         }
         _ => {}
+    }
+}
+
+/// A bound's text without its associated type constraints (`DecClosure<Size = u8>` is `DecClosure`, `Tr<u8, Out =
+/// X, Item: Copy>` is `Tr<u8>`), as a qualified path's trait takes it (`<S as Tr<u8>>::m`)
+fn without_assoc_constraints(bound: &str) -> String {
+    let Some(open) = bound.find('<') else { return bound.to_string() };
+    let Some(close) = bound.rfind('>').filter(|&c| c > open) else { return bound.to_string() };
+    let inner = &bound[open + 1..close];
+    let (mut args, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[start..]);
+    // (`Name = ..` or `Name: ..`, a name alone before it: not `a::B`, nor `==`)
+    let constraint = |arg: &str| {
+        let arg = arg.trim_start();
+        let name_end = arg.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(arg.len());
+        let rest = arg[name_end..].trim_start();
+        name_end > 0 && (rest.starts_with('=') && !rest.starts_with("==") || rest.starts_with(':') && !rest.starts_with("::"))
+    };
+    let kept: Vec<&str> = args.into_iter().filter(|a| !a.trim().is_empty() && !constraint(a)).map(str::trim).collect();
+    let head = bound[..open].trim_end();
+    if kept.is_empty() {
+        format!("{head}{}", &bound[close + 1..])
+    } else {
+        format!("{head}<{}>{}", kept.join(", "), &bound[close + 1..])
     }
 }
