@@ -2039,6 +2039,24 @@ fn trap_table_ci(prog: &Program) -> u32 {
     prog.const_index.get("__EXR_TRAP_TABLE").copied().unwrap_or(0)
 }
 
+/// A check's errors with the fingerprint of the crate they were found in (<name>.chkerr): the fingerprint, then
+/// each error, NUL-separated
+fn check_errors_text(fp: &str, errors: &[String]) -> String {
+    let mut s = String::from(fp);
+    for e in errors {
+        s.push('\0');
+        s.push_str(e);
+    }
+    s
+}
+
+/// The errors of a <name>.chkerr written for this fingerprint
+fn read_check_errors(path: &std::path::Path, fp: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut parts = text.split('\0');
+    (parts.next()? == fp).then(|| parts.map(str::to_string).collect::<Vec<_>>()).filter(|errors| !errors.is_empty())
+}
+
 /// A crate's result in a check of a workspace (Session::check_workspace)
 #[derive(Clone, Debug, Default)]
 pub struct CrateCheck {
@@ -4722,6 +4740,9 @@ impl Session {
         // Stale crates: (index, fingerprint)
         let mut stale: Vec<(usize, String)> = vec![];
         let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        // (the errors an earlier check found in a crate with this same fingerprint: <name>.chkerr, the fingerprint
+        //  and its errors. A crate whose source, settings and dependencies' interfaces are the same has them again)
+        let mut kept_errors: Vec<Option<Vec<String>>> = vec![None; crates.len()];
         for &i in &order {
             let c = &crates[i];
             let deps = all_deps(i);
@@ -4774,6 +4795,13 @@ impl Session {
                 if self.opts.time {
                     eprintln!("  {:<12} fresh (checked)", c.name);
                 }
+                continue;
+            }
+            if checked_before && let Some(errors) = read_check_errors(&out_dir.join(format!("{}.chkerr", c.name).as_str()), &fp) {
+                if self.opts.time {
+                    eprintln!("  {:<12} fresh (checked, errors kept)", c.name);
+                }
+                kept_errors[i] = Some(errors);
                 continue;
             }
             if !self.opts.no_cache && self.ws_diags.is_none() && op.exists() && std::fs::read_to_string(fp_path.as_path()).is_ok_and(|old| old == fp) {
@@ -5719,7 +5747,14 @@ impl Session {
                         if let Some((_, fp2)) = fp2s.iter().find(|(j, _)| *j == i) {
                             let _ = crate::fsw::write(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path(), fp2);
                         }
+                    } else if let Some(fp) = fp_of[i].filter(|_| checked_before) {
+                        // (and the errors, with the fingerprint they were found with: the next check reports them again)
+                        let _ = crate::fsw::write(out_dir.join(format!("{}.chkerr", crates[i].name).as_str()).as_path(), check_errors_text(fp, &d));
                     }
+                    d.retain(|e| seen.insert(e.clone()));
+                    CrateCheck { name, errors: d, blocked_by: None }
+                } else if let Some(mut d) = kept_errors[i].take() {
+                    // (fresh from an earlier check that found these errors in it: <name>.chkerr)
                     d.retain(|e| seen.insert(e.clone()));
                     CrateCheck { name, errors: d, blocked_by: None }
                 } else {

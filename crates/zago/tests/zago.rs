@@ -2994,9 +2994,16 @@ fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
     assert!(err.matches(" fresh (checked)").count() == 1 && err.contains("app          fresh (checked)"), "{err}");
-    // (and found again by the next check: a crate with an error is not kept as checked)
-    let (ok, _, err) = zago(&["check"], &m, &t);
-    assert!(!ok && err.contains("1 error in 1 crate"), "{err}");
+    // (and found again by the next check, from what the last one kept (<name>.chkerr): the library, unchanged, is not
+    // checked again)
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains("util         fresh (checked, errors kept)") && err.contains("app          fresh (checked)"), "{err}");
+    // (an edit of the app alone: the app is checked, and the library's error is the one kept)
+    sc.write(&[("app/src/main.rs", "fn main() {\n    let x: u32 = util::one();\n    println!(\"{x}!\");\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains("util         fresh (checked, errors kept)") && !err.contains("app          fresh"), "{err}");
     // (fixed, and the library's interface changed: the app is checked again, and its error found)
     sc.write(&[("util/src/lib.rs", "pub fn one() -> u64 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n")]);
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
@@ -3006,7 +3013,7 @@ fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok, "{err}");
     let (ok, out, err) = zago(&["run"], &m, &t);
-    assert!(ok && out == "1\n", "{out}{err}");
+    assert!(ok && out == "1!\n", "{out}{err}");
 }
 
 #[test]
