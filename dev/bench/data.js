@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797745574922,
+  "lastUpdate": 1797749171252,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -240407,6 +240407,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 48.835,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f0bb176737850ea296aeea7dca210a6adbbc85c",
+          "message": "str: char set patterns for rsplit, splitn, split_terminator, split_once, rsplit_once, replace and replacen; add rsplitn (#2257) (#2310)\n\n`s.rsplit([':', ' '])` and the like failed with \"expected `&str`, found `[char; 2]`\": only split, split_inclusive,\nfind, matches, trim_*_matches and a few more had `_chars` helpers. The prelude now has `__exr_str_<m>_chars` for\nrsplit, splitn, rsplitn, split_terminator (over SplitChars: from the back, at most n pieces, no empty last piece),\nsplit_once, rsplit_once, replace and replacen (the closure helpers' with the set's chars; replacen_fn is new), and\nstr::rsplitn with a str, char, closure or set pattern.\n\n- ast_infer / acg: splitn's and rsplitn's pattern is their second argument, for the `_fn` and `_chars` choice alike\n  (the `_chars` one looked at the count).\n- prelude selection: the new helpers are in the char set table; char_set_call reads splitn's second argument, wants\n  another argument after replace's pattern (not a Cell's `replace(v)`), and a literal or name followed by `,` is the\n  whole argument. The new iterator types own their impls (build.rs), so other programs do not take them.\n\nEach row of #2257 and the zust sources' own uses (lexer.rs `rsplit([':', ' '])`, pm.rs `replace(['\\n', '\\r'], \" \")`,\nprelude.rs `split_once(['>', ','])`) give rustc's output; tests/acg/str_char_set_split_replace.rs covers them.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T15:31:25+09:00",
+          "tree_id": "127bc220b4922b44e05e185c35b4e1ecadcb0072",
+          "url": "https://github.com/mizchi/zust/commit/6f0bb176737850ea296aeea7dca210a6adbbc85c"
+        },
+        "date": 1797749165614,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 150.832,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.617,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.162,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 45.616,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.828,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.546,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1605.744,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 782.58,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 635.899,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.604,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 72.294,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 249.563,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 77.59,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.546,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 596.282,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3852.185,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 48.468,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 82.877,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 37.055,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 46.545,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 89.798,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 138.804,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 38.253,
             "unit": "ms"
           }
         ]
