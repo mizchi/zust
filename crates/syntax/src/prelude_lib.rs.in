@@ -9800,6 +9800,10 @@ pub enum VarError {
     NotUnicode(String),
 }
 
+impl Error for VarError {
+    fn __err_mark(&self) {}
+}
+
 impl Display for VarError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         match self {
@@ -22935,6 +22939,19 @@ pub struct HmKeys<K, V> {
 impl<K, V> HmKeys<K, V> {
     pub fn clone(&self) -> Self {
         HmKeys { it: self.it.clone() }
+    }
+}
+
+// (`map.keys()` in a panic message (dioxus-signals): the keys as a list)
+impl<K, V> Debug for HmKeys<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> Debug for HmValues<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_list().entries(self.clone()).finish()
     }
 }
 
