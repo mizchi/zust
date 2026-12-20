@@ -1198,6 +1198,149 @@ def fixes(res):
     return rows
 
 
+
+@functools.lru_cache(maxsize=None)
+def lock_graph():
+    """every locked package's dependencies, all the lock layers together: "name version" -> {"name version"}"""
+    deps = {}
+    for path in lock_layers():
+        if not os.path.exists(path):
+            continue
+        pk = tomllib.loads(Path(path).read_text()).get("package", [])
+        ver = {}
+        for p in pk:
+            ver.setdefault(p["name"], p["version"])
+        for p in pk:
+            ds = deps.setdefault(f'{p["name"]} {p["version"]}', set())
+            for d in p.get("dependencies", []):
+                n, *v = d.split(" ")
+                ds.add(f"{n} {v[0] if v else ver.get(n, '?')}")
+    return deps
+
+
+def needs(res):
+    """what each surveyed crate that does not build waits on: the packages with errors its graph has (its own
+    first), or, for a crate zago cannot plan, build or finish, the crate itself with why"""
+    s = summarize(res)
+    out = {}
+    for c in s["C"]:
+        if c["status"] == "builds":
+            continue
+        own = f'{c["name"]} {c["version"]}'
+        u = [p for p in [own, *(c.get("blocked_by") or [])] if p in s["with_err"]]
+        out[c["id"]] = u or [f'{c["id"]} ({c["status"]})']
+    return out
+
+
+def unit_info(res, u):
+    """a unit of work of needs(): its error count (None for a crate zago cannot plan or build) and first error"""
+    v = summarize(res)["with_err"].get(u)
+    if v:
+        return len(v["errors"]), v["errors"][0]
+    c = res["crates"].get(u.split(" (")[0], {})
+    return None, c.get("first_error", "")
+
+
+def under(res, nd=None):
+    """for each package with errors: the packages with errors under it, the ones it waits on. From the locks' graph
+    (every layer's), kept only when each surveyed crate that needs the package needs them too: a lock holds every
+    feature's dependencies, and an optional one of another graph is not under it"""
+    nd = needs(res) if nd is None else nd
+    deps = lock_graph()
+    E = set(summarize(res)["with_err"])
+    users = {}
+    for i, u in nd.items():
+        for p in u:
+            users.setdefault(p, []).append(i)
+
+    @functools.lru_cache(maxsize=None)
+    def closure(k):
+        out, todo = set(), list(deps.get(k, ()))
+        while todo:
+            d = todo.pop()
+            if d not in out:
+                out.add(d)
+                todo += deps.get(d, ())
+        return frozenset(out)
+    return {p: sorted(q for q in closure(p) & E if q != p and users.get(p) and all(q in nd[i] for i in users[p]))
+            for p in E}
+
+
+def dependencies(res):
+    """the packages with errors that hold back other surveyed crates than their own, the most first. *under*: the
+    packages with errors under it; *holds back*: the surveyed crates whose graph has it, other than itself; *builds
+    with what is under it*: the surveyed crates that build once it and the packages under it check, as far as zustc
+    shows"""
+    s = summarize(res)
+    nd = needs(res)
+    U = under(res, nd)
+    rank = {c["id"]: c["rank"] for c in s["C"]}
+    pkg = {c["id"]: f'{c["name"]} {c["version"]}' for c in s["C"]}
+    rows = []
+    for p, us in U.items():
+        held = sorted((i for i, u in nd.items() if p in u and pkg[i] != p), key=lambda i: rank[i])
+        if not held:
+            continue
+        stack = {p, *us}
+        built = sorted((i for i, u in nd.items() if set(u) <= stack), key=lambda i: rank[i])
+        rows.append(dict(package=p, errors=len(s["with_err"][p]["errors"]), first=s["with_err"][p]["errors"][0],
+                         under=us, holds_back=held, builds_with_under=built))
+    rows.sort(key=lambda r: (-len(r["holds_back"]), -len(r["builds_with_under"]), len(r["under"]), r["package"]))
+    return rows
+
+
+def next_tier(rt):
+    """the ranks of the next tier: (after the required one, its last)"""
+    lo = max(rt["top"], rt["next"])
+    return lo, tiers_after(rt)[0] if lo < rt["listed"] else lo
+
+
+def tiers_after(rt):
+    """the last ranks of the tiers after the required one, as rank_tiers() cuts them"""
+    out, hi = [], max(rt["top"], rt["next"])
+    while hi < rt["listed"]:
+        hi = min((hi // rt["step"] + 1) * rt["step"], rt["listed"])
+        out.append(hi)
+    return out
+
+
+def tier_plan(res, lo, hi):
+    """the measured crates of ranks lo+1 to hi that do not build, in an order to fix them: each step takes the crate
+    with the fewest packages left to fix (then the one whose packages the most of the others need, then the fewest
+    errors, then by rank) and fixes them; the crates whose packages are all fixed then build"""
+    nd = needs(res)
+    rank = {c["id"]: c["rank"] for c in summarize(res)["C"]}
+    left = {i: set(u) for i, u in nd.items() if lo < rank[i] <= hi}
+    info = {u: unit_info(res, u) for us in left.values() for u in us}
+    done, steps = set(), []
+    while left:
+        share = collections.Counter(u for us in left.values() for u in us - done)
+
+        def cost(i):
+            us = left[i] - done
+            return len(us), -sum(share[u] - 1 for u in us), sum(info[u][0] or 1 for u in us), rank[i]
+        i = min(left, key=cost)
+        new = sorted(left[i] - done, key=lambda u: (u != nd[i][0], u))
+        done |= set(new)
+        built = sorted((j for j, us in left.items() if us <= done), key=lambda j: rank[j])
+        for j in built:
+            del left[j]
+        steps.append(dict(crate=i, rank=rank[i], fix=[dict(package=u, errors=info[u][0], first=info[u][1]) for u in new],
+                          builds=built))
+    return steps
+
+
+def to_raise(res, rt):
+    """for each tier after the required one: the packages to fix (and crates to make build) to raise the tier to it"""
+    nd = needs(res)
+    rank = {c["id"]: c["rank"] for c in summarize(res)["C"]}
+    out = []
+    for hi in tiers_after(rt):
+        cs = [i for i in nd if rank[i] <= hi]
+        out.append(dict(top=hi, crates=len(cs), packages=len(set().union(*(set(nd[i]) for i in cs)))))
+    return out
+
+
 def cell(s, n=140):
     s = " ".join((s or "").split()).replace("|", "\\|")
     return (s[:n] + "…") if len(s) > n else s
@@ -1316,10 +1459,33 @@ def write_report(res, history):
           f"the next {ratchet.STEP} builds, so support grows a step at a time. *Measured*: the crates with a probe "
           "(not the proc macros without a consumer probe, the crates for other targets, nor the few that rustc does not "
           "build on x86_64 Linux either).", "",
-          "| ranks | measured | build | share | the top N together | ratchet |", "|---|---:|---:|---:|---:|---|"]
+          "*To raise the tier here*: the measured crates of the top N that do not build, and the packages with errors "
+          "of their graphs (or the crates zago cannot plan or build): what it takes to make the top N required.", "",
+          "| ranks | measured | build | share | the top N together | ratchet | to raise the tier here |",
+          "|---|---:|---:|---:|---:|---|---|"]
+    raise_ = {t["top"]: t for t in to_raise(res, rt)}
     for t in rank_tiers(res, rt):
+        up = raise_.get(t["hi"])
+        up = f"{up['crates']} crates, {up['packages']} packages" if up else ""
         o.append(f"| {t['label']} | {t['measured']} | {t['builds']} | {pct(t['builds'], t['measured'])} | "
-                 f"{t['cum_label']} | {t['ratchet']} |")
+                 f"{t['cum_label']} | {t['ratchet']} | {up} |")
+    lo, hi = next_tier(rt)
+    plan = tier_plan(res, lo, hi) if hi > lo else []
+    if plan:
+        o += ["", f"### The next tier, the top {hi}, in the order to fix it", "",
+              f"Its {sum(len(st['builds']) for st in plan)} measured crates that do not build, a crate at a time: the one "
+              f"with the fewest packages left to fix first (then the one whose packages the most of the others need). "
+              f"*Fix*: the packages with errors its graph has that the steps before have not fixed, with their errors and "
+              f"the first one; *builds then*: the crates of the tier that build after this step, as far as zustc shows "
+              f"(it stops a crate at its first item error, so another can come next).", "",
+              "| step | crate | rank | fix (errors) | first error | builds then |", "|---:|---|---:|---|---|---|"]
+        n = 0
+        for k, st in enumerate(plan, 1):
+            n += len(st["builds"])
+            fx_ = ", ".join(f["package"] + (f" ({f['errors']})" if f["errors"] else "") for f in st["fix"])
+            more = [b for b in st["builds"] if b != st["crate"]]
+            o.append(f"| {k} | {st['crate']} | {st['rank']} | {cell(fx_, 110)} | {cell(st['fix'][0]['first'], 100)} | "
+                     f"{n} / {sum(len(x['builds']) for x in plan)}{' (and ' + ', '.join(more) + ')' if more else ''} |")
     o += ["", "## By category", "",
           "Crates of one kind tend to stop zustc in the same places. *Own errors*: the errors in the category's crates' "
           "own code; the kinds are the most common among them.", "",
@@ -1367,6 +1533,30 @@ def write_report(res, history):
         al = ", ".join(c["name"] for c in sorted(r["alone"], key=lambda c: c["rank"])[:6]) + (" …" if len(r["alone"]) > 6 else "")
         o.append(f"| {r['package']} | {r['errors']} | {r['lines']} | {len(r['alone'])}{': ' + al if al else ''} | "
                  f"{len(r['need'])} | {cell(r['first'], 110)} |")
+    nd = needs(res)
+    pkg = {c["id"]: f'{c["name"]} {c["version"]}' for c in C}
+    own = sum(u == [pkg[i]] for i, u in nd.items())
+    dep = sum(pkg[i] not in u and u[0] in s["with_err"] for i, u in nd.items())
+    other = sum(u[0] not in s["with_err"] for u in nd.values())
+    deps_ = dependencies(res)
+    o += ["", "## Dependencies", "",
+          f"Of the {len(nd)} surveyed crates that do not build: {own} with errors in their own code only, {dep} in "
+          f"their dependencies only, {len(nd) - own - dep - other} in both"
+          + (f", and {other} that zago cannot plan, build or finish" if other else "")
+          + ". The packages with errors that hold back other surveyed crates than their own, the most first: fixing "
+          "one far down a graph helps every crate above it, but only the crates with nothing else to fix build. "
+          "*Under it*: the packages with errors that its graph always has (from the locks' graph, every crate that "
+          "needs it needs them too); fix them first. *Holds back*: the surveyed crates whose graph has it, other than "
+          "itself. *Builds with what is under it*: the surveyed crates that build once it and the packages under it "
+          "check, as far as zustc shows.", "",
+          "| package | errors | holds back | builds with what is under it | under it | first error |",
+          "|---|---:|---|---|---|---|"]
+    for r in deps_[:40]:
+        held = ", ".join(r["holds_back"][:5]) + (" …" if len(r["holds_back"]) > 5 else "")
+        built = ", ".join(r["builds_with_under"][:5]) + (" …" if len(r["builds_with_under"]) > 5 else "")
+        o.append(f"| {r['package']} | {r['errors']} | {len(r['holds_back'])}: {held} | "
+                 f"{len(r['builds_with_under'])}{': ' + built if built else ''} | "
+                 f"{cell(', '.join(q.split(' ')[0] for q in r['under']), 80) or '—'} | {cell(r['first'], 90)} |")
     gr = graph_reasons(res)
     if gr:
         o += ["", "## Graphs zago cannot plan", "",
@@ -1408,7 +1598,7 @@ def write_report(res, history):
             o.append(f"| {c['rank']} | {c['name']} {c['version']}{feats} | {st} | {c['errors'] or ''} | {cell(bb, 60)} | "
                      f"{cell(c['first_error'], 100)} |")
     open(DOC, "w").write("\n".join(o) + "\n")
-    write_todo(res, s, fx)
+    write_todo(res, s, fx, rt, plan)
     print(f"{DOC}: {s['builds']} / {len(C)} build; {s['n_err']} errors in {len(s['with_err'])} packages")
     derived = dict(
         priorities=[dict(package=r["package"], errors=r["errors"], lines=r["lines"], first=r["first"],
@@ -1421,7 +1611,12 @@ def write_report(res, history):
         fix_count=len(fx), fixes_without_issue=sum(not g["issue"] for g in fx),
         missing=missing(res)[:100],
         graph_reasons=[dict(reason=k, crates=[c["id"] for c in sorted(cs, key=lambda c: c["rank"])]) for k, cs in graph_reasons(res)],
-        ratchet=rt)
+        ratchet=rt,
+        # (the steps a list of their own: one line each in results.json)
+        next_tier=dict(lo=lo, hi=hi),
+        next_tier_steps=plan,
+        to_raise=to_raise(res, rt),
+        dependencies=deps_[:60])
     if history:
         head = ("# date\tcommit\tsurveyed\tbuilds\tbuild_fail\tblocked\terrors\tgraph_fail\tbuilds_downloads_pct\t"
                 "error_count\tpackages_with_errors\trequired_top\n")
@@ -1462,7 +1657,7 @@ def tier_of(share):
     return "T0" if share >= 2 else "T1" if share >= 1 else "T2"
 
 
-def write_todo(res, s, fx):
+def write_todo(res, s, fx, rt=None, plan=()):
     """TODO.md's "Crate coverage: what to fix next": the top fixes, between its markers (nothing when they are not there)"""
     if not os.path.exists(TODO):
         return
@@ -1494,6 +1689,13 @@ def write_todo(res, s, fx):
     for num, t in sorted(tot.items(), key=lambda kv: -kv[1]["share"]):
         o.append(f"| {tier_of(t['share'])} | [#{num}]({url}{num}) | {t['share']:.1f}% | {len(t['fixes'])} | "
                  f"{cell(t['fixes'][0], 70)} |")
+    if plan:
+        lo, hi = next_tier(rt)
+        o += ["", f"The next tier of the ratchet, the top {hi}: {sum(len(st['builds']) for st in plan)} crates to make "
+                  f"build, {sum(len(st['fix']) for st in plan)} packages to fix. In order (the crates with the fewest "
+                  f"packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): "
+                  + ", ".join(st["crate"] + (f" (+{len(st['fix']) - 1})" if len(st["fix"]) > 1 else "") for st in plan)
+                  + "."]
     nxt = [g for g in fx if not g["issue"]][:5]
     if nxt:
         o += ["", "No issue yet, the next to file: " + "; ".join(

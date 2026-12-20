@@ -24,19 +24,60 @@ Which of crates.io's most used crates zustc builds today: the top 1000 crates by
 
 Every measured crate of the required tier must build: the *Crate support ratchet* check of a pull request and the survey on main fail otherwise ([passing.txt](cratebench/survey/passing.txt), `top N`). The ranks after it are measured only. The survey on main raises the tier by 100 ranks when every measured crate of the next 100 builds, so support grows a step at a time. *Measured*: the crates with a probe (not the proc macros without a consumer probe, the crates for other targets, nor the few that rustc does not build on x86_64 Linux either).
 
-| ranks | measured | build | share | the top N together | ratchet |
-|---|---:|---:|---:|---:|---|
-| 1–100 | 97 | 97 | 100.0% | top 100: 97 / 97 (100.0%) | required |
-| 101–200 | 94 | 94 | 100.0% | top 200: 191 / 191 (100.0%) | required |
-| 201–300 | 94 | 94 | 100.0% | top 300: 285 / 285 (100.0%) | required |
-| 301–400 | 79 | 46 | 58.2% | top 400: 331 / 364 (90.9%) | next: 33 of 79 to fix |
-| 401–500 | 92 | 39 | 42.4% | top 500: 370 / 456 (81.1%) | measured only |
-| 501–600 | 82 | 29 | 35.4% | top 600: 399 / 538 (74.2%) | measured only |
-| 601–700 | 88 | 37 | 42.0% | top 700: 436 / 626 (69.6%) | measured only |
-| 701–800 | 88 | 33 | 37.5% | top 800: 469 / 714 (65.7%) | measured only |
-| 801–900 | 78 | 27 | 34.6% | top 900: 496 / 792 (62.6%) | measured only |
-| 901–1000 | 82 | 31 | 37.8% | top 1000: 527 / 874 (60.3%) | measured only |
-| extra.tsv | 13 | 13 | 100.0% |  | required once they build |
+*To raise the tier here*: the measured crates of the top N that do not build, and the packages with errors of their graphs (or the crates zago cannot plan or build): what it takes to make the top N required.
+
+| ranks | measured | build | share | the top N together | ratchet | to raise the tier here |
+|---|---:|---:|---:|---:|---|---|
+| 1–100 | 97 | 97 | 100.0% | top 100: 97 / 97 (100.0%) | required |  |
+| 101–200 | 94 | 94 | 100.0% | top 200: 191 / 191 (100.0%) | required |  |
+| 201–300 | 94 | 94 | 100.0% | top 300: 285 / 285 (100.0%) | required |  |
+| 301–400 | 79 | 46 | 58.2% | top 400: 331 / 364 (90.9%) | next: 33 of 79 to fix | 33 crates, 45 packages |
+| 401–500 | 92 | 39 | 42.4% | top 500: 370 / 456 (81.1%) | measured only | 86 crates, 107 packages |
+| 501–600 | 82 | 29 | 35.4% | top 600: 399 / 538 (74.2%) | measured only | 139 crates, 164 packages |
+| 601–700 | 88 | 37 | 42.0% | top 700: 436 / 626 (69.6%) | measured only | 190 crates, 204 packages |
+| 701–800 | 88 | 33 | 37.5% | top 800: 469 / 714 (65.7%) | measured only | 245 crates, 265 packages |
+| 801–900 | 78 | 27 | 34.6% | top 900: 496 / 792 (62.6%) | measured only | 296 crates, 310 packages |
+| 901–1000 | 82 | 31 | 37.8% | top 1000: 527 / 874 (60.3%) | measured only | 347 crates, 353 packages |
+| extra.tsv | 13 | 13 | 100.0% |  | required once they build |  |
+
+### The next tier, the top 400, in the order to fix it
+
+Its 33 measured crates that do not build, a crate at a time: the one with the fewest packages left to fix first (then the one whose packages the most of the others need). *Fix*: the packages with errors its graph has that the steps before have not fixed, with their errors and the first one; *builds then*: the crates of the tier that build after this step, as far as zustc shows (it stops a crate at its first item error, so another can come next).
+
+| step | crate | rank | fix (errors) | first error | builds then |
+|---:|---|---:|---|---|---|
+| 1 | zstd-safe | 313 | zstd-safe 8.4.0 (6) | src/lib.rs:1405:17: mismatched types: expected `*mut zstd_sys__ZSTD_outBuffer_s`, found `*mut zstd_s… | 1 / 33 |
+| 2 | jiff-core | 368 | jiff-core 1.1.1 (2) | src/util/mod.rs:130:37: cannot find value `alloc::boxed::Box<str>::from` (unsupported path) | 2 / 33 |
+| 3 | zstd | 322 | zstd 0.14.5 (3) | src/stream/read/mod.rs:398:62: cannot infer type parameter `T` | 3 / 33 |
+| 4 | constant_time_eq | 375 | constant_time_eq 0.6.2 (4) | src/generic.rs:64:9: macro `asm!` is not supported | 4 / 33 |
+| 5 | aes | 309 | aes 0.9.4 (13) | src/backends.rs:3:18047: `_mm_aesimc_si128` is not one of the core::arch::x86_64 intrinsics zustc su… | 5 / 33 |
+| 6 | aws-lc-rs | 335 | aws-lc-rs 1.20.0 (1) | src/hkdf.rs:255:54: no method `split_at` on type `[u8]` | 6 / 33 |
+| 7 | png | 339 | png 0.18.1 (1) | src/decoder/mod.rs:91:5: the trait bound `R: Read` is not satisfied (E0277) | 7 / 33 |
+| 8 | tokio-tungstenite | 351 | tokio-tungstenite 0.30.0 (1) | tungstenite-0.30.0/src/handshake/machine.rs:45:60: no method named `no_block` found for `Result<usiz… | 8 / 33 |
+| 9 | num_cpus | 369 | num_cpus (build-fail) | in static `ONCE__h4672918412553007`: unsupported struct / enum constant | 9 / 33 |
+| 10 | serde_with | 373 | serde_with 3.25.0 (1) | src/ser/impls.rs:446:1: cannot find struct `serde_with__ser__impls__Slice` for impl | 10 / 33 |
+| 11 | brotli-decompressor | 382 | brotli-decompressor 6.4.2 (1) | src/reader.rs:105:1: cannot find associated type `AllocatedMemory` for `alloc_stdlib__std_alloc__Sta… | 11 / 33 |
+| 12 | combine | 385 | combine 4.6.10 (1) | src/parser/choice.rs:303:3223: expected an item (found `;`) | 12 / 33 |
+| 13 | home | 388 | home 0.5.12 (1) | src/lib.rs:75:5: cannot find value `home_dir` | 13 / 33 |
+| 14 | crypto-bigint | 391 | crypto-bigint 0.7.12 (1) | src/modular/monty_params.rs:15:1: unsupported expression in constant | 14 / 33 |
+| 15 | cmake | 312 | cmake 0.1.58 (2) | src/lib.rs:1092:5: `&mut Command` doesn't implement `Debug` | 15 / 33 |
+| 16 | num-rational | 346 | num-rational 0.4.2 (2) | src/lib.rs:162:66: moving a captured value out of a closure is not supported | 16 / 33 |
+| 17 | target-lexicon | 350 | target-lexicon 0.13.6 (2) | src/targets.rs:608:40: mismatched types: expected `&Box<String>`, found `&str` | 17 / 33 |
+| 18 | unicode-bidi | 357 | unicode-bidi 0.3.18 (2) | src/implicit.rs:563:29: cannot borrow `stack` as mutable because it is also borrowed as immutable (a… | 18 / 33 |
+| 19 | fancy-regex | 359 | fancy-regex 0.21.0 (2) | src/analyze.rs:541:38: cannot borrow `*self` as mutable because it is also borrowed as immutable (at… | 19 / 33 |
+| 20 | dashmap | 389 | dashmap 6.2.1 (2) | src/iter.rs:171:41: the parameter type `K` may not live long enough (it must outlive `'a`) (E0309) | 20 / 33 |
+| 21 | filetime | 352 | filetime 0.2.30 (3) | src/lib.rs:169:14: no method named `created` found for `Metadata` | 21 / 33 |
+| 22 | bstr | 331 | bstr 1.14.0 (5) | src/impls.rs:244:27: type annotations needed for an empty `vec![]` | 22 / 33 |
+| 23 | gimli | 372 | gimli 0.34.1 (8) | hashbrown-0.17.2/src/map.rs:6759:1: no method `hash` on type `[u8]` | 23 / 33 |
+| 24 | prost-types | 337 | prost-types 0.14.6 (20) | src/protobuf.rs:114:20383: mismatched types: expected `Option<i32>`, found `Option<prost_types__prot… | 24 / 33 |
+| 25 | curve25519-dalek | 363 | curve25519-dalek 5.1.0 (26) | src/backend/serial.rs:23:4332: unsupported cast `&mut curve25519_dalek__backend__serial__u64__field_… | 25 / 33 |
+| 26 | jiff | 303 | jiff 1.1.1 (41) | src/civil/date.rs:2046:14: the trait bound `jiff__fmt__StdFmtWrite<&mut Formatter>: __FWr` is not sa… | 26 / 33 |
+| 27 | num-complex | 317 | num-complex 0.4.6 (82) | src/lib.rs:1179:44585: cannot find value `usize::new` (unsupported path) | 27 / 33 |
+| 28 | dirs | 370 | dirs-sys 0.5.0 (1), option-ext 0.2.0 (1) | src/xdg_user_dirs.rs:37:33: no method named `contains` found for `Option<&str>` | 29 / 33 (and dirs-sys) |
+| 29 | ff | 399 | bitvec 1.1.1 (1), funty 2.0.0 (1) | src/domain.rs:680:1: no rules of `fmt!` matched this call | 30 / 33 |
+| 30 | tonic | 374 | tonic 0.14.11 (1), hyper-timeout 0.5.2 (2), hyper-util 0.1.22 (1) | src/codec/encode.rs:43:1: cannot find type `BytesMut` | 31 / 33 |
+| 31 | bindgen | 386 | bindgen 0.73.2 (1), cexpr 0.6.0 (21), clang-sys 1.9.1 (165), nom 7.1.3 (2), prettyplease 0.3.0 (1) | features.rs:204:1129: array length must be a literal or a const | 32 / 33 |
+| 32 | zip | 381 | zip 9.10.0 (1), deflate64 0.1.12 (2), lzma-rust2 0.26.1 (1), sha1 0.11.0 (1), typed-path 0.13.0 (21), zopfli 0… | sha1-0.11.0/src/lib.rs:17:1: cannot find associated type `BlockSize` for `sha1__block_api__Sha1Core` | 33 / 33 |
 
 ## By category
 
@@ -157,6 +198,53 @@ Packages with errors, ordered by the downloads of the surveyed crates that only 
 | whoami 2.1.3 | 6 | 3036 | 1: whoami | 3 | src/error.rs:58:27: the trait bound `__CowStr: Into<Box<dyn Error + Send + Sync + 'static>>` is not satisfied … |
 | openssl-sys 0.9.119 | 1 | 9176 | 1: openssl-sys | 5 | src/./ssl.rs:75:1: unsupported type |
 | futures-timer 3.0.4 | 2 | 1440 | 2: futures-timer, rstest | 2 | src/native/timer.rs:262:20: no method named `into_raw` found for `__ArcWeak<futures_timer__native__timer__Inne… |
+
+## Dependencies
+
+Of the 347 surveyed crates that do not build: 162 with errors in their own code only, 74 in their dependencies only, 108 in both, and 3 that zago cannot plan, build or finish. The packages with errors that hold back other surveyed crates than their own, the most first: fixing one far down a graph helps every crate above it, but only the crates with nothing else to fix build. *Under it*: the packages with errors that its graph always has (from the locks' graph, every crate that needs it needs them too); fix them first. *Holds back*: the surveyed crates whose graph has it, other than itself. *Builds with what is under it*: the surveyed crates that build once it and the packages under it check, as far as zustc shows.
+
+| package | errors | holds back | builds with what is under it | under it | first error |
+|---|---:|---|---|---|---|
+| time 0.3.55 | 1 | 28: x509-parser, jsonwebtoken, cookie, aws-smithy-http, aws-smithy-json … | 2: jsonwebtoken, simple_asn1 | — | src/format_description/well_known/iso8601.rs:46:9: unsupported expression in constant |
+| vsimd 0.8.0 | 1 | 24: aws-smithy-http, base64-simd, aws-smithy-json, aws-smithy-types, aws-smithy-runtime-api … | 0 | — | src/tools.rs:30:17: `cast` needs a turbofish: `p.cast::<T>()` |
+| bytes-utils 0.1.4 | 2 | 21: aws-smithy-http, aws-smithy-json, aws-smithy-types, aws-smithy-runtime-api, aws-sigv4 … | 1: bytes-utils | — | src/string/mod.rs:557:22: mismatched types: expected `&T`, found `&[u8]` |
+| base64-simd 0.8.0 | 5 | 21: aws-smithy-http, aws-smithy-json, aws-smithy-types, aws-smithy-runtime-api, aws-sigv4 … | 1: base64-simd | vsimd | src/heap.rs:61:19: type annotations needed for an empty array |
+| aws-smithy-types 1.10.0 | 6 | 20: aws-smithy-http, aws-smithy-json, aws-smithy-runtime-api, aws-sigv4, aws-credential-types … | 6: jsonwebtoken, base64-simd, bytes-utils, simple_asn1, aws-smithy-types … | base64-simd, bytes-utils, time, vsimd | src/body.rs:276:35: cannot infer the return type of this closure; annotate it (`\|..\| -> … |
+| aws-smithy-async 1.3.1 | 1 | 19: aws-smithy-http, aws-smithy-json, aws-smithy-runtime-api, aws-sigv4, aws-credential-types … | 1: aws-smithy-async | — | src/future/now_or_later.rs:144:1: conflicting implementations of trait `Future` for `aws_s… |
+| aws-smithy-runtime-api 1.23.0 | 13 | 18: aws-smithy-http, aws-smithy-json, aws-sigv4, aws-credential-types, aws-smithy-xml … | 10: jsonwebtoken, base64-simd, bytes-utils, simple_asn1, aws-smithy-types … | aws-smithy-async, aws-smithy-types, base64-simd, bytes-utils, time, vsimd | src/client/auth.rs:246:4898: mismatched types: expected `Pin<Box<dyn Future<Output = Resul… |
+| num-complex 0.4.6 | 82 | 12: num, fraction, ndarray, arrow-array, arrow-select … | 1: num-complex | — | src/lib.rs:1179:44585: cannot find value `usize::new` (unsupported path) |
+| aws-smithy-schema 1.3.1 | 1 | 11: aws-smithy-json, aws-smithy-xml, aws-smithy-runtime, aws-types, aws-runtime … | 12: jsonwebtoken, base64-simd, bytes-utils, simple_asn1, aws-smithy-types … | aws-smithy-async, aws-smithy-runtime-api, aws-smithy-types, base64-simd, bytes-u… | src/schema/http_protocol/bound_value.rs:663:20: method `read_struct` has an incompatible t… |
+| rustix 1.1.6 | 9 | 11: polling, async-io, async-process, async-signal, x11rb … | 5: polling, async-io, async-process, async-signal, calloop | — | src/clockid.rs:25:21: not a literal |
+| crypto-bigint 0.7.12 | 1 | 10: elliptic-curve, ecdsa, rfc6979, p256, primeorder … | 4: crypto-bigint, elliptic-curve, rfc6979, primefield | — | src/modular/monty_params.rs:15:1: unsupported expression in constant |
+| arrow-buffer 60.2.0 | 18 | 10: arrow-array, arrow-data, arrow-select, arrow-cast, arrow-ipc … | 1: arrow-buffer | — | bytes-1.12.2/src/bytes.rs:1164:42: `cast` needs a turbofish: `p.cast::<T>()` |
+| arrow-schema 60.2.0 | 1 | 10: arrow-array, arrow-data, arrow-select, arrow-cast, arrow-ipc … | 1: arrow-schema | — | src/error.rs:82:1: cannot find type `IntoInnerError` |
+| aws-smithy-http 0.64.3 | 4 | 9: aws-sigv4, aws-smithy-runtime, aws-runtime, aws-sdk-sts, aws-config … | 11: jsonwebtoken, aws-smithy-http, base64-simd, bytes-utils, simple_asn1 … | aws-smithy-async, aws-smithy-runtime-api, aws-smithy-types, base64-simd, bytes-u… | src/label.rs:14:1: in constant `aws_smithy_http__label__GREEDY`: in constant `aws_smithy_h… |
+| generic-array 0.14.9 | 1 | 8: sqlx-mysql, aws-config, crc-fast, aws-sdk-s3, aws-smithy-checksums … | 0 | — | src/lib.rs:564:15: mismatched types: expected `&mut generic_array__GenericArray<T, N>`, fo… |
+| lexical-util 1.0.7 | 2 | 7: lexical-parse-float, lexical-parse-integer, lexical-core, arrow-cast, lexical-write-float … | 1: lexical-util | — | src/format_builder.rs:3319:30: function pointer calls are not allowed in constant function… |
+| aws-sigv4 1.7.1 | 2 | 6: aws-runtime, aws-sdk-sts, aws-config, aws-sdk-s3, aws-sdk-sso … | 12: jsonwebtoken, aws-smithy-http, base64-simd, bytes-utils, simple_asn1 … | aws-smithy-async, aws-smithy-http, aws-smithy-runtime-api, aws-smithy-types, bas… | aws-smithy-http-0.64.3/src/label.rs:14:1: in constant `aws_smithy_http__label__GREEDY`: in… |
+| arrow-cmp 60.2.0 | 1 | 6: arrow-select, arrow-cast, arrow-ipc, arrow-ord, arrow-string … | 9: num-complex, arrow-schema, arrow-array, arrow-buffer, arrow-data … | arrow-buffer, arrow-schema, num-complex | src/lib.rs:557:23: no rules of `downcast_integer!` matched this call |
+| sec1 0.8.1 | 6 | 6: ecdsa, p256, primeorder, aws-sdk-sts, p384 … | 1: sec1 | — | der-0.8.3/src/reader.rs:259:57: implementation of `der__decode__Decode` is not general eno… |
+| der 0.8.3 | 4 | 6: p256, rsa, aws-sdk-sts, p384, x509-cert … | 0 | — | src/asn1/any.rs:150:28: method `value_len` has an incompatible type for trait `der__encode… |
+| nom 7.1.3 | 2 | 6: bindgen, cexpr, x509-parser, asn1-rs, der-parser … | 0 | — | src/number/complete.rs:948:3: cannot find value `u8` |
+| aws-smithy-json 0.65.2 | 9 | 5: aws-sdk-sts, aws-config, aws-sdk-s3, aws-sdk-sso, aws-sdk-ssooidc | 13: jsonwebtoken, base64-simd, aws-smithy-json, bytes-utils, simple_asn1 … | aws-smithy-async, aws-smithy-runtime-api, aws-smithy-schema, aws-smithy-types, b… | aws-smithy-runtime-api-1.23.0/src/http/headers.rs:645:10: no method `repr_as_http1x_header… |
+| aws-smithy-http-client 1.6.1 | 1 | 5: aws-sdk-sts, aws-config, aws-sdk-s3, aws-sdk-sso, aws-sdk-ssooidc | 11: jsonwebtoken, base64-simd, bytes-utils, simple_asn1, aws-smithy-types … | aws-smithy-async, aws-smithy-runtime-api, aws-smithy-types, base64-simd, bytes-u… | src/client/pool/events.rs:361:1: cannot find type `PoolArc` |
+| unicode-bidi 0.3.18 | 2 | 5: stringprep, sqlx-postgres, postgres-protocol, postgres-types, tokio-postgres | 2: unicode-bidi, stringprep | — | src/implicit.rs:563:29: cannot borrow `stack` as mutable because it is also borrowed as im… |
+| opentelemetry 0.33.1 | 1 | 5: opentelemetry_sdk, opentelemetry-proto, tracing-opentelemetry, opentelemetry-otlp, opentelemetry-http | 1: opentelemetry | — | src/global/trace.rs:345:9: cannot infer the type parameters of `P::boxed_tracer` |
+| pkcs8 0.11.0 | 4 | 5: p256, rsa, aws-sdk-sts, p384, aws-sdk-s3 | 0 | der | der-0.8.3/src/reader.rs:259:57: implementation of `der__decode__Decode` is not general eno… |
+| aws-smithy-xml 0.64.3 | 17 | 4: aws-sdk-sts, aws-smithy-query, aws-config, aws-sdk-s3 | 14: jsonwebtoken, base64-simd, bytes-utils, simple_asn1, aws-smithy-types … | aws-smithy-async, aws-smithy-runtime-api, aws-smithy-schema, aws-smithy-types, b… | aws-smithy-runtime-api-1.23.0/src/http/headers.rs:645:10: no method `repr_as_http1x_header… |
+| lexical-parse-integer 1.0.6 | 24 | 4: lexical-parse-float, lexical-core, arrow-cast, arrow | 2: lexical-util, lexical-parse-integer | lexical-util | src/api.rs:69:10580: unsupported expression in constant |
+| lexical-write-integer 1.0.6 | 12 | 4: lexical-core, arrow-cast, lexical-write-float, arrow | 2: lexical-util, lexical-write-integer | lexical-util | src/api.rs:106:1445: unsupported expression in constant |
+| openssl-sys 0.9.119 | 1 | 4: openssl, native-tls, hyper-tls, tokio-native-tls | 1: openssl-sys | — | src/./ssl.rs:75:1: unsupported type |
+| sqlx-core 0.9.1 | 1 | 4: sqlx-macros-core, sqlx-postgres, sqlx-sqlite, sqlx-mysql | 1: sqlx-core | — | src/decode.rs:123:90: the trait bound `Vec<u8>: sqlx_core__decode__Decode<DB>` is not sati… |
+| weezl 0.1.12 | 1 | 4: image, plotters, gif, tiff | 0 | — | src/decode.rs:944:25: cannot assign to `target[..]` because it is borrowed (at 1044:45) |
+| rusticata-macros 4.1.0 | 2 | 4: x509-parser, asn1-rs, der-parser, oid-registry | 0 | nom | src/debug.rs:10:14: cannot infer type parameter `T`; use turbofish (`f::<T>`) or annotate … |
+| aws-runtime 1.12.0 | 11 | 3: aws-config, aws-sdk-sso, aws-sdk-ssooidc | 14: jsonwebtoken, aws-smithy-http, base64-simd, bytes-utils, simple_asn1 … | aws-sigv4, aws-smithy-async, aws-smithy-http, aws-smithy-runtime-api, aws-smithy… | aws-sigv4-1.7.1/src/http_request/sign.rs:75:14: this method takes 1 argument but 0 argumen… |
+| wayland-backend 0.3.17 | 12 | 3: wayland-protocols, wayland-client, wayland-protocols-wlr | 8: polling, async-io, async-process, async-signal, wayland-protocols … | rustix | src/rs/client_impl/mod.rs:435:12: the trait bound `smallvec__SmallVec<[wayland_backend__pr… |
+| lexical-parse-float 1.0.6 | 6 | 3: lexical-core, arrow-cast, arrow | 3: lexical-util, lexical-parse-float, lexical-parse-integer | lexical-parse-integer, lexical-util | src/api.rs:76:1491: unsupported expression in constant |
+| lexical-write-float 1.0.6 | 2 | 3: lexical-core, arrow-cast, arrow | 3: lexical-util, lexical-write-float, lexical-write-integer | lexical-util, lexical-write-integer | src/api.rs:50:162: unsupported expression in constant |
+| leb128fmt 0.1.0 | 12 | 3: wasm-encoder, wasm-metadata, wit-component | 2: wasm-encoder, leb128fmt | — | src/lib.rs:1040:698: cannot find value `i32::BITS__h5894007061187436` (unsupported path) |
+| string_cache 0.11.0 | 2 | 3: markup5ever, html5ever, web_atoms | 2: string_cache, web_atoms | — | src/lib.rs:115:1: in constant `_`: assertion failed (E0080) |
+| openssl 0.10.83 | 1 | 3: native-tls, hyper-tls, tokio-native-tls | 2: openssl-sys, openssl | openssl-sys | openssl-sys-0.9.119/src/./ssl.rs:76:1: unsupported type |
 
 ## Graphs zago cannot plan
 

@@ -24,7 +24,7 @@ python3 cratebench/survey/survey.py verify              # CI ratchet: the requir
 | `extra.tsv` | extra crates and feature profiles, including profiles applied to an existing top-N row | by hand |
 | `issues.tsv` | the fixes with a tracking issue: a regex on an error's text, the issue (`N` while open, `(N)` once closed), the fix's name | by hand, when an issue is filed or closed |
 | `Cargo.lock`, `Cargo-2.lock` | the probes' locks: the probes resolved as one workspace into `Cargo.lock`, and the few whose pins cannot go with the others' (two crates of the list that need different versions of a third, or link one native library) into `Cargo-2.lock`, resolved after. A probe new to the lock that pins another compatible version of a package it has goes there too, so that adding crates does not move the versions of the ones listed before. Each probe takes the versions of its lock | `survey.py lock [--fresh]` |
-| `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
+| `results.json` | each crate's result, each package's errors, and what the report derives from them (priorities, error kinds, dependencies, the next tier's plan) | `survey.py run` / `report` |
 | `history.tsv` | one row per survey on main | `run --history` (CI) |
 | `passing.txt` | the ratchet: `top N`, the required tier, and the crate profiles that must pass on their survey target | the main-branch survey (`ratchet.py`) |
 
@@ -161,6 +161,32 @@ Each surveyed crate that does not build needs the fixes of every error in its gr
 *Alone* lists the crates that need only that fix. Fixing it makes them check, or plan, or build, until the next error shows.
 
 The top rows without an open issue are the next ones to file, or, for a closed one, to reopen. When one is filed, add its row to `issues.tsv` (or write its number in the row); when it closes, write the number as `(N)`.
+
+## Growing the tier: what the next one needs
+
+The report's *By rank* table counts, for each tier after the required one, what it takes to make it required: the
+measured crates of the top N that do not build, and the packages with errors in their graphs (or the crates zago
+cannot plan or build). Under it, *The next tier, in the order to fix it* lists the next tier's crates one at a time.
+Each step takes the crate with the fewest packages left to fix. Ties go first to the crate whose packages the most
+other crates need, then to the fewest errors, then to rank. The step's *fix* column lists the packages the earlier
+steps have not fixed, and *builds then* counts the crates that build after it. TODO.md has the order in one line, and
+the dashboard has the table (`next_tier`, `next_tier_steps` and `to_raise` in results.json). Each step is a lower bound like every count
+here: a fixed package can show its next error.
+
+## Dependencies
+
+Fixing a package low in many graphs helps every crate above it, but only the crates with nothing else left to fix
+build. For each package with errors that holds back surveyed crates other than its own, the *Dependencies* table
+gives:
+
+- *under it*: the packages with errors below it. They come from the lock files' graph, every layer's, and are kept
+  only when every crate that needs the package needs them too. A lock holds every feature's dependencies, so this
+  keeps out an optional dependency that only another graph enables. Fix the packages under it first.
+- *holds back*: the surveyed crates whose graph has it, not counting its own crate.
+- *builds with what is under it*: the surveyed crates that build once it and the packages under it check.
+
+The section also splits the crates that do not build into those with errors in their own code only, in their
+dependencies only, and in both. In results.json this is `dependencies`.
 
 ## Packages with errors
 

@@ -42,6 +42,8 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#2088](https://github.com/mizchi/zust/issues/2088) | 0.2% | 1 | a captured value moved out of a closure without `move` by `x.try_into(… |
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
+The next tier of the ratchet, the top 400: 33 crates to make build, 45 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): zstd-safe, jiff-core, zstd, constant_time_eq, aes, aws-lc-rs, png, tokio-tungstenite, num_cpus, serde_with, brotli-decompressor, combine, home, crypto-bigint, cmake, num-rational, target-lexicon, unicode-bidi, fancy-regex, dashmap, filetime, bstr, gimli, prost-types, curve25519-dalek, jiff, num-complex, dirs (+1), ff (+1), tonic (+2), bindgen (+4), zip (+5).
+
 No issue yet, the next to file: mismatched types (to sort by cause) (2.7%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.9%, closed #256); a crate's own item zustc cannot find (resolution, cfg, a mac… (1.6%, closed #254); value paths zustc cannot resolve (1.3%, closed #265); unsupported expression in constant (0.8%).
 
 <!-- /crate-priorities -->

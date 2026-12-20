@@ -228,6 +228,70 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(survey.probed(row("wasm-bindgen", kind="other-platform")))
 
 
+
+class DependencyTests(unittest.TestCase):
+    """low <- mid <- app (mid's crate and app need low); opt is an optional dependency of mid that only y's graph has"""
+    GRAPH = {"app 1.0.0": {"mid 1.0.0"}, "mid 1.0.0": {"low 1.0.0", "opt 1.0.0"}, "low 1.0.0": set(),
+             "opt 1.0.0": set(), "y 1.0.0": {"opt 1.0.0"}, "c 1.0.0": set()}
+
+    def results(self):
+        crates = {}
+        for name, rank, status, blocked in [("x1", 1, "builds", []), ("x2", 2, "builds", []),
+                                            ("mid", 3, "errors", ["low 1.0.0"]), ("c", 4, "errors", []),
+                                            ("app", 5, "blocked", ["mid 1.0.0", "low 1.0.0"]),
+                                            ("y", 6, "blocked", ["opt 1.0.0"]), ("other", 6, "build-fail", [])]:
+            crates[name] = dict(row(name, status, first_error="err", rank=rank), downloads=1, category="other",
+                                errors=0, blocked_by=blocked)
+        err = lambda n: dict(errors=[f"src/lib.rs:1:1: mismatched types: expected `A`, found `B{n}`"] * n, lines=10)
+        return dict(date="2026-12-20 00:00 UTC", commit="abc1234", seconds=60, top=6, crates=crates,
+                    packages={"low 1.0.0": err(1), "mid 1.0.0": err(2), "c 1.0.0": err(1), "opt 1.0.0": err(3)})
+
+    def test_needs_lists_the_packages_with_errors_own_first(self):
+        nd = survey.needs(self.results())
+        self.assertEqual(nd, {"mid": ["mid 1.0.0", "low 1.0.0"], "c": ["c 1.0.0"], "app": ["mid 1.0.0", "low 1.0.0"],
+                              "y": ["opt 1.0.0"], "other": ["other (build-fail)"]})
+
+    def test_a_package_is_under_another_only_when_every_graph_with_it_has_both(self):
+        with patch.object(survey, "lock_graph", lambda: self.GRAPH):
+            under = survey.under(self.results())
+            deps = survey.dependencies(self.results())
+        self.assertEqual(under["mid 1.0.0"], ["low 1.0.0"])
+        self.assertEqual(under["low 1.0.0"], [])
+        self.assertEqual([(r["package"], r["holds_back"], r["builds_with_under"]) for r in deps],
+                         [("low 1.0.0", ["mid", "app"], []), ("mid 1.0.0", ["app"], ["mid", "app"]),
+                          ("opt 1.0.0", ["y"], ["y"])])
+
+    def test_the_next_tier_is_fixed_a_crate_at_a_time_fewest_packages_first(self):
+        res = self.results()
+        plan = survey.tier_plan(res, 2, 4)
+        self.assertEqual([(st["crate"], [f["package"] for f in st["fix"]], st["builds"]) for st in plan],
+                         [("c", ["c 1.0.0"], ["c"]), ("mid", ["mid 1.0.0", "low 1.0.0"], ["mid"])])
+        rt = dict(top=2, next=2, step=2, protected=0, listed=6)
+        self.assertEqual(survey.next_tier(rt), (2, 4))
+        self.assertEqual(survey.to_raise(res, rt), [dict(top=4, crates=2, packages=3), dict(top=6, crates=5, packages=5)])
+        # (a last tier shorter than a step)
+        self.assertEqual(survey.tiers_after(dict(rt, step=4)), [4, 6])
+        self.assertEqual(survey.next_tier(dict(rt, top=6, next=6)), (6, 6))
+
+    def test_the_report_has_the_plan_and_the_dependencies(self):
+        with TemporaryDirectory() as work:
+            baseline = Path(work) / "passing.txt"
+            ratchet.write(baseline, 2, {"x1", "x2"})
+            with (patch.object(survey, "PASSING", baseline), patch.object(survey, "lock_graph", lambda: self.GRAPH),
+                  patch.object(ratchet, "STEP", 2),
+                  patch.object(survey, "DOC", str(Path(work) / "doc.md")), patch.object(survey, "TODO", str(Path(work) / "todo.md")),
+                  patch.object(survey, "missing", lambda res: []), contextlib.redirect_stdout(io.StringIO())):
+                derived = survey.write_report(self.results(), False)
+            doc = (Path(work) / "doc.md").read_text()
+        self.assertIn("### The next tier, the top 4, in the order to fix it", doc)
+        self.assertIn("| 2 | mid | 3 | mid 1.0.0 (2), low 1.0.0 (1) |", doc)
+        self.assertIn("| 3–4 | 2 | 0 | 0.0% | top 4: 2 / 4 (50.0%) | next: 2 of 2 to fix | 2 crates, 3 packages |", doc)
+        self.assertIn("1 with errors in their own code only, 2 in their dependencies only, 1 in both, and 1 that zago", doc)
+        self.assertIn("| 5–6 | 3 | 0 | 0.0% | top 6: 2 / 7 (28.6%) | measured only | 5 crates, 5 packages |", doc)
+        self.assertEqual([st["crate"] for st in derived["next_tier_steps"]], ["c", "mid"])
+        self.assertEqual(derived["dependencies"][0]["package"], "low 1.0.0")
+
+
 class ListTests(unittest.TestCase):
     def test_extend_keeps_the_listed_crates_and_adds_the_next_ones(self):
         with TemporaryDirectory() as work:

@@ -94,7 +94,20 @@
     <details class="fold">
       <summary>The same, as a table</summary>
       <div class="tablewrap"><table class="table" id="t-rank">
-        <thead><tr><th class="l">Ranks</th><th>Measured</th><th>Build</th><th>Share</th><th>The top N together</th><th class="l">Ratchet</th></tr></thead>
+        <thead><tr><th class="l">Ranks</th><th>Measured</th><th>Build</th><th>Share</th><th>The top N together</th><th class="l">Ratchet</th><th class="l">To raise the tier here</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="note"><em>To raise the tier here</em>: the measured crates of the top N that do not build, and the
+        packages with errors of their graphs (or the crates zago cannot plan or build).</p>
+    </details>
+    <details class="fold" id="plan-fold">
+      <summary id="plan-sum">The next tier, in the order to fix it</summary>
+      <p class="note">Its measured crates that do not build, a crate at a time: the one with the fewest packages left to
+        fix first (then the one whose packages the most of the others need). <em>Fix</em>: the packages with errors its
+        graph has that the steps before have not fixed, with their errors; <em>builds then</em>: the crates of the tier that
+        build after this step, as far as zustc shows (it stops a crate at its first item error, so another can come next).</p>
+      <div class="tablewrap"><table class="table" id="t-plan">
+        <thead><tr><th>Step</th><th class="l">Crate</th><th>Rank</th><th class="l">Fix (errors)</th><th class="l">First error</th><th class="l">Builds then</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </details>
@@ -118,6 +131,18 @@
         error.</p>
       <div class="tablewrap"><table class="table" id="t-pkg">
         <thead><tr><th class="l">Package</th><th>Errors</th><th>Lines</th><th class="l">Alone</th><th>Needed by</th><th class="l">First error</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
+    <details class="fold">
+      <summary>Dependencies: the packages with errors under other crates</summary>
+      <p class="note">The packages with errors that hold back other surveyed crates than their own, the most first: fixing
+        one far down a graph helps every crate above it, but only the crates with nothing else to fix build. <em>Under
+        it</em>: the packages with errors its graph always has; fix them first. <em>Holds back</em>: the surveyed crates whose
+        graph has it, other than itself. <em>Builds with what is under it</em>: the surveyed crates that build once it and the
+        packages under it check, as far as zustc shows.</p>
+      <div class="tablewrap"><table class="table" id="t-dep">
+        <thead><tr><th class="l">Package</th><th>Errors</th><th class="l">Holds back</th><th class="l">Builds with what is under it</th><th class="l">Under it</th><th class="l">First error</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </details>
@@ -310,8 +335,33 @@
     return `M${x},${y}h${w - r}a${r},${r} 0 0 1 ${r},${r}v${h - 2 * r}a${r},${r} 0 0 1 ${-r},${r}h${r - w}z`;
   };
 
+  // (a list of crate names, its first n and how many more)
+  const names = (xs, n) => (xs.length ? `${xs.length}: ${xs.slice(0, n).join(', ')}${xs.length > n ? ', …' : ''}` : '0');
+
+  function renderPlan(R) {
+    const P = R.next_tier || {}, steps = R.next_tier_steps || [];
+    const fold = document.getElementById('plan-fold');
+    fold.hidden = !steps.length;
+    if (!steps.length) return;
+    const total = d3.sum(steps, (st) => st.builds.length);
+    document.getElementById('plan-sum').textContent = `The next tier, the top ${fmt(P.hi)}: ${total} crates to make ` +
+      `build, ${d3.sum(steps, (st) => st.fix.length)} packages to fix, in the order to fix them`;
+    let n = 0;
+    document.querySelector('#t-plan tbody').replaceChildren(...steps.map((st, k) => {
+      n += st.builds.length;
+      const more = st.builds.filter((b) => b !== st.crate);
+      const fix = st.fix.map((f) => f.package + (f.errors ? ` (${f.errors})` : '')).join(', ');
+      return el('tr', {},
+        el('td', {}, k + 1), el('td', {className: 'l mono'}, st.crate), el('td', {}, st.rank),
+        el('td', {className: 'short mono', title: fix}, clip(fix, 90)),
+        el('td', {className: 'err', title: st.fix[0].first}, clip(st.fix[0].first, 140)),
+        el('td', {className: 'l'}, `${n} / ${total}${more.length ? ` (and ${more.join(', ')})` : ''}`));
+    }));
+  }
+
   function renderRanks(R, S) {
     const T = tiersOf(R, S);
+    const raise = Object.fromEntries((R.to_raise || []).map((t) => [t.top, t]));
     document.querySelectorAll('.step').forEach((e) => { e.textContent = T.step; });
     document.getElementById('ntop').textContent = fmt(T.n);
     const order = STATUS.filter(([s]) => S.by(s).length);
@@ -321,7 +371,9 @@
       el('td', {className: 'l mono'}, t.label), el('td', {}, fmt(t.measured)), el('td', {}, fmt(t.builds)),
       el('td', {}, pct(t.builds, t.measured)),
       el('td', {}, t.hi ? `top ${fmt(t.hi)}: ${fmt(t.cumB)} / ${fmt(t.cumM)} (${pct(t.cumB, t.cumM)})` : ''),
-      el('td', {className: 'l'}, partLabel(t)))));
+      el('td', {className: 'l'}, partLabel(t)),
+      el('td', {className: 'l'}, raise[t.hi] ? `${fmt(raise[t.hi].crates)} crates, ${fmt(raise[t.hi].packages)} packages` : ''))));
+    renderPlan(R);
     const host = document.getElementById('c-rank');
     host.replaceChildren();
     if (!T.rows.length) { host.append(el('p', {className: 'note'}, 'No ranks yet.')); return; }
@@ -394,6 +446,12 @@
       el('td', {className: 'l mono'}, r.package), el('td', {}, fmt(r.errors)), el('td', {}, fmt(r.lines)),
       el('td', {className: 'short'}, r.alone.length ? `${r.alone.length}: ${r.alone.slice(0, 6).join(', ')}${r.alone.length > 6 ? ', …' : ''}` : '—'),
       el('td', {}, fmt(r.needed_by)), el('td', {className: 'err', title: r.first}, clip(r.first, 160)))));
+    document.querySelector('#t-dep tbody').replaceChildren(...(R.dependencies || []).slice(0, 40).map((r) => el('tr', {},
+      el('td', {className: 'l mono'}, r.package), el('td', {}, fmt(r.errors)),
+      el('td', {className: 'short', title: r.holds_back.join(', ')}, names(r.holds_back, 3)),
+      el('td', {className: 'short', title: r.builds_with_under.join(', ')}, names(r.builds_with_under, 3)),
+      el('td', {className: 'short mono', title: r.under.join(', ')}, r.under.length ? clip(r.under.map((q) => q.split(' ')[0]).join(', '), 80) : '—'),
+      el('td', {className: 'err', title: r.first}, clip(r.first, 140)))));
   }
 
   function lineChart(host, rows, key, color) {
