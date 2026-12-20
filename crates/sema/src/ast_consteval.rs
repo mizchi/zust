@@ -2803,9 +2803,10 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
                     return Ok(strip_parens(&x).clone());
                 }
                 // (one within it (`let _unused: [(); 1] = [panic!("boom")]`) may run whether the binding is read or
-                // not: unsupported, as it was before subst kept panics. Where they run: a mark that evaluates to no
-                // value, so that an arm a match does not pick is still a constant)
-                if nested_const_panic(prog, &x, 0) {
+                // not: unsupported, as it was before subst kept panics, unless the initializer evaluates without it
+                // (`true || panic!("boom")`). Where they run: a mark that evaluates to no value, so that an arm a match
+                // does not pick is still a constant)
+                if nested_const_panic(prog, &x, 0) && !evaluates_past_its_panics(prog, &x) {
                     return crate::parse::parse_expr(&format!("{UNSUPPORTED_LOCAL_MACRO}!()"));
                 }
                 if PROMOTING_REFERENCE.get() {
@@ -2915,6 +2916,22 @@ fn nested_const_panic(prog: &Program, e: &Expr, depth: u32) -> bool {
         found = found || depth > 64 || kept_const_failure(prog, strip_parens(child)) || nested_const_panic(prog, child, depth + 1);
     });
     found
+}
+
+/// Whether an initializer with a panic within it evaluates all the same, as a scalar: the integer evaluator
+/// short-circuits `&&` / `||` and takes one branch of an `if`. Bounded, as the initializer may call the const fn it is in
+fn evaluates_past_its_panics(prog: &Program, e: &Expr) -> bool {
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    DEPTH.with(|level| {
+        let previous = level.get();
+        if previous >= 32 {
+            return false;
+        }
+        level.set(previous + 1);
+        let evaluates = prog.eval_t(e, 0, None).is_ok();
+        level.set(previous);
+        evaluates
+    })
 }
 
 /// The mark inline_const_stmts leaves for a local whose initializer has a panic within it: no constant evaluator knows
