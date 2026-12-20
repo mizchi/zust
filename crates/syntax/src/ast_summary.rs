@@ -4108,10 +4108,22 @@ fn lifetimes(t: &PTy, out: &mut Vec<String>, elided: &mut bool, opaque: &mut boo
                 lifetimes(t, out, elided, opaque);
             }
         }
-        PTy::Impl(bs) | PTy::Dyn(bs) => {
+        PTy::Impl(bs) => {
             *opaque = true;
             for b in bs {
                 match b {
+                    Bound::Lifetime(l) => out.push(l.clone()),
+                    Bound::Trait(_, p) => lifetimes(&PTy::Path(None, p.clone()), out, elided, opaque),
+                }
+            }
+        }
+        // (a trait object's lifetime is the bound written, else the default of where it is: `'static` in a `Box`, the
+        // reference's in `&dyn Tr`, which the reference gives. `Box<dyn Fn(&Info)>` names none: a result of that type
+        // borrows no argument (png's `create_transform_fn(self.info(), ..)` stored in a field of self))
+        PTy::Dyn(bs) => {
+            for b in bs {
+                match b {
+                    Bound::Lifetime(l) if l == "'_" => *elided = true,
                     Bound::Lifetime(l) => out.push(l.clone()),
                     Bound::Trait(_, p) => lifetimes(&PTy::Path(None, p.clone()), out, elided, opaque),
                 }
@@ -4175,7 +4187,8 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
             let (mut l, mut e, mut o) = (vec![], false, false);
             lifetimes(t, &mut l, &mut e, &mut o);
             l.retain(|x| x != "'static");
-            if e || o || !l.is_empty() {
+            // (a trait object argument too, as one that may hold what it was made of)
+            if e || o || !l.is_empty() || has_dyn_syn(t) {
                 mask |= 1 << i;
             }
         }

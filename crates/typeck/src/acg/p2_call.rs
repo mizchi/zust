@@ -14603,7 +14603,12 @@ impl Cx<'_> {
                     && sig0.ret_from >> 63 != 0
                     && !store_args.contains(&(i + skip))
                     && !self.bk_ret_from(id, i + skip)
-                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0));
+                    // (nor what its referent holds: the referent holds none, or no lifetime parameter is in scope, so
+                    // the result can name one of the referent's by elision only, which ret_from says and a referent
+                    // with lifetimes of its own (`&Info` of `Info<'a>`) rules out: png's `create_transform_fn(self.info(),
+                    // ..)` of a `Box<dyn Fn(&[u8], &mut [u8], &Info)>`)
+                    && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0)
+                        || sig0.regions.as_deref().is_none_or(|regions| regions.lts.is_empty()));
                 // A reference result used only as an argument keeps its loans live through the call.
                 // If the callee cannot return that borrow or one held in its referent, end them there.
                 let srcs = if independent { self.bk_frame_end_quiet() } else { self.bk_frame_end() };

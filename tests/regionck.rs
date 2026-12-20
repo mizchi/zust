@@ -482,6 +482,53 @@ fn main() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn trait_object_result_borrows_by_its_written_lifetime() {
+    // (`Box<dyn Trait>` with no lifetime written is `'static`, the default object lifetime of a box: the call's result
+    // borrows no argument, also through a type alias and where the argument's referent has a lifetime of its own (png's
+    // `self.transform_fn = Some(create_transform_fn(self.info(), ..)?)`, then writes to other fields of self). `+ '_`
+    // and `&dyn Trait` borrow the argument the elision rules give, a named lifetime the argument of that lifetime)
+    let base = r#"
+use std::fmt::Display;
+pub struct Info<'a> { pub width: u32, pub name: &'a str }
+type Transform = Box<dyn Fn(&[u8], &Info) -> usize + Send + Sync>;
+fn transform(info: &Info) -> Result<Transform, String> { let w = info.width as usize; Ok(Box::new(move |row, _| row.len() + w)) }
+fn step(info: &Info) -> Option<Box<dyn Fn(u8) -> u8>> { let w = info.width as u8; Some(Box::new(move |x| x + w)) }
+fn view(x: &String) -> Box<dyn Display + '_> { Box::new(x.clone()) }
+fn plain(x: &String) -> &dyn Display { x }
+fn keep<'a>(i: &Info<'a>) -> Box<dyn Display + 'a> { Box::new(i.name) }
+fn id<'b, 'c>(i: &'b Info<'c>) -> &'b Info<'c> { i }
+struct Owner { s: String, info: Info<'static>, transform: Option<Transform>, step: Option<Box<dyn Fn(u8) -> u8>>, n: u32 }
+impl Owner {
+    fn get(&self) -> &String { &self.s }
+    fn info(&self) -> &Info<'static> { &self.info }
+}
+"#;
+    let good = check(&format!("{base}{}", r#"
+impl Owner {
+    fn start(&mut self) -> Result<(), String> {
+        self.transform = Some(transform(self.info())?);
+        self.n += 1;
+        self.step = step(self.info());
+        self.n += 1;
+        Ok(())
+    }
+}
+fn main() {}
+"#));
+    assert!(good.is_empty(), "{good:?}");
+    for source in [
+        "let mut s = String::from(\"a\"); let v = view(&s); s.push('b'); println!(\"{v}\");",
+        "let mut s = String::from(\"a\"); let v = plain(&s); s.push('b'); println!(\"{v}\");",
+        "let mut s = String::from(\"a\"); let info = Info { width: 1, name: &s }; let k = keep(id(&info)); s.push('y'); println!(\"{k} {}\", info.width);",
+        "let mut o = Owner { s: String::new(), info: Info { width: 1, name: \"\" }, transform: None, step: None, n: 0 }; let v = view(o.get()); o.s.push('b'); println!(\"{v}\");",
+        "let mut o = Owner { s: String::new(), info: Info { width: 1, name: \"\" }, transform: None, step: None, n: 0 }; let v = plain(o.get()); o.s.push('b'); println!(\"{v}\");",
+    ] {
+        let errors = check(&format!("{base}fn main() {{ {source} }}"));
+        assert!(errors.iter().any(|(_, error)| error.contains("because it is also borrowed as immutable")), "{source}: {errors:?}");
+    }
+}
+
 fn check(src: &str) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()
