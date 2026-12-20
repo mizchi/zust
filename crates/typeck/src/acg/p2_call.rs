@@ -3317,8 +3317,10 @@ impl Cx<'_> {
         // (`v[1..].iter()`: 範囲の添字の受け手は参照にする (自動参照)。文字列は str のメソッドが受ける)
         if let Expr::Index(b, ix, _) = strip_paren(recv) {
             let bt = self.peek(b).map(|t| self.strip_refs(t));
+            // (and a String's an Rc, an Arc or a Box points to, `b[1..].make_ascii_uppercase()` of a `Box<String>`)
+            let is_string = |t: Ty| matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].name == "String");
             let is_text = bt.is_some_and(|t| matches!(t, Ty::Str | Ty::Box(Ty::Str))
-                || matches!(t, Ty::Struct(sid) if self.prog.structs[sid as usize].name == "String"));
+                || is_string(t) || self.pointee_of(t).is_some_and(|(p, _)| is_string(p)));
             if matches!(&**ix, Expr::Range(..)) && !is_text && method != "try_into" {
                 // (`&mut` for a `&mut self` method of the slice: `v[1..].first_mut()`, `v.get_mut(a..b)` as `v[..].get_mut(a..b)`)
                 // (not when a trait the program implements for the slice has a `&self` method of the name, which the
@@ -3697,8 +3699,9 @@ impl Cx<'_> {
             let mutating_str = matches!(method, "make_ascii_lowercase" | "make_ascii_uppercase" | "as_bytes_mut")
                 && self.peek(base).is_some_and(|t| match self.strip_refs(t) {
                     Ty::Str | Ty::Box(Ty::Str) => true,
-                    Ty::Struct(sid) => self.std_struct_name(sid) == "String",
-                    _ => false,
+                    Ty::Struct(sid) if self.std_struct_name(sid) == "String" => true,
+                    // (a String's an Rc, an Arc or a Box points to: `b[1..].make_ascii_uppercase()` of a `Box<String>`)
+                    t => self.pointee_of(t).is_some_and(|(p, _)| matches!(p, Ty::Struct(sid) if self.std_struct_name(sid) == "String")),
                 });
             if (matches!(&**ix, Expr::Range(..)) || (mutating_str && self.builtin_bound_pair_index(base, ix)))
                 && !matches!(

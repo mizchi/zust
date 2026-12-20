@@ -5535,7 +5535,11 @@ impl Inf<'_> {
     }
 
     fn index(&mut self, base: &Expr, ix: &Expr) -> u32 {
-        let b = self.expr(base);
+        let mut b = self.expr(base);
+        // (an Rc's or an Arc's index is what it points to's: `tokens[i..]` of a `&mut Arc<Vec<T>>` is a `[T]`)
+        while let Some(pointee) = self.rc_pointee(b) {
+            b = pointee;
+        }
         // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
         // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
         let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))

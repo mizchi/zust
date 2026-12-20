@@ -1006,6 +1006,25 @@ impl Cx<'_> {
                     _ => err(SP, "`index` must return a reference"),
                 }
             }
+            // (`t[&k]` / `d[i]` of an Rc, an Arc or a Box of a value that is not a Vec (`Rc<HashMap<K, V>>`,
+            // `&Arc<VecDeque<T>>`): `(**t)[&k]`, the index of what it points to, as rustc's autoderef does)
+            Expr::Index(b, k, span) if !matches!(&**k, Expr::Range(..)) && self.peek(b).is_some_and(|t| self.pointee_of(t).is_some()) => {
+                let ty = self.peek(b).unwrap();
+                let (inner, _) = self.pointee_of(ty).unwrap();
+                let ix = self.keep_expr(Expr::Index(Box::new(Self::boxed_place(b, ty)), k.clone(), *span));
+                let Expr::Index(nb, nk, _) = ix else { unreachable!() };
+                self.lets.insert(&**nb as *const Expr as usize, inner);
+                // (the copies have the types only the original inference result records)
+                for (from, to) in [(e, ix), (&**k, &**nk)] {
+                    if let Some(t) = self.peek(from) {
+                        self.lets.insert(to as *const Expr as usize, t);
+                    }
+                }
+                if self.index_read == e as *const Expr as usize {
+                    self.index_read = ix as *const Expr as usize;
+                }
+                self.place_inner(ix, expected)
+            }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
             Expr::Index(b, k, span)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),

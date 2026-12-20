@@ -7050,11 +7050,18 @@ impl Cx<'_> {
                 if matches!(&**ix, Expr::Range(..)) || self.builtin_bound_pair_index(b, ix)) => {
                 let Expr::Index(b, ix, _) = strip_paren(x) else { unreachable!() };
                 let mut t = self.peek(b)?;
-                while let Ty::Ref(_, i) = t {
-                    if t.is_fat() {
-                        break;
-                    }
-                    t = *i;
+                loop {
+                    t = match t {
+                        Ty::Ref(_, i) if !t.is_fat() => *i,
+                        // (and through a Box of a sized value or an Rc's / Arc's Deref: `b[1..].first()` of a
+                        // `Box<Vec<u8>>`, `t[1..].len()` of an `Arc<Vec<u8>>` or an `Rc<[u8]>`, the range of what it
+                        // points to)
+                        Ty::Box(i) if !i.is_unsized() => *i,
+                        t => match self.prog.rc_receiver(t) {
+                            Some((_, inner)) => inner,
+                            None => break,
+                        },
+                    };
                 }
                 let m = *m;
                 // (a struct's own `Index` for the range: what its `index` gives)
