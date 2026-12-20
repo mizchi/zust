@@ -4276,19 +4276,23 @@ impl Cx<'_> {
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
             }
-            let result = if discharged.is_empty() {
-                self.body(FUEL, clause, &sol)
+            let remaining = if discharged.is_empty() {
+                std::borrow::Cow::Borrowed(clause)
             } else {
                 let mut remaining = clause.clone();
                 for index in discharged.into_iter().rev() {
                     remaining.body.remove(index);
                 }
-                self.body(FUEL, &remaining, &sol)
+                std::borrow::Cow::Owned(remaining)
             };
-            match result {
+            match self.body(FUEL, &remaining, &sol) {
                 Ans::No => continue,
-                Ans::Overflow => return Err(()),
-                Ans::Yes => {}
+                // (an impl whose only undecided predicates are standard ones the solver does not model, `&str:
+                // ToString` through std's `impl<T: Display + ?Sized> ToString for T`: still a candidate, as rustc's
+                // winnowing keeps one whose nested obligations are ambiguous and selects it when no other is left.
+                // Any other: no guess)
+                Ans::Overflow if !self.undecided_only_standard(&remaining, &sol) => return Err(()),
+                Ans::Overflow | Ans::Yes => {}
             }
             if found.as_ref().is_some_and(|answer| *answer != concrete) {
                 return Err(());
@@ -4600,6 +4604,26 @@ impl Cx<'_> {
             return Ans::Overflow;
         }
         r
+    }
+
+    /// Whether each predicate of the clause that body does not prove is one of a standard trait (not the program's)
+    /// whose subject and arguments the solution gives, and none is disproved: body's Overflow only for what the
+    /// solver does not model, not for a predicate it cannot even state or a trait of the program's. Not an auto
+    /// trait's, which hangs on what a type hides (a closure's captures, an async body's state across an await)
+    #[cold]
+    fn undecided_only_standard(&mut self, c: &Clause, sol: &[Option<Ty>]) -> bool {
+        c.body.iter().all(|w| {
+            let one = Clause { body: vec![w.clone()], ..c.clone() };
+            match self.body(FUEL, &one, sol) {
+                Ans::Yes => true,
+                Ans::No => false,
+                Ans::Overflow => !self.db.user.contains(&w.tr)
+                    && !matches!(w.tr.as_str(), "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe")
+                    && self.isubst(w.ty, sol, 0).is_some()
+                    && w.args.iter().flatten().all(|&ty| self.isubst(ty, sol, 0).is_some())
+                    && w.eqs.iter().all(|&(_, ty)| self.isubst(ty, sol, 0).is_some()),
+            }
+        })
     }
 
     /// The where clauses of a candidate under what matching its head found

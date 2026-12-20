@@ -3784,7 +3784,16 @@ impl Cx<'_> {
         if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
-        self.prog.resolve_env_edition(t, &self.env, self.edition())
+        match self.prog.resolve_env_edition(t, &self.env, self.edition()) {
+            // (an instance's `H::Future` that the type H is given has no impl for alone: the projection of H's bound,
+            // with the bound's arguments, as the signature reads it, `let f: H::Future` of `H: Handler<T, S>` given a
+            // closure, whose impl `Handler<((),), S> for F` leaves S to the trait's arguments)
+            Err(e) if !self.env.params.is_empty() && e.starts_with("cannot find associated type `") => {
+                let generics = &self.prog.sigs[self.root as usize].generics;
+                self.prog.resolve_env_bound_type(t, generics, &self.env).map_err(|_| e)
+            }
+            r => r,
+        }
     }
 
     /// 書かれた型 (`Self` と型パラメータは env から)
