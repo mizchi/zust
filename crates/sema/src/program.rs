@@ -5637,10 +5637,13 @@ impl Program {
                     header.impl_generics.iter().map(|(name, _)| name.as_str())
                 }).collect();
                 let hole_ok = n.contains("::") && header.is_some() && !format!("{t:?}").contains("Assoc(");
-                let names_param = hole_ok && !gn.is_empty() && {
+                let in_scope = n.contains("::") && header.is_some() && !gn.is_empty() && {
                     let syntax = format!("{t:?}");
                     gn.iter().any(|name| names_word(&syntax, name))
                 };
+                // (a projection that names them, `const INIT: Self::Init` in `impl<T> Helper for Set<T>` or `const
+                // NEW: Self` in `impl<T: Tr> S<T, T::Kind>`, is a hole too once the impl's scope resolves it)
+                let names_param = in_scope && (hole_ok || p.resolve_g(t, &gn).is_ok());
                 // Resolve the declaration in the impl's scope before validating const
                 // arguments. Its own parameters can shadow constants from the program.
                 let resolved = if names_param { p.resolve_g(t, &gn) } else { p.resolve(t) };
