@@ -1137,6 +1137,9 @@ pub struct Options {
     /// the store of per-crate outputs shared by projects (crate::store; zago sets it from `ZUST_STORE`): a workspace
     /// build takes a `shared` crate from it, and puts there the ones it builds
     pub store: Option<crate::store::Store>,
+    /// Root of generated sources shared by several workspace output directories.
+    /// Strip it from display paths when computing portable crate fingerprints.
+    pub workspace_output_root: Option<std::path::PathBuf>,
     /// 段階ごとの時間を stderr に出す
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
@@ -1172,7 +1175,7 @@ pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[Str
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
 

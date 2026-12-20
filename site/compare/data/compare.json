@@ -64,6 +64,28 @@
  ],
  "runs": [
   {
+   "id": "zago-features-2026-12-20",
+   "date": "2026-12-20",
+   "commit": "2f211dafb",
+   "machine": "16 CPUs, AMD Ryzen 7 7700 8-Core Processor; rustc 1.100.1 (20ddd0171 2026-11-25); medians of 3",
+   "source": "bench/realworld.py derive service workspace --reps 3 --no-valgrind --tools cargo",
+   "url": "https://github.com/mizchi/zust/blob/2f211dafbf6a21ca417df5a7de708503b966f2b2/bench/realworld.py",
+   "times": {
+    "derive": {
+     "zust": {"derive-add": 987.3, "feature-on": 6.6, "feature-off": 5.2, "test-after-build": 10.1, "build-after-test": 7.0},
+     "cargo": {"derive-add": 1396.1, "feature-on": 27.5, "feature-off": 28.5, "test-after-build": 29.9, "build-after-test": 27.9}
+    },
+    "service": {
+     "zust": {"derive-add": 733.4, "feature-on": 9.9, "feature-off": 10.2, "test-after-build": 16.3, "build-after-test": 10.7},
+     "cargo": {"derive-add": 694.8, "feature-on": 41.1, "feature-off": 40.4, "test-after-build": 43.0, "build-after-test": 40.7}
+    },
+    "workspace": {
+     "zust": {"derive-add": 884.1, "feature-on": 10.2, "feature-off": 9.4, "test-after-build": 15.5, "build-after-test": 10.0, "build-lib": 457.3, "build-all": 666.4},
+     "cargo": {"derive-add": 781.6, "feature-on": 38.9, "feature-off": 36.6, "test-after-build": 41.5, "build-after-test": 41.4, "build-lib": 215.5, "build-all": 704.4}
+    }
+   }
+  },
+  {
    "id": "libs-2026-12-17",
    "date": "2026-12-17",
    "commit": "ff8cb60f4",
