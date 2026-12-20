@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797787132992,
+  "lastUpdate": 1797787142580,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -346720,6 +346720,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 396.762,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0f13cb005f92122126f188d4da1ff9a35835c15",
+          "message": "Reuse zago build outputs when switching dependency features, tests and packages (#2321)\n\nKeep up to four configurations per profile, seed new ones with reusable crate files, and publish the selected binary after validating the workspace. Include regression tests and measured Cargo comparisons.\n\nCloses #2236",
+          "timestamp": "2026-12-21T02:05:04+09:00",
+          "tree_id": "c757a8d76334810b90dcaa3dcdbe6833b2bde0cc",
+          "url": "https://github.com/mizchi/zust/commit/c0f13cb005f92122126f188d4da1ff9a35835c15"
+        },
+        "date": 1797787141007,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.199,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.847,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.044,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.738,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.538,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.95,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.454,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 567.274,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 396.703,
             "unit": "MiB"
           }
         ]
