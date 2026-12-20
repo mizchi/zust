@@ -529,6 +529,26 @@ fn main() {}
     }
 }
 
+#[test]
+fn field_outlives_hold_through_every_struct_a_field_holds() {
+    // (rustc infers a struct's outlives requirements from its fields through every struct they hold: `&mut self` of
+    // `L0<'a, W>` implies `W: 'a` from the `&'a mut W` four structs down, which a method's `L1<'a, W>` requires
+    // (png's `self.writer.take()` in `impl<'a, W: Write> StreamWriter<'a, W>`); a local's type that requires it
+    // where nothing implies it is E0309)
+    let base = r#"
+pub struct L0<'a, W> { x: L1<'a, W> }
+pub struct L1<'a, W> { x: L2<'a, W> }
+pub struct L2<'a, W> { x: L3<'a, W> }
+pub struct L3<'a, W> { x: &'a mut W }
+impl<'a, W> L1<'a, W> { fn get(&mut self) -> &mut L1<'a, W> { self } }
+fn main() {}
+"#;
+    let good = check(&format!("{base}impl<'a, W> L0<'a, W> {{ fn f(&mut self) {{ let _w = self.x.get(); }} }}"));
+    assert!(good.is_empty(), "{good:?}");
+    let errors = check(&format!("{base}fn g<'a, W>(_x: Option<W>, _y: &'a u8) {{ let _v: Option<L0<'a, W>> = None; }}"));
+    assert!(errors.iter().any(|(_, error)| error.contains("the parameter type `W` may not live long enough")), "{errors:?}");
+}
+
 fn check(src: &str) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()

@@ -307,6 +307,8 @@ pub struct RgSt {
     pub imp_cache: HashMap<(u32, u32, bool), Option<Vec<(u32, u32)>>>,
     /// The relations imp_rel makes, while imp computes entries of imp_cache
     pub imp_rec: Vec<Vec<(u32, u32)>>,
+    /// The structs (bases) imp reads from their own fields again, past the depth it follows fields to
+    pub imp_restart: Vec<u32>,
     /// imp_cache was taken from Insts (rg_begin), to be put back
     pub imp_taken: bool,
     pub clo_shared: Vec<(u32, Vec<u32>)>,
@@ -2683,7 +2685,16 @@ impl RgSt {
                 let base = prog.base_of(sid);
                 if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    if depth < 3 && !self.wf_no_fields {
+                    if depth >= 3 && !self.wf_no_fields && !self.imp_restart.contains(&base) {
+                        // (past that depth, what its fields require of its parameters still holds of it, as rustc
+                        // infers a struct's outlives requirements from its fields through every struct they hold:
+                        // `&mut self` of png's `StreamWriter<'a, W>`, whose writer's `ChunkWriter<'a, W>` holds a
+                        // `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies `W: 'a`, which `self.writer.take()`
+                        // requires of its `Wrapper<'a, W>`. Read from the struct itself, once, by its positions)
+                        self.imp_restart.push(base);
+                        self.imp(prog, t, &me, &mut 0, &mut vec![], 0);
+                        self.imp_restart.pop();
+                    } else if depth < 3 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
                         let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                         for i in 0..nf {
