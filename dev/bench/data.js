@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797787151714,
+  "lastUpdate": 1797787160603,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -563680,6 +563680,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e76770ccab51bcb2905e2f4119f7943fe2844630"
         },
         "date": 1797783546254,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1704,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0f13cb005f92122126f188d4da1ff9a35835c15",
+          "message": "Reuse zago build outputs when switching dependency features, tests and packages (#2321)\n\nKeep up to four configurations per profile, seed new ones with reusable crate files, and publish the selected binary after validating the workspace. Include regression tests and measured Cargo comparisons.\n\nCloses #2236",
+          "timestamp": "2026-12-21T02:05:04+09:00",
+          "tree_id": "c757a8d76334810b90dcaa3dcdbe6833b2bde0cc",
+          "url": "https://github.com/mizchi/zust/commit/c0f13cb005f92122126f188d4da1ff9a35835c15"
+        },
+        "date": 1797787159054,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
