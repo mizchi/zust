@@ -213,6 +213,8 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
             // (std::os::unix::process's trait, whose impl for Command comes only with its name in the program)
             "CommandExt",
+            // (core's `<[u8]>::utf8_chunks` and `u8::escape_ascii`, which only prelude helpers implement)
+            "utf8_chunks", "escape_ascii",
         ]);
     let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
     for name in names {

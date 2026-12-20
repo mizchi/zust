@@ -3322,9 +3322,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let no_std = user_items.iter()
         .take_while(|item| item.kind == crate::lexer::ItemKind::InnerAttr)
         .any(|item| matches!(item.idents.as_slice(), &[(start, end)] if &user_src[start as usize..end as usize] == "no_std"));
-    // (core has `u8::escape_ascii` and `<[u8]>::utf8_chunks`, which `need` does not hold: a `#![no_std]` crate that
-    // needs nothing else has them too, from their scans below)
-    if need.is_empty() && no_std && !sc.has("escape_ascii") && !sc.has("utf8_chunks") {
+    if need.is_empty() && no_std {
         return String::new();
     }
     // (whether the program has std: not `#![no_std]`, or a no_std crate that uses std all the same, as proc-macro2
@@ -4332,18 +4330,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("ends_with", "__exr_slice_ends_with"),
         ("strip_prefix", "__exr_slice_strip_prefix"),
         ("strip_suffix", "__exr_slice_strip_suffix"),
+        // (`bytes.utf8_chunks()`, and `b.escape_ascii()` of a u8, an iterator of bytes: names build.rs adds to the
+        // lookup, as no prelude item has them)
+        ("utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("escape_ascii", "__exr_u8_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
         }
-    }
-    // (`b.escape_ascii()` of a u8: the prelude's `__exr_u8_escape_ascii`, an iterator of bytes)
-    if sc.has("escape_ascii") {
-        need.extend(["__exr_u8_escape_ascii", "Iterator", "next"]);
-    }
-    // (`bytes.utf8_chunks()`: no prelude item has the method's name, so `need` does not hold it)
-    if sc.has("utf8_chunks") {
-        need.extend(["__exr_slice_utf8_chunks", "Iterator", "next"]);
     }
     // (a slice's iterator named by its type alone, `x: std::slice::ChunksMut<'_, u8>` with no `chunks_mut` call: its
     // Iterator impl too (iterators/explicit-deref-non-deref-type-15756))
@@ -6220,13 +6214,16 @@ fn selects_utf8_chunks_only_for_its_callers() {
 #[cfg(test)]
 #[test]
 fn selects_core_byte_helpers_for_no_std_crates() {
-    // (core has `u8::escape_ascii` and `<[u8]>::utf8_chunks`: a `#![no_std]` crate that needs nothing else gets them)
-    for (source, helper) in [
-        ("#![no_std]\npub fn f(c: u8) { c.escape_ascii(); }", "fn __exr_u8_escape_ascii"),
-        ("#![no_std]\npub fn f(b: &[u8]) { b.utf8_chunks(); }", "fn __exr_slice_utf8_chunks"),
+    // (core has `u8::escape_ascii` and `<[u8]>::utf8_chunks`: a `#![no_std]` crate that needs nothing else gets them;
+    // their names in a comment or a string are no call)
+    for (source, helper, expected) in [
+        ("#![no_std]\npub fn f(c: u8) { c.escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_u8_escape_ascii", false),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_slice_utf8_chunks", false),
     ] {
         let items = crate::lexer::split(source).unwrap();
-        assert!(select(source, &items).contains(helper), "{source}");
+        assert_eq!(select(source, &items).contains(helper), expected, "{source}");
     }
 }
 
