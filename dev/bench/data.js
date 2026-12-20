@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797791006955,
+  "lastUpdate": 1797791015147,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -564051,6 +564051,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c0f13cb005f92122126f188d4da1ff9a35835c15"
         },
         "date": 1797787159054,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1704,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8bfdee59a2a9f06f8e4b4056bcd769eae009e07c",
+          "message": "Reuse workspace caches across package switches, checks and dependency line edits (#2325)\n\nCloses #2322\nCloses #2323\nCloses #2324",
+          "timestamp": "2026-12-21T03:07:05+09:00",
+          "tree_id": "621db068a7ee9b48fb571709ddaf0e8e98fb0dcb",
+          "url": "https://github.com/mizchi/zust/commit/8bfdee59a2a9f06f8e4b4056bcd769eae009e07c"
+        },
+        "date": 1797791013802,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
