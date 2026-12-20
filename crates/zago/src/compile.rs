@@ -243,6 +243,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         return Ok(artifact.clone());
     }
     let mut inputs = bs.proc_macro_worker_specs(pm)?;
+    // (a registry package's sources do not change, nor do its host libraries')
+    let registry = inputs.iter().all(|(node, _)| bs.g.pkgs[node.0].source.is_some());
     let (_, mut spec) = inputs.pop().expect("the host graph contains the proc macro");
     let mut crates = Vec::with_capacity(inputs.len() + 2);
     let mut wrapped = Vec::new();
@@ -290,6 +292,34 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         return Ok(artifact);
     }
     let _ = std::fs::remove_file(&stamp);
+    // (a worker of registry crates that this same zago could not build: the error it gave, kept in worker.failed with
+    //  the plan's key and zago's own identity. The caller falls back to rustc at once instead of compiling it again on
+    //  every build, which was most of a no-change check of the dioxus app)
+    let failed_mark = dir.join("worker.failed");
+    let fail_key = (!o.no_cache && registry).then(|| {
+        let mut h = DefaultHasher::new();
+        configuration.hash(&mut h);
+        if let Ok(m) = std::fs::metadata("/proc/self/exe") {
+            m.len().hash(&mut h);
+            m.modified().ok().hash(&mut h);
+        }
+        format!("{:016x}", h.finish())
+    });
+    if let Some(key) = &fail_key
+        && let Ok(text) = std::fs::read_to_string(&failed_mark)
+        && let Some((old, error)) = text.split_once('\n')
+        && old == key
+    {
+        if o.time {
+            eprintln!("  proc-macro worker {name}: zustc could not build it before (kept): {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+        return Err(error.to_string());
+    }
+    let keep_failure = |error: &String| {
+        if let Some(key) = &fail_key {
+            let _ = std::fs::write(&failed_mark, format!("{key}\n{error}"));
+        }
+    };
     // A nested proc macro can read inputs through its own process while compiling this worker.
     let shared = bs.store.as_ref().filter(|_| !o.no_cache && crates.iter().all(|c| c.proc_macro.is_none()))
         .map(|store| SharedWorker::new(store, &opts, &crates, &spec, &dir));
@@ -313,7 +343,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         let (text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
         Ok::<_, String>((text, entries, map))
     }));
-    let (mut text, entries, map) = source?;
+    let (mut text, entries, map) = source.inspect_err(keep_failure)?;
     text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
     for entry in &entries {
         let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
@@ -383,7 +413,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             (compile(), vec![])
         }
     });
-    let report = report?;
+    let report = report.inspect_err(keep_failure)?;
+    let _ = std::fs::remove_file(&failed_mark);
     if o.time {
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
         eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
