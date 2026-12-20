@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797783538517,
+  "lastUpdate": 1797783547641,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -563309,6 +563309,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/724f21314649bad1fec92a0cf46381761a9b7929"
         },
         "date": 1797782263458,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1704,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e76770ccab51bcb2905e2f4119f7943fe2844630",
+          "message": "Show std API coverage against rustc 1.100.1 on the dashboard (#2320)\n\nAdd reproducible std API probes and publish their results for zustc 724f213. Use qualified trait calls and concrete atomic type names, group trait implementations by implementing module and expose each selected probe.",
+          "timestamp": "2026-12-21T01:02:26+09:00",
+          "tree_id": "157d1faff7e20ce3df745f118018f9aabc35c19c",
+          "url": "https://github.com/mizchi/zust/commit/e76770ccab51bcb2905e2f4119f7943fe2844630"
+        },
+        "date": 1797783546254,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
