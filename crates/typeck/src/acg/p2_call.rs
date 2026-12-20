@@ -13102,6 +13102,9 @@ impl Cx<'_> {
             let same_shape = match (hint, sig0.ret) {
                 (Ty::Struct(es), Ty::Struct(rs)) => self.prog.base_of(es) == self.prog.base_of(rs),
                 (Ty::Fn(_), Ty::Fn(_)) => true,
+                // (an array's `map`, the prelude's `__exr_array_map`: its `[U; N]` from the expected array)
+                (Ty::Array(..), Ty::Array(..)) => self.prog.names[id as usize] == "__exr_array_map"
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from),
                 (_, Ty::Param(_)) if self.prog.names[id as usize] == "Option::map_or_else"
                     && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from) => true,
                 _ => false,

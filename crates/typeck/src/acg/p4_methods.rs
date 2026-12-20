@@ -136,7 +136,10 @@ impl Cx<'_> {
                     }
                 }
             }
-            return Ok(Some(self.expr(call, None)?));
+            // (an expected array decides the closure's result, `let w: [u64; 2] = rk.map(Word::broadcast)` (aes's soft
+            // backend, #2142): its U, and from it the Self of a trait's fn passed as the closure)
+            let want = expected.filter(|&t| matches!(t, Ty::Array(..)) && !self.prog.has_param(t) && !has_hole(self.prog, t));
+            return Ok(Some(self.expr(call, want)?));
         }
         // sort / binary_search of arrays / slices: prelude fns (`__exr_slice_sort(&mut a)`)
         let slice_fn = match name.as_str() {

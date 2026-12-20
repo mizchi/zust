@@ -4697,6 +4697,30 @@ impl Cx<'_> {
     }
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
+    /// The Self of `Tr::m` as a value, m a fn of the trait without self whose only type parameter is Self (`fn
+    /// broadcast(k: u16) -> Self`): from the expected fn pointer's types, else from the fn type inference gave the path
+    /// (the uses of its results, Infer::gen_fn_value), where Tr has an impl for it
+    fn static_trait_fn_self(&self, e: &Expr, tr: &str, m: &str, expected: Option<Ty>) -> Option<Ty> {
+        let decl = self.prog.traits.get(tr)?.iter().copied().find(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(m))?;
+        let sig = &self.prog.sigs[decl as usize];
+        if sig.has_self || sig.trait_of.is_none() || sig.generics.len() != 1 {
+            return None;
+        }
+        let self_of = |t: Ty| {
+            let Ty::Fn(f) = t else { return None };
+            if f.params.len() != sig.params.len() {
+                return None;
+            }
+            let mut sol = vec![None];
+            let fits = sig.params.iter().zip(&f.params).all(|(&want, &got)| self.prog.has_param(got) || has_hole(self.prog, got) || self.prog.match_ty(want, got, &mut sol))
+                && (self.prog.has_param(f.ret) || has_hole(self.prog, f.ret) || self.prog.match_ty(sig.ret, f.ret, &mut sol));
+            sol[0].filter(|&t| fits && !self.prog.has_param(t) && !has_hole(self.prog, t))
+        };
+        let recorded = || self.lets.get(&(e as *const Expr as usize)).copied().and_then(self_of);
+        let st = expected.and_then(self_of).or_else(recorded)?;
+        self.trait_candidate(&format!("{}::{}", self.ty_key(st), m), tr).is_some().then_some(st)
+    }
+
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
         let expected = expected.or_else(|| {
             if !self.prog.sigs[id as usize].is_generic() {
@@ -5758,6 +5782,15 @@ impl Cx<'_> {
         // (`Tr::m` as a value of an expected `fn(&S, ..) -> R`: the impl's method of the first parameter's type, as
         // `<S as Tr>::m`)
         if q.is_none() && segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.traits.contains_key(&segs[0]) {
+            // (a fn of the trait without self, `Word::broadcast` of `fn broadcast(k: u16) -> Self`: Self is where its
+            // result goes, as rustc infers it, not the first parameter's type (aes's `rk.map(Word::broadcast)` into a
+            // `[u64; 88]`, #2142)
+            if let Some(st) = self.static_trait_fn_self(e, &segs[0], &segs[1], _expected)
+                && let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(st), segs[0], segs[1]))
+            {
+                let ne: &Expr = self.keep_expr(ne);
+                return self.expr(ne, _expected);
+            }
             if let Some(Ty::Fn(f)) = _expected {
                 // (past its reference, but not for `Ord::max` / `Ord::min`, which take self by value: the `&i32` of
                 // `fn(&'a i32, &'a i32) -> &'a i32` is theirs, for the comparison traits' arm below)

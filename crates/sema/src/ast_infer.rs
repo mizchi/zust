@@ -1512,7 +1512,10 @@ impl Inf<'_> {
     fn gen_fn_value(&mut self, id: u32, p: &Path) -> u32 {
         let v = self.var();
         let sig = &self.prog.sigs[id as usize];
-        if sig.is_generic() && (sig.trait_of.is_none() || sig.has_self) && p.segs.iter().all(|s| s.args.is_empty()) {
+        // (a trait's fn without self whose only type parameter is Self, `Word::broadcast` of `fn broadcast(k: u16) ->
+        // Self`: the calls through it, and where their results go, give Self (#2142))
+        let static_self = sig.trait_of.is_some() && !sig.has_self && sig.generics.len() == 1;
+        if sig.is_generic() && (sig.trait_of.is_none() || sig.has_self || static_self) && p.segs.iter().all(|s| s.args.is_empty()) {
             self.gen_fns.push((v, id, None));
         }
         v
