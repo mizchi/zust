@@ -2917,3 +2917,137 @@ pub fn asm_div(g: &str) -> Option<String> {
          {rem} = (__zust_asm_n % __zust_asm_d) as {out}; {quotient} = (__zust_asm_n / __zust_asm_d) as {out}; }}"
     ))
 }
+
+/// x86's SSE2 vector instructions by inline assembly on `xmm_reg` operands, constant_time_eq's `cmpeq_epi8`,
+/// `and_si128` and `movemask_epi8` (`pcmpeqb {a}, {b}` with `a = inlateout(xmm_reg) a => c`, or the AVX form
+/// `vpcmpeqb {c}, {a}, {b}` with `c = lateout(xmm_reg) c`; `pmovmskb {mask:e}, {a}` into a `reg`): the Rust block that
+/// assigns the output the intrinsic of the same instruction gives, `{ c = _mm_cmpeq_epi8(a, b); }`, as the code
+/// generator lowers it and inference reads it. Only `pure` and `nomem` ones, which touch nothing but their operands
+pub fn asm_sse2(g: &str) -> Option<String> {
+    let inner = strip_delims(g)?;
+    let mut parts: Vec<String> = split_top_commas(inner)?.into_iter().map(|p| p.trim().to_string()).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let (template, operands) = parts.split_first()?;
+    let template = template.strip_prefix('"')?.strip_suffix('"')?;
+    let (instruction, written) = template.trim().split_once(char::is_whitespace)?;
+    let (vex, base) = match instruction.strip_prefix('v') {
+        Some(base) => (true, base),
+        None => (false, instruction),
+    };
+    let intrinsic = match base {
+        "pcmpeqb" => "_mm_cmpeq_epi8",
+        "pcmpeqw" => "_mm_cmpeq_epi16",
+        "pcmpeqd" => "_mm_cmpeq_epi32",
+        "pand" => "_mm_and_si128",
+        "por" => "_mm_or_si128",
+        "pxor" => "_mm_xor_si128",
+        "paddb" => "_mm_add_epi8",
+        "psubb" => "_mm_sub_epi8",
+        "pmovmskb" => "_mm_movemask_epi8",
+        _ => return None,
+    };
+    // (each operand: its name (or position), whether it is read and written, its register class, and its input and
+    // output expressions)
+    struct Operand {
+        name: String,
+        input: Option<String>,
+        output: Option<String>,
+        xmm: bool,
+    }
+    let mut ops: Vec<Operand> = vec![];
+    let mut pure = (false, false);
+    for (i, part) in operands.iter().enumerate() {
+        if let Some(list) = part.strip_prefix("options") {
+            let list = list.trim().strip_prefix('(')?.strip_suffix(')')?;
+            for o in list.split(',').map(str::trim) {
+                match o {
+                    "pure" => pure.0 = true,
+                    "nomem" => pure.1 = true,
+                    "nostack" | "preserves_flags" | "" => {}
+                    _ => return None,
+                }
+            }
+            continue;
+        }
+        let (name, rest) = match part.split_once('=') {
+            Some((n, r)) if n.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !r.starts_with('>') => {
+                (n.trim().to_string(), r.trim())
+            }
+            _ => (i.to_string(), part.as_str()),
+        };
+        let (dir, rest) = rest.split_once('(')?;
+        let (class, expression) = rest.split_once(')')?;
+        let expression = expression.trim();
+        if expression.is_empty() || expression.contains(['{', '|', ';']) {
+            return None;
+        }
+        let xmm = match class.trim() {
+            "xmm_reg" => true,
+            "reg" => false,
+            _ => return None,
+        };
+        let (input, output) = match dir.trim() {
+            "in" if !expression.contains("=>") => (Some(expression.to_string()), None),
+            "out" | "lateout" if !expression.contains("=>") => (None, Some(expression.to_string())),
+            "inout" | "inlateout" => match expression.split_once("=>") {
+                Some((a, b)) => (Some(a.trim().to_string()), Some(b.trim().to_string())),
+                None => (Some(expression.to_string()), Some(expression.to_string())),
+            },
+            _ => return None,
+        };
+        if output.as_deref().is_some_and(|o| o.is_empty() || o == "_") || input.as_deref().is_some_and(str::is_empty) {
+            return None;
+        }
+        ops.push(Operand { name, input, output, xmm });
+    }
+    if pure != (true, true) {
+        return None;
+    }
+    // (the template's operands, `{c}` / `{0}` / `{mask:e}`, in order)
+    let refs: Vec<(&str, &str)> = written.split(',').map(|w| {
+        let w = w.trim().strip_prefix('{')?.strip_suffix('}')?;
+        Some(w.split_once(':').unwrap_or((w, "")))
+    }).collect::<Option<_>>()?;
+    let op = |r: &(&str, &str)| ops.iter().find(|o| o.name == r.0);
+    let path = format!("::core::arch::x86_64::{intrinsic}");
+    let (output, call) = match (base, vex, refs.as_slice()) {
+        // (a mask of a vector's bytes' top bits, into a general register: `{mask:e}` or `{mask:r}`, or a bare one)
+        ("pmovmskb", _, [d, s]) if matches!(d.1, "" | "e" | "r") && s.1.is_empty() => {
+            let (d, s) = (op(d)?, op(s)?);
+            if d.xmm || !s.xmm || d.input.is_some() || s.output.is_some() {
+                return None;
+            }
+            (d.output.clone()?, format!("{path}({}) as _", s.input.clone()?))
+        }
+        ("pmovmskb", ..) => return None,
+        // (the SSE2 form: the first operand is read and written)
+        (_, false, [d, s]) if d.1.is_empty() && s.1.is_empty() => {
+            let (d, s) = (op(d)?, op(s)?);
+            if !d.xmm || !s.xmm || s.output.is_some() {
+                return None;
+            }
+            (d.output.clone()?, format!("{path}({}, {})", d.input.clone()?, s.input.clone()?))
+        }
+        // (the AVX form: a destination written only, from the other two)
+        (_, true, [d, a, b]) if d.1.is_empty() && a.1.is_empty() && b.1.is_empty() => {
+            let (d, a, b) = (op(d)?, op(a)?, op(b)?);
+            if !d.xmm || !a.xmm || !b.xmm || d.input.is_some() || a.output.is_some() || b.output.is_some() {
+                return None;
+            }
+            (d.output.clone()?, format!("{path}({}, {})", a.input.clone()?, b.input.clone()?))
+        }
+        _ => return None,
+    };
+    // (every operand named in the template, once)
+    if ops.iter().any(|o| refs.iter().filter(|r| r.0 == o.name).count() != 1) {
+        return None;
+    }
+    Some(format!("{{ {output} = {call}; }}"))
+}
+
+/// The Rust block an inline assembly stands for, where zustc lowers it so (asm_div, asm_sse2)
+pub fn asm_rust(g: &str) -> Option<String> {
+    asm_div(g).or_else(|| asm_sse2(g))
+}

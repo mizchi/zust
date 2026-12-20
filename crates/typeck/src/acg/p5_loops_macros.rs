@@ -524,7 +524,11 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         }
         effect
     } else {
-        if operands.iter().any(|operand| operand.discard || operand.byte_register) || options.iter().any(|x| x == "pure") {
+        // (`pure` only of a comment that writes back what it reads, constant_time_eq's optimizer_hide, `asm!("/* {0} */",
+        // inlateout(reg) value, options(pure, nomem, ..))`: the value as it was. rustc wants an output of a pure one)
+        let pure = options.iter().any(|x| x == "pure");
+        let pure_barrier = templates.iter().all(|template| asm_comment(template)) && operands.iter().any(|operand| operand.inout);
+        if operands.iter().any(|operand| operand.discard || operand.byte_register) || pure && !pure_barrier {
             return None;
         }
         if let [template] = templates.as_slice()
@@ -2753,8 +2757,9 @@ impl Cx<'_> {
                 Ok((Some(v), Ty::Bool))
             }
             // (x86's unsigned `div` with the dividend in rdx:rax, num-bigint's div_wide: as Rust, a block that divides
-            //  the wide value and assigns the quotient and remainder places, which inference read too)
-            "asm" if let Some(src) = crate::ast_closure::asm_div(g) => {
+            //  the wide value and assigns the quotient and remainder places, which inference read too; likewise an SSE2
+            //  instruction on xmm registers, constant_time_eq's `pcmpeqb {a}, {b}`: the intrinsic's call, asm_sse2)
+            "asm" if let Some(src) = crate::ast_closure::asm_rust(g) => {
                 if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
                     return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
                 }

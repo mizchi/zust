@@ -1971,7 +1971,7 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
-                    if let Some(src) = crate::ast_closure::asm_div(g)
+                    if let Some(src) = crate::ast_closure::asm_rust(g)
                         && let Ok(e) = crate::parse::parse_expr_at(&src, span.at)
                     {
                         visit(&e, out, mm);

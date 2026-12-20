@@ -5299,9 +5299,9 @@ impl Inf<'_> {
             return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
         }
         // (x86's `div` by inline assembly, num-bigint's div_wide: the Rust block that divides and assigns the two
-        //  places, as the code generator lowers it; recorded by position for it)
+        //  places, as the code generator lowers it; recorded by position for it. Likewise an SSE2 instruction's, asm_sse2)
         if p.segs.last().is_some_and(|s| s.name == "asm")
-            && let Some(src) = ast_closure::asm_div(g)
+            && let Some(src) = ast_closure::asm_rust(g)
             && let Ok(e) = crate::parse::parse_expr_at(&src, self.mbase)
         {
             self.pos_record += 1;
