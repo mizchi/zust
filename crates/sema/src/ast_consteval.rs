@@ -948,6 +948,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
         && let Ok(instance) = prog.instantiate(option, vec![ty])
     {
         let value = const_enum_value(prog, receiver, Some(Ty::Struct(instance)), depth + 1)?;
+        // (expect's message is evaluated whichever the variant: `Some(x).expect(message())` of a `message` that
+        // panics fails too)
+        let message = match args.as_slice() {
+            [message] => const_string_bytes(prog, message, depth + 1)
+                .and_then(|(kind, bytes)| (kind == ConstStringKind::Str).then(|| String::from_utf8(bytes).ok()).flatten())
+                .ok_or("unsupported panic message in a constant")?,
+            _ => "called `Option::unwrap()` on a `None` value".to_string(),
+        };
         let variant = |path: &Path| const_variant(prog, instance, path).map(|index| prog.structs[instance as usize].variants[index].name.clone());
         match strip_parens(&value) {
             Expr::Call(target, payload) if let Expr::Path(None, path) = strip_parens(target)
@@ -957,12 +965,6 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 return write(prog, payload, ty, v, off, depth + 1);
             }
             Expr::Path(None, path) if variant(path).as_deref() == Some("None") => {
-                let message = match args.as_slice() {
-                    [message] => const_string_bytes(prog, message, depth + 1)
-                        .and_then(|(kind, bytes)| (kind == ConstStringKind::Str).then(|| String::from_utf8(bytes).ok()).flatten())
-                        .ok_or("unsupported panic message in a constant")?,
-                    _ => "called `Option::unwrap()` on a `None` value".to_string(),
-                };
                 let at = span.start;
                 return Err(format!("{}:{}:{}:{}: evaluation panicked: {message} (E0080)", at.line, at.col + 1, at.line, at.col + 1));
             }
@@ -2781,6 +2783,10 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
         match st {
             Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
                 let mut x = subst(prog, init, &env)?;
+                // (a panic subst keeps is run here, though the binding is not used: `let _unused: () = panic!("boom")`)
+                if let Some(error) = prog.const_macro_failure(strip_parens(&x), 0) {
+                    return Err(error);
+                }
                 if PROMOTING_REFERENCE.get() {
                     if let Some(annotation) = annotation {
                         let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;

@@ -3837,8 +3837,9 @@ impl Cx<'_> {
             //  bytes, `s.into_boxed_str()` (#315))
             let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
             // (the Box's type as the path writes it, before the one expected: `Small::from(Box::<str>::from(s))`,
-            // where `Small` has several `From` impls (jiff-core's SmallStr), expects no `Box<str>` of the argument)
-            let target = named.or(expected);
+            // where `Small` has several `From` impls (jiff-core's SmallStr), expects no `Box<str>` of the argument. A
+            // written `_` (`Box::<_>::from("x")` into a `Box<str>`) leaves it to the one expected)
+            let target = named.filter(|&t| !has_hole(self.prog, t)).or(expected);
             let to_str = matches!(target, Some(Ty::Box(Ty::Str)));
             if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || expected.is_none())) || (string_arg && to_str)) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };

@@ -18,3 +18,5 @@ drop five.b
 five Some(5)
 Zdt { inner: Inner { ts: Ts(6), time_zone: Tz { name: "UTC" } } }
 Err("neg")
+copied 1
+text t

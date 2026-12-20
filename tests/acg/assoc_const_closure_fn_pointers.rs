@@ -1,6 +1,6 @@
 // Captureless closures as fn pointers in an inherent impl's associated constants (ccusage's
 // `ReadPolicy::PLAIN`): read directly, through struct update syntax, with `Self` in a closure, in a generic impl
-// and in two impls of one type for different arguments
+// and in two impls of one type for different arguments, also with one initializer whose `Self` differs
 use std::io;
 
 #[derive(Clone, Copy)]
@@ -72,10 +72,12 @@ impl<T> Wrap<T> {
 
 impl Wrap<u8> {
     const SCALE: fn(u8) -> u8 = |x| x * 2;
+    const SIZE: fn() -> usize = || std::mem::size_of::<Self>();
 }
 
 impl Wrap<u16> {
     const SCALE: fn(u16) -> u16 = |x| x * 3;
+    const SIZE: fn() -> usize = || std::mem::size_of::<Self>();
 }
 
 fn main() {
@@ -87,4 +89,5 @@ fn main() {
     println!("{} {}", Made::MAKE().0, Made::NAMED(2).0);
     println!("{} {}", Wrap::<i8>::STEP(1), Wrap::<String>::STEP(2));
     println!("{} {}", Wrap::<u8>::SCALE(5), Wrap::<u16>::SCALE(5));
+    println!("{} {}", Wrap::<u8>::SIZE(), Wrap::<u16>::SIZE());
 }

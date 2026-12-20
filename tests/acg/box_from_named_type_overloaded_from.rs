@@ -1,6 +1,6 @@
 // `Box::<str>::from(s)` / `Box::<[u8]>::from(b)` as the argument of a type's `from` where the type has several
 // `From` impls (jiff-core's SmallStr): the Box's type is the one the path writes, though the argument's expected
-// type is not known from the call
+// type is not known from the call. A `_` written in it (`Box::<_>::from("x")`) is the expected type's
 struct Small {
     kind: Kind,
 }
@@ -50,4 +50,6 @@ fn main() {
     println!("{}", Small::from(Box::<[u8]>::from(&b"ab"[..])).describe());
     let s = Small::new("x");
     println!("{}", s.describe());
+    let inferred: Box<str> = Box::<_>::from("inferred");
+    println!("{}", Small::from(inferred).describe());
 }

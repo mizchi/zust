@@ -13282,6 +13282,16 @@ impl Program {
     /// Whether a const fn's argument is a slice or an array written out (`&[A, B]`, `[0; 4]`) or a constant's,
     /// which its body indexes and takes the `len()` of: kept as its expression for a parameter that is no integer
     /// (jiff's `UnitSet::from_slice(&[Unit::Millisecond, ..])`)
+    /// Whether the elements of an array written out can be taken without running them: each call or macro in it
+    /// evaluates (`&[fail()]` of a `fail` that panics is no argument, though the const fn does not read it)
+    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>) -> bool {
+        use crate::parse::Expr;
+        elements.all(|element| {
+            !matches!(strip_parens(element), Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Block(..))
+                || self.eval_t(element, 0, None).is_ok()
+        })
+    }
+
     fn const_sequence_argument(&self, arg: &crate::parse::Expr) -> bool {
         use crate::parse::Expr;
         let mut written = strip_parens(arg);
@@ -13289,7 +13299,8 @@ impl Program {
             written = strip_parens(inner);
         }
         match written {
-            Expr::Array(_) | Expr::Repeat(..) => true,
+            Expr::Array(elements) => self.const_elements_run(elements.iter()),
+            Expr::Repeat(element, _) => self.const_elements_run(std::iter::once(&**element)),
             Expr::Path(None, path) => match path.segs.as_slice() {
                 [name] if !path.global && name.args.is_empty() => self.const_index.get(&name.name).is_some_and(|&ci| {
                     let mut ty = self.consts[ci as usize].ty;
@@ -16836,8 +16847,10 @@ impl Program {
             written = strip_parens(inner);
         }
         match written {
-            crate::parse::Expr::Array(elements) => return Some(elements.len() as u64),
-            crate::parse::Expr::Repeat(_, len) => return self.eval_const(len, 0).ok().and_then(|len| u64::try_from(len).ok()),
+            crate::parse::Expr::Array(elements) => return self.const_elements_run(elements.iter()).then_some(elements.len() as u64),
+            crate::parse::Expr::Repeat(element, len) => {
+                return self.const_elements_run(std::iter::once(&**element)).then_some(()).and_then(|()| self.eval_const(len, 0).ok()).and_then(|len| u64::try_from(len).ok());
+            }
             _ => {}
         }
         let crate::parse::Expr::Path(None, path) = strip_parens(e) else { return None };
@@ -18622,8 +18635,9 @@ impl Program {
         // moves by name or the method it is the receiver of takes it by value)
         (explicit_move || crate::ast_closure::moves_capture_field(closure, name, field, &|path, method| {
             let Some(place) = (if path == field { Some(ty) } else { self.capture_field_path_ty(owner, path) }) else { return false };
+            // (a receiver within the field is moved only if it is not Copy: `s.a.c.consume()` of a `C: Copy` copies it)
             match method {
-                Some(method) => self.method_takes_self(place, method, edition),
+                Some(method) => (path == field || self.moved_by_name(place)) && self.method_takes_self(place, method, edition),
                 None => path == field || self.moved_by_name(place),
             }
         })).then_some(ty)

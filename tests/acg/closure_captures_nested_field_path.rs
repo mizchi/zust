@@ -1,6 +1,7 @@
 // Closures that capture a nested field path by value (edition 2021 captures, jiff's
 // `self.ts().add(d).map(|ts| ts.to_zdt(self.inner.time_zone))`): the closure owns only `s.a.x`, so the other
-// fields stay usable beside it and are dropped where their owner is, not when the closure is
+// fields stay usable beside it and are dropped where their owner is, not when the closure is. A method taking
+// `self` of a Copy field within the captured path copies it and moves nothing
 struct D(&'static str);
 impl Drop for D {
     fn drop(&mut self) { println!("drop {}", self.0); }
@@ -63,6 +64,33 @@ impl Zdt {
         self.ts().add(d).map(|ts| ts.to_zdt(self.inner.time_zone))
     }
 }
+#[derive(Clone, Copy)]
+struct C(u8);
+impl C {
+    fn consume(self) -> u8 {
+        self.0
+    }
+}
+struct Ac {
+    c: C,
+    text: String,
+}
+struct Sc {
+    a: Ac,
+}
+
+fn copied_receiver() {
+    let s = Sc { a: Ac { c: C(1), text: "t".to_string() } };
+    let f = || {
+        let n = s.a.c.consume();
+        let _r = &s.a;
+        n
+    };
+    println!("copied {}", f());
+    let text = &s.a.text;
+    println!("text {text}");
+}
+
 fn main() {
     one();
     three();
@@ -74,4 +102,5 @@ fn main() {
     println!("{:?}", z2);
     let z3 = z2.add(-1);
     println!("{:?}", z3);
+    copied_receiver();
 }
