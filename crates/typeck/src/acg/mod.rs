@@ -3774,6 +3774,14 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        let sig = &self.prog.sigs[self.root as usize];
+        if let Some(q) = self.prog.qualify_body_projections(t, &sig.generics) {
+            return self.resolve_body_ty_qualified(&q);
+        }
+        self.resolve_body_ty_qualified(t)
+    }
+
+    fn resolve_body_ty_qualified(&self, t: &crate::types::TySyn) -> R<Ty> {
         if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }

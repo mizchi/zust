@@ -5464,10 +5464,14 @@ impl Program {
         let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
         p.collect_layout_projections = true;
         let mut deferred: Vec<(usize, String)> = vec![];
+        // (and one whose field is a projection of an associated type registered below, whose value names a generic
+        // struct: `struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory>)` with `impl<T>
+        // Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }` (brotli-decompressor))
+        let projection_pending = |e: &String| e.contains("cannot find associated type");
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
                 match p.layout(id, &sdefs, items, &mut state, &mut held) {
-                    Err(e) if late(&e) => {
+                    Err(e) if late(&e) || projection_pending(&e) => {
                         state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                         deferred.push((id, e));
                     }
@@ -23679,6 +23683,25 @@ impl Program {
             Some((name.clone(), vec![], projection))
         }).collect();
         (!own.is_empty()).then(|| own_assoc_syn(ty, &self_ty, &own, 0))
+    }
+
+    /// A type written in a generic fn's body, its parameters' projections by their bounds' trait arguments, as the
+    /// signature has them: `AHC::AllocatedMemory` of `AHC: Allocator<HuffmanCode>` is
+    /// `<AHC as Allocator<HuffmanCode>>::AllocatedMemory`, of brotli-decompressor's `impl<T> Allocator<T> for
+    /// StandardAlloc { type AllocatedMemory = WrapBox<T>; }` (None when nothing changes)
+    pub fn qualify_body_projections(&self, t: &TySyn, generics: &[(String, Vec<String>)]) -> Option<TySyn> {
+        if self.targ_traits.is_empty() || generics.is_empty() {
+            return None;
+        }
+        let mut names = FxSet::default();
+        param_projection_names(t, &mut names);
+        names.retain(|name| self.assoc_defs_named(name).any(|a| self.targ_traits.contains(&a.trait_name)));
+        if names.is_empty() {
+            return None;
+        }
+        let mut qualified = t.clone();
+        qualify_bound_projections(self, &mut qualified, generics, &names, None, false, 0);
+        (qualified != *t).then_some(qualified)
     }
 
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {

@@ -411,6 +411,95 @@ fn main() { println!("{:?}", worker::results()); }
 /// arguments for an instance of that type, which comes first (`impl De<Duration> for Secs<u64, Strict>`). The bound's
 /// impl is the one called, also in the check of the generic body, whose type arguments are placeholders
 #[test]
+fn dependency_impl_projection_by_trait_args_in_fields_and_bodies() {
+    // brotli-decompressor: alloc-no-stdlib's `trait Allocator<T> { type AllocatedMemory; }`, alloc-stdlib's
+    // `impl<T> Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }`, and the decompressor's struct
+    // field `<StandardAlloc as Allocator<u8>>::AllocatedMemory` and generic body `AHC::AllocatedMemory`
+    let (actual, expected) = zustc_and_rustc(
+        "dependency_impl_projection_targs",
+        &[
+            ("ws.txt", "lib api api.rs edition=2021\nlib stdalloc stdalloc.rs api edition=2021\nlib decomp decomp.rs api stdalloc edition=2021\nbin app app.rs api stdalloc decomp edition=2021\n"),
+            ("api.rs", r#"
+pub trait SliceWrapper<T> {
+    fn slice(&self) -> &[T];
+}
+pub trait Allocator<T> {
+    type AllocatedMemory: SliceWrapper<T> + Default;
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory;
+}
+"#),
+            ("stdalloc.rs", r#"
+use api::{Allocator, SliceWrapper};
+#[derive(Default)]
+pub struct WrapBox<T>(Box<[T]>);
+impl<T> SliceWrapper<T> for WrapBox<T> {
+    fn slice(&self) -> &[T] {
+        &self.0
+    }
+}
+#[derive(Default, Clone, Copy)]
+pub struct StandardAlloc {}
+impl<T: Clone + Default> Allocator<T> for StandardAlloc {
+    type AllocatedMemory = WrapBox<T>;
+    fn alloc_cell(&mut self, len: usize) -> WrapBox<T> {
+        WrapBox(vec![T::default(); len].into_boxed_slice())
+    }
+}
+"#),
+            ("decomp.rs", r#"
+use api::{Allocator, SliceWrapper};
+use stdalloc::StandardAlloc;
+
+pub struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory, StandardAlloc>);
+pub struct Custom<R, B: SliceWrapper<u8>, A: Allocator<u8>>(R, B, A);
+impl<R> Decompressor<R> {
+    pub fn new(r: R, n: usize) -> Self {
+        let mut alloc = StandardAlloc::default();
+        let buffer = <StandardAlloc as Allocator<u8>>::alloc_cell(&mut alloc, n);
+        Decompressor(Custom(r, buffer, alloc))
+    }
+    pub fn len(&self) -> usize {
+        (self.0).1.slice().len()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HuffmanCode {
+    pub bits: u8,
+}
+pub struct State<A8: Allocator<u8>, AHC: Allocator<HuffmanCode>> {
+    pub a8: A8,
+    pub ahc: AHC,
+    pub codes: AHC::AllocatedMemory,
+    pub bytes: A8::AllocatedMemory,
+}
+pub fn decode<A8: Allocator<u8>, AHC: Allocator<HuffmanCode>>(s: &mut State<A8, AHC>) -> usize {
+    let codes: AHC::AllocatedMemory = core::mem::replace(&mut s.codes, AHC::AllocatedMemory::default());
+    let n = codes.slice().len();
+    s.codes = s.ahc.alloc_cell(n + 2);
+    n * 10 + s.bytes.slice().len()
+}
+"#),
+            ("app.rs", r#"
+use api::{Allocator, SliceWrapper};
+use decomp::{decode, Decompressor, HuffmanCode, State};
+use stdalloc::StandardAlloc;
+fn main() {
+    println!("{}", Decompressor::new((), 6).len());
+    let (mut a8, mut ahc) = (StandardAlloc::default(), StandardAlloc::default());
+    let codes = <StandardAlloc as Allocator<HuffmanCode>>::alloc_cell(&mut ahc, 3);
+    let bytes = <StandardAlloc as Allocator<u8>>::alloc_cell(&mut a8, 4);
+    let mut s = State { a8, ahc, codes, bytes };
+    println!("{} {}", decode(&mut s), s.codes.slice().len());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "6\n34 5\n");
+}
+
+#[test]
 fn where_clause_on_a_path_type_picks_the_impl_with_its_trait_arguments() {
     let (actual, expected) = zustc_and_rustc(
         "where_clause_trait_args",
