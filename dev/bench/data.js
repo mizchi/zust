@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797782249028,
+  "lastUpdate": 1797782256817,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -466257,6 +466257,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 86.77,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "724f21314649bad1fec92a0cf46381761a9b7929",
+          "message": "Fix T0 compatibility issues in type inference, library support and zago (#2319)\n\n* Fix T0 compiler, standard library and zago compatibility issues\n\n* Keep cache sizes within existing limits, fix repr(C) tags and exercise Zip at runtime\n\n* clif: reuse equal function stencils with fresh relocation targets\n\n* zustc: reduce repeated scans of tokens, prelude names and literals\n\n* tests: track 49 additional Rust UI passes and document the T0 results\n\n* docs: add Japanese T0 report and register the translation\n\n* zustc: preserve slice pointer types after deref and scope nested macro definitions\n\n* syntax: defer macro definitions in conditional token groups until selection",
+          "timestamp": "2026-12-21T00:38:57+09:00",
+          "tree_id": "4702d2204e305593e231d842b4c0685554e2115b",
+          "url": "https://github.com/mizchi/zust/commit/724f21314649bad1fec92a0cf46381761a9b7929"
+        },
+        "date": 1797782255527,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 71.875,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 70,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.215,
             "unit": "%"
           }
         ]
