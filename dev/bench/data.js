@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797749197338,
+  "lastUpdate": 1797749205993,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -560712,6 +560712,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ec4f03e39902b329c1b043318617c99fc24bd9e6"
         },
         "date": 1797745573274,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 92.88,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2232,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.93,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1703,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f0bb176737850ea296aeea7dca210a6adbbc85c",
+          "message": "str: char set patterns for rsplit, splitn, split_terminator, split_once, rsplit_once, replace and replacen; add rsplitn (#2257) (#2310)\n\n`s.rsplit([':', ' '])` and the like failed with \"expected `&str`, found `[char; 2]`\": only split, split_inclusive,\nfind, matches, trim_*_matches and a few more had `_chars` helpers. The prelude now has `__exr_str_<m>_chars` for\nrsplit, splitn, rsplitn, split_terminator (over SplitChars: from the back, at most n pieces, no empty last piece),\nsplit_once, rsplit_once, replace and replacen (the closure helpers' with the set's chars; replacen_fn is new), and\nstr::rsplitn with a str, char, closure or set pattern.\n\n- ast_infer / acg: splitn's and rsplitn's pattern is their second argument, for the `_fn` and `_chars` choice alike\n  (the `_chars` one looked at the count).\n- prelude selection: the new helpers are in the char set table; char_set_call reads splitn's second argument, wants\n  another argument after replace's pattern (not a Cell's `replace(v)`), and a literal or name followed by `,` is the\n  whole argument. The new iterator types own their impls (build.rs), so other programs do not take them.\n\nEach row of #2257 and the zust sources' own uses (lexer.rs `rsplit([':', ' '])`, pm.rs `replace(['\\n', '\\r'], \" \")`,\nprelude.rs `split_once(['>', ','])`) give rustc's output; tests/acg/str_char_set_split_replace.rs covers them.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T15:31:25+09:00",
+          "tree_id": "127bc220b4922b44e05e185c35b4e1ecadcb0072",
+          "url": "https://github.com/mizchi/zust/commit/6f0bb176737850ea296aeea7dca210a6adbbc85c"
+        },
+        "date": 1797749204873,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
