@@ -32,6 +32,14 @@ Every change is also measured on its own with `python3 bench/kpi_track.py`, so t
 visible: [bench/kpi_log.md](bench/kpi_log.md) has one row per change with its effect (Δ) and the total since the
 reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks/) has the CI numbers of every commit.
 
+The dashboard measures repeated commands. A successful standalone `check` can reuse validated body summaries in
+`$XDG_CACHE_HOME/zust/check` (default `~/.cache/zust/check`, 256 slots). Use `--no-cache` to measure a full check.
+The build cache size above measures the `.cache` file. Large standalone builds can also store the prepared source and
+item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initializer edit in an unchanged function
+structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
+its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
+still go through the compiler.
+
 ## Against rustc, every week (real crates and apps included)
 
 The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it

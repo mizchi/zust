@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zust_syntax::fxhash::{FxMap, FxSet};
 use zust_syntax::lexer::tokenize;
-use crate::symbols::{SymKind, Symbol, document_symbols};
+use crate::symbols::{SymKind, Symbol, LineIndex};
 
 /// A definition (a symbol flattened, with its owner and module attached)
 #[derive(Clone, Debug)]
@@ -52,6 +52,9 @@ pub struct Def {
 
 /// The index of one file
 pub struct FileIndex {
+    // Positions and local scopes depend only on this file's text and cfg.
+    lines: std::sync::OnceLock<LineIndex>,
+    locals: std::sync::Mutex<FxMap<usize, Option<usize>>>,
     pub text: String,
     /// A library (std / core / alloc) file: holds only definitions (no token list). Used only when the workspace has no candidate
     pub lib: bool,
@@ -349,8 +352,17 @@ fn impl_self(name: &str) -> String {
 
 impl FileIndex {
     pub fn new(text: String, module: Vec<String>) -> FileIndex {
-        let toks: Vec<(u8, u32, u32)> = tokenize(text.as_bytes()).into_iter().map(|(a, b, c)| (a, b as u32, c as u32)).collect();
-        let syms = document_symbols(&text);
+        Self::index(text, module, false)
+    }
+
+    pub fn lines(&self) -> &LineIndex {
+        self.lines.get_or_init(|| LineIndex::new(&self.text))
+    }
+
+    fn index(text: String, module: Vec<String>, library: bool) -> FileIndex {
+        let tokens = tokenize(text.as_bytes());
+        let syms = crate::symbols::scan(&text, &tokens);
+        let toks: Vec<(u8, u32, u32)> = tokens.into_iter().map(|(a, b, c)| (a, b as u32, c as u32)).collect();
         let mut defs = vec![];
         // (the containers and module paths are shared: since one is held for each definition of libraries and large workspaces)
         fn walk(text: &str, v: &[Symbol], owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
@@ -441,15 +453,28 @@ impl FileIndex {
         }
         walk(&text, &syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
         let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
+        let mut imports = Vec::new();
         for (i, t) in toks.iter().enumerate() {
-            if t.0 == 0 {
-                idents.entry(text[t.1 as usize..t.2 as usize].to_string()).or_default().push(i as u32);
+            if t.0 == 0 && &text[t.1 as usize..t.2 as usize] == "use" {
+                imports.push(i);
+            }
+            if !library && t.0 == 0 {
+                let name = &text[t.1 as usize..t.2 as usize];
+                if let Some(ids) = idents.get_mut(name) {
+                    ids.push(i as u32);
+                } else {
+                    idents.insert(name.to_string(), vec![i as u32]);
+                }
             }
         }
-        let mut f = FileIndex { text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
-        (f.uses, f.use_at) = f.collect_uses(false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
-        f.use_syms = f.collect_use_syms();
-        f.macros = f.macro_bodies();
+        let mut f = FileIndex { lines: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
+        (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
+        let public = f.collect_uses(&imports, true);
+        f.use_syms = f.collect_use_syms(&public);
+        if library {
+            f.uses = public.into_iter().map(|(a, b, _)| (a, b)).collect();
+        }
+        if !library { f.macros = f.macro_bodies(); }
         f.index_names();
         f.derives = f.collect_derives();
         f.impls = f.collect_impls();
@@ -564,10 +589,9 @@ impl FileIndex {
 
     /// A library file: only definitions and uses (the text, token list and name table are dropped; positions are turned into lines and columns first)
     pub fn library(text: String, module: Vec<String>) -> FileIndex {
-        let mut f = FileIndex::new(text, module);
+        let mut f = FileIndex::index(text, module, true);
         f.lib = true;
         // (only `pub use` (re-exports) is visible from other files. Collected before the token list is dropped)
-        f.uses = f.collect_uses(true).into_iter().map(|(a, b, _)| (a, b)).collect();
         f.toks = vec![];
         f.idents = FxMap::default();
         f.make_slim();
@@ -589,6 +613,8 @@ impl FileIndex {
             let (a, b) = (li.pos(&self.text, d.start), li.pos(&self.text, d.end));
             d.pos = [a.0, a.1, b.0, b.1];
         }
+        self.lines.take();
+        self.locals.get_mut().unwrap().clear();
         self.text = String::new();
         self.toks = vec![];
         self.idents = FxMap::default();
@@ -602,7 +628,7 @@ impl FileIndex {
     /// One holding only the text of a library file (used by hover / signatureHelp to read signatures and doc comments; the definitions
     /// of the original index are used, so neither a token list nor definitions are made)
     pub fn text_only(&self, text: String) -> FileIndex {
-        FileIndex { text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None }
+        FileIndex { lines: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None }
     }
 
     /// A slim file rebuilt from its text (same module and crate)
@@ -621,6 +647,7 @@ impl FileIndex {
     /// Understood are feature = ".." / test / debug_assertions / unix / windows / target_os / target_arch etc. and all / any / not.
     /// Other cfgs are taken as false (as in rustc)
     pub fn apply_cfg(&mut self, features: Vec<String>) {
+        self.locals.get_mut().unwrap().clear();
         if self.toks.is_empty() && !self.text.is_empty() {
             return;
         }
@@ -1097,8 +1124,8 @@ impl FileIndex {
     }
 
     /// Makes use_syms (uses with an alias, and pub uses; globs and `self` excluded)
-    fn collect_use_syms(&self) -> Vec<(String, u32, u32, u32)> {
-        let pubs: Vec<usize> = self.collect_uses(true).into_iter().map(|x| x.2).collect();
+    fn collect_use_syms(&self, public: &[(String, Vec<String>, usize)]) -> Vec<(String, u32, u32, u32)> {
+        let pubs: Vec<usize> = public.iter().map(|x| x.2).collect();
         let mut out = vec![];
         for ((local, path), &at) in self.uses.iter().zip(&self.use_at) {
             if at == usize::MAX || local == "self" || local == "_" {
@@ -1117,20 +1144,19 @@ impl FileIndex {
         out
     }
 
-    fn collect_uses(&self, only_pub: bool) -> Vec<(String, Vec<String>, usize)> {
+    fn collect_uses(&self, imports: &[usize], only_pub: bool) -> Vec<(String, Vec<String>, usize)> {
         let mut out = vec![];
         let n = self.toks.len();
-        let mut k = 0;
-        while k < n {
-            if self.tok(k) == "use" && (!only_pub || (k >= 1 && self.tok(k - 1) == "pub")) && (k == 0 || self.sym(k - 1, b';') || self.sym(k - 1, b'}') || self.sym(k - 1, b'{') || self.sym(k - 1, b']') || self.tok(k - 1) == "pub" || self.sym(k - 1, b')')) {
+        let mut after = 0;
+        for &k in imports {
+            if k >= after && (!only_pub || (k >= 1 && self.tok(k - 1) == "pub")) && (k == 0 || self.sym(k - 1, b';') || self.sym(k - 1, b'}') || self.sym(k - 1, b'{') || self.sym(k - 1, b']') || self.tok(k - 1) == "pub" || self.sym(k - 1, b')')) {
                 let mut e = k + 1;
                 while e < n && !self.sym(e, b';') {
                     e += 1;
                 }
                 self.use_tree(k + 1, e, &mut vec![], &mut out);
-                k = e;
+                after = e + 1;
             }
-            k += 1;
         }
         out
     }
@@ -1225,7 +1251,22 @@ impl FileIndex {
 
     /// The local binding (token index) of token k (named name). The nearest one in the fn before the cursor
     fn local(&self, k: usize, name: &str) -> Option<usize> {
-        self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k)
+        // A format capture can ask for a different name at the same token.
+        if self.tok(k) != name {
+            return self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k);
+        }
+        if let Some(hit) = self.locals.lock().unwrap().get(&k) {
+            return *hit;
+        }
+        let binding = self.idents.get(name).and_then(|indices| {
+            let before = indices.partition_point(|&i| (i as usize) < k);
+            let prev = indices[..before].iter().rev().copied().find(|&i| self.is_bind(i as usize))? as usize;
+            let f = self.enclosing_fn(self.toks[k].1 as usize)?;
+            if (self.toks[prev].1 as usize) < f.start { return None; }
+            self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k)
+        });
+        self.locals.lock().unwrap().insert(k, binding);
+        binding
     }
 
     /// The local bindings visible at the position of token k (token indices, from the outermost)
@@ -2810,7 +2851,13 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
     };
     // (each file is independent, so if there are many they are split across threads. The memo of the name table (thread_local) is per thread; the crate roots are copied)
     let par = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-    if files.len() >= 8 && par > 1 {
+    // Spawning workers also loses the snapshot's name and owner lookups.
+    // Share them on the calling thread for short posting lists.
+    let large = files.len() >= 8 && files.iter().map(|&i| {
+        let ids = &wsx[i].idents;
+        ids.get(name).map_or(0, Vec::len) + if is_type { ids.get("Self").map_or(0, Vec::len) } else { 0 }
+    }).sum::<usize>() >= 1024;
+    if large && par > 1 {
         let roots = CRATE_ROOTS.with(|c| c.borrow().clone());
         let mut parts: Vec<Vec<(usize, Vec<Loc>)>> = vec![];
         std::thread::scope(|sc| {
@@ -2860,13 +2907,8 @@ fn shorthand_field(ws: &[&FileIndex], file: usize, k: usize) -> Vec<Loc> {
     let t = if t == "Self" { f.enclosing_owner(f.toks[k].1 as usize).unwrap_or(t) } else { t };
     let (os, _) = owner_split(ws, file, &t);
     let name = f.tok(k);
-    let kr = f.krate;
-    let c: Vec<(usize, &Def)> = ws
-        .iter()
-        .enumerate()
-        .filter(|(i, w)| *i == file || w.in_src || w.lib || w.krate == kr)
-        .flat_map(|(i, w)| w.defs.iter().map(move |d| (i, d)))
-        .filter(|(_, d)| d.name == name && d.kind == SymKind::Field && os.contains(&d.owner))
+    let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter()
+        .filter(|(_, d)| d.kind == SymKind::Field && os.contains(&d.owner))
         .collect();
     prefer_ws(ws, c, file)
 }
@@ -3230,7 +3272,39 @@ fn crate_root(ws: &[&FileIndex], name: &str) -> Option<usize> {
     CRATE_ROOTS.with(|c| c.borrow().iter().find(|(n, _)| n == name).map(|x| x.1)).filter(|&i| i < ws.len())
 }
 
+/// The analyzer can reuse lookups between requests against the exact same
+/// workspace snapshot. Ordinary callers get per-query caches as before.
+#[derive(Default)]
+pub struct Lookups {
+    named: FxMap<(usize, String), Vec<(u32, u32)>>,
+    owners: FxMap<(String, u32), (Vec<String>, usize)>,
+}
+
+thread_local! {
+    static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Lookups {
+    pub fn query<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                IN_SNAPSHOT.set(false);
+            }
+        }
+        NAMED.with(|m| *m.borrow_mut() = std::mem::take(&mut self.named));
+        OWNERS.with(|m| *m.borrow_mut() = std::mem::take(&mut self.owners));
+        IN_SNAPSHOT.set(true);
+        let _scope = Scope;
+        let result = f();
+        self.named = NAMED.with(|m| m.take());
+        self.owners = OWNERS.with(|m| m.take());
+        result
+    }
+}
+
 fn clear_memo() {
+    if IN_SNAPSHOT.get() { return; }
     OWNERS.with(|m| m.borrow_mut().clear());
     NAMED.with(|m| m.borrow_mut().clear());
 }
@@ -3254,9 +3328,8 @@ fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) 
     let mut v = vec![o.to_string()];
     let mut cur = o.to_string();
     for _ in 0..3 {
-        let next = vis()
-            .flat_map(|w| w.defs.iter())
-            .find(|d| d.kind == SymKind::TypeAlias && d.name == cur && d.owner.is_empty() && !d.ty.is_empty())
+        let next = named(ws, file, &cur).into_iter().map(|(_, d)| d)
+            .find(|d| d.kind == SymKind::TypeAlias && d.owner.is_empty() && !d.ty.is_empty())
             .map(|d| type_head(&d.ty))
             .filter(|n| !n.is_empty() && *n != cur);
         match next {

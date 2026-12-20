@@ -239,6 +239,18 @@ fn nav(budget: usize, dir: &str) {
     assert!(refs.is_empty(), "{refs:?}"); // (the geom of `mod geom` is a module: no references are returned)
     let refs = ask("textDocument/references", 1, 11);
     assert_eq!(refs, [at("geom.rs", 0, 11), at("geom.rs", 1, 5), at("geom.rs", 2, 20), at("geom.rs", 2, 28), at("main.rs", 1, 10), at("main.rs", 3, 12)]);
+
+    // A missing definition can be cached too. The document stays open
+    // while an unopened file gains, moves and loses a method on disk.
+    let geom = root.join("src/geom.rs");
+    for line in [None, Some(2), Some(5), None] {
+        let method = line.map(|n| format!("{}pub fn norm(&self) {{}}", "\n".repeat(n))).unwrap_or_default();
+        std::fs::write(&geom, format!("pub struct Point; impl Point {{ pub fn new() -> Point {{ Point }} {method} }}")).unwrap();
+        let expected = line.map(|l| at("geom.rs", l as u64, 7)).into_iter().collect::<Vec<_>>();
+        for _ in 0..2 {
+            assert_eq!(ask("textDocument/definition", 4, 14), expected);
+        }
+    }
 }
 
 /// hover and completion: signatures, doc comments, local types, `x.|` (members of the receiver's type), `Q::|`, the middle of a name

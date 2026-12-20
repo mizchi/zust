@@ -32,6 +32,8 @@ mod const_argument_types;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
 mod build;
+#[cfg(feature = "build")]
+mod messages;
 mod dead;
 mod docattrs;
 mod dyncompat;
@@ -1546,6 +1548,16 @@ impl Session {
         if !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(path);
         }
+    }
+
+    /// Finish a standalone check. Keep an unchanged cache in place. The
+    /// command exits here, so it never needs copies of the on-disk entries
+    /// transferred to the in-memory cache for a subsequent build.
+    pub fn finish_standalone_check(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if self.fresh.is_empty() {
+            return Ok(0);
+        }
+        self.save_cache_keep(path)
     }
 
     /// 今回使ったエントリだけを書く
@@ -5968,6 +5980,14 @@ impl Session {
         });
         let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
+        #[cfg(feature = "build")]
+        if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
+            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
+            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
+            if end <= 256 * 1024 && src0[..end].contains("print") {
+                a.inl.messages = messages::candidates(&src0[..end]);
+            }
+        }
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
         }
@@ -22427,10 +22447,36 @@ fn check_blob(b: Blob, req: &[u32]) -> Blob {
     Blob { relocs, ..b }
 }
 
+/// Program::ty_syn expands shared type arguments into a tree. A nested
+/// closure can double that tree at each level. Bound the expansion before
+/// allocating it, across all the callee arguments of a check record.
+/// An oversized record is checked locally and left out of the cache.
+fn fits_check_record(prog: &Program, ty: Ty, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match ty {
+        Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => fits_check_record(prog, *t, remaining),
+        Ty::Assoc(a) => fits_check_record(prog, a.base, remaining),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&t| fits_check_record(prog, t, remaining)),
+        Ty::Struct(i) => {
+            let s = &prog.structs[i as usize];
+            s.base.is_none() || s.args.iter().all(|&t| fits_check_record(prog, t, remaining))
+        }
+        _ => true,
+    }
+}
+
+const CHECK_RECORD_NODES: usize = 4096;
+
 /// The instances' arguments name no type parameter. One that does (`Option<<T0>::Item>::unwrap` of a projection left
 /// unknown, #313) has no name the cache can write: the encoder has no code for a parameter, and panicked
 fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.args.iter().any(|&t| a.prog.has_param(t))))
+    let mut remaining = CHECK_RECORD_NODES;
+    ids.iter().all(|&i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
+        fits_check_record(&a.prog, t, &mut remaining) && !a.prog.has_param(t)
+    })))
 }
 
 /// Whether the instances ids (of a forked child's) can be sent to the parent: their type arguments have a written form
@@ -22438,7 +22484,10 @@ fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
 fn sendable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
     // (not a closure's fn-pointer instance (request_fnptr): the encoding writes it as the closure's own instance, which
     // the parent would request instead)
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| syn_sendable(&a.prog.ty_syn(t)))))
+    let mut remaining = CHECK_RECORD_NODES;
+    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
+        fits_check_record(&a.prog, t, &mut remaining) && syn_sendable(&a.prog.ty_syn(t))
+    })))
 }
 
 /// Whether this process has one thread: a fork copies only the calling thread, and a lock another thread holds (an

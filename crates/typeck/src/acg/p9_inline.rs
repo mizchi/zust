@@ -15,6 +15,13 @@ use super::*;
 /// The bodies of the fns that may be expanded (fn ID → syntax tree)
 #[derive(Default)]
 pub struct Inline {
+    /// Standalone output statements in a native workspace executable. A slot
+    /// is recorded only when codegen actually lowers that literal.
+    pub messages: crate::fxhash::FxMap<u32, String>,
+    /// The (line, function, data index) actually emitted by this compilation.
+    pub emitted_messages: Mutex<Vec<(u32, u32, usize)>>,
+    /// (line, file offset) of each independent data definition in the object.
+    pub message_offsets: Mutex<Vec<(u32, usize)>>,
     pub bodies: crate::fxhash::FxMap<u32, ItemFn>,
     /// For user fns, the item's line and first-column offsets. Prelude fns have none
     pub user_origins: crate::fxhash::FxMap<u32, ItemOrigin>,
