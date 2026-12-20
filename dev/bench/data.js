@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797776240141,
+  "lastUpdate": 1797776248221,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -465950,6 +465950,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 86.706,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c62b41f9d993b2a946edcbe0f58d5e2aae64e7c7",
+          "message": "Index through Rc / Arc / Box and references to one (#2314) (#2316)\n\n* Index through Rc / Arc / Box and references to one (#2314)\n\n`t[i]` / `t[a..]` of a `&Arc<Vec<T>>` or a `&mut Rc<..>` was \"cannot index\ninto a value of type `Arc<..>`\", and a method on `arc[a..]` / `boxed[a..]`\nwas \"no method on `[T]`\". Self-host stage 1 stopped on this at lexer.rs's\n`join_raw_alias_tokens` (`raw_at(&tokens[i..])` with\n`tokens: &mut Arc<Vec<(u8, usize, usize)>>`).\n\n- inference: an Rc's or an Arc's index is its pointee's (Solver::rc_pointee)\n- indexable_as: through a reference to an Rc / Arc first, `(*t)[i]`\n- peek_syn: the range of a Box of a sized value or of an Rc's / Arc's\n  pointee, for the method call on it\n- a String, a HashMap, a BTreeMap or a VecDeque behind an Rc, an Arc or a\n  Box (through references): `(**t)[k]` / `&(**t)[a..]` (pointee_place),\n  with E0596 for a `&mut` range of an Rc's / Arc's value\n- a `&mut self` str method on such a String's range borrows it `&mut`\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Self-host: allow the job 10 minutes\n\nWith the build cache evicted, building the seed compiler alone took 3m42s\non one runner and was cut off at the 5-minute limit on others (this pull\nrequest's two attempts, main at 6f0bb17 and 672fe4b).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T22:53:11+09:00",
+          "tree_id": "3e8d1dbc70eb7a035b44ea8a3698b036adc65265",
+          "url": "https://github.com/mizchi/zust/commit/c62b41f9d993b2a946edcbe0f58d5e2aae64e7c7"
+        },
+        "date": 1797776246883,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.308,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.966,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 79.31,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 64.706,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.77,
             "unit": "%"
           }
         ]
