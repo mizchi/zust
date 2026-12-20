@@ -2802,6 +2802,11 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
                 if prog.const_macro_failure(strip_parens(&x), 0).is_some() {
                     return Ok(strip_parens(&x).clone());
                 }
+                // (one within it (`let _unused: [(); 1] = [panic!("boom")]`) may run whether the binding is read or
+                // not: unsupported, as it was before subst kept panics)
+                if nested_const_panic(prog, &x, 0) {
+                    return Err("unsupported panic in a local of a constant".into());
+                }
                 if PROMOTING_REFERENCE.get() {
                     if let Some(annotation) = annotation {
                         let ty = prog.resolve(&crate::ast_types::tysyn(annotation, None)?)?;
@@ -2902,6 +2907,16 @@ pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) 
 }
 
 /// e with the names bound in env replaced by their expressions (only the shapes a constant is made of)
+/// Whether a panic that [`subst`] keeps is somewhere in e other than at its root
+fn nested_const_panic(prog: &Program, e: &Expr, depth: u32) -> bool {
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |child| {
+        found = found || depth > 64 || prog.const_macro_failure(strip_parens(child), 0).is_some()
+            || nested_const_panic(prog, child, depth + 1);
+    });
+    found
+}
+
 fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
     let r = |x: &Expr| subst(prog, x, env).map(Box::new);
     let all = |xs: &[Expr]| xs.iter().map(|x| subst(prog, x, env)).collect::<R<Vec<Expr>>>();
