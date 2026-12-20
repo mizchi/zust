@@ -562,6 +562,9 @@ struct Inf<'p> {
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
     /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
     cow_collects: Vec<(u32, u32, usize)>,
+    /// A `Cow::Borrowed(x)` whose x nothing typed yet: (the Cow, x, the variant, the constructor's struct), the
+    /// prelude's Cow it is chosen at the end, by what the uses made of either
+    cow_borrows: Vec<(u32, u32, usize, u32)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -845,6 +848,7 @@ fn infer_block(
         ordered_arguments,
         aggregate_expected: None,
         cow_collects: vec![],
+        cow_borrows: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -991,6 +995,7 @@ fn infer_block(
     s.finish_unsize();
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
+    s.finish_cow_borrows();
     s.finish_cow_collects();
     s.finish_collects();
     s.finish_sums();
@@ -1185,6 +1190,19 @@ impl Inf<'_> {
             return Some(b);
         }
         deref_unsized_coerces(self.prog, tb, ta).then_some(a)
+    }
+
+    fn finish_cow_borrows(&mut self) {
+        for (result, argument, variant, constructor) in std::mem::take(&mut self.cow_borrows) {
+            let sid = match self.resolve(result) {
+                Some(ty @ Ty::Struct(_)) => self.prog.specialized_cow_variant(constructor, Some(ty)),
+                _ => None,
+            }
+            .or_else(|| self.resolve(argument).and_then(|arg| self.prog.cow_variant_from_arg(constructor, variant, None, arg, true)))
+            .unwrap_or(constructor);
+            let inferred = self.adt_ctor(sid, Some(variant), vec![("0".to_string(), argument)]);
+            self.unify(result, inferred);
+        }
     }
 
     fn finish_cow_collects(&mut self) {
@@ -6637,6 +6655,26 @@ impl Inf<'_> {
                             self.unify(result, expected);
                         }
                         self.cow_collects.push((result, collection, vi));
+                        return result;
+                    }
+                    // (`Cow::Borrowed(name)` of a closure's parameter that only a later call types, target-lexicon's
+                    // `let darwin_version = |name, target| .. Cow::Borrowed(name)` called with a `&'static str`:
+                    // which of the prelude's Cows it is waits for what the uses make of it or of the argument)
+                    if let [argument] = args
+                        && segs.iter().all(|seg| seg.args.is_empty())
+                        && expected_type.is_none_or(|ty| self.prog.has_param(ty))
+                        && self.prog.is_prelude_cow_slice(self.prog.base_of(sid))
+                        && self.prog.structs[sid as usize].variants[vi].name == "Borrowed"
+                        && let Expr::Path(None, path) = crate::program::strip_parens(argument)
+                        && let Some(local) = ident(path).and_then(|name| self.lookup(name))
+                        && self.resolve(local).is_none()
+                    {
+                        let argument = self.expr(argument);
+                        let result = self.var();
+                        if let Some(expected) = expected {
+                            self.unify(result, expected);
+                        }
+                        self.cow_borrows.push((result, argument, vi, sid));
                         return result;
                     }
                     let xs = self.tuple_ctor_args(p, sid, Some(vi), expected, args);

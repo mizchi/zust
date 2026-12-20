@@ -19822,7 +19822,7 @@ impl Program {
         }
     }
 
-    fn is_prelude_cow_slice(&self, base: u32) -> bool {
+    pub fn is_prelude_cow_slice(&self, base: u32) -> bool {
         self.cow_slice_base == Some(base)
     }
 

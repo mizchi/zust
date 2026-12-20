@@ -751,6 +751,7 @@ impl Cx<'_> {
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
             // block's, `None => {}`, at the arm)
             let at = Some(branch_pos(&arm.body)).filter(|p| p.line != 0).unwrap_or(arm.pos);
+            let (v, t) = self.coerce_first_branch(v, t, result_ty, expected);
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
             self.b.switch_to_block(next);
         }
@@ -874,6 +875,7 @@ impl Cx<'_> {
                 self.emit_owned_drop(o);
             }
         }
+        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
         self.b.switch_to_block(else_blk);

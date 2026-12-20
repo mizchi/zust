@@ -463,6 +463,10 @@ pub struct Bk {
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
+    /// For each `for` loop being lowered: where its iterator's hidden locals start in call_temps, and whether its body
+    /// read them at its continue target (Cx::for_body): the iterator is used by the next turn's `next()`, not after a
+    /// `break` (`for (i, e) in stack.iter().enumerate() { if .. { stack.truncate(i); break; } }`, unicode-bidi's)
+    pub for_iter_temps: Vec<(usize, bool)>,
     /// The temporary holding the loans of a match scrutinee until its drop.
     /// An arm can release the loans after moving the whole value or matching a variant that holds none.
     pub scrut_drop: Option<u32>,
@@ -6834,6 +6838,32 @@ impl Cx<'_> {
     }
 
     /// The call is made: the argument loans end
+    /// The end of a `for` loop whose iterator's hidden locals its body read at its continue target: they go away
+    /// without a use there (bk_call_temps_end's), so a `break` out of the body leaves them unused
+    pub(crate) fn bk_for_iter_temps_end(&mut self, t0: usize) {
+        while self.bk.call_temps.len() > t0 {
+            let id = self.bk.call_temps.pop().unwrap();
+            if id == u32::MAX || !self.bk_on() {
+                continue;
+            }
+            self.bk_ev(Ev::Dead(id, super::SP));
+        }
+    }
+
+    /// At the start of a `for` loop's continue target: its iterator's hidden locals are read, for the next turn
+    pub(crate) fn bk_for_iter_step(&mut self, step: Block) {
+        let Some(&(t0, _)) = self.bk.for_iter_temps.last() else { return };
+        if !self.bk_on() || self.bk.call_temps.len() <= t0 {
+            return;
+        }
+        for id in self.bk.call_temps[t0..].to_vec() {
+            if id != u32::MAX {
+                self.bk.ev(Some(step), Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Read, super::SP));
+            }
+        }
+        self.bk.for_iter_temps.last_mut().unwrap().1 = true;
+    }
+
     pub(crate) fn bk_call_temps_end(&mut self, t0: usize) {
         while self.bk.call_temps.len() > t0 {
             let id = self.bk.call_temps.pop().unwrap();

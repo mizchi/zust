@@ -957,14 +957,20 @@ impl Cx<'_> {
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
+        self.bk.for_iter_temps.push((temp.unwrap_or(usize::MAX), false));
         let st0 = self.bk.stmt_temps.len();
         let r = self.for_inner(f, subslice_loan);
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
+        let (_, read_at_step) = self.bk.for_iter_temps.pop().unwrap_or_default();
         if let Some(t0) = temp {
-            self.bk_call_temps_end(t0);
+            if read_at_step {
+                self.bk_for_iter_temps_end(t0);
+            } else {
+                self.bk_call_temps_end(t0);
+            }
         }
         r
     }
@@ -1519,6 +1525,7 @@ impl Cx<'_> {
 
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
         let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
+        self.bk_for_iter_step(step);
         // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
         let (t_rest, bk_rest) = (self.temps.len(), self.bk.stmt_temps.len());
         self.scopes.push(vec![]);

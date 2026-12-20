@@ -1,0 +1,10 @@
+"echo" "a b" "it's" "tab\there" "q\"uote"
+cd "/tmp" && env -u PATH ALPHA="x y" ZED="1" "sh"
+env -i K="v" ["ls"] "lister" "-l"
+"true"
+cd "d\'r" && V="it's" ["it\'s"] "a\'0" "x'y"
+"/usr/bin:/bin"
+["/usr/bin", "/bin"]
+Ok("a:b:c")
+path segment contains separator `:` / JoinPathsError { inner: JoinPathsError }
+Ok("")

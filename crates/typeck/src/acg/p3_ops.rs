@@ -2628,6 +2628,7 @@ impl Cx<'_> {
                 return Err(self.at(at, format!("mismatched types: expected `()`, found `{t}`")));
             }
         }
+        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
 
@@ -2662,6 +2663,16 @@ impl Cx<'_> {
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
         // (the inference's own record of the expression, not peek's: it is asked of every if and match)
         self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_))))
+    }
+
+    /// A first branch's value, coerced to the reference expected of the match / if where it derefs to it: `Owned(s) =>
+    /// s` with `s: &Box<String>` in a fn returning `&str` (target-lexicon's CustomVendor::as_str). The branches after
+    /// are coerced to the type it gives, in finish_arm
+    pub(crate) fn coerce_first_branch(&mut self, v: Option<Value>, t: Ty, result_ty: Option<Ty>, expected: Option<Ty>) -> (Option<Value>, Ty) {
+        match (result_ty, expected) {
+            (None, Some(want @ Ty::Ref(..))) if t != want && self.deref_coerces_to(t, want) => self.deref_coerce(v, t, want),
+            _ => (v, t),
+        }
     }
 
     pub(crate) fn finish_arm(

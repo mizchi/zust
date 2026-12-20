@@ -5363,7 +5363,16 @@ impl Cx<'_> {
         if !t.is_fat() && raw_ptr_coerces(t, want) {
             return (v, want);
         }
-        let (v, t) = self.deref_refs(v, t, want);
+        let (mut v, mut t) = self.deref_refs(v, t, want);
+        // (`&Box<T>` where a `&T` or what T derefs to is wanted: the box's pointer, `fn f(b: &Box<String>) -> &str { b }`
+        // (target-lexicon's `CustomVendor::Owned(s) => s`))
+        while let (Ty::Ref(wm, _), Ty::Ref(om, Ty::Box(inner)), Some(val)) = (want, t, v) {
+            if t == want || (wm && !om) || inner.is_unsized() {
+                break;
+            }
+            v = Some(self.load_pointer_word(val, 0));
+            t = Ty::Ref(om, *inner);
+        }
         // (`&String` を `&str` に)
         if let (Ty::Ref(false, Ty::Str), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (want, t, v) {
             let sd = &self.prog.structs[*sid as usize];
@@ -5374,6 +5383,24 @@ impl Cx<'_> {
             }
         }
         (v, t)
+    }
+
+    /// Whether deref_coerce takes a t all the way to want: through `&&T`, `&Box<T>` and `&String` (to `&str`)
+    pub(crate) fn deref_coerces_to(&self, mut t: Ty, want: Ty) -> bool {
+        let Ty::Ref(wm, target) = want else { return false };
+        loop {
+            match t {
+                _ if t == want => return true,
+                Ty::Ref(om, _) if wm && !om => return false,
+                Ty::Ref(_, inner @ Ty::Ref(..)) if !t.is_fat() => t = *inner,
+                Ty::Ref(om, Ty::Box(inner)) if !inner.is_unsized() => t = Ty::Ref(om, *inner),
+                Ty::Ref(_, Ty::Struct(sid)) if *target == Ty::Str && !wm => {
+                    let sd = &self.prog.structs[*sid as usize];
+                    return sd.name == "String" && sd.base.is_none() && self.prog.index.contains_key("String::as_str");
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// 終端命令の後に続くコード用の到達不能ブロックへ移る。
