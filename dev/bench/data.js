@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797726100576,
+  "lastUpdate": 1797726109591,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -463494,6 +463494,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.903,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1025c1fde243f4e07cd1946d33ee65fcba0fdbd3",
+          "message": "macro_rules: pass a forwarded ty/path fragment as one token tree; stop an endless structural == with an error (#2306)\n\n- A ty or path fragment that a transcription passes on to another macro_rules! call is one token tree there, as in rustc: konst's __choose!, and so dioxus-core, dioxus-html, dioxus-web and the crates on them, are now expanded and checked.\n- The markers are blanked in a proc macro's input (bang, attribute and derive), in exported definitions an expansion writes, and in the final text.\n- acg: an == whose comparison meets its own type again (TemplateNode holds a slice of itself), or nests past 1024 levels, is an error at the == instead of a stack overflow.\n- Edge cases left: mizchi/zust#2307.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iYSpLoeycVGwYPDkx",
+          "timestamp": "2026-12-19T23:59:06Z",
+          "tree_id": "83715d0b068cac6ed178716839a8c295b92e337c",
+          "url": "https://github.com/mizchi/zust/commit/1025c1fde243f4e07cd1946d33ee65fcba0fdbd3"
+        },
+        "date": 1797726108166,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.915,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.552,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.891,
             "unit": "%"
           }
         ]
