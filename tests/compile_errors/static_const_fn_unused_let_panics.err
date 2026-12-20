@@ -1,1 +1,1 @@
-in static `VALUE`: 1:1:1:1: evaluation panicked: boom (E0080)
+in static `VALUE`: 1:22:1:22: evaluation panicked: boom (E0080)

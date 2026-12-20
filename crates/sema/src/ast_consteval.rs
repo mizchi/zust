@@ -2797,9 +2797,10 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
         match st {
             Stmt::Let(Pat::Ident(false, _, name, None), annotation, Some(init), None, _) if i + 1 < n => {
                 let mut x = subst(prog, init, &env)?;
-                // (a panic subst keeps is run here, though the binding is not used: `let _unused: () = panic!("boom")`)
-                if let Some(error) = prog.const_macro_failure(strip_parens(&x), 0) {
-                    return Err(error);
+                // (a panic subst keeps runs here, though the binding is not used (`let _unused: () = panic!("boom")`):
+                // the statements are that panic, which fails where they run, not in an arm a match does not pick)
+                if prog.const_macro_failure(strip_parens(&x), 0).is_some() {
+                    return Ok(strip_parens(&x).clone());
                 }
                 if PROMOTING_REFERENCE.get() {
                     if let Some(annotation) = annotation {

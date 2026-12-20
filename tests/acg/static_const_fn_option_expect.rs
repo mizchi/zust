@@ -40,6 +40,21 @@ static M: &[(&str, Loc)] = &[
     ("Africa/Abidjan", Loc { country: country("CI"), latitude: 5.316666666666666, longitude: -4.033333333333333 }),
     ("Africa/Accra", Loc { country: country("GH"), latitude: 5.55, longitude: -0.2166666666666667 }),
 ];
+// (a panic in a `let` of an arm the match does not pick does not run, in a block of the arm too)
+const fn country_checked(code: &str) -> ArrayStr<2> {
+    match ArrayStr::new(code) {
+        Some(country) => country,
+        None => { let _unused: () = panic!("invalid country code"); ArrayStr { len: 0, bytes: [0; 2] } }
+    }
+}
+const fn country_nested(code: &str) -> ArrayStr<2> {
+    match ArrayStr::new(code) {
+        Some(country) => country,
+        None => { let len = { let _unused: () = panic!("invalid country code"); 0 }; ArrayStr { len, bytes: [0; 2] } }
+    }
+}
+static CHECKED: ArrayStr<2> = country_checked("CI");
+static NESTED: ArrayStr<2> = country_nested("GH");
 static A: Option<ArrayStr<8>> = ArrayStr::new("UTC");
 static TOO_BIG: Option<ArrayStr<2>> = ArrayStr::new("UTC");
 const MAX: usize = 30;
@@ -59,5 +74,5 @@ fn main() {
         println!("{} {} {} {}", n, l.country.as_str(), l.latitude, l.longitude);
     }
     println!("{:?} {:?}", A, TOO_BIG);
-    println!("{}", FROM_CALL.as_str());
+    println!("{} {} {}", FROM_CALL.as_str(), CHECKED.as_str(), NESTED.as_str());
 }
