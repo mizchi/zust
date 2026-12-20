@@ -271,7 +271,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-            | "SplitNStr" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
+            | "SplitNStr" | "__RSplitNStr" | "__RSplitNFn" | "__RSplitChars" | "__SplitNChars" | "__SplitTerminatorChars" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"

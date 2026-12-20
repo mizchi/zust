@@ -1,0 +1,35 @@
+Some("d")
+Some(("a", "b c:d"))
+Some(("a:b c", "d"))
+Some("a")
+4
+"a_b_c_d"
+"a_b c:d"
+Some("d")
+["a", "b", "c", "d"]
+[]
+["a", "b", "c", "d"]
+["d", "c", "a:b"]
+["d", "a:b "]
+["c:d", "a:b"]
+["c:d", "a:b"]
+["a:b c:d"] []
+["a", "b"]
+[] [""]
+None None
+Some(("é:", " x"))
+"a b  c"
+"a--b--c:d"
+"a=b c:d"
+Some(("k", "v; w=z"))
+["z", "w", "", "v", "k"]
+"kv wz"
+["w=z", "k=v;"]
+Some(("Vec<u8", ", x"))
+Some("value")
+["z", "y", "x"]
+["a", "b", "c,d"] ["d", "c", "a,b"]
+["a", "b", "c"]
+Some("3") Some("1-2") None
+Some("c") Some("a")
+Some("path")
