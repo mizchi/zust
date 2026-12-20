@@ -3445,6 +3445,16 @@ impl Cx<'_> {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.prog.method(sid, m) {
                     let ret = self.prog.sigs[did as usize].ret;
+                    // (or to a Vec / an array: `self[..]` of bstr's `BString`, `Deref<Target = Vec<u8>>`)
+                    let seq = match self.strip_refs(ret) {
+                        Ty::Slice(_) | Ty::Array(..) => true,
+                        Ty::Struct(v) => self.vec_fields(v).is_some(),
+                        _ => false,
+                    };
+                    if seq && self.prog.sigs[did as usize].impl_trait.as_deref().is_some_and(|t| t == "Deref" || t == "DerefMut") {
+                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        return self.indexable(d);
+                    }
                     if matches!(self.strip_refs(ret), Ty::Slice(_)) {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
                         return self.indexable(d);

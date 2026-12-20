@@ -2575,10 +2575,12 @@ impl Cx<'_> {
                         self.bk_pat_move(t, &name);
                         self.bk.mut_next = Some(*mutable);
                         let ob = self.owned_binds;
-                        // (so reset, a Copy value holding references is copied out of the place the reference
-                        // reaches: it holds what that place holds, not the loan of it (anyhow's `Linked { mut next }`))
+                        // (so reset, or under a `&` pattern, a Copy value holding references is copied out of the
+                        // place the reference reaches: it holds what that place holds, not the loan of it (anyhow's
+                        // `Linked { mut next }`; fancy-regex's `if let Some(&e) = self.map.get(&k)` of a map of
+                        // `&'a Expr`, then `self.visit(e)`))
                         let mut restore = None;
-                        if reset && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
+                        if (reset || self.bk.under_ref_pat) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
                             if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
                                 let c = self.bk_copy_out_srcs(bs, t);
                                 restore = Some(self.bk.bind_srcs.replace(vec![borrowck::Src::Local(c)]));
@@ -2649,9 +2651,11 @@ impl Cx<'_> {
                 self.rg_pat_align(q.ty());
                 // (an explicit `&` pattern: what it binds is by value again)
                 self.rg.pat_ref = None;
+                let under = std::mem::replace(&mut self.bk.under_ref_pat, true);
                 let r = self.pat_bind(inner, q, BindMode::Move);
+                self.bk.under_ref_pat = under;
                 self.rg.pat = rs.0;
-                    self.rg.pat_ref = rs.1;
+                self.rg.pat_ref = rs.1;
                 self.bk.pat_path = saved;
                 r
             }

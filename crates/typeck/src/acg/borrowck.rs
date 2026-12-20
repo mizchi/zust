@@ -331,6 +331,9 @@ pub struct Bk {
     /// Binding the pattern of an arm with a guard: a binding by value does not move until the guard holds (the next
     /// arm may bind the same place again)
     pub guard_arm: bool,
+    /// Binding the inside of a `&` / `&mut` pattern that matched a reference: a binding by value there copies out of
+    /// what the reference points to (`Some(&e)` of an `Option<&&'a T>`)
+    pub under_ref_pat: bool,
     /// The arm whose pattern is bound (its position: a `ref` binding's loan is reported there, as rustc reports it at
     /// the binding; a pattern has no position of its own)
     pub arm_at: Option<Sp>,
@@ -7647,6 +7650,41 @@ impl Cx<'_> {
         })
     }
 
+    /// A closure given to `Option::map` / `and_then` of an `Option<&U>` that makes its result of copies out of what the
+    /// reference points to: `|&e| e`, `|x| *x` (clo_copies_out), and `|x| &**x` of an `Option<&&W>`, a reborrow
+    /// through two shared references, which outlives the outer one: the result holds what the receiver's references
+    /// point to, not their loans (fancy-regex's `self.group_info_map.get(&g).map(|v| &**v)` of a map of `&'a Info`,
+    /// then `self.visit(info)`)
+    pub(crate) fn bk_clo_copies_referent(&self, c: &Expr, recv_ty: Ty) -> bool {
+        let Ty::Struct(sid) = recv_ty else { return false };
+        if self.std_struct_name(sid) != "Option" {
+            return false;
+        }
+        let item = match self.prog.structs[sid as usize].args.as_slice() {
+            [Ty::Ref(false, item)] => **item,
+            _ => return false,
+        };
+        if Self::clo_copies_out(c) {
+            return true;
+        }
+        let Expr::Closure(_, ps, _, body, _) = strip_paren(c) else { return false };
+        let [(Pat::Ident(false, _, n, None), _)] = ps.as_slice() else { return false };
+        if !matches!(item, Ty::Ref(false, _)) {
+            return false;
+        }
+        let mut b: &Expr = body;
+        while let Expr::Block(None, _, blk) = b {
+            match blk.stmts.as_slice() {
+                [crate::parse::Stmt::Expr(x, false)] => b = x,
+                _ => return false,
+            }
+        }
+        let Expr::Ref(false, x) = strip_paren(b) else { return false };
+        let Expr::Unary(op, x, _) = strip_paren(x) else { return false };
+        let Expr::Unary(op2, x, _) = strip_paren(x) else { return false };
+        op == "*" && op2 == "*" && matches!(strip_paren(x), Expr::Path(None, p) if ident_of(p).is_some_and(|xn| xn == n))
+    }
+
     fn bk_copies_items(&self, e: &Expr) -> bool {
         let mut e = e;
         for _ in 0..16 {
@@ -8040,7 +8078,8 @@ impl Cx<'_> {
                         // `.map(|&e| (e, 1))`)
                         let copies = matches!(name.as_str(), "copied" | "cloned")
                             || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while")
-                                && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)))
+                                && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)
+                                    || self.peek(recv).is_some_and(|rt| self.bk_clo_copies_referent(a, rt))))
                             || name != "as_str" && self.bk_copies_items(recv);
                         if adapter || !copies && mapped.is_none() {
                             self.bk_direct(recv, out);

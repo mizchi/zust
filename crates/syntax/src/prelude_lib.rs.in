@@ -9391,10 +9391,12 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -20 {
+        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -21 {
             "InvalidInput"
         } else if code == -14 {
             "TimedOut"
+        } else if code == -22 {
+            "Unsupported"
         } else if code == -1 {
             "InvalidData"
         } else if code == -3 {
@@ -9698,6 +9700,10 @@ impl IoError {
             "file descriptor did not correspond to a Unix socket"
         } else if self.code == -20 {
             "nul byte found in provided data"
+        } else if self.code == -21 {
+            "data provided contains a nul byte"
+        } else if self.code == -22 {
+            "creation time is not available for the filesystem"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -9757,6 +9763,13 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, " }");
         }
         Ok(())
+    }
+}
+
+// (std's: a `CString::new(..)?` in a fn returning `io::Result`)
+impl From<NulError> for IoError {
+    fn from(_: NulError) -> IoError {
+        IoError { code: -21, os: false, cx: 0 }
     }
 }
 
@@ -29434,6 +29447,9 @@ fn __exr_fd_metadata<G>(fd: i32) -> Result<Metadata, IoError> {
     if unsafe { __exr_fstat(fd, m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    // (AT_EMPTY_PATH: fd itself)
+    let empty = [0u8; 1];
+    __exr_md_btime::<()>(&mut m, fd, empty.as_ptr(), 0x1000);
     Ok(m)
 }
 
@@ -31598,6 +31614,30 @@ impl Metadata {
     pub fn accessed(&self) -> Result<SystemTime, IoError> {
         Ok(UNIX_EPOCH.__shifted(self.__md[9] as i64, self.__md[10] as u32))
     }
+    // (statx(2)'s stx_btime, which __exr_md_btime put in words 16 and 17: an error where the filesystem has none)
+    pub fn created(&self) -> Result<SystemTime, IoError> {
+        if self.__md[17] >> 32 == 0 {
+            return Err(IoError { code: -22, os: false, cx: 0 });
+        }
+        Ok(UNIX_EPOCH.__shifted(self.__md[16] as i64, self.__md[17] as u32))
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "statx"]
+    fn __exr_statx(dirfd: i32, path: *const u8, flags: i32, mask: u32, buf: *mut u8) -> i32;
+}
+
+// The birth time of what stat(2) described in m, by statx(2) (STATX_BTIME) of dirfd and path with flags
+// (AT_SYMLINK_NOFOLLOW for lstat, AT_EMPTY_PATH for an fd), into words 16 (seconds) and 17 (nanoseconds, and bit 32
+// where the filesystem has one): the stat words' reserved ones
+fn __exr_md_btime<G>(m: &mut Metadata, dirfd: i32, path: *const u8, flags: i32) {
+    // (struct statx, 256 bytes: stx_mask the low half of word 0, stx_btime's tv_sec word 10, tv_nsec word 11's low half)
+    let mut sx = [0u64; 32];
+    if unsafe { __exr_statx(dirfd, path, flags, 0x800, sx.as_mut_ptr() as *mut u8) } == 0 && sx[0] & 0x800 != 0 {
+        m.__md[16] = sx[10];
+        m.__md[17] = (sx[11] & 0xFFFF_FFFF) | 1 << 32;
+    }
 }
 
 impl Debug for Metadata {
@@ -31732,6 +31772,8 @@ pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
     if unsafe { __exr_stat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    // (AT_FDCWD)
+    __exr_md_btime::<()>(&mut m, -100, c.as_ptr(), 0);
     Ok(m)
 }
 
@@ -31756,6 +31798,8 @@ pub fn __core_symlink_metadata<P>(path: P) -> Result<Metadata, IoError> {
     if unsafe { __exr_lstat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    // (AT_FDCWD, AT_SYMLINK_NOFOLLOW)
+    __exr_md_btime::<()>(&mut m, -100, c.as_ptr(), 0x100);
     Ok(m)
 }
 

@@ -6837,7 +6837,7 @@ impl Cx<'_> {
         // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's
         // `let descs = table.as_ref().map(|table| table.descriptors()).transpose()?`)
         let referent = matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
-            && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
+            && a.first().is_some_and(|c| self.bk_clo_referent_call(c) || self.bk_clo_copies_referent(c, recv_ty)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
         let detached_collect = if self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)

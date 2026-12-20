@@ -6926,6 +6926,9 @@ impl Cx<'_> {
             // `m::S` (a static in a module): the type of `S`, as `expr` / `place` read it
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
             Expr::Path(None, p) if p.segs.len() == 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            // (a variant by its module path, `io::ErrorKind::Interrupted` in an `assert!`'s condition, which the macro's
+            // reparse leaves without the inference's record: its enum, as the call's overload pick needs it)
+            Expr::Path(None, p) if p.segs.len() > 2 && let Some((sid, _)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) => Some(Ty::Struct(sid)),
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1
