@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797783521013,
+  "lastUpdate": 1797783529880,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -346492,6 +346492,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 398.586,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e76770ccab51bcb2905e2f4119f7943fe2844630",
+          "message": "Show std API coverage against rustc 1.100.1 on the dashboard (#2320)\n\nAdd reproducible std API probes and publish their results for zustc 724f213. Use qualified trait calls and concrete atomic type names, group trait implementations by implementing module and expose each selected probe.",
+          "timestamp": "2026-12-21T01:02:26+09:00",
+          "tree_id": "157d1faff7e20ce3df745f118018f9aabc35c19c",
+          "url": "https://github.com/mizchi/zust/commit/e76770ccab51bcb2905e2f4119f7943fe2844630"
+        },
+        "date": 1797783528432,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.367,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.606,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.572,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 62.517,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.219,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.948,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.34,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 585.128,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 396.762,
             "unit": "MiB"
           }
         ]
