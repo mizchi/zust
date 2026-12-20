@@ -4824,6 +4824,25 @@ impl Inf<'_> {
                                 if let Some(ty) = self.assoc_const_ty(&tail) {
                                     return self.known(ty);
                                 }
+                                // (a generic type's, its arguments written: `Uint::<2>::ZERO` / `Uint::<HALF>::ZERO` of
+                                // `impl<const LIMBS: usize> Uint<LIMBS> { const ZERO: Self = .. }` is that instance's, so
+                                // `l0.add(&z0.0)` with `let z0 = widening_mul(..)` learns the call's const arguments from it
+                                // (crypto-bigint's karatsuba))
+                                if let [.., owner, _] = path
+                                    && !owner.args.is_empty()
+                                    && let Some(ci) = self.assoc_const_index(&tail)
+                                    && let Some(decl) = self.prog.const_generics.get(&ci)
+                                    && let Some(written) = self.prog.path_self(p, self.env)
+                                {
+                                    let mut sol = vec![None; decl.params.len()];
+                                    if let Some(value_ty) = decl.value_ty
+                                        && self.prog.match_ty_exact(decl.self_ty, written, &mut sol)
+                                        && sol.iter().all(Option::is_some)
+                                    {
+                                        let ty = self.prog.partial_subst(value_ty, &sol);
+                                        return self.known(ty);
+                                    }
+                                }
                                 // Read a qualified unit constructor's written arguments before method lookup.
                                 if !p.segs.last().unwrap().args.is_empty()
                                     && let Some(sid) = self.struct_by_turbofish(p)
@@ -8417,6 +8436,20 @@ impl Inf<'_> {
                 };
                 let t = if bytes { Ty::Slice(intern(Ty::U8)) } else { Ty::Str };
                 return self.known(Ty::Ref(false, intern(t)));
+            }
+            // (a struct's, by the `AsRef<X>` bound of the parameter it is the instance of: `other.as_ref()` of `other:
+            // &Rhs` with `Rhs: AsRef<UintRef> + ?Sized` at Rhs = UintRef, beside its `AsRef<[Limb]>` (crypto-bigint's
+            // `impl<Rhs: ..> CtEq<Rhs> for UintRef`), as rustc's lookup in the generic body takes the bound's)
+            if tf.is_empty()
+                && let Some(t) = self.resolve(r).map(Self::strip_refs_ty)
+                && matches!(t, Ty::Struct(_))
+                && let Some((_, x)) = self.asref_of.iter().find(|(p, _)| Self::strip_refs_ty(*p) == t)
+                && let Some((_, targets)) = crate::ast_summary::bound_args(&format!("AsRef<{x}>"))
+                && let [target] = targets.as_slice()
+                && let Ok(target) = self.prog.resolve_g(target, &[])
+                && !self.prog.has_param(target)
+            {
+                return self.known(Ty::Ref(false, intern(target)));
             }
         }
         // The owning iterator's type carries the array length, including when the element type is still inferred.

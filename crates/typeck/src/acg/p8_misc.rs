@@ -1390,7 +1390,7 @@ impl Cx<'_> {
         // (no line numbers for now: Sp carries no location)
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
         // `v128 as Vector::ALIGN`)
-        let saved = (self.self_sid, self.env.self_ty);
+        let saved = (self.self_sid, self.env.self_ty, self.env.self_sid);
         // (the type the use names: `T` of `T::C`, `Holder<u8>` of `Holder::<u8>::C`, `u8` of `<u8 as Tr>::C`)
         let use_ty = |this: &Self| match p {
             Expr::Path(Some(q), _) => this.parse_ty(q).ok(),
@@ -1444,8 +1444,11 @@ impl Cx<'_> {
             None => None,
         };
         if let Some(st) = st {
+            // (the env's too, which the inference of an initializer's locals reads: `Self { limbs }` after `let mut limbs
+            // = [0; N];` is the impl's type, whose field makes the zeros u64s, not i32s (crypto-bigint's `Uint::ONE`))
             if let Ty::Struct(sid) = st {
                 self.self_sid = Some(sid);
+                self.env.self_sid = Some(sid);
             }
             self.env.self_ty = Some(st);
         }
@@ -1474,6 +1477,7 @@ impl Cx<'_> {
         self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
+        self.env.self_sid = saved.2;
         if let Some(ps) = saved_params {
             self.env.params = ps;
         }

@@ -8607,6 +8607,19 @@ impl Cx<'_> {
         self.expr(c, expected).map(Some)
     }
 
+    /// Whether fn c's self is at: as written, or as an impl over its own parameters for a generic struct writes it
+    /// (`&self` of `impl<const N: usize> Uint<N>` at `&Uint<2>`). Not a trait's default method's `&self`, whose Self is
+    /// any type: `impl Abi for &str`'s `name` overrides it at `&&str`
+    fn self_param_at(&self, c: u32, at: Ty) -> bool {
+        let sig = &self.prog.sigs[c as usize];
+        sig.params.first().is_some_and(|&p| {
+            p == at
+                || self.prog.has_param(p)
+                    && sig.self_ty.is_some_and(|s| matches!(self.strip_refs(s), Ty::Struct(_)) && self.prog.has_param(s))
+                    && self.prog.match_ty_exact(p, at, &mut vec![None; sig.generics.len()])
+        })
+    }
+
     /// Whether X (a struct or a primitive) has a method named m of its own, or of a trait's impl for X, whose self is
     /// at, a reference to X (`&self` at `&X`): the probe takes it at that step before an impl for `&X` there
     fn own_method_at(&self, x: Ty, at: Ty, m: &str) -> bool {
@@ -8615,14 +8628,17 @@ impl Cx<'_> {
             it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.prim_self_method(it, m),
             _ => None,
         };
-        if own.is_some_and(|o| self.prog.sigs[o as usize].params.first() == Some(&at)) {
+        // (also a generic impl's, whose self names its parameters: `impl<const N: usize> Uint<N> { fn shr(&self, u32) }`'s
+        // for an `&Uint<2>` beside `impl<const N: usize> Shr<i32> for &Uint<N>`, crypto-bigint's `lhs.shr(i)`)
+        let takes_at = |c: u32| self.self_param_at(c, at);
+        if own.is_some_and(takes_at) {
             return true;
         }
         // (or another fn of the group, an inherent one: `Big::pow(&self, u32)` beside `impl Pow<u8> for Big`'s `pow`,
         // the one indexed)
         if let (Ty::Struct(sid), Some(o)) = (x, own)
             && let Some(g) = self.prog.overloads.get(&format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name))
-            && g.iter().any(|&c| c != o && self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none() && self.prog.sigs[c as usize].params.first() == Some(&at))
+            && g.iter().any(|&c| c != o && self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none() && takes_at(c))
         {
             return true;
         }
@@ -9167,7 +9183,10 @@ impl Cx<'_> {
                         self.trait_candidate(&format!("{}::{method}", self.ty_key(*inner)), tr)
                             .is_some_and(|c| self.prog.sigs[c as usize].params.first() == Some(&t))
                     });
-                    if named_own || !named && (autoref || self.prog.sigs[id as usize].params.first() == Some(&t)) && self.own_method_at(*inner, t, method) {
+                    // (the impl's self as it is, of a generic impl too: `impl<const N: usize> Shr<i32> for &Uint<N>`'s `self`
+                    // for an `&Uint<2>`)
+                    let self_as_is = self.self_param_at(id, t);
+                    if named_own || !named && (autoref || self_as_is) && self.own_method_at(*inner, t, method) {
                         if matches!(*inner, Ty::Struct(_)) {
                             return Ok(None);
                         }
@@ -9289,8 +9308,11 @@ impl Cx<'_> {
             }
             // (and any other deref to an unsized place, the method borrows it: combine's `(**self).from_utf8()` of
             // `impl StrLike for Vec<u8>`, `**self` the `[u8]` the Vec derefs to, and of `impl StrLike for &[u8]`)
-            let deref_place = || matches!(t, Ty::Str | Ty::Slice(_)) && matches!(strip_paren(recv), Expr::Unary(op, inner, _)
-                if op == "*" && !matches!(self.peek(inner), None | Some(Ty::Ptr(..))));
+            // (or a struct's unsized tail field, crypto-bigint's `lo.limbs.ct_assign(&other.limbs, choice)` of `struct
+            // UintRef { limbs: [Limb] }` with `impl<T: CtAssignSlice> CtAssign for [T]`)
+            let deref_place = || matches!(t, Ty::Str | Ty::Slice(_)) && (matches!(strip_paren(recv), Expr::Unary(op, inner, _)
+                if op == "*" && !matches!(self.peek(inner), None | Some(Ty::Ptr(..))))
+                || matches!(strip_paren(recv), Expr::Field(..)) && matches!(self.peek(recv), Some(Ty::Str | Ty::Slice(_))));
             let recv = if t == Ty::Str && self.is_string_deref(recv) || deref_place() {
                 let mutable = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
                 self.keep_expr(Expr::Ref(mutable, Box::new(recv.clone())))
@@ -18616,8 +18638,12 @@ pub(crate) fn is_unsuffixed_int_lit(e: &Expr) -> bool {
 /// An unsuffixed float literal (`5.0`, `1e3`, `-2.5`)
 pub(crate) fn is_float_lit(e: &Expr) -> bool {
     match strip_paren(e) {
+        // (not an integer with a suffix, whose `usize` / `isize` has an `e`: `x >> 2usize` among `impl Shr<i32>`, `Shr<u32>`
+        // and `Shr<usize>`, crypto-bigint's)
         Expr::Lit(t, _) => {
+            const INT_SUFFIXES: [&str; 12] = ["usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"];
             t.starts_with(|c: char| c.is_ascii_digit()) && !t.starts_with("0x") && !t.starts_with("0b") && !t.starts_with("0o") && (t.contains('.') || t.contains(['e', 'E'])) && !t.contains("f32") && !t.contains("f64")
+                && !INT_SUFFIXES.iter().any(|suffix| t.ends_with(suffix))
         }
         Expr::Unary(op, x, _) => op == "-" && is_float_lit(x),
         _ => false,

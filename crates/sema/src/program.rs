@@ -19356,7 +19356,11 @@ impl Program {
         let upto = &by_level[..=n];
         let with_refs = upto.iter().skip(1).any(|l| !l.is_empty());
         let levels_with = upto.iter().filter(|l| !l.is_empty()).count();
-        let bounded = upto.iter().flatten().any(|&c| self.sigs[c as usize].generics.iter().any(|g| !g.1.is_empty()));
+        // (a trait bound: not a const parameter's mark, crypto-bigint's `impl<const LIMBS: usize> Shr<i32> for &Uint<LIMBS>`
+        // beside `.. for Uint<LIMBS>` and the inherent `Uint::shr(&self, u32)`, which `lhs.shr(i)` of an `&Uint` takes)
+        let bounded = upto.iter().flatten().any(|&c| {
+            self.sigs[c as usize].generics.iter().any(|g| g.1.iter().any(|b| !b.starts_with(crate::types::CONST_GENERIC)))
+        });
         // (an impl for `&&X` or deeper: the lookups of X's methods and of `impl Tr for &X`'s know of none)
         let deep = deep_names && by_level.iter().skip(2).any(|l| !l.is_empty());
         if !deep && (!with_refs || levels_with < 2 || !bounded) {

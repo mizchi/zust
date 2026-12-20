@@ -6778,6 +6778,37 @@ impl Cx<'_> {
         Some(sig.ret)
     }
 
+    /// A call's result that names its impl's parameters, by the type its path writes before the fn: `NonZero<Uint<2>>`
+    /// of `NonZero::<Uint<2>>::from(21)` or `<NonZero<Uint<2>> as From<u64>>::from(21)` of `impl<const N: usize>
+    /// From<u64> for NonZero<Uint<N>>` (crypto-bigint's `NonZero::<Uint<1>>::from(*self).gcd(..).limbs[0]`, a field
+    /// through the Deref of the method's result)
+    fn owner_written_result(&self, f: &Expr, sig: &FnSig, ret: Ty) -> Option<Ty> {
+        if !self.prog.has_param(ret) {
+            return None;
+        }
+        let st = sig.self_ty?;
+        let Expr::Path(q, p) = strip_paren(f) else { return None };
+        let owner = match q {
+            Some(q) => self.parse_ty(q).ok()?,
+            None => {
+                let [owner, _] = p.segs.as_slice() else { return None };
+                if owner.args.is_empty() {
+                    return None;
+                }
+                let path = crate::parse::Path { segs: vec![owner.clone()], ..p.clone() };
+                self.parse_ty(&crate::parse::Ty::Path(None, path)).ok()?
+            }
+        };
+        if self.prog.has_param(owner) {
+            return None;
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        if !self.prog.match_ty(st, owner, &mut sol) {
+            return None;
+        }
+        Some(self.prog.partial_subst(ret, &sol)).filter(|&t| !self.prog.has_param(t))
+    }
+
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
         // The array iterator's Item can select an overload of FromIterator
         // before the trait-path call itself is lowered.
@@ -6882,7 +6913,9 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                     Some((sid, _)) => Some(Ty::Struct(sid)),
-                    None => self.callee(f).and_then(|(id, sig)| self.syntactic_call_result(f, args, id, sig)),
+                    None => self.callee(f).and_then(|(id, sig)| {
+                        self.syntactic_call_result(f, args, id, sig).map(|r| self.owner_written_result(f, sig, r).unwrap_or(r))
+                    }),
                 }
             }
             Expr::Path(None, p) => ident_of(p).and_then(|n| {
@@ -6892,7 +6925,9 @@ impl Cx<'_> {
             }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, args) => match self.callee(f) {
-                Some((id, sig)) => self.syntactic_call_result(f, args, id, sig).filter(|&t| !self.prog.has_param(t)),
+                Some((id, sig)) => self.syntactic_call_result(f, args, id, sig)
+                    .map(|r| self.owner_written_result(f, sig, r).unwrap_or(r))
+                    .filter(|&t| !self.prog.has_param(t)),
                 None => {
                     let mut t = self.peek(f)?;
                     while let Ty::Ref(_, i) = t {
