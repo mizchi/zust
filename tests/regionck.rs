@@ -24901,9 +24901,10 @@ fn part239_std_impls_of_deques_sets_cows_and_writers() {
         ("fn f(v: Vec<u8>, s: &mut [u8]) -> bool { v == s }\n", None, None),
         ("use std::collections::VecDeque;\nfn f(d: VecDeque<i32>, v: Vec<&str>) -> bool {\n    d == v\n}\n", Some((3, "can't compare `i32` with `&str`")), Some((3, "can't compare `i32` with `&str`"))),
         ("fn f(v: Vec<i32>, w: Vec<&str>) -> bool {\n    v == w\n}\n", Some((2, "can't compare `i32` with `&str`")), Some((2, "can't compare `i32` with `&str`"))),
-        // (s1–s3: the set operators of two `&HashSet`s and `&BTreeSet`s, and a BTreeSet's set methods; s4: of elements
-        // that are not Clone, std's bound; s5: of two sets by value, no impl)
+        // (s1–s3: the set operators of two `&HashSet`s and `&BTreeSet`s, also held in names, and a BTreeSet's set methods;
+        // s4: of elements that are not Clone, std's bound; s5: of two sets by value, no impl)
         ("use std::collections::HashSet;\nfn f(a: HashSet<u8>, b: HashSet<u8>) -> usize { (&a & &b).len() + (&a | &b).len() + (&a - &b).len() + (&a ^ &b).len() }\n", None, None),
+        ("use std::collections::HashSet;\nfn f(a: &HashSet<u8>, b: &HashSet<u8>) -> usize { (a & b).len() + (a | b).len() + (a - b).len() + (a ^ b).len() }\n", None, None),
         ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> { (&(a & b) | &(a ^ b)).into_iter().collect() }\n", None, None),
         ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<u8>, b: &BTreeSet<u8>) -> Vec<u8> { a.union(b).chain(a.intersection(b)).chain(a.difference(b)).chain(a.symmetric_difference(b)).copied().collect() }\n", None, None),
         ("use std::collections::HashSet;\n#[derive(PartialEq, Eq, Hash)]\nstruct N(u8);\nfn f(a: HashSet<N>, b: HashSet<N>) -> usize {\n    (&a & &b).len()\n}\n", Some((5, "the trait bound `N: Clone` is not satisfied")), Some((5, "the trait bound `N: Clone` is not satisfied"))),
@@ -24933,6 +24934,8 @@ fn part240_std_extends_ranges_deques_and_try_from() {
         ("use std::collections::{BTreeMap, HashSet};\nfn f(s: &mut HashSet<u64>, m: &mut BTreeMap<u8, u16>) { s.extend([2, 3]); m.extend(vec![(1, 2)]); }\n", None, None),
         ("use std::collections::{BTreeSet, LinkedList, VecDeque};\nfn f(s: &mut BTreeSet<u8>, d: &mut VecDeque<u16>, l: &mut LinkedList<u8>) { s.extend(vec![1]); d.extend(vec![1, 2]); l.extend([1]); }\n", None, None),
         ("use std::collections::LinkedList;\nfn f() {\n    let l: LinkedList<u8> = LinkedList::new();\n    l.extend([1]);\n}\n", Some((4, "cannot borrow `l` as mutable")), Some((4, "cannot borrow `l` as mutable"))),
+        // (e4: a program's own LinkedList, its extend of an array by ordinary dispatch)
+        ("struct LinkedList(Vec<u8>);\nimpl LinkedList {\n    fn extend(&mut self, a: [u8; 2]) { self.0.extend_from_slice(&a); }\n}\nfn f(l: &mut LinkedList) { l.extend([1u8, 2]); }\n", None, None),
         // (d1, d2: a VecDeque's rotations and the rest, by `&mut`, E0596 by `&`; d3: against a `vec!` of strings, E0277)
         ("use std::collections::VecDeque;\nfn f(q: &mut VecDeque<u8>) -> Option<u8> { q.rotate_left(1); q.rotate_right(1); q.resize(3, 0); q.split_off(1); q.swap_remove_back(0) }\n", None, None),
         ("use std::collections::VecDeque;\nfn f(q: &VecDeque<u8>) {\n    q.rotate_left(1);\n}\n", Some((3, "cannot borrow `*q` as mutable")), Some((3, "cannot borrow `*q` as mutable"))),
@@ -24946,6 +24949,8 @@ fn part240_std_extends_ranges_deques_and_try_from() {
         ("use std::collections::BTreeMap;\nuse std::ops::Bound;\nfn f(m: &BTreeMap<u8, u8>, a: u8) -> usize { m.range((Bound::Included(1), Bound::Excluded(9))).count() + m.range(&a..).count() }\n", None, None),
         ("use std::collections::BTreeMap;\nfn f(m: &BTreeMap<(usize, &str), u8>) -> usize { m.range((1, \"z\")..).count() + m.range(&(0, \"a\")..).count() }\n", None, None),
         ("fn f(vs: Vec<String>) -> bool { assert_eq!(vs, vec![\"a\"]); assert_ne!(vs, vec![\"b\"]); vs == vec![\"a\"] }\n", None, None),
+        // (c1: a Cow's `+` and `+=` of a `&str` held in a name and of another Cow, also unspaced)
+        ("use std::borrow::Cow;\nfn f(a: Cow<str>, b: Cow<str>, s: &str) -> String { let mut c = a + s; c += b; c = c+\"!\"; c += Cow::Borrowed(s); c.into_owned() }\n", None, None),
         // (t1: an integer's try_into into a type with its own TryFrom, the error a hole: the impl's)
         ("use std::convert::TryFrom;\nstruct Even(u32);\nimpl TryFrom<u32> for Even {\n    type Error = String;\n    fn try_from(v: u32) -> Result<Self, String> { Ok(Even(v)) }\n}\nfn f() -> String { let e: Result<Even, _> = 8u32.try_into(); match e { Ok(_) => String::new(), Err(s) => s } }\n", None, None),
     ]);

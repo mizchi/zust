@@ -71,6 +71,9 @@ fn main() {
     let s: BTreeSet<u16> = [1, 5, 9, 12].into_iter().collect();
     println!("{:?} {:?} {:?}", s.range(2..).collect::<Vec<_>>(), s.range(5..=9).collect::<Vec<_>>(), s.range(..9).rev().collect::<Vec<_>>());
     println!("{:?} {} {:?} {:?}", s.range(20..).next(), s.range(5..5).count(), s.range((Excluded(5), Unbounded)).collect::<Vec<_>>(), s.range((Included(1), Excluded(12))).max());
+    // (an empty set's, its bounds not checked: std's)
+    let none: BTreeSet<u8> = BTreeSet::new();
+    println!("{} {}", none.range(2..1).count(), none.range((Excluded(3), Excluded(3))).count());
 
     // a range from a tuple start
     let mut m = BTreeMap::new();

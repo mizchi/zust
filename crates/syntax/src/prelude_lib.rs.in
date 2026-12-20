@@ -24030,6 +24030,11 @@ impl<T> BTreeSet<T> {
     }
     // (the elements within the range, in order, as std's: a slice of the sorted elements)
     pub fn range<Q: ?Sized + Ord, R: RangeBounds<Q>>(&self, range: R) -> __SetHeapIter<'_, T, false> where T: Borrow<Q> {
+        // (an empty set's range is empty, its bounds not checked: std's, whose tree has no root to search, as the map's)
+        if self.v.len == 0 {
+            let part: &[T] = &[];
+            return __SetHeapIter { inner: part.iter(), borrow: PhantomData };
+        }
         let start = <R as RangeBounds<Q>>::start_bound(&range);
         let end = <R as RangeBounds<Q>>::end_bound(&range);
         match (start, end) {

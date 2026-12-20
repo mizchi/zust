@@ -2715,6 +2715,24 @@ impl<'a> PreludeScan<'a> {
         *self.spaced_one.get_or_insert_with(|| self.src.contains(" :: ")) && self.has_text(&pat.replace("::", " :: "))
     }
 
+    /// Whether the program's own text has `pat`: the text outside the dependencies' part, where the source has one (a
+    /// workspace crate's, whose dependencies' signatures and generic bodies name std's types), else the whole text
+    fn has_own(&mut self, pat: &str) -> bool {
+        let Some(part) = self.part.as_mut() else { return self.has(pat) };
+        let (src, p) = (self.src.as_bytes(), pat.as_bytes());
+        if p.is_empty() {
+            return true;
+        }
+        let (a, z) = (part.a, part.z);
+        let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
+        let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
+        if before.contains(&src[..a], p).unwrap_or_else(|| found(&src[..a])) {
+            return true;
+        }
+        let after = part.after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
+        after.contains(&src[z..], p).unwrap_or_else(|| found(&src[z..]))
+    }
+
     /// Whether the source is one has_text indexes (any_text_match then finds its matches as fast as `any` reads it)
     fn large(&self) -> bool {
         self.src.len() >= 1 << 14
@@ -5582,22 +5600,29 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
             need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
         }
-        // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`: Add and AddAssign, for a program with a Cow and a `+` or a
-        // `+=` of a string literal or a reference, as a Cow's right-hand side is written. Not for every `+`: a crate's
-        // dependencies name Cow in their signatures)
-        if !cow_add && need.contains("__CowStr") && (sc.has("Cow") || sc.has("_lossy"))
-            && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op))
+        // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`, `cow + suffix`, `left + right` of two Cows: Add and AddAssign,
+        // for a program whose own text names Cow (or makes one by a `_lossy` conversion) and has a `+`, as the operands'
+        // types are not known from the text (`cow + suffix` of a `suffix: &str`). A crate's dependencies' text (serde's
+        // names Cow and has `+`s) opens it only by a `+` of a string literal or a reference, as a generic body there
+        // may add to a Cow)
+        if !cow_add && need.contains("__CowStr")
+            && (((sc.has_own("Cow") || sc.has_own("_lossy")) && sc.has_own("+"))
+                || ((sc.has("Cow") || sc.has("_lossy")) && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op))))
         {
             cow_add = true;
             changed = true;
             op_impls.extend(["Add", "AddAssign"]);
             need.extend(["__cow_str_add", "add", "add_assign"]);
         }
-        // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`: for a program with a
-        // set and one of the four written with a borrow on the right. Not for any `-`: a crate's dependencies name the
-        // sets in their signatures)
+        // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, and of two references,
+        // `a | b` with `a: &HashSet<T>`: for a program whose own text names a set (an alias's name too, `FxHashSet`) and
+        // has one of the four between two operands, as the operands' types are not known from the text. A crate's
+        // dependencies' text (serde's names the sets and has these operators) opens it only by one with a borrow on the
+        // right, as a generic body there may take a set's)
         if !set_ops && (need.contains("HashSet") || need.contains("BTreeSet"))
-            && ["& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op))
+            && (((sc.has_own("HashSet") || sc.has_own("BTreeSet"))
+                && [" & ", " | ", " - ", " ^ ", "& &", "| &", "- &", "^ &"].iter().any(|op| sc.has_own(op)))
+                || ["& &", "| &", "- &", "^ &"].iter().any(|op| sc.has(op)))
         {
             set_ops = true;
             changed = true;
