@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797775169504,
+  "lastUpdate": 1797776231558,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -241202,6 +241202,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 74.019,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c62b41f9d993b2a946edcbe0f58d5e2aae64e7c7",
+          "message": "Index through Rc / Arc / Box and references to one (#2314) (#2316)\n\n* Index through Rc / Arc / Box and references to one (#2314)\n\n`t[i]` / `t[a..]` of a `&Arc<Vec<T>>` or a `&mut Rc<..>` was \"cannot index\ninto a value of type `Arc<..>`\", and a method on `arc[a..]` / `boxed[a..]`\nwas \"no method on `[T]`\". Self-host stage 1 stopped on this at lexer.rs's\n`join_raw_alias_tokens` (`raw_at(&tokens[i..])` with\n`tokens: &mut Arc<Vec<(u8, usize, usize)>>`).\n\n- inference: an Rc's or an Arc's index is its pointee's (Solver::rc_pointee)\n- indexable_as: through a reference to an Rc / Arc first, `(*t)[i]`\n- peek_syn: the range of a Box of a sized value or of an Rc's / Arc's\n  pointee, for the method call on it\n- a String, a HashMap, a BTreeMap or a VecDeque behind an Rc, an Arc or a\n  Box (through references): `(**t)[k]` / `&(**t)[a..]` (pointee_place),\n  with E0596 for a `&mut` range of an Rc's / Arc's value\n- a `&mut self` str method on such a String's range borrows it `&mut`\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n* Self-host: allow the job 10 minutes\n\nWith the build cache evicted, building the seed compiler alone took 3m42s\non one runner and was cut off at the 5-minute limit on others (this pull\nrequest's two attempts, main at 6f0bb17 and 672fe4b).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T22:53:11+09:00",
+          "tree_id": "3e8d1dbc70eb7a035b44ea8a3698b036adc65265",
+          "url": "https://github.com/mizchi/zust/commit/c62b41f9d993b2a946edcbe0f58d5e2aae64e7c7"
+        },
+        "date": 1797776230092,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 320.356,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.748,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 21.497,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 50.237,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 63.289,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.172,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.549,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 1606.092,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 782.585,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 672.829,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.782,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 79.608,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 228.984,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 77.57,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.516,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2015.018,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 597.611,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3861.504,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.591,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 90.251,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.078,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.893,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.276,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 146.128,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.375,
             "unit": "ms"
           }
         ]
