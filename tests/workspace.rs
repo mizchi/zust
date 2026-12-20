@@ -84,6 +84,125 @@ pub fn print() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `cap-lints=allow` (zago: a registry or git dependency, as cargo's `--cap-lints allow`): the lints the crate denies or
+/// forbids fail nothing, in a cfg_attr too; the same crate without it fails on them
+#[test]
+fn capped_crate_lints_fail_no_build() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_cap_lints_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(dir.join("dep.rs"), r##"#![deny(unused)]
+#![cfg_attr(all(), forbid(unused_parens))]
+//! #![deny(missing_docs)] in a comment, and in a string below, stay as written
+pub fn pick(x: u32) -> u32 {
+    if (x > 1) { x } else { 0 }
+}
+pub const TEXT: &str = "#[deny(unused)]";
+"##).unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{} {}\", dep::pick(3), dep::TEXT); }\n").unwrap();
+    let target = dir.join("target");
+
+    std::fs::write(&workspace, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    assert!(!crates[0].cap_lints);
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    let error = session.build_workspace(&crates, &target).unwrap_err();
+    assert!(error.contains("dep.rs:5:8: unnecessary parentheses around `if` condition"), "{error}");
+
+    std::fs::write(&workspace, "lib dep dep.rs cap-lints=allow\nbin app app.rs dep\n").unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    assert!(crates[0].cap_lints && !crates[1].cap_lints);
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)]\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A dependency's macros are expanded in a crate's own text before its analysis: the lints rustc runs on the code as
+/// written read what was written. A `ready!`-like macro that writes `match $e` (as futures-core's) is no parenthesized
+/// scrutinee (hyper-util under `#![deny(unused)]`), and an import is used where its name is written: a macro's call
+/// (`use anyhow::bail;` and `bail!(..)`), a dependency's type that the flattening renames (`use log::Level;`)
+#[test]
+fn lints_read_the_text_as_written_not_dependency_expansions() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_lints_as_written_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib mac mac.rs\nlib mid mid.rs mac\nbin app app.rs mac mid\n").unwrap();
+    std::fs::write(dir.join("mac.rs"), r#"
+#[macro_export]
+macro_rules! ready {
+    ($e:expr $(,)?) => {
+        match $e {
+            Some(t) => t,
+            None => return None,
+        }
+    };
+}
+
+pub struct Level(pub u8);
+"#).unwrap();
+    std::fs::write(dir.join("mid.rs"), r#"#![deny(unused)]
+//! Uses mac's macro.
+use mac::ready;
+
+/// The next value
+pub fn next(x: Option<u8>) -> Option<u8> {
+    let v = ready!(x.map(|v| v + 1));
+    Some(v)
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    let body = r#"#![deny(unused)]
+use mac::{ready, Level};
+
+fn twice(x: Option<u8>) -> Option<u8> {
+    let v = ready!(mid::next(x));
+    Some(v * 2)
+}
+
+fn main() {
+    println!("{:?} {:?} {}", twice(Some(1)), twice(None), Level(3).0);
+}
+"#;
+    std::fs::write(&app, body).unwrap();
+
+    for (name, src, args) in [("mac", "mac.rs", vec![]), ("mid", "mid.rs", vec!["--extern", "mac=libmac.rlib"])] {
+        let status = Command::new("rustc").current_dir(&dir)
+            .args(["--edition=2021", "--crate-name", name, "--crate-type=rlib", src]).args(args)
+            .status().unwrap();
+        assert!(status.success(), "rustc {src}");
+    }
+    let status = Command::new("rustc").current_dir(&dir)
+        .args(["--edition=2021", "--extern", "mac=libmac.rlib", "--extern", "mid=libmid.rlib", "-L", ".", "app.rs", "-o", "app-rustc"])
+        .status().unwrap();
+    assert!(status.success(), "rustc app.rs");
+
+    let crates = read_workspace(&workspace).unwrap();
+    let target = dir.join("target");
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), run(&dir.join("app-rustc"), &dir, 0));
+
+    // (what is written unused or in parentheses still is)
+    std::fs::write(&app, body.replace("use mac::{ready, Level};", "use mac::{ready, Level};\nuse std::cmp::Ordering;")).unwrap();
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[2].errors.iter().any(|error| error.contains("app.rs:3:1: unused import: `std::cmp::Ordering`")), "{check:?}");
+    std::fs::write(&app, body.replace("Some(v * 2)", "Some((v * 2))")).unwrap();
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[2].errors.iter().any(|error| error.contains("app.rs:6:10: unnecessary parentheses around function argument")), "{check:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn dependency_deny_warnings_does_not_deny_consumer_imports() {
     use zustc::session::{Options, Session, read_workspace};
@@ -492,6 +611,7 @@ fn exe_moved_between_crates_relinks() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let mut s = zustc::session::Session::new(zustc::session::Options::default());
@@ -670,6 +790,7 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let out = dir.join("t");
@@ -1510,6 +1631,7 @@ fn main() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let out = dir.join("t");
@@ -1591,6 +1713,7 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
+            cap_lints: false,
             test: false,
         };
         let mut s = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
@@ -1625,6 +1748,7 @@ fn check_workspace_with_overlay_no_main_at_unsaved_end() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let crates = [spec];
@@ -1668,6 +1792,7 @@ fn check_workspace_with_overlay_and_only() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let crates = [spec("dep", "dep/lib.rs", true, &[]), spec("app", "app/main.rs", false, &["dep"])];
@@ -1854,6 +1979,7 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
         proc_macro: None,
         proc_macro_key: None,
         shared: false,
+        cap_lints: false,
         test: false,
     };
     let mut s = zustc::session::Session::new(zustc::session::Options::default());

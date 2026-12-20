@@ -374,6 +374,7 @@ impl<'a> Runner<'a> {
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
+            cap_lints: package.source.is_some(),
             test: false,
         })
     }
@@ -412,6 +413,7 @@ impl<'a> Runner<'a> {
             proc_macro: None,
             proc_macro_key: None,
             shared: false,
+            cap_lints: self.g.pkgs[n.0].source.is_some(),
             test: false,
         });
         let zd = dir.join("zust");
