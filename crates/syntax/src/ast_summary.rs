@@ -6824,6 +6824,9 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
     }
     let text_hash = || item.init_text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let initializer = match owner {
+        // (no closure in it, as with most constants (the prelude's `MIN`, `MAX`, ..): as it is, without making a
+        // callback name)
+        _ if !item.init_text.contains('|') => item.init_text.clone(),
         None => {
             // (an unnamed one's by its initializer, as the item is summarized from its own text (and kept by it): a
             // derive's `const _: fn() = || { .. };` assertions, several on one item (bytemuck's Zeroable and Pod),
