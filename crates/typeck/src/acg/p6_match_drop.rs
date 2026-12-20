@@ -3310,9 +3310,11 @@ impl Cx<'_> {
                 return self.expr(r, None);
             }
         }
-        // (`None` などローカル変数でない名前は値として評価する)
+        // (`None` などローカル変数でない名前は値として評価する。static は場所: `X.clone()` / `X == Y` は借用で、
+        // ムーブではない (jiff's `UTC.clone()` of a `static UTC: Abbreviation`))
         let non_local = matches!(strip_paren(e), Expr::Path(_, p)
-            if ident_of(p).is_some_and(|id| self.lookup(id).is_none()));
+            if ident_of(p).is_some_and(|id| self.lookup(id).is_none()
+                && !self.prog.const_index.get(id).is_some_and(|&ci| self.prog.consts[ci as usize].stat.is_some())));
         if is_place_expr(e) && !non_local {
             let r = self.read_no_move(e)?;
             // A comparison borrows non-Copy operands, including those with no drop glue.

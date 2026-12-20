@@ -32734,3 +32734,54 @@ pub fn __exr_const_ptr_ref_eq<T: ?Sized>(left: &*const T, right: &*const T) -> b
 pub fn __exr_mut_ptr_ref_eq<T: ?Sized>(left: &*mut T, right: &*mut T) -> bool {
     *left == *right
 }
+
+// `bytes.utf8_chunks()` (std's `Utf8Chunks`): each chunk is the longest valid UTF-8 prefix of what is left and the
+// broken sequence after it (empty at the end), as `from_utf8_lossy` splits it
+#[derive(Clone)]
+pub struct Utf8Chunks<'a> {
+    source: &'a [u8],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Utf8Chunk<'a> {
+    valid: &'a str,
+    invalid: &'a [u8],
+}
+
+impl<'a> Utf8Chunk<'a> {
+    pub fn valid(&self) -> &'a str {
+        self.valid
+    }
+    pub fn invalid(&self) -> &'a [u8] {
+        self.invalid
+    }
+}
+
+impl<'a> Iterator for Utf8Chunks<'a> {
+    type Item = Utf8Chunk<'a>;
+
+    fn next(&mut self) -> Option<Utf8Chunk<'a>> {
+        let source = self.source;
+        if source.is_empty() {
+            return None;
+        }
+        let (valid, broken) = match __exr_utf8_check::<()>(source) {
+            Ok(()) => (source.len(), 0),
+            Err(e) => match e.error_len {
+                Some(n) => (e.valid_up_to, n as usize),
+                None => (e.valid_up_to, source.len() - e.valid_up_to),
+            },
+        };
+        self.source = &source[valid + broken..];
+        Some(Utf8Chunk { valid: unsafe { core::str::from_utf8_unchecked(&source[..valid]) }, invalid: &source[valid..valid + broken] })
+    }
+}
+
+fn __exr_slice_utf8_chunks<'a, G>(s: &'a [u8]) -> Utf8Chunks<'a> {
+    Utf8Chunks { source: s }
+}
+
+// `b.escape_ascii()` of a u8: `ascii::escape_default(b)` (std's `ascii::EscapeDefault`, jiff's escape.rs)
+fn __exr_u8_escape_ascii<G>(c: u8) -> AsciiEscape {
+    escape_default(c)
+}

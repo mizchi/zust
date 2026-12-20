@@ -3059,3 +3059,55 @@ pub fn run() -> u32 { ().run() * 10 + ().run2() }
     assert_eq!(actual, expected);
     assert_eq!(actual, "21\n");
 }
+
+/// An inherent impl's associated constant whose fields are captureless closures as fn pointers (ccusage's
+/// `ReadPolicy::PLAIN` in its adapters' common crate), read by the dependents directly and through a generic fn of
+/// the library that fills the rest of a struct from it: each closure is a callback of its own, not an "unknown closure"
+/// of the fn the constant is read in
+#[test]
+fn associated_constant_closures_are_callbacks_in_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "associated_constant_closures",
+        &[
+            ("ws.txt", "lib policy policy.rs edition=2021\nbin app app.rs policy edition=2021\n"),
+            ("policy.rs", r#"
+#[derive(Clone, Copy)]
+pub struct ReadPolicy {
+    pub capacity: usize,
+    pub keep_tail: fn(u32) -> bool,
+    pub interrupted: fn(&str) -> String,
+    pub stage: bool,
+}
+
+impl ReadPolicy {
+    pub const PLAIN: Self = Self {
+        capacity: 8,
+        keep_tail: |_| false,
+        interrupted: |reason| format!("rejected: {reason}"),
+        stage: false,
+    };
+}
+
+pub fn read(policy: ReadPolicy, line: u32) -> String {
+    format!("{} {} {} {}", policy.capacity, (policy.keep_tail)(line), (policy.interrupted)("torn"), policy.stage)
+}
+
+pub fn read_file(mut fold: impl FnMut(u32)) -> String {
+    fold(3);
+    read(ReadPolicy { stage: true, ..ReadPolicy::PLAIN }, 3)
+}
+"#),
+            ("app.rs", r#"
+use policy::ReadPolicy;
+fn main() {
+    let mut lines = 0;
+    println!("{}", policy::read_file(|line| lines += line));
+    println!("{}", policy::read(ReadPolicy { capacity: 16, ..ReadPolicy::PLAIN }, 1));
+    println!("{} {}", lines, (ReadPolicy::PLAIN.keep_tail)(2));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "8 false rejected: torn true\n16 false rejected: torn false\n3 false\n");
+}

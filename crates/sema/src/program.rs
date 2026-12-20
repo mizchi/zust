@@ -3081,6 +3081,18 @@ impl Insts {
                                 return Some(format!("From<{}>", prog.tn(input)));
                             }
                         }
+                        // (type arguments written as paths, `Into<std::string::String>` / `Into<alloc::string::String>`
+                        // (jiff's `impl Into<alloc::string::String>`): the types they name, as `implements` reads them)
+                        if tr.contains("::") && !tr.contains('=') && !tr.contains('(')
+                            && let Some((_, inputs)) = crate::ast_summary::bound_args(tr)
+                            && !inputs.is_empty()
+                            && let Some(inputs) = inputs.iter().map(|input| {
+                                let q = prog.subst(prog.resolve_g(input, &gn).ok()?, &args);
+                                (!prog.has_param(q) && !prog.names_placeholder(q, 0) && !prog.mentions_assoc(q)).then_some(q)
+                            }).collect::<Option<Vec<Ty>>>()
+                        {
+                            return Some(format!("{n}<{}>", inputs.iter().map(|&q| prog.tn(q)).collect::<Vec<_>>().join(", ")));
+                        }
                         crate::traits::instantiate_bound(prog, tr, &gn, &args)
                     };
                     let blanket = matches!(n, "Borrow" | "BorrowMut" | "Any" | "DoubleEndedIterator");
@@ -11539,6 +11551,7 @@ impl Program {
                 ];
                 let known = match u {
                     _ if ascii => matches!(u, Ty::U8 | Ty::Char),
+                    Ty::U8 if helper("__exr_u8_") => true,
                     Ty::Bool => matches!(m, "then" | "then_some"),
                     Ty::Char => CHAR.contains(&m) || helper("__exr_char_"),
                     u if u.is_float() => FLOAT.contains(&m),
@@ -11735,6 +11748,7 @@ impl Program {
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
                     | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
+                    | "utf8_chunks"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
@@ -13443,6 +13457,15 @@ impl Program {
                         return Err("mismatched record argument type in constant method".into());
                     }
                     bindings.push((name.clone(), 0, None, Some(value)));
+                } else if let Ty::Struct(id) = ty
+                    && self.structs[id as usize].is_enum
+                    && let Some((owner, variant)) = self.const_unit_variant_value(argument, depth + 1)
+                {
+                    // (a unit variant, `set.set(Unit::Hour, false)`: kept as its path, which a cast or a match reads)
+                    if owner != id {
+                        return Err("mismatched enum argument type in constant method".into());
+                    }
+                    bindings.push((name.clone(), 0, None, Some(variant)));
                 } else {
                     return Err("unsupported argument type in constant record method".into());
                 }
@@ -13541,6 +13564,10 @@ impl Program {
                     let want = declared.and_then(|ty| It::of_name(&self.prim_of_name(ty)));
                     if want.is_none() && let Some(record) = declared.and_then(|name| self.const_record_argument(name, arg, depth + 1)) {
                         env.push((parameter.clone(), 0, None, Some(record?)));
+                        continue;
+                    }
+                    if want.is_none() && self.const_sequence_argument(arg, depth + 1) {
+                        env.push((parameter.clone(), 0, None, Some(arg.clone())));
                         continue;
                     }
                     let (value, ty) = self.eval_t(arg, depth + 1, want)?;
@@ -13701,6 +13728,18 @@ impl Program {
         use crate::parse::Expr;
         self.const_part(expr, depth, &|expr| match expr {
             Expr::Struct(_, _, None) => Some(expr.clone()),
+            // (`Parser { zulu: yes, ..self }`, jiff's builders: the fields written, and the rest the base's)
+            Expr::Struct(path, fields, Some(base)) if depth < 64 => {
+                let Ok(Expr::Struct(base_path, base_fields, None)) = self.const_record_value(base, depth + 1) else { return None };
+                let written = self.struct_by_p(&PPath::of(path), None)?;
+                let based = self.struct_by_p(&PPath::of(&base_path), None)?;
+                if self.base_of(written) != self.base_of(based) {
+                    return None;
+                }
+                let mut all = fields.clone();
+                all.extend(base_fields.into_iter().filter(|(name, _)| !fields.iter().any(|(written, _)| written == name)));
+                Some(Expr::Struct(path.clone(), all, None))
+            }
             Expr::Call(target, values) if let Expr::Path(None, path) = strip_parens(target) => {
                 let owner = self.struct_by_p(&PPath::of(path), None)?;
                 let definition = &self.structs[owner as usize];
@@ -13737,6 +13776,52 @@ impl Program {
             }
             Ok(value)
         })())
+    }
+
+    /// Whether the elements of an array written out can be taken without running them: literals and paths, and
+    /// tuples, arrays and struct literals of them, are taken as they are; anything else in them must evaluate
+    /// (`&[fail()]` or `[fail() as u16].len()` of a `fail` that panics is no constant, though nothing reads it)
+    /// (`depth` is the evaluation's, which an element's evaluation goes on from: `[recurse()].len()` in `recurse`
+    /// ends at the depth limit)
+    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>, depth: u32) -> bool {
+        elements.all(|element| self.const_element_runs(element, depth))
+    }
+
+    fn const_element_runs(&self, element: &crate::parse::Expr, depth: u32) -> bool {
+        use crate::parse::Expr;
+        match strip_parens(element) {
+            Expr::Lit(..) | Expr::Path(None, _) => true,
+            Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
+            Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part, depth)),
+            Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field, depth)),
+            computed => self.eval_t(computed, depth, None).is_ok(),
+        }
+    }
+
+    /// Whether a const fn's argument is a slice or an array written out (`&[A, B]`, `[0; 4]`) or a constant's,
+    /// which its body indexes and takes the `len()` of: kept as its expression for a parameter that is no integer
+    /// (jiff's `UnitSet::from_slice(&[Unit::Millisecond, ..])`)
+    fn const_sequence_argument(&self, arg: &crate::parse::Expr, depth: u32) -> bool {
+        use crate::parse::Expr;
+        let mut written = strip_parens(arg);
+        while let Expr::Ref(false, inner) = written {
+            written = strip_parens(inner);
+        }
+        match written {
+            Expr::Array(elements) => self.const_elements_run(elements.iter(), depth),
+            Expr::Repeat(element, _) => self.const_elements_run(std::iter::once(&**element), depth),
+            Expr::Path(None, path) => match path.segs.as_slice() {
+                [name] if !path.global && name.args.is_empty() => self.const_index.get(&name.name).is_some_and(|&ci| {
+                    let mut ty = self.consts[ci as usize].ty;
+                    while let Ty::Ref(_, inner) = ty {
+                        ty = *inner;
+                    }
+                    matches!(ty, Ty::Slice(_) | Ty::Array(..))
+                }),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub(crate) fn const_record_value(&self, expr: &crate::parse::Expr, depth: u32) -> R<crate::parse::Expr> {
@@ -13790,6 +13875,15 @@ impl Program {
                         return Err("mismatched nested constant record type".into());
                     }
                     record
+                }
+                // (a bool or a char field too: jiff's `offset::Parser { zulu: yes, ..self }`)
+                Ty::Bool | Ty::Char => {
+                    let kind = if ty == Ty::Bool { It::BOOL } else { It::CHAR };
+                    let (value, actual) = self.eval_t(field, depth + 1, Some(kind))?;
+                    if actual.is_some_and(|actual| actual.name() != kind.name()) {
+                        return Err("mismatched constant record field".into());
+                    }
+                    typed_lit(value, Some(kind), crate::parse::expr_pos(field))
                 }
                 _ => {
                     let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
@@ -14336,11 +14430,14 @@ impl Program {
                         && let Some(Ty::Struct(sid)) = self.const_ty_of(record)
                         && let Expr::Struct(_, fields, None) = record =>
                 {
+                    // (a binding of this block's not declared `mut`; one of an enclosing block's, the loop's body
+                    // assigning a local declared before the loop, is not in this block: the function's own check
+                    // of its body tells)
                     let mutable = b.stmts[..k].iter().rev().find_map(|statement| match statement {
                         Stmt::Let(Pat::Ident(false, mutable, local, None), ..) if *local == name.name => Some(*mutable),
                         _ => None,
                     });
-                    if mutable != Some(true) {
+                    if mutable == Some(false) {
                         return Err(format!("cannot assign to `{}` as it is not declared as mutable (E0594)", name.name));
                     }
                     let i = fields.iter().position(|(name, _)| name == field).ok_or("missing field in constant")?;
@@ -14360,6 +14457,25 @@ impl Program {
                     let Some(slot) = env.iter().rposition(|(n, ..)| *n == name) else {
                         return Err("unsupported statement in a const fn".into());
                     };
+                    // (a record local given a new record, `set = set.set(units[i], false)` of jiff's
+                    // `UnitSet::from_slice`: the record it is, as a `let` of it keeps one)
+                    if let Stmt::Expr(Expr::Assign(..), _) = s
+                        && env[slot].2.is_none()
+                        && let Some(old @ Expr::Struct(..)) = &env[slot].3
+                        && let Some(Ty::Struct(owner)) = self.const_ty_of(old)
+                    {
+                        let x = subst_consts(r, env);
+                        self.note_refs(&x);
+                        let record = match self.const_record_method_value(strip_parens(&x), None, depth + 1) {
+                            Some(record) => record?,
+                            None => self.const_record_value(&x, depth + 1)?,
+                        };
+                        if self.const_ty_of(&record) != Some(Ty::Struct(owner)) {
+                            return Err("mismatched record assignment in constant".into());
+                        }
+                        env[slot].3 = Some(record);
+                        continue;
+                    }
                     let st = env[slot].2;
                     let x = match s {
                         Stmt::Expr(Expr::AssignOp(op, _, _, span), _) => {
@@ -14971,6 +15087,11 @@ impl Program {
         use crate::parse::Expr;
         if depth > 64 {
             return None;
+        }
+        // (an element of a constant array or slice, `units[i]` of a const fn's `&[Unit]` argument)
+        if let Expr::Index(base, index, span) = strip_parens(value) {
+            let (element, _, _) = self.const_index_part(base, index, *span, depth + 1).ok()?;
+            return self.const_unit_variant_value(&element, depth + 1);
         }
         let Expr::Path(None, path) = strip_parens(value) else { return None };
         if let Some((owner, _)) = self.const_unit_variant(path) {
@@ -16376,6 +16497,10 @@ impl Program {
                         env.push((n.clone(), 0, None, Some(record?)));
                         continue;
                     }
+                    if pt.is_none() && self.const_sequence_argument(a, depth + 1) {
+                        env.push((n.clone(), 0, None, Some(a.clone())));
+                        continue;
+                    }
                     let (v, t) = eval(a, depth + 1, pt)?;
                     let t = pt.or(t);
                     env.push((n.clone(), t.map_or(v, |it| it.wrap(v)), t, None));
@@ -16885,7 +17010,7 @@ impl Program {
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, types, args, _)
                 if m == "len" && types.is_empty() && args.is_empty()
-                    && let Some(len) = self.const_array_len(recv) =>
+                    && let Some(len) = self.const_array_len(recv, depth + 1) =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
             }
@@ -17225,9 +17350,22 @@ impl Program {
     }
 
     /// The length of an array constant, including when a layout needs it before its type is resolved.
-    fn const_array_len(&self, e: &crate::parse::Expr) -> Option<u64> {
+    fn const_array_len(&self, e: &crate::parse::Expr, depth: u32) -> Option<u64> {
         if let Some(Ty::Array(_, len)) = self.const_ty_of(e) {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
+        }
+        // (an array written out, or a reference to one: a const fn's slice argument put in for its parameter
+        // (jiff's `UnitSet::from_slice(&[Unit::Millisecond, ..])`, `while i < units.len()`))
+        let mut written = strip_parens(e);
+        while let crate::parse::Expr::Ref(false, inner) = written {
+            written = strip_parens(inner);
+        }
+        match written {
+            crate::parse::Expr::Array(elements) => return self.const_elements_run(elements.iter(), depth).then_some(elements.len() as u64),
+            crate::parse::Expr::Repeat(element, len) => {
+                return self.const_elements_run(std::iter::once(&**element), depth).then_some(()).and_then(|()| self.eval_const(len, depth + 1).ok()).and_then(|len| u64::try_from(len).ok());
+            }
+            _ => {}
         }
         let crate::parse::Expr::Path(None, path) = strip_parens(e) else { return None };
         let index = match path.segs.as_slice() {
@@ -18974,16 +19112,26 @@ impl Program {
 
     /// Select an owned field without following any implicit dereference.
     pub fn owning_capture_field(&self, owner: Ty, field: &str, explicit_move: bool) -> Option<Ty> {
-        let Ty::Struct(sid) = owner else { return None };
-        let base = self.base_of(sid);
-        let def = &self.structs[base as usize];
-        if def.is_enum || self.unions.contains(&def.name) || self.packed.contains_key(&def.name)
-            || self.drop_impls.contains(&base) || self.inaccessible_field(sid, field, None).is_some()
-        {
-            return None;
-        }
-        let (ty, _) = self.field(sid, field)?;
+        let ty = self.capture_field_path_ty(owner, field)?;
         (!self.maybe_unsized(ty) && (explicit_move || self.moved_by_name(ty))).then_some(ty)
+    }
+
+    /// The type of a dotted field path (`inner.zone`) of a captured value, each field one of a struct held by value
+    /// that a capture can split: not an enum's, a union's, a packed struct's or one with a Drop impl
+    pub fn capture_field_path_ty(&self, owner: Ty, path: &str) -> Option<Ty> {
+        let mut ty = owner;
+        for field in path.split('.') {
+            let Ty::Struct(sid) = ty else { return None };
+            let base = self.base_of(sid);
+            let def = &self.structs[base as usize];
+            if def.is_enum || self.unions.contains(&def.name) || self.packed.contains_key(&def.name)
+                || self.drop_impls.contains(&base) || self.inaccessible_field(sid, field, None).is_some()
+            {
+                return None;
+            }
+            ty = self.field(sid, field)?.0;
+        }
+        Some(ty)
     }
 
     /// Resolve a selected capture's field in both the inference and lowering passes.
@@ -18997,8 +19145,15 @@ impl Program {
         edition: u16,
     ) -> Option<Ty> {
         let ty = self.owning_capture_field(owner, field, explicit_move)?;
-        (explicit_move || crate::ast_closure::moves_capture_field(closure, name, field, &|method| {
-            self.method_takes_self(ty, method, edition)
+        // (a use of the field, or of a field within it (`f(s.inner.zone)` of `inner`), moves it where its own type
+        // moves by name or the method it is the receiver of takes it by value)
+        (explicit_move || crate::ast_closure::moves_capture_field(closure, name, field, &|path, method| {
+            let Some(place) = (if path == field { Some(ty) } else { self.capture_field_path_ty(owner, path) }) else { return false };
+            // (a receiver within the field is moved only if it is not Copy: `s.a.c.consume()` of a `C: Copy` copies it)
+            match method {
+                Some(method) => (path == field || self.moved_by_name(place)) && self.method_takes_self(place, method, edition),
+                None => path == field || self.moved_by_name(place),
+            }
         })).then_some(ty)
     }
 
@@ -28531,6 +28686,7 @@ const BUILTIN_SLICE: &[&str] = &[
     "rchunks", "rchunks_exact", "align_to", "split_at", "split_at_checked", "split", "splitn", "rsplit", "rsplitn", "split_inclusive", "contains", "starts_with", "ends_with", "strip_prefix", "strip_suffix",
     "binary_search", "binary_search_by", "binary_search_by_key", "to_vec", "into_vec", "repeat", "concat", "join", "is_sorted", "is_sorted_by", "is_sorted_by_key",
     "partition_point", "is_ascii", "eq_ignore_ascii_case", "to_ascii_uppercase", "to_ascii_lowercase", "escape_ascii", "iter_mut",
+    "utf8_chunks",
 ];
 
 #[cfg(test)]

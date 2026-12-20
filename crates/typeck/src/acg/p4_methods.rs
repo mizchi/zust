@@ -211,6 +211,8 @@ impl Cx<'_> {
             "eq_ignore_ascii_case" if self.slice_recv(mc_recv) => Some(("__exr_slice_eq_ignore_ascii_case", false)),
             // (`[u8]::is_ascii`, data-encoding's `output.is_ascii()`)
             "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
+            // (`[u8]::utf8_chunks`, jiff's strtime printer)
+            "utf8_chunks" if self.slice_recv(mc_recv) => Some(("__exr_slice_utf8_chunks", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -639,6 +641,17 @@ impl Cx<'_> {
                 return Ok(r);
             }
             t if t.is_int() || t == Ty::Bool || t == Ty::Char => {
+                // (`b.escape_ascii()` of a u8: the prelude's `__exr_u8_<m>`)
+                if t == Ty::U8 && self.prog.index.contains_key(&format!("__exr_u8_{name}")) {
+                    let (v, vt) = self.expr(&*mc_recv, None)?;
+                    let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
+                    let mut vt = vt;
+                    while let Ty::Ref(_, i) = vt {
+                        v = self.b.ins().load(clif_ty(*i).unwrap_or(PTR), mf(), v, 0);
+                        vt = *i;
+                    }
+                    return self.helper_method("__exr_u8_", &name, mc, (v, Ty::U8));
+                }
                 let r = self.int_method(mc, t)?;
                 // `is_alphabetic` / `to_digit` etc. of char: the prelude's `__exr_char_<m>`
                 if r.is_none() && t == Ty::Char && self.prog.index.contains_key(&format!("__exr_char_{name}")) {
