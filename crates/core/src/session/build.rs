@@ -5420,7 +5420,8 @@ impl Session {
             // (of the crates compiled or checked here: a capped crate's own text with its lint levels capped, as its
             // analysis reads it, those its dependencies' macros wrote in it too; not the text its exported macros came
             // from, which its dependents expand as written. Another's own text as written, where an expansion changed
-            // it (CrateCtx::written: whether it denies a lint is asked where one is checked))
+            // it (CrateCtx::written: whether it denies a lint is asked where one is checked; a text that names neither
+            // level denies none, and is neither compared nor copied))
             for i in (0..crates.len()).filter(|&i| compiled[i]) {
                 let Some((own, _)) = own_v[i].as_mut() else { continue };
                 if crates[i].cap_lints {
@@ -5428,7 +5429,9 @@ impl Session {
                         *own = capped;
                     }
                 } else if let Some((text, _)) = &loaded[i]
-                    && text.contains('#') && *own != *text
+                    && text.contains('#')
+                    && (memchr::memmem::find(text.as_bytes(), b"deny").is_some() || memchr::memmem::find(text.as_bytes(), b"forbid").is_some())
+                    && *own != *text
                 {
                     self.ws_written[i] = Some(std::sync::Arc::from(text.as_str()));
                 }
