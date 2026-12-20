@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797765488062,
+  "lastUpdate": 1797765497128,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -345352,6 +345352,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 372.156,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a692818811a79de739ee25d128aefd51c2cd0a4f",
+          "message": "Cap a registry dependency's lints, and lint the text as written (#2301) (#2311)\n\n* Cap a registry dependency's lints, and lint the text as written\n\ncargo passes `--cap-lints allow` to every dependency that is not a path\none; zago now marks such crates `cap-lints=allow` (CrateSpec::cap_lints),\nwhose loaded text has its lint attributes' deny / forbid written as warn\n(cap_lint_levels, same length), so hyper-util's `#![deny(unused)]`\nfails nothing.\n\nA workspace crate's dependency macros are expanded in its own text before\nits analysis. unused_parens took futures-core's `ready!` expansion\n(`match (x)`) for parentheses written in hyper-util, and unused_imports\nmissed `use anyhow::bail;` called as `bail!(..)` and `use log::Level;`\nrenamed `log__Level`. Both now read the crate's own text as written\n(CrateCtx::written; src0 outside a workspace).\n\nCloses #2301.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Cap lints after expansion, and only lint-level attributes\n\nReview follow-ups for the lint cap:\n\n- Cap a crate's own text after its expansion, on the text its analysis\n  reads, not on the loaded text. A level a dependency's macro writes\n  (`#[$level(..)]`) is capped too, and the exported macro definitions,\n  collected during expansion, stay as written for dependents.\n- Turn off the lints the expansion checks (unused_macros,\n  unused_macro_rules) for a capped crate (CfgSet::cap_lints, part of the\n  expansion cache key).\n- Rewrite only `deny`/`forbid` attributes (and those in `cfg_attr`),\n  skipping comments: `#[policy(deny(rule))]` is macro input, not a lint\n  level, and `#![/* \" */ deny(..)]` is still capped.\n- An alias import is used where its own name is written, not its\n  original's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Ask whether the written text denies a lint where a lint is checked\n\nThe prepare step scanned each compiled crate's whole text for a denied\nlint (attr_denies) to decide whether to keep the text as written. A\ncrate that denies none paid for it on every build: about 0.08% of the\npatterns edit KPI. It now keeps the written text wherever the expansion\nchanged it (a copy), and the two lint checks that read it ask whether\nit denies a lint, only when the crate denies one already.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Keep the written text only where it names a level that denies\n\nA compiled workspace crate's text as written was compared with its\nexpansion and copied whenever the expansion changed it: two passes over\nthe text in every edit build (about 0.1% of crates edit, measured\nlocally). The checks that read it use it only where it denies a lint,\nwhich it cannot without `deny` or `forbid` in it: a text without either\nis neither compared nor copied now.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T19:58:20+09:00",
+          "tree_id": "af3b299281b8a54641a411d76ad437eb6788ec28",
+          "url": "https://github.com/mizchi/zust/commit/a692818811a79de739ee25d128aefd51c2cd0a4f"
+        },
+        "date": 1797765495748,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 2.583,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.987,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.339,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.2,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.92,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 2.198,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.433,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 699.182,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 369.414,
             "unit": "MiB"
           }
         ]
