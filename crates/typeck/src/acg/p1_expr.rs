@@ -1006,6 +1006,22 @@ impl Cx<'_> {
                     _ => err(SP, "`index` must return a reference"),
                 }
             }
+            // (`g[i]` of a guard whose target has its own Index, `m[id]` of `m = slab.borrow()` (dioxus-core's
+            // `RefCell<Slab<T>>`): `(*g)[i]`, the target's impl)
+            Expr::Index(b, k, span) if !matches!(&**k, Expr::Range(..)) && self.deref_to_index_impl(b) => {
+                let d = self.user_deref(b).unwrap();
+                let d = self.keep_expr(d);
+                self.deref_shared(d);
+                let ix = self.keep_expr(Expr::Index(Box::new(Expr::Paren(Box::new(d.clone()))), k.clone(), *span));
+                // (the cloned key has its type only in the original inference result)
+                if let (Some(key), Expr::Index(_, k2, _)) = (self.peek(k), ix) {
+                    self.lets.insert(&**k2 as *const Expr as usize, key);
+                }
+                if std::mem::take(&mut self.index_read) == e as *const Expr as usize {
+                    self.index_read = ix as *const Expr as usize;
+                }
+                self.place(ix)
+            }
             // `d[i]` / `m[&k]` (impl Index / IndexMut、VecDeque / BTreeMap): `*x.index_mut(i)` / `*x.index(i)`
             Expr::Index(b, k, span)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
@@ -1084,6 +1100,30 @@ impl Cx<'_> {
             }
             _ => err(SP, "expression is not assignable"),
         }
+    }
+
+    /// `g[k]` with g a guard (a struct with `Deref` and no Index of its own) whose target is a struct with an
+    /// `index` / `index_mut`: the target's Index impl
+    fn deref_to_index_impl(&self, b: &Expr) -> bool {
+        let Some(Ty::Struct(sid)) = self.peek(b) else { return false };
+        if self.vec_fields(sid).is_some() || self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some() {
+            return false;
+        }
+        let Some(did) = self.prog.method(sid, "deref") else { return false };
+        let sig = &self.prog.sigs[did as usize];
+        let Ty::Ref(_, target) = sig.ret else { return false };
+        let target = if self.prog.has_param(*target) {
+            // (a generic guard's target, `Ref<T>`'s `&T`: T of this struct)
+            let mut inferred = vec![None; sig.generics.len()];
+            if !sig.self_ty.is_some_and(|st| self.prog.match_ty(st, Ty::Struct(sid), &mut inferred)) {
+                return false;
+            }
+            self.prog.partial_subst(*target, &inferred)
+        } else {
+            *target
+        };
+        matches!(target, Ty::Struct(t) if self.vec_fields(t).is_none()
+            && (self.prog.method(t, "index").is_some() || self.prog.method(t, "index_mut").is_some()))
     }
 
     /// `b[k]` with b a Vec, a slice or an array (under references) and k of a struct of the program's that b's type has
