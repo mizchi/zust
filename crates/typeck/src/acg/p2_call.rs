@@ -14686,12 +14686,15 @@ impl Cx<'_> {
                 }
                 // (a parameter of type parameters not known yet, `&Vec<T>` for a `&Box<Vec<u8>>`: a step only where the
                 //  argument does not fit as it is and the type it reaches does)
+                // (also a reference's, `&&[u16; 88]` for `&[W; 88]` (aes's soft backend) and `&mut &mut Vec<u8>` for
+                // `&mut Vec<T>` (zstd-safe's `Vec::set_len(self, n)`), #2141: a `&mut` parameter through `&mut`s only)
                 if self.prog.has_param(want) {
                     let next = match inner {
                         Ty::Box(x) => Ty::Ref(m, x),
                         i => *i,
                     };
-                    if !matches!(inner, Ty::Box(_)) || self.prog.match_ty(pt, t, &mut sol.clone()) || !self.prog.match_ty(pt, next, &mut sol.clone()) {
+                    let through_ref = matches!(inner, Ty::Ref(im, _) if !matches!(pt, Ty::Ref(true, _)) || m && *im);
+                    if !(matches!(inner, Ty::Box(_)) || through_ref) || self.prog.match_ty(pt, t, &mut sol.clone()) || !self.prog.match_ty(pt, next, &mut sol.clone()) {
                         break;
                     }
                 }

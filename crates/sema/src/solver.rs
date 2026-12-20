@@ -3900,12 +3900,24 @@ impl<'p> Solver<'p> {
     /// An `AsRef<[E]>` bound (E a primitive) on an array or slice whose element is not known: std's `impl<T, const N:
     /// usize> AsRef<[T]> for [T; N]` (and `[T]`'s) alone fit it, so the element is E (`Cursor::new([])` read through
     /// `impl<T: AsRef<[u8]>> Read for Cursor<T>`: a `[u8; 0]`)
+    /// Likewise a Vec, by std's `impl<T> AsRef<[T]> for Vec<T>` (`Cursor::new(Vec::new())` given to an `R: Read`, zstd's
+    /// `Decoder::new(Cursor::new(Vec::new()))`, #2179), and a `Borrow<[E]>` bound, by std's `Borrow<[T]>` impls for
+    /// the same types
     fn hint_as_ref_slice(&mut self, v: u32, b: &str) -> bool {
         let t: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(e) = t.strip_prefix("AsRef<[").and_then(|x| x.strip_suffix("]>")).and_then(Ty::from_suffix) else { return false };
+        let Some((tr, e)) = ["AsRef", "Borrow"].into_iter().find_map(|tr| {
+            let e = t.strip_prefix(tr)?.strip_prefix("<[")?.strip_suffix("]>").and_then(Ty::from_suffix)?;
+            Some((tr, e))
+        }) else {
+            return false;
+        };
+        if tr == "Borrow" && self.prog.user_traits.contains(tr) {
+            return false;
+        }
         let r = self.find(v);
         let x = match self.shape[r as usize] {
             Some(Shape::Arr(x, _) | Shape::Slc(x)) => x,
+            Some(Shape::Adt(base, st, 1)) if self.is_vec(base) && !self.prog.user_traits.contains(tr) => self.adt_vars_of(st, 1)[0],
             _ => return false,
         };
         if self.resolve(x).is_some() {
