@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797798293044,
+  "lastUpdate": 1797798301261,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -564793,6 +564793,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/50a59b8a1eae7bc0fae92ec07aa2d9bcc7031b5b"
         },
         "date": 1797797481965,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 93.99,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1704,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6588,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "616cccd697a1262f04437bcf0d1e63251ed45769",
+          "message": "Speed up repeated checks, incremental edits and analyzer navigation (#2326)\n\nSpeed up repeated checks, incremental edits and analyzer navigation",
+          "timestamp": "2026-12-21T04:56:19+09:00",
+          "tree_id": "09510a522ef1605e0f52cf71ca8dc43c0ec6f11e",
+          "url": "https://github.com/mizchi/zust/commit/616cccd697a1262f04437bcf0d1e63251ed45769"
+        },
+        "date": 1797798299992,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
