@@ -23579,9 +23579,9 @@ impl Program {
                 } else {
                     // (the smallest integer type that holds every discriminant, as rustc picks)
                     let (lo, hi) = (discrs.iter().copied().min().unwrap_or(0), discrs.iter().copied().max().unwrap_or(0));
-                    // Fieldless C enums use at least a C int on the supported targets.
-                    let c_enum = self.repr_c.contains(&self.structs[id as u32 as usize].name)
-                        && vs.iter().all(|v| v.fields.is_empty());
+                    // The tag of a repr(C) enum is at least a C int even when
+                    // its variants carry data. An explicit integer repr wins above.
+                    let c_enum = self.repr_c.contains(&self.structs[id as u32 as usize].name);
                     if c_enum && lo >= 0 {
                         if hi <= u32::MAX as i64 { Ty::U32 } else { Ty::U64 }
                     } else if c_enum {

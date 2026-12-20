@@ -707,6 +707,14 @@ pub fn str_method_name(name: &str) -> &str {
     }
 }
 
+/// The exact helper for a str method. A probe must not pick the alternate
+/// closure or character overload by its shorter suffix.
+pub fn str_helper(method: &str) -> Option<&'static str> {
+    let suffix = str_method_name(method);
+    let key = suffix.strip_suffix("_fn").or_else(|| suffix.strip_suffix("_char")).unwrap_or(suffix);
+    helper_suffixes().get(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
+}
+
 /// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
 fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
     static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();

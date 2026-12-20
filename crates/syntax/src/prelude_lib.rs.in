@@ -14463,28 +14463,12 @@ enum __PanicMessage<'a> {
     Payload(&'a str, *const u8),
 }
 
-fn __exr_panic_emit<G>(f: *const u8, n: usize, line: u64, col: u64, msg: __PanicMessage) {
+fn __exr_try_hook<G>(f: *const u8, n: usize, line: u64, col: u64, msg: __PanicMessage) {
     let dispatch_ptr = __exr_atomic_load(&raw mut __EXR_PANIC_DISPATCH);
     if dispatch_ptr != 0 {
         let invoke = unsafe { *(&dispatch_ptr as *const usize as *const fn(*const u8, usize, u64, u64, &__PanicMessage)) };
         invoke(f, n, line, col, &msg);
     }
-    __exr_panic_head_at::<()>(f, n, line, col);
-    match msg {
-        __PanicMessage::Literal(s) => __exr_err_str::<()>(s),
-        __PanicMessage::Payload(s, _) => __exr_err_str::<()>(s),
-        __PanicMessage::Formatted(pre, s) => {
-            __exr_err_str::<()>(pre);
-            __exr_err_str::<()>(s);
-        }
-        __PanicMessage::OutOfBounds(len, i) => {
-            __exr_err_str::<()>("index out of bounds: the len is ");
-            __exr_err_num::<()>(len as u64);
-            __exr_err_str::<()>(" but the index is ");
-            __exr_err_num::<()>(i as u64);
-        }
-    }
-    __exr_panic_tail::<()>();
 }
 
 pub struct PanicHookInfo<'a> {
@@ -14900,18 +14884,31 @@ fn __exr_on_trap(sig: i32, info: *const u64, ctx: *const u8) {
             core::str::from_utf8_unchecked(core::slice::from_raw_parts(__EXR_KIND_MSG.as_ptr().add(a), b - a))
         }
     };
-    __exr_panic_emit::<()>(f, n, l, c, __PanicMessage::Literal(message));
+    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::Literal(message));
+    __exr_panic_head_at::<()>(f, n, l, c);
+    __exr_err_str::<()>(message);
+    __exr_panic_tail::<()>();
 }
 
 // 書式つきの panic! (`panic!("bad {}", x)`): 書式化した文字列で
 fn __exr_panic_fmt<G>(pre: &str, s: &String, line: u32, col: u32) {
     let (f, n, l, c) = __exr_caller_file::<()>(line as u64, col as u64);
-    __exr_panic_emit::<()>(f, n, l, c, __PanicMessage::Formatted(pre, s.as_str()));
+    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::Formatted(pre, s.as_str()));
+    __exr_panic_head_at::<()>(f, n, l, c);
+    __exr_err_str::<()>(pre);
+    __exr_err_str::<()>(s.as_str());
+    __exr_panic_tail::<()>();
 }
 
 fn __exr_panic_index<G>(len: usize, i: usize, line: u32, col: u32) {
     let (f, n, l, c) = __exr_caller_file::<()>(line as u64, col as u64);
-    __exr_panic_emit::<()>(f, n, l, c, __PanicMessage::OutOfBounds(len, i));
+    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::OutOfBounds(len, i));
+    __exr_panic_head_at::<()>(f, n, l, c);
+    __exr_err_str::<()>("index out of bounds: the len is ");
+    __exr_err_num::<()>(len as u64);
+    __exr_err_str::<()>(" but the index is ");
+    __exr_err_num::<()>(i as u64);
+    __exr_panic_tail::<()>();
 }
 
 fn __exr_rt_init<G>() {
@@ -17587,7 +17584,10 @@ pub fn __core_panic_any<P: Any + Send>(payload: P) -> ! {
         "Box<dyn Any>"
     };
     let (f, n, l, c) = __exr_caller_file::<()>(0, 0);
-    __exr_panic_emit::<()>(f, n, l, c, __PanicMessage::Payload(message, &any as *const _ as *const u8));
+    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::Payload(message, &any as *const _ as *const u8));
+    __exr_panic_head_at::<()>(f, n, l, c);
+    __exr_err_str::<()>(message);
+    __exr_panic_tail::<()>();
     loop {}
 }
 

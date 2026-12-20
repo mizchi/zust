@@ -2431,7 +2431,7 @@ impl Cx<'_> {
         // (a method of what a prelude `Pin<&mut &[u8]>` points at, which is no struct: `self.len()` of `self: Pin<&mut
         //  &[u8]>` (tokio's `impl AsyncRead for &[u8]`), called on `*self`, the `&[u8]`. Not Pin's own, nor a method
         //  that takes the pin, `self: Pin<&mut Self>`)
-        let receiver_type = self.peek(recv);
+        let mut receiver_type = self.peek(recv);
         if let Some(Ty::Struct(sid)) = receiver_type {
             // The Pin itself is the receiver of an inherent method with
             // `self: Pin<&mut Self>`. The object's vtable and Deref do not
@@ -2543,7 +2543,7 @@ impl Cx<'_> {
                         && matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid))
                             if self.vec_fields(sid).is_none()
                                 && (self.prog.method(sid, "index_mut").is_some()
-                                    || matches!(self.peek(recv), Some(Ty::Slice(_) | Ty::Str))
+                                    || matches!(receiver_type, Some(Ty::Slice(_) | Ty::Str))
                                         && self.prog.method(sid, "index").is_some())) =>
                 {
                     break true
@@ -2553,7 +2553,7 @@ impl Cx<'_> {
                 _ => break false,
             }
         };
-        if indexed && let Some(rt) = self.peek(recv)
+        if indexed && let Some(rt) = receiver_type
         {
             let mut_of = |this: &Self, t: Ty| this.takes_mut_self(t, method) || crate::program::Program::mut_self_inherent(t, method) || this.deref_mut_recv(t, method).is_some();
             // (through Boxes too, which the receiver's walk dereferences: `items[k].update()` of a `Box<Counter>`
@@ -2572,7 +2572,7 @@ impl Cx<'_> {
         // (E0624: a private fn of the receiver's inherent impl, where the program has such)
         if self.explicit_trait.is_none()
             && self.prog.field_priv.as_deref().is_some_and(|fp| !fp.methods.is_empty())
-            && let Some(receiver) = self.peek(recv)
+            && let Some(receiver) = receiver_type
             && let Ty::Struct(sid) = self.strip_refs(receiver)
             && let Err(private) = self.method_privacy(sid, method, msp.at)
         {
@@ -2601,7 +2601,7 @@ impl Cx<'_> {
         };
         // The ordinary lookup selects among scoped traits. A builtin can still win the receiver probe in those scopes.
         if self.user_code && self.explicit_trait.is_none() && self.prog.has_scoped_scalar_method(method) && !of_param()
-            && let Some(receiver) = self.peek(recv)
+            && let Some(receiver) = receiver_type
         {
             let (line, column) = self.origin.diagnostic_pos(msp.at);
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
@@ -2618,7 +2618,7 @@ impl Cx<'_> {
         }
         let scoped_traits = !self.prog.trait_scopes.is_empty();
         if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
-            if let Some(rt) = self.peek(recv).filter(|&ty| !scoped_traits || Program::std_inherent(ty, method)) {
+            if let Some(rt) = receiver_type.filter(|&ty| !scoped_traits || Program::std_inherent(ty, method)) {
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.clone());
                 match self.prog.prim_probe(rt, method, named.as_deref()) {
                     Some(crate::program::PrimPick::Fn(f, derefs, autoref)) if !scoped_traits => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
@@ -2655,7 +2655,7 @@ impl Cx<'_> {
                 // Box<str>`, Rc / Cow of a str: `(&*b).m()`, `&mut *b` for a `&mut self` method of a Box or a
                 // DerefMut owner)
                 let owner = self.peek(inner);
-                if matches!(owner, Some(Ty::Box(_) | Ty::Struct(_))) && matches!(self.peek(recv), Some(Ty::Str)) {
+                if matches!(owner, Some(Ty::Box(_) | Ty::Struct(_))) && matches!(receiver_type, Some(Ty::Str)) {
                     let mutable = match owner {
                         Some(Ty::Box(_)) => true,
                         // (the prelude's String, whose DerefMut to str is built in)
@@ -2687,7 +2687,7 @@ impl Cx<'_> {
         // (a Box or a Deref struct over a scalar with `impl Get for &isize`'s `get(self)`: `(&*x).get()`, the probe's
         // autoref at the scalar's step (regions/rcvr-borrowed-to-region))
         if self.explicit_trait.is_none() && !prim_own && self.prog.scalar_ref_impls()
-            && let Some(t @ (Ty::Box(_) | Ty::Struct(_) | Ty::Ref(_, Ty::Box(_) | Ty::Struct(_)))) = self.peek(recv)
+            && let Some(t @ (Ty::Box(_) | Ty::Struct(_) | Ty::Ref(_, Ty::Box(_) | Ty::Struct(_)))) = receiver_type
             && let Some((k, id)) = self.deref_to_scalar_ref_impl(t, method)
         {
             let mut place = paren((**recv).clone());
@@ -2741,7 +2741,7 @@ impl Cx<'_> {
         // instance: there `s.scaled()` of `S: Shape0` is Shape0's, by the bound, whatever else S's instance implements)
         if self.user_code && self.explicit_trait.is_none() && !self.prog.has_mods && self.env.params.is_empty() && !self.prog.ambiguous_methods.is_empty() {
             let maybe = self.prog.ambiguous_methods.contains_key(method.as_str()).then(|| {
-                let t = self.peek(recv).filter(|&t| !self.prog.has_param(t))?;
+                let t = receiver_type.filter(|&t| !self.prog.has_param(t))?;
                 let k = match self.strip_refs(t) {
                     Ty::Struct(sid) => Ty::Struct(self.prog.base_of(sid)),
                     k => k,
@@ -2772,7 +2772,10 @@ impl Cx<'_> {
                         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(&gargs[..]);
                         return self.call_fn(d, Some((v, vt)), &args, tf, expected, SP);
                     }
-                    Ok(Some((tr, _))) => self.explicit_trait = Some((method.clone(), tr.to_string())),
+                    Ok(Some((tr, _))) => {
+                        self.explicit_trait = Some((method.clone(), tr.to_string()));
+                        receiver_type = self.peek(recv);
+                    }
                     Ok(_) => {}
                 }
             }
@@ -2783,7 +2786,7 @@ impl Cx<'_> {
         // w's own: `(&mut *w).m()`, as autoderef takes `deref_mut` for it, before the rewrite of a deref to a slice below
         // (`c.reverse()` of a `C: DerefMut<Target = [i32]>`); w is borrowed mutably (E0596 without `mut`,
         // E0502 against a shared loan of it) and the user's `deref_mut` runs, not `deref`)
-        if let Some((t0, (refs, target))) = (!self.prog.deref_mut_of.is_empty()).then(|| self.peek(recv)).flatten().and_then(|t| Some((t, self.deref_mut_recv(t, method)?))) {
+        if let Some((t0, (refs, target))) = receiver_type.filter(|_| !self.prog.deref_mut_of.is_empty()).and_then(|t| Some((t, self.deref_mut_recv(t, method)?))) {
             let mut d = recv.clone();
             let at = expr_start(recv);
             for _ in 0..=refs {
@@ -2825,7 +2828,7 @@ impl Cx<'_> {
         if method == "into" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
             && let Some(target @ (Ty::Array(..) | Ty::Bool | Ty::Box(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
-            && let Some(source) = self.peek(recv)
+            && let Some(source) = receiver_type
         {
             if !self.inherent_into_on(source) || matches!(target, Ty::Box(_)) && self.explicit_trait.is_some() {
                 let selected = match target {
@@ -2845,23 +2848,25 @@ impl Cx<'_> {
                 }
             }
         }
+        let str_method = self.explicit_trait.is_none()
+            && crate::prelude::str_helper(method).is_some_and(|n| self.prog.index.contains_key(n));
         // Continue probing str methods after a chain of user-defined
         // Deref impls. Borrow the final place so the receiver runs once.
-        if self.explicit_trait.is_none()
-            && self.prog.index.contains_key(&format!("__exr_str_{}", crate::prelude::str_method_name(method)))
-            && let Some(Ty::Struct(mut sid)) = self.peek(recv)
+        if str_method
+            && let Some(Ty::Struct(mut sid)) = receiver_type
         {
-            let mut receiver = (**recv).clone();
+            let mut receiver = None;
             let mutable = self.takes_mut_self(Ty::Str, method);
             for _ in 0..16 {
                 if self.prog.self_method(sid, method).is_some() || self.std_struct_name(sid) == "String" { break; }
                 let Some(target) = self.deref_target(sid) else { break };
                 if mutable && self.prog.method(sid, "deref_mut").is_none() { break; }
-                receiver = mcall(paren(receiver), if mutable { "deref_mut" } else { "deref" }, vec![]);
+                let place = receiver.take().unwrap_or_else(|| (**recv).clone());
+                let next_place = mcall(paren(place), if mutable { "deref_mut" } else { "deref" }, vec![]);
                 match target {
-                    Ty::Struct(next) => sid = next,
+                    Ty::Struct(next) => { sid = next; receiver = Some(next_place); }
                     Ty::Str => {
-                        let call = self.keep_expr(Expr::MethodCall(Box::new(receiver), method.clone(), gargs.clone(), margs.clone(), msp));
+                        let call = self.keep_expr(Expr::MethodCall(Box::new(next_place), method.clone(), gargs.clone(), margs.clone(), msp));
                         let Expr::MethodCall(place, ..) = call else { unreachable!() };
                         self.lets.insert(&**place as *const Expr as usize, Ty::Ref(mutable, intern(Ty::Str)));
                         if let Some(result) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
@@ -2875,8 +2880,8 @@ impl Cx<'_> {
         }
         // The receiver can reach String through a smart pointer or a
         // user-defined Deref. Let String's normal probe continue on str.
-        if self.explicit_trait.is_none()
-            && let Some(ty) = self.peek(recv)
+        if str_method
+            && let Some(ty) = receiver_type
             && let Some(Ty::Struct(target)) = (match self.strip_refs(ty) {
                 Ty::Box(inner) => Some(*inner),
                 Ty::Struct(sid) if self.prog.self_method(sid, method).is_none() => self.deref_target(sid),
@@ -2884,7 +2889,6 @@ impl Cx<'_> {
             })
             && self.std_struct_name(target) == "String"
             && self.prog.self_method(target, method).is_none()
-            && self.prog.index.contains_key(&format!("__exr_str_{}", crate::prelude::str_method_name(method)))
         {
             let as_str = mcall(Expr::Paren(recv.clone()), "as_str", vec![]);
             let call = self.keep_expr(Expr::MethodCall(Box::new(as_str), method.clone(), gargs.clone(), margs.clone(), msp));
@@ -2895,12 +2899,11 @@ impl Cx<'_> {
             }
             return self.expr(call, expected);
         }
-        if self.explicit_trait.is_none()
-            && let Some(ty) = self.peek(recv)
+        if str_method
+            && let Some(ty) = receiver_type
             && let boxed @ Ty::Box(inner @ Ty::Struct(_)) = self.strip_refs(ty)
             && self.prog.prim_method(boxed, method).is_none()
             && self.unsized_deref_of(*inner, false).is_some_and(|(_, _, ty)| matches!(ty, Ty::Ref(_, Ty::Str)))
-            && self.prog.index.contains_key(&format!("__exr_str_{}", crate::prelude::str_method_name(method)))
         {
             let call = self.keep_expr(Expr::MethodCall(Box::new(Self::boxed_place(recv, ty)), method.clone(), gargs.clone(), margs.clone(), msp));
             let Expr::MethodCall(place, ..) = call else { unreachable!() };
@@ -2909,7 +2912,7 @@ impl Cx<'_> {
         }
         // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
-        if let Some(receiver_ty) = self.peek(recv)
+        if let Some(receiver_ty) = receiver_type
             && let Ty::Struct(sid) = self.strip_refs(receiver_ty)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.vec_fields(sid).is_none()
@@ -3035,7 +3038,7 @@ impl Cx<'_> {
         }
         // (`g.m()` with g a RefCell's Ref / RefMut or a MutexGuard, and m not the guard's own: `(*g).m()`, so the value's
         // methods are found as for the value itself, the builtin ones of String / Vec / slices too)
-        if let Some((sid, target, deref_mut)) = self.peek(recv).and_then(|t| self.guard_of(self.strip_refs(t))) {
+        if let Some((sid, target, deref_mut)) = receiver_type.and_then(|t| self.guard_of(self.strip_refs(t))) {
             // (`(&*g).m()`, or `(&mut *g).m()` for a RefMut's when m takes `&mut self` (as autoderef picks `deref` or
             // `deref_mut`): a method that takes self by value moves out of a reference, an error (E0507) as through
             // any reference)
@@ -3068,7 +3071,7 @@ impl Cx<'_> {
         // concrete instance's inherent numeric method is not a candidate.
         if self.closure_body && self.explicit_trait.is_none() && self.prog.num_trait_methods.contains(method)
             && let Some(Ty::Param(parameter)) = self.gen_ty(recv, 0).map(|ty| self.strip_refs(ty))
-            && self.peek(recv).map(|ty| self.strip_refs(ty)).is_some_and(|ty| ty.is_int() || ty.is_float())
+            && receiver_type.map(|ty| self.strip_refs(ty)).is_some_and(|ty| ty.is_int() || ty.is_float())
             && let Some((name, bounds)) = self.prog.sigs[self.root as usize].generics.get(parameter as usize)
             && super::bound_method_candidates(self.prog, bounds, method).next().is_none()
             && !self.prog.fns_named(method).is_some_and(|candidates| candidates.iter().any(|&id| {
@@ -3081,7 +3084,7 @@ impl Cx<'_> {
         }
         // (unused_allocation: `Box::new([1]).len()`, a `&self` method of the array / slice the box holds)
         if self.prog.deny_unused_alloc && self.user_code && is_box_new(recv) {
-            if let Some(Ty::Box(Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = self.peek(recv) {
+            if let Some(Ty::Box(Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = receiver_type {
                 if matches!(method.as_str(), "len" | "is_empty" | "iter" | "first" | "last" | "get" | "contains" | "to_vec" | "starts_with" | "ends_with") {
                     return err(expr_start(recv), "unnecessary allocation, use `&` instead");
                 }
@@ -3092,10 +3095,13 @@ impl Cx<'_> {
             Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)).map(|x| x.1),
             _ => None,
         };
+        // All of the Box and slice probes below see the same binding and
+        // inference hints. Looking through a chain of calls again can be costly.
+        let box_receiver = local_ty.or(receiver_type);
         // (a Vec into an array, `[T; N]`: its elements. Not where the Vec has a `try_into` of its own, nor a call
         // that names another trait than TryInto)
         if method == "try_into" && margs.is_empty() && self.explicit_trait.as_ref().is_none_or(|(_, t)| t.rsplit("::").next() == Some("TryInto")) {
-            if let Some(Ty::Struct(vs)) = local_ty.or_else(|| self.peek(recv)) {
+            if let Some(Ty::Struct(vs)) = box_receiver {
                 if self.vec_fields(vs).is_some() && self.prog.method(vs, "try_into").is_none() {
                     if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
                         if let Some(&Ty::Array(_, n)) = self.prog.structs[rs as usize].args.first() {
@@ -3112,7 +3118,7 @@ impl Cx<'_> {
         });
         // A method implemented on the unsized pointee can consume its
         // box. Resolve it before rewriting the receiver to a slice borrow.
-        if let Some(boxed @ Ty::Box(inner @ (Ty::Slice(_) | Ty::Str))) = local_ty.or_else(|| self.peek(recv))
+        if let Some(boxed @ Ty::Box(inner @ (Ty::Slice(_) | Ty::Str))) = box_receiver
             && !owns_box_method(boxed)
             && let Some(id) = self.prog.prim_method(*inner, method)
             && let sig = &self.prog.sigs[id as usize]
@@ -3131,7 +3137,7 @@ impl Cx<'_> {
         };
         // (`b.m()` with b: `&Box<[T]>` (a `ref` binding of a boxed slice, regex-syntax's `Literal(ref bytes)`): the
         // slice's method through `&**b`, a deref per reference and the Box's)
-        if let Some(t0 @ Ty::Ref(..)) = local_ty.or_else(|| self.peek(recv)) {
+        if let Some(t0 @ Ty::Ref(..)) = box_receiver {
             let (mut t, mut n, mut all_mut) = (t0, 0, true);
             while let Ty::Ref(m, i) = t {
                 all_mut &= m;
@@ -3160,14 +3166,14 @@ impl Cx<'_> {
         }
         if method == "into_vec" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(name, _)| name != method)
-            && matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Slice(_))))
+            && matches!(box_receiver, Some(Ty::Box(Ty::Slice(_))))
         {
             let mut callee = crate::acg::path_of("__exr_box_slice_into_vec");
             callee.pos = msp.at;
             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![(**recv).clone()]));
             return self.expr(call, expected);
         }
-        if let Some(boxed @ Ty::Box(Ty::Slice(el))) = local_ty.or_else(|| self.peek(recv)) {
+        if let Some(boxed @ Ty::Box(Ty::Slice(el))) = box_receiver {
             // (into a `Box<[T; N]>`: the box itself)
             if method == "try_into" && margs.is_empty() {
                 if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
@@ -3196,7 +3202,7 @@ impl Cx<'_> {
         // (`(*k).borrow()` of a Box<str> (or a reference to one): std's Borrow impls by the bound, below, before the
         //  str's methods through the deref, which would take the Box's own `Borrow<Box<str>>` for the str's)
         if method == "borrow" && margs.is_empty()
-            && local_ty.or_else(|| self.peek(recv)).is_some_and(|t| self.strip_refs(t) == Ty::Box(intern(Ty::Str)))
+            && box_receiver.is_some_and(|t| self.strip_refs(t) == Ty::Box(intern(Ty::Str)))
             && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
         {
             let ne = self.keep_expr(ne);
@@ -3204,7 +3210,7 @@ impl Cx<'_> {
         }
         // (`b.m()` with b: `&Box<str>` (chrono's `Item::OwnedLiteral(ref prefix)`, `prefix.len()`): the Box's, below, of
         //  `(*b).m()`; not the methods the Box's own impls answer through the reference)
-        if let Some(Ty::Ref(_, inner)) = local_ty.or_else(|| self.peek(recv)).filter(|t| matches!(t, Ty::Ref(..)) && self.strip_refs(*t) == Ty::Box(intern(Ty::Str))) {
+        if let Some(Ty::Ref(_, inner)) = box_receiver.filter(|t| matches!(t, Ty::Ref(..)) && self.strip_refs(*t) == Ty::Box(intern(Ty::Str))) {
             if !matches!(method.as_str(), "into_string" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp") {
                 let d = paren(Expr::Unary("*".into(), recv.clone(), Default::default()));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
@@ -3216,7 +3222,7 @@ impl Cx<'_> {
         }
         if method == "into_boxed_bytes" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(name, _)| name != method)
-            && matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Str)))
+            && matches!(box_receiver, Some(Ty::Box(Ty::Str)))
         {
             let mut callee = crate::acg::path_of("__exr_boxstr_into_boxed_bytes");
             callee.pos = msp.at;
@@ -3225,7 +3231,7 @@ impl Cx<'_> {
         }
         // (`b.m()` with b: Box<str>: the str's method, through `&*b` (#315); `into_string` the bytes back as a String,
         //  `clone` / `to_owned` a copy boxed again)
-        if let Some(bt @ Ty::Box(Ty::Str)) = local_ty.or_else(|| self.peek(recv)) {
+        if let Some(bt @ Ty::Box(Ty::Str)) = box_receiver {
             let sp = crate::parse::Span { start: msp.at, at: msp.at };
             let borrows = !matches!(method.as_str(), "into_string" | "into" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp");
             // (a receiver that is no place, `c.clone().len()`: the Box bound to a name, which owns and drops it, and which
@@ -3272,9 +3278,9 @@ impl Cx<'_> {
             }
         }
         // (`b.len()` / `b.iter()` with b: Box<[T; N]>: the array's method, through the deref)
-        if matches!(local_ty.or_else(|| self.peek(recv)), Some(Ty::Box(Ty::Array(..))))
+        if matches!(box_receiver, Some(Ty::Box(Ty::Array(..))))
             && !matches!(method.as_str(), "clone" | "into" | "into_iter" | "to_owned" | "eq" | "ne" | "fmt" | "hash" | "cmp" | "partial_cmp")
-            && self.prog.prim_method(local_ty.or_else(|| self.peek(recv)).unwrap(), method).is_none()
+            && self.prog.prim_method(box_receiver.unwrap(), method).is_none()
         {
             let d = Expr::Unary("*".into(), recv.clone(), Default::default());
             // (a method that changes the elements: on `&mut (*b)[..]`)
@@ -3292,7 +3298,7 @@ impl Cx<'_> {
                 msp,
             ));
             // (the new receiver's type, for what looks the method up by it)
-            if let (Some(Ty::Box(at @ Ty::Array(el, _))), Expr::MethodCall(r, ..)) = (local_ty.or_else(|| self.peek(recv)), ne) {
+            if let (Some(Ty::Box(at @ Ty::Array(el, _))), Expr::MethodCall(r, ..)) = (box_receiver, ne) {
                 let rt = if mutating { Ty::Ref(true, intern(Ty::Slice(el))) } else { *at };
                 self.lets.insert(&**r as *const Expr as usize, rt);
                 if let Expr::Paren(i) = &**r {
