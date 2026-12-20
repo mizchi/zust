@@ -659,8 +659,13 @@ impl Cx<'_> {
                 }
             }
             // (E0658: a closure's, a fn pointer's or an `F: Fn..` parameter's `call` / `call_mut` / `call_once`, which
-            // need `fn_traits`)
-            if self.user_code && !self.prog.fn_traits && matches!(m.as_str(), "call" | "call_mut" | "call_once") && self.fn_like(r, m) {
+            // need `fn_traits`; not one the path names a program's trait for, `Handler::call(h, req)`, whose method is
+            // the trait's whatever else the closure is)
+            let named_trait = self.explicit_traits.get(&(e as *const Expr as usize))
+                .is_some_and(|tr| !matches!(tr.as_str(), "Fn" | "FnMut" | "FnOnce"));
+            if self.user_code && !self.prog.fn_traits && matches!(m.as_str(), "call" | "call_mut" | "call_once") && !named_trait
+                && self.fn_like(r, m)
+            {
                 return Err(self.at(sp.at, "use of unstable library feature `fn_traits` (E0658)".to_string()));
             }
             // (E0040: `x.drop()` of a value whose type has a Drop impl)
@@ -867,14 +872,31 @@ impl Cx<'_> {
             }
         }
         match receiver {
-            Some(Ty::Struct(sid)) => {
+            Some(ty @ Ty::Struct(sid)) => {
                 let sd = &self.prog.structs[sid as usize];
-                self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
+                // (not a closure implementing a program's trait whose method of the name takes `self`, `h.call(req)` of
+                // `impl<F: FnOnce() -> R> Handler for F`: rustc's probe takes that by value before `Fn::call`'s `&self`)
+                let closure = self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid));
+                closure && !self.user_trait_by_value_method(ty, method)
                     || sd.placeholder.as_ref().is_some_and(|bs| bs.iter().any(fn_trait))
             }
-            Some(Ty::Fn(..)) => true,
+            // (a fn item's or pointer's likewise: `get(user)`'s `handler.clone().call(req)`)
+            Some(ty @ Ty::Fn(..)) => !self.user_trait_by_value_method(ty, method),
             _ => false,
         }
+    }
+
+    /// A program's trait implemented for ty declares a method named `method` that takes `self` by value
+    #[cold]
+    #[inline(never)]
+    fn user_trait_by_value_method(&self, ty: Ty, method: &str) -> bool {
+        self.prog.user_traits.iter().any(|tr| {
+            self.prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.has_self && self.prog.names[id as usize].path_tail() == Some(method)
+                    && sig.params.first().is_some_and(|&p| !matches!(p, Ty::Ref(..)))
+            })) && self.prog.implements(ty, tr)
+        })
     }
 
     /// invalid_atomic_ordering (rustc 1.100's messages, at the ordering): a std atomic's `load` with `Release` /
@@ -11488,7 +11510,7 @@ impl Cx<'_> {
             // A wrapper may borrow its callback for an impl lifetime.
             // The closure's own result is known independently of that borrow.
             if sig.has_self && callable_receiver && sol.contains(&None)
-                && (sig.comparable_method_regions() || matches!(sig.self_ty, Some(Ty::Struct(_)))
+                && (sig.comparable_method_regions_static_types() || matches!(sig.self_ty, Some(Ty::Struct(_)))
                     && sol.iter().any(|t| matches!(t, Some(Ty::Struct(sid)) if self.prog.is_closure(self.prog.base_of(*sid)))))
             {
                 let unresolved = sol.iter().filter(|ty| ty.is_none()).count();
