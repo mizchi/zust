@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797749182954,
+  "lastUpdate": 1797749197338,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -464415,6 +464415,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 90.891,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6f0bb176737850ea296aeea7dca210a6adbbc85c",
+          "message": "str: char set patterns for rsplit, splitn, split_terminator, split_once, rsplit_once, replace and replacen; add rsplitn (#2257) (#2310)\n\n`s.rsplit([':', ' '])` and the like failed with \"expected `&str`, found `[char; 2]`\": only split, split_inclusive,\nfind, matches, trim_*_matches and a few more had `_chars` helpers. The prelude now has `__exr_str_<m>_chars` for\nrsplit, splitn, rsplitn, split_terminator (over SplitChars: from the back, at most n pieces, no empty last piece),\nsplit_once, rsplit_once, replace and replacen (the closure helpers' with the set's chars; replacen_fn is new), and\nstr::rsplitn with a str, char, closure or set pattern.\n\n- ast_infer / acg: splitn's and rsplitn's pattern is their second argument, for the `_fn` and `_chars` choice alike\n  (the `_chars` one looked at the count).\n- prelude selection: the new helpers are in the char set table; char_set_call reads splitn's second argument, wants\n  another argument after replace's pattern (not a Cell's `replace(v)`), and a literal or name followed by `,` is the\n  whole argument. The new iterator types own their impls (build.rs), so other programs do not take them.\n\nEach row of #2257 and the zust sources' own uses (lexer.rs `rsplit([':', ' '])`, pm.rs `replace(['\\n', '\\r'], \" \")`,\nprelude.rs `split_once(['>', ','])`) give rustc's output; tests/acg/str_char_set_split_replace.rs covers them.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9gDZi8UBzJ1KzHod7Z\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-20T15:31:25+09:00",
+          "tree_id": "127bc220b4922b44e05e185c35b4e1ecadcb0072",
+          "url": "https://github.com/mizchi/zust/commit/6f0bb176737850ea296aeea7dca210a6adbbc85c"
+        },
+        "date": 1797749196121,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.915,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.774,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 90.914,
             "unit": "%"
           }
         ]
