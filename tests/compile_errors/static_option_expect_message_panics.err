@@ -1,1 +1,1 @@
-in static `VALUE`: unsupported panic message in a constant
+in static `VALUE`: 1:3:1:3: evaluation panicked: boom (E0080)

@@ -413,6 +413,16 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
     }
 }
 
+/// The text of an evaluated `&str`: its (pointer, length) pair pointing at the start of anonymous data.
+fn const_str_text(data: &DataVal) -> Option<String> {
+    let [(0, DRef::Anon(contents))] = data.relocs.as_slice() else { return None };
+    if data.bytes.get(..8)?.iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let len = usize::try_from(u64::from_le_bytes(data.bytes.get(8..16)?.try_into().ok()?)).ok()?;
+    String::from_utf8(contents.bytes.get(..len)?.to_vec()).ok()
+}
+
 /// A value whose array bytes can be copied into the anonymous data of a string constant.
 fn const_array_field_source(prog: &Program, e: &Expr) -> bool {
     let mut base = strip_parens(e);
@@ -949,12 +959,15 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
     {
         let value = const_enum_value(prog, receiver, Some(Ty::Struct(instance)), depth + 1)?;
         // (expect's message is evaluated whichever the variant: `Some(x).expect(message())` of a `message` that
-        // panics fails too)
+        // panics fails with its panic)
         let message = match args.as_slice() {
-            [message] => const_string_bytes(prog, message, depth + 1)
+            [message] => match const_string_bytes(prog, message, depth + 1)
                 .and_then(|(kind, bytes)| (kind == ConstStringKind::Str).then(|| String::from_utf8(bytes).ok()).flatten())
-                .ok_or("unsupported panic message in a constant")?,
-            _ => "called `Option::unwrap()` on a `None` value".to_string(),
+            {
+                Some(text) => Some(text),
+                None => const_str_text(&eval_at(prog, message, Ty::Ref(false, &Ty::Str), depth + 1)?),
+            },
+            _ => Some("called `Option::unwrap()` on a `None` value".to_string()),
         };
         let variant = |path: &Path| const_variant(prog, instance, path).map(|index| prog.structs[instance as usize].variants[index].name.clone());
         match strip_parens(&value) {
@@ -965,6 +978,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 return write(prog, payload, ty, v, off, depth + 1);
             }
             Expr::Path(None, path) if variant(path).as_deref() == Some("None") => {
+                let message = message.ok_or("unsupported panic message in a constant")?;
                 let at = span.start;
                 return Err(format!("{}:{}:{}:{}: evaluation panicked: {message} (E0080)", at.line, at.col + 1, at.line, at.col + 1));
             }

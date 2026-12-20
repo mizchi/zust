@@ -49,6 +49,9 @@ fn info() -> Abbreviation {
     UTC.clone()
 }
 static ST: Abbreviation = Abbreviation::statik("LMT");
+// (a message from a const fn call is evaluated too, though the `Some` does not show it)
+const fn expect_message() -> &'static str { "never shown" }
+static FROM_CALL: ArrayStr<4> = ArrayStr::new("abc").expect(expect_message());
 fn main() {
     let a = info();
     println!("{} {} {:?}", a.as_str(), ST.as_str(), a == Abbreviation::array("UTC"));
@@ -56,4 +59,5 @@ fn main() {
         println!("{} {} {} {}", n, l.country.as_str(), l.latitude, l.longitude);
     }
     println!("{:?} {:?}", A, TOO_BIG);
+    println!("{}", FROM_CALL.as_str());
 }
