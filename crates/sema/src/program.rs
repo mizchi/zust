@@ -16859,7 +16859,7 @@ impl Program {
         match written {
             crate::parse::Expr::Array(elements) => return self.const_elements_run(elements.iter(), depth).then_some(elements.len() as u64),
             crate::parse::Expr::Repeat(element, len) => {
-                return self.const_elements_run(std::iter::once(&**element), depth).then_some(()).and_then(|()| self.eval_const(len, 0).ok()).and_then(|len| u64::try_from(len).ok());
+                return self.const_elements_run(std::iter::once(&**element), depth).then_some(()).and_then(|()| self.eval_const(len, depth + 1).ok()).and_then(|len| u64::try_from(len).ok());
             }
             _ => {}
         }
