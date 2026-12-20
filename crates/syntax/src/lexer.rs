@@ -8235,6 +8235,9 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
+            if stmt.contains("consts") && words().any(|w| matches!(w, "f32" | "f64")) {
+                return true;
+            }
             if stmt.contains("hint") && words().any(|w| matches!(w, "assert_unchecked" | "unreachable_unchecked")) {
                 return true;
             }
@@ -8452,6 +8455,9 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
+        // (a float type's module of constants, `use core::f64::consts;` (euclid's `consts::FRAC_PI_2`): written from
+        // the root, where the prelude has it)
+        (b"f32" | b"f64", b"consts") => NS_TYPE,
         (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,
         (b"slice", b"Split") | (b"vec", b"Drain") | (b"array", b"IntoIter") | (b"std" | b"core", b"array") => NS_TYPE,
         // (std's two `Weak`: the prelude's __RcWeak and __ArcWeak, told apart by the path)
