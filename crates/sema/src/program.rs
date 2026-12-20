@@ -13067,7 +13067,7 @@ impl Program {
                         env.push((parameter.clone(), 0, None, Some(record?)));
                         continue;
                     }
-                    if want.is_none() && self.const_sequence_argument(arg) {
+                    if want.is_none() && self.const_sequence_argument(arg, depth + 1) {
                         env.push((parameter.clone(), 0, None, Some(arg.clone())));
                         continue;
                     }
@@ -13282,33 +13282,35 @@ impl Program {
     /// Whether the elements of an array written out can be taken without running them: literals and paths, and
     /// tuples, arrays and struct literals of them, are taken as they are; anything else in them must evaluate
     /// (`&[fail()]` or `[fail() as u16].len()` of a `fail` that panics is no constant, though nothing reads it)
-    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>) -> bool {
-        elements.all(|element| self.const_element_runs(element))
+    /// (`depth` is the evaluation's, which an element's evaluation goes on from: `[recurse()].len()` in `recurse`
+    /// ends at the depth limit)
+    fn const_elements_run<'e>(&self, mut elements: impl Iterator<Item = &'e crate::parse::Expr>, depth: u32) -> bool {
+        elements.all(|element| self.const_element_runs(element, depth))
     }
 
-    fn const_element_runs(&self, element: &crate::parse::Expr) -> bool {
+    fn const_element_runs(&self, element: &crate::parse::Expr, depth: u32) -> bool {
         use crate::parse::Expr;
         match strip_parens(element) {
             Expr::Lit(..) | Expr::Path(None, _) => true,
             Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
-            Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part)),
-            Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field)),
-            computed => self.eval_t(computed, 0, None).is_ok(),
+            Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part, depth)),
+            Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field, depth)),
+            computed => self.eval_t(computed, depth, None).is_ok(),
         }
     }
 
     /// Whether a const fn's argument is a slice or an array written out (`&[A, B]`, `[0; 4]`) or a constant's,
     /// which its body indexes and takes the `len()` of: kept as its expression for a parameter that is no integer
     /// (jiff's `UnitSet::from_slice(&[Unit::Millisecond, ..])`)
-    fn const_sequence_argument(&self, arg: &crate::parse::Expr) -> bool {
+    fn const_sequence_argument(&self, arg: &crate::parse::Expr, depth: u32) -> bool {
         use crate::parse::Expr;
         let mut written = strip_parens(arg);
         while let Expr::Ref(false, inner) = written {
             written = strip_parens(inner);
         }
         match written {
-            Expr::Array(elements) => self.const_elements_run(elements.iter()),
-            Expr::Repeat(element, _) => self.const_elements_run(std::iter::once(&**element)),
+            Expr::Array(elements) => self.const_elements_run(elements.iter(), depth),
+            Expr::Repeat(element, _) => self.const_elements_run(std::iter::once(&**element), depth),
             Expr::Path(None, path) => match path.segs.as_slice() {
                 [name] if !path.global && name.args.is_empty() => self.const_index.get(&name.name).is_some_and(|&ci| {
                     let mut ty = self.consts[ci as usize].ty;
@@ -15991,7 +15993,7 @@ impl Program {
                         env.push((n.clone(), 0, None, Some(record?)));
                         continue;
                     }
-                    if pt.is_none() && self.const_sequence_argument(a) {
+                    if pt.is_none() && self.const_sequence_argument(a, depth + 1) {
                         env.push((n.clone(), 0, None, Some(a.clone())));
                         continue;
                     }
@@ -16504,7 +16506,7 @@ impl Program {
             // Integer methods (`u128::MAX.ilog10()`): by the receiver type's width and sign (`(-1i8).count_ones()` is 8)
             Expr::MethodCall(recv, m, types, args, _)
                 if m == "len" && types.is_empty() && args.is_empty()
-                    && let Some(len) = self.const_array_len(recv) =>
+                    && let Some(len) = self.const_array_len(recv, depth + 1) =>
             {
                 Ok((i128::from(len), It::of_name("usize")))
             }
@@ -16844,7 +16846,7 @@ impl Program {
     }
 
     /// The length of an array constant, including when a layout needs it before its type is resolved.
-    fn const_array_len(&self, e: &crate::parse::Expr) -> Option<u64> {
+    fn const_array_len(&self, e: &crate::parse::Expr, depth: u32) -> Option<u64> {
         if let Some(Ty::Array(_, len)) = self.const_ty_of(e) {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
@@ -16855,9 +16857,9 @@ impl Program {
             written = strip_parens(inner);
         }
         match written {
-            crate::parse::Expr::Array(elements) => return self.const_elements_run(elements.iter()).then_some(elements.len() as u64),
+            crate::parse::Expr::Array(elements) => return self.const_elements_run(elements.iter(), depth).then_some(elements.len() as u64),
             crate::parse::Expr::Repeat(element, len) => {
-                return self.const_elements_run(std::iter::once(&**element)).then_some(()).and_then(|()| self.eval_const(len, 0).ok()).and_then(|len| u64::try_from(len).ok());
+                return self.const_elements_run(std::iter::once(&**element), depth).then_some(()).and_then(|()| self.eval_const(len, 0).ok()).and_then(|len| u64::try_from(len).ok());
             }
             _ => {}
         }

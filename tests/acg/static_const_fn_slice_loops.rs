@@ -84,10 +84,15 @@ static F: usize = [one(), 2].len();
 static G: u16 = sum(&[one() + 1, 2 * 3, one() as u8]);
 static H: usize = [one() as u16, 2].len();
 static I: usize = [(Unit::Day, -1), (Unit::Hour, 2)].len();
+// (an element that recurses a finite number of times)
+const fn nested_len(n: usize) -> usize {
+    if n == 0 { 0 } else { [nested_len(n - 1)].len() }
+}
+static J: usize = nested_len(3);
 fn main() {
     println!("{:?} {:?} {:?} {:?}", CAL, NONE, EMPTY, REP);
     println!("{} {}", has_sub(UnitSet(1)), has_sub(UnitSet(8)));
     println!("{} {}", CAL.contains(Unit::Year), CAL.contains(Unit::Week));
     println!("{:?} {} {:?} {:?}", A, B, C, D);
-    println!("{} {} {} {} {}", E, F, G, H, I);
+    println!("{} {} {} {} {} {}", E, F, G, H, I, J);
 }
