@@ -6072,7 +6072,10 @@ impl Cx<'_> {
         let p0t = p0.ty();
         // A shared-reference field reached through Deref is copied before the arguments.
         // The reference still holds its referent, while the loan used to read the field ends here.
-        if self.bk_on() && !via_deref && p0t == recv_ty && matches!(recv_ty, Ty::Ref(false, _))
+        // (so is a `Copy` field taken by value, `self.mutex.expect(..)` of `mutex: Option<&'a Mutex<T>>` through
+        // `self: Pin<&mut Self>` (futures-util's MutexLockFuture::poll): the copy holds what the referent does)
+        let copied = matches!(recv_ty, Ty::Ref(false, _)) || !matches!(recv_ty, Ty::Ref(..)) && self.bk_on() && self.bk_ty(recv_ty).0;
+        if self.bk_on() && !via_deref && p0t == recv_ty && copied
             && let Some(local) = self.deref_field_root(recv)
             && let Some(at) = recv_mark.0.checked_sub(1)
             && let Some(frame) = self.bk.frames.get_mut(at).filter(|frame| frame.len() >= recv_mark.1)
