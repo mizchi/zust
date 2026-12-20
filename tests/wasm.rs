@@ -113,6 +113,26 @@ fn wasm_writer_alone_selects_the_wasm_target() {
     assert!(s.opts.cfg_with(&[]).target.is_wasm());
 }
 
+/// `size_of` and `align_of` of the target-sized types in constants are the target's on wasm32, as at run time: once_cell
+/// 1.21.4's `const _ALIGNMENT_COMPATIBLE: () = assert!(align_of::<AtomicUsize>() % align_of::<usize>() == 0);` (#2294)
+#[test]
+fn wasm_layout_constants_are_the_targets() {
+    let dir = private_dir("zust_wasm_layout");
+    let src = dir.0.join("layout.rs");
+    std::fs::write(&src, "use core::mem::{align_of, size_of};\nuse core::sync::atomic::AtomicUsize;\n\
+        const _ALIGNMENT_COMPATIBLE: () = assert!(align_of::<AtomicUsize>() % align_of::<usize>() == 0);\n\
+        const WORDS: [usize; 6] = [size_of::<usize>(), align_of::<usize>(), size_of::<isize>(), size_of::<&u8>(), align_of::<*const u8>(), size_of::<&str>()];\n\
+        const _: () = assert!(size_of::<[usize; 4]>() == 16 && size_of::<(u8, usize)>() == 8);\n\
+        fn main() { println!(\"{:?} {} {}\", WORDS, size_of::<usize>(), size_of::<&str>()); }\n").unwrap();
+    let module = dir.0.join("layout.wasm");
+    build_wasm(&src, &module).unwrap();
+    if !ready() {
+        return;
+    }
+    let output = run_wasm(&module, &[], &dir.0).expect("the module did not finish");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "[4, 4, 4, 4, 4, 8] 4 8\n");
+}
+
 #[test]
 fn wasm_process_abort_terminates_without_running_drops() {
     if !ready() {

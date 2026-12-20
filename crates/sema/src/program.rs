@@ -16195,9 +16195,12 @@ impl Program {
                         || (matches!(i, crate::parse::Ty::Path(None, _))
                             && crate::ast_types::tysyn(i, None).ok().and_then(|syn| self.resolve_const_ty(&syn)).is_some_and(|t| t.is_unsized()))
                 };
+                // (a word is the target's: 4 bytes on wasm32, where once_cell asserts `align_of::<AtomicUsize>() %
+                // align_of::<usize>() == 0` in a constant)
+                let word = self.pointer_size() as i128;
                 let size = match t {
-                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { 8 } else { 16 }),
-                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(8),
+                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { word } else { 2 * word }),
+                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(word),
                     crate::parse::Ty::Tuple(v) if v.is_empty() => Some(0),
                     crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1 && tp.segs[0].args.is_empty() => {
                         // (C's types of core::ffi, `c_int`: their primitive, as in a signature (libc 0.2's
@@ -16211,14 +16214,15 @@ impl Program {
                             "u8" | "i8" | "bool" => Some(1),
                             "u16" | "i16" => Some(2),
                             "u32" | "i32" | "f32" | "char" => Some(4),
-                            "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+                            "u64" | "i64" | "f64" => Some(8),
+                            "usize" | "isize" => Some(word),
                             "u128" | "i128" => Some(16),
                             _ => None,
                         }
                     }
                     _ => None,
                 };
-                // (on x86-64 these types' alignment is their size, except the empty tuple's, which is 1)
+                // (these types' alignment is their size, except the empty tuple's, which is 1)
                 let v = match size {
                     Some(0) if seg.name == "align_of" => 1,
                     Some(n) => n,
