@@ -1,7 +1,9 @@
 # cratebench/survey: the top crates of crates.io
 
-Which of crates.io's most used crates zustc builds, the errors left in each, and which packages to fix first. The
-results are in [CRATES_SUPPORT.md](../../CRATES_SUPPORT.md) and on the [dashboard](https://mizchi.github.io/zust/crates/).
+Which of crates.io's 1000 most used crates zustc builds, the errors left in each, and which packages to fix first. The
+top ranks are a required tier that must all keep building; the rest are measured only (see
+[Crate support ratchet](#crate-support-ratchet)). The results are in [CRATES_SUPPORT.md](../../CRATES_SUPPORT.md) and on
+the [dashboard](https://mizchi.github.io/zust/crates/).
 
 Nothing is vendored: the sources come from crates.io, and each probe is laid out in a temporary directory.
 
@@ -11,33 +13,48 @@ python3 cratebench/survey/survey.py run                 # every crate of crates.
 python3 cratebench/survey/survey.py run tokio serde     # some of them (the others' results are kept)
 python3 cratebench/survey/survey.py run --tests         # also the own tests of the crates that build
 python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md again from results.json
-python3 cratebench/survey/survey.py verify              # CI ratchet for known buildable profiles
+python3 cratebench/survey/survey.py verify              # CI ratchet: the required tier and the protected profiles
 ```
 
 ## Files
 
 | file | what | written by |
 |---|---|---|
-| `crates.tsv` | the crates: the top N by recent downloads, then `extra.tsv`'s; rank, name, version, downloads, kind, category, features | `survey.py list [--top N]` |
+| `crates.tsv` | the crates: the top N by recent downloads, then `extra.tsv`'s; rank, name, version, downloads, kind, category, features. Its first line says when each part of the ranks was taken | `survey.py list [--top N] [--extend]` |
 | `extra.tsv` | extra crates and feature profiles, including profiles applied to an existing top-N row | by hand |
 | `issues.tsv` | the fixes with a tracking issue: a regex on an error's text, the issue (`N` while open, `(N)` once closed), the fix's name | by hand, when an issue is filed or closed |
-| `Cargo.lock` | one lock for every probe (the probes resolved as one workspace); each probe takes the versions it uses | `survey.py lock [--fresh]` |
+| `Cargo.lock`, `Cargo-2.lock` | the probes' locks: the probes resolved as one workspace into `Cargo.lock`, and the few whose pins cannot go with the others' (two crates of the list that need different versions of a third, or link one native library) into `Cargo-2.lock`, resolved after. A probe new to the lock that pins another compatible version of a package it has goes there too, so that adding crates does not move the versions of the ones listed before. Each probe takes the versions of its lock | `survey.py lock [--fresh]` |
 | `results.json` | each crate's result, each package's errors, and the priorities and error kinds derived from them | `survey.py run` / `report` |
 | `history.tsv` | one row per survey on main | `run --history` (CI) |
-| `passing.txt` | the crate profiles that must pass on their survey target | the main-branch survey |
+| `passing.txt` | the ratchet: `top N`, the required tier, and the crate profiles that must pass on their survey target | the main-branch survey (`ratchet.py`) |
 
 `list` and `lock` change what is measured, so run them on purpose and commit what they write: a new list or new
-versions move the numbers as much as zustc does.
+versions move the numbers as much as zustc does. `list --extend` keeps the crates listed as they are (rank, version,
+downloads) and appends the most downloaded crates the list does not have yet: the list grows without changing what
+the ratchet protects. A plain `list` ranks every crate again, with its latest version; the ratchet then requires the
+new list's top N, so it can fail on a crate that entered it.
 
 ## Crate support ratchet
 
-The **Crate support ratchet** PR check runs fresh check and build probes for every profile in
-`passing.txt`. A profile is a crate name and its requested features, including whether default
-features are disabled. The current survey list and lockfile supply the crate versions. Any protected
-profile that fails or disappears fails the job. Removing entries from the base branch's baseline
-also fails it. The `main` ruleset requires the **Crate support ratchet** check from GitHub Actions
-and requires the PR branch to be up to date before merging. The ratchet also runs a
-consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
+`passing.txt` is the ratchet. Its `top N` line is the **required tier**: every crate the survey measures among the
+top N of `crates.tsv` must build, all of them. Its other lines are crate profiles that must build too: the tier's,
+and extra.tsv's once they have built. A profile is a crate name and its requested features, including whether default
+features are disabled. The ranks after N are measured only: they are in the report and on the dashboard, and a
+failure there fails nothing.
+
+The tier grows a step at a time. A successful survey on main raises N by 100 ranks (to the next multiple of 100, and
+to the end of the list at most) while every measured crate of the next 100 ranks builds, and adds their profiles. So
+when ranks 301 to 400 all build, the next survey on main makes the top 400 required, and from then on a pull request
+that breaks one of them fails. N never goes down, and neither does the list. A pull request may raise `top N` itself;
+its check then builds the new tier. *Measured* excludes the proc-macro crates without a consumer probe, the crates
+for other targets and the programs (no library target); a step of the ranks with only those is no obstacle.
+
+The **Crate support ratchet** PR check runs fresh check and build probes for every profile in `passing.txt` and every
+profile of the required tier. The current survey list and lockfile supply the crate versions. Any protected profile
+that fails or disappears fails the job, and so does any measured crate of the tier that does not build. Removing
+entries from the base branch's baseline, or lowering its `top N`, also fails it. The `main` ruleset requires the
+**Crate support ratchet** check from GitHub Actions and requires the PR branch to be up to date before merging. The
+ratchet also runs a consumer of `async-trait`, `strum_macros`, and `time-macros`, with boxed patterns and
 punctuated tokens in Syn and repetition over map values in Quote. It uses the survey versions
 and requires zustc to compile the three proc-macro workers. The catalog's default `js-sys`, `wasm-bindgen`,
 and `wit-bindgen` probes build for `wasm32-unknown-unknown` and use rustc for host procedural
@@ -45,10 +62,11 @@ macros. Node runs the guest's exported allocator. It checks UTF-8 strings in bot
 a list of 32-bit integers, a tuple containing a number and a string, and the lifetime of an
 exported resource.
 
-The full survey on main fails its **Crate support on main** check on regressions. Its results are
-available as a workflow artifact. Successful surveys publish the current results and add every newly
-passing profile to `passing.txt`. Publication checks that the measured inputs still match main and
-keeps every earlier entry. Other generated reports receive the same required status after verifying
+The full survey on main fails its **Crate support on main** check on the same regressions. Its results are
+available as a workflow artifact. Successful surveys publish the current results, add the newly passing profiles of
+the tier and of extra.tsv to `passing.txt`, and raise the tier as above. Publication checks that the measured inputs
+still match main, keeps every earlier entry, and checks that the new baseline is exactly what `ratchet.py tighten`
+makes of the old one and the results. Other generated reports receive the same required status after verifying
 that they only modify generated files.
 
 ## What a probe is
@@ -71,7 +89,7 @@ x = { version = "=v", features = [f] }
 [workspace]
 ```
 
-with a copy of `Cargo.lock` (cargo drops the packages the probe does not use and keeps the versions). Then, for
+with a copy of its lock, `Cargo.lock` or `Cargo-2.lock` (cargo drops the packages the probe does not use and keeps the versions). Then, for
 x86_64 Linux:
 
 1. `cargo metadata`: the graph. zustc compiles the packages reached by normal dependencies, not through a proc macro.
@@ -112,7 +130,11 @@ The first that applies:
 | builds | zago builds the crate and every dependency, and any runtime check passes |
 | timeout / fetch-fail | over 900 s / cargo could not resolve or fetch it |
 
-The support count includes crates with a probe for Linux or Wasm.
+The support count includes crates with a probe for Linux or Wasm. The proc-macro crates without a consumer probe, the
+crates for other targets, the programs (a crate without a library target, which cargo ignores as a dependency) and the
+crates rustc does not build on x86_64 Linux either are listed as `skipped` and not counted. The last are marked by hand:
+the kind `unbuildable` in crates.tsv, which `list` keeps for that version (bincode 3.0.0, a release that is only a
+`compile_error!`). A crate that only builds with some feature gets it in extra.tsv, with `top`.
 
 ## Categories
 

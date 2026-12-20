@@ -285,10 +285,12 @@ only the tests it can be asked to handle (no nightly features, auxiliary crates 
 
 ### Crates from crates.io
 
-CI builds crates.io's most-downloaded crates with `zago` after each push to main (the crate survey).
-[CRATES_SUPPORT.md](CRATES_SUPPORT.md) has the count of those that build, each failing crate's first errors and the
-fixes ranked by the downloads they hold back; the [crate dashboard](https://mizchi.github.io/zust/crates/) shows the
-same over time. [TODO.md](TODO.md#crate-coverage-what-to-fix-next) keeps the order of work, and where serde, tokio,
+CI builds crates.io's 1000 most-downloaded crates with `zago` after each push to main (the crate survey). The top
+ranks are a required tier: all of them must keep building, and a pull request that breaks one fails its checks. The
+tier grows by 100 ranks whenever the next 100 all build; the ranks after it are measured only.
+[CRATES_SUPPORT.md](CRATES_SUPPORT.md) has the count of those that build, by rank and in all, each failing crate's
+first errors and the fixes ranked by the downloads they hold back; the
+[crate dashboard](https://mizchi.github.io/zust/crates/) shows the same over time. [TODO.md](TODO.md#crate-coverage-what-to-fix-next) keeps the order of work, and where serde, tokio,
 anyhow, syn and regex stand.
 
 ### Speed
