@@ -119,9 +119,21 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         let name = mc_name.to_string();
-        // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
-        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(self.peek(mc_recv), Some(Ty::Array(..))) {
-            let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
+        // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in. Through references
+        // too, `keys.map(..)` of a `keys: &[__m128i; RK]` (aes's VAES backends): the array copied out by `*keys`, as
+        // rustc's autoderef takes it by value)
+        let mut refs = 0;
+        let mut recv_ty = self.peek(mc_recv);
+        while let Some(Ty::Ref(_, inner)) = recv_ty {
+            refs += 1;
+            recv_ty = Some(*inner);
+        }
+        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map") && matches!(recv_ty, Some(Ty::Array(..))) {
+            let mut array = mc_recv.clone();
+            for _ in 0..refs {
+                array = Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(array))), crate::parse::Span::default());
+            }
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![array, mc_args[0].clone()]));
             // (the closure's types that inference gave the written one, by its address and its parameters' (the
             // return type from the expected array: `let r: [u32; 2] = a.map(|_| mk())`), now the copy's)
             if let (Expr::Call(_, ca), Expr::Closure(_, ps, ..)) = (call, &mc_args[0]) {
