@@ -1,0 +1,22 @@
+y one.a.y n 3
+ran 3
+end one
+drop one.a.y
+drop one.b
+p1 three.p.1 q three.q
+ran 5
+end three
+drop three.p.1
+drop three.q
+ran 1
+v ["four"] y four.a.y
+end four
+drop four.a.y
+drop four.b
+drop five.a.y
+drop five.b
+five Some(5)
+Zdt { inner: Inner { ts: Ts(6), time_zone: Tz { name: "UTC" } } }
+Err("neg")
+copied 1
+text t

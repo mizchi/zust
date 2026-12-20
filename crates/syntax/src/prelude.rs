@@ -1142,7 +1142,7 @@ const SHADOWABLE: &[&str] = &[
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
-    "Wake",
+    "Wake", "Utf8Chunks", "Utf8Chunk",
     // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
     "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
     "DLL_EXTENSION", "EXE_SUFFIX", "EXE_EXTENSION",
@@ -4600,6 +4600,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("ends_with", "__exr_slice_ends_with"),
         ("strip_prefix", "__exr_slice_strip_prefix"),
         ("strip_suffix", "__exr_slice_strip_suffix"),
+        // (`bytes.utf8_chunks()`, and `b.escape_ascii()` of a u8, an iterator of bytes: names build.rs adds to the
+        // lookup, as no prelude item has them; raw too, `b.r#escape_ascii()`)
+        ("utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("escape_ascii", "__exr_u8_escape_ascii"),
+        ("r#utf8_chunks", "__exr_slice_utf8_chunks"),
+        ("r#escape_ascii", "__exr_u8_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -6555,6 +6561,39 @@ fn selects_os_str_from_bytes_only_for_its_callers() {
     ] {
         let items = crate::lexer::split(source).unwrap();
         assert_eq!(select(source, &items).contains("fn __exr_os_str_of_bytes"), expected, "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_utf8_chunks_only_for_its_callers() {
+    // (their impls belong to them (build.rs's prelude_impl_owner): not every program that iterates gets them)
+    for (source, expected) in [
+        ("fn f() { [1u8].iter().next(); }", false),
+        ("use std::collections::HashMap; fn f() { let mut m = HashMap::new(); m.insert(1, 2); for x in m.iter() {} }", false),
+        (r#"fn f() { for c in b"a\xff".utf8_chunks() { c.valid(); } }"#, true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("Iterator for Utf8Chunks"), expected, "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_core_byte_helpers_for_no_std_crates() {
+    // (core has `u8::escape_ascii` and `<[u8]>::utf8_chunks`: a `#![no_std]` crate that needs nothing else gets them;
+    // their names in a comment or a string are no call)
+    for (source, helper, expected) in [
+        ("#![no_std]\npub fn f(c: u8) { c.escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\npub fn f(c: u8) { c.r#escape_ascii(); }", "fn __exr_u8_escape_ascii", true),
+        ("#![no_std]\npub fn f(b: &[u8]) { b.r#utf8_chunks(); }", "fn __exr_slice_utf8_chunks", true),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_u8_escape_ascii", false),
+        ("#![no_std]\n// c.escape_ascii()\npub fn f() -> &'static str { \"b.utf8_chunks()\" }", "fn __exr_slice_utf8_chunks", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains(helper), expected, "{source}");
     }
 }
 

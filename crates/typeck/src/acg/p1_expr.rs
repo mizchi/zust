@@ -4794,7 +4794,13 @@ impl Cx<'_> {
             self.adt_targs = written;
         }
         let via_alias = record_alias.is_some();
-        let r = self.adt_value(sid, None, &args, expected, SP, None, record_alias)?;
+        // (a `let`'s struct literal: what each field's value holds, for Cx::bk_lit_shadows)
+        let addr = e as *const Expr as usize;
+        let mut sources = (self.bk.lit_fields_for == addr && self.bk_on()).then(Vec::new);
+        let r = self.adt_value(sid, None, &args, expected, SP, sources.as_mut(), record_alias)?;
+        if let Some(sources) = sources.filter(|s| s.len() == args.len()) {
+            self.bk.lit_fields = Some((addr, args.iter().map(|a| a.0).collect(), sources));
+        }
         if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
             return Err(self.at(path.pos, self.unmet_adt_message(a, &tr)));
         }
@@ -5630,10 +5636,16 @@ impl Cx<'_> {
             if field_captures.peek().is_some_and(|(index, _)| *index == i) {
                 let (_, field) = field_captures.next().unwrap();
                 let name = &cd.captures[i];
-                if let Ty::Struct(owner) = t {
-                    self.field_privacy(owner, field, *pos)?;
+                // (a dotted path, `inner.zone` of `self.inner.zone`: each field of the one before it)
+                let mut path = path_expr(name);
+                let mut owner = t;
+                for part in field.split('.') {
+                    if let Ty::Struct(sid) = owner {
+                        self.field_privacy(sid, part, *pos)?;
+                        owner = self.prog.field(sid, part).map_or(Ty::Unit, |f| f.0);
+                    }
+                    path = Expr::Field(Box::new(path), part.to_owned(), Default::default());
                 }
-                let path = Expr::Field(Box::new(path_expr(name)), field.to_owned(), Default::default());
                 if !self.bk_ty(ft).0 {
                     let first = self.scopes.iter().flat_map(|scope| scope.iter())
                         .find(|binding| binding.0 == *name).map(|binding| binding.1);

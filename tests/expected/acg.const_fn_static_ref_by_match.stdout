@@ -1,0 +1,4 @@
+Printer { designators: Designators { singular: ["s", "m", "h"], plural: ["s", "m", "h"] }, hms: false, pad: None }
+Printer { designators: Designators { singular: ["second", "minute", "hour"], plural: ["seconds", "minutes", "hours"] }, hms: true, pad: Some(2) }
+m hours secs
+h
