@@ -2812,6 +2812,34 @@ impl Cx<'_> {
             self.lets.insert(&**place as *const Expr as usize, *inner);
             return self.expr(call, expected);
         }
+        // (a slice's or str's method through a Box, Rc or Arc of a struct that derefs to it, `r.split_at(1)` of an `r:
+        // &Arc<ZeroizeBoxSlice>` with `Deref<Target = [u8]>` (aws-lc-rs's hkdf): the struct's place, `(**r).split_at(1)`,
+        // as rustc's autoderef reaches the slice through both. Not a method of the pointer's own or of the struct's, nor
+        // a `&mut self` one through an Rc or an Arc, which has no DerefMut)
+        if self.explicit_trait.is_none()
+            && let Some(ty) = self.peek(recv)
+            && let pointer = self.strip_refs(ty)
+            && let Some(inner @ Ty::Struct(sid)) = match pointer {
+                Ty::Box(inner) => Some(*inner),
+                Ty::Struct(rc) if self.prog.is_prelude_rc(self.prog.base_of(rc)) => self.prog.structs[rc as usize].args.first().copied(),
+                _ => None,
+            }
+            && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            && self.prog.prim_method(pointer, method).is_none()
+            && !matches!(pointer, Ty::Struct(rc) if self.prog.self_method(rc, method).is_some() || self.prog.self_default_method(rc, method).is_some())
+            && self.prog.self_method(sid, method).is_none()
+            && self.prog.self_default_method(sid, method).is_none()
+            && self.deref_target(sid).is_some_and(|target| {
+                let sequence = self.strip_refs(target);
+                matches!(sequence, Ty::Str | Ty::Slice(_)) && Program::std_inherent(sequence, method)
+                    && (matches!(pointer, Ty::Box(_)) || !self.takes_mut_self(sequence, method))
+            })
+        {
+            let call = self.keep_expr(Expr::MethodCall(Box::new(Self::boxed_place(recv, ty)), method.clone(), gargs.clone(), margs.clone(), msp));
+            let Expr::MethodCall(place, ..) = call else { unreachable!() };
+            self.lets.insert(&**place as *const Expr as usize, inner);
+            return self.expr(call, expected);
+        }
         // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
         if let Some(receiver_ty) = self.peek(recv)
