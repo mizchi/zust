@@ -145,3 +145,19 @@ fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     assert!(!cli(&dir, &["build", "ws.txt", "-o", "out"]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn shared_closure_types_do_not_expand_exponentially_in_the_check_cache() {
+    let dir = scratch("nested-closures");
+    let source = format!(
+        "fn wrap(f: impl Fn(i32) -> i32) -> impl Fn(i32) -> i32 {{ move |i| f(i + 1) }}\n\
+        fn main() {{ let f = |i| i; {} let _ = f(0); }}\n",
+        "let f = wrap(f);\n".repeat(30)
+    );
+    fs::write(dir.join("a.rs"), source).unwrap();
+    for _ in 0..2 {
+        let out = cli(&dir, &["check", "-j", "1", "a.rs"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -22447,10 +22447,36 @@ fn check_blob(b: Blob, req: &[u32]) -> Blob {
     Blob { relocs, ..b }
 }
 
+/// Program::ty_syn expands shared type arguments into a tree. A nested
+/// closure can double that tree at each level. Bound the expansion before
+/// allocating it, across all the callee arguments of a check record.
+/// An oversized record is checked locally and left out of the cache.
+fn fits_check_record(prog: &Program, ty: Ty, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match ty {
+        Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => fits_check_record(prog, *t, remaining),
+        Ty::Assoc(a) => fits_check_record(prog, a.base, remaining),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&t| fits_check_record(prog, t, remaining)),
+        Ty::Struct(i) => {
+            let s = &prog.structs[i as usize];
+            s.base.is_none() || s.args.iter().all(|&t| fits_check_record(prog, t, remaining))
+        }
+        _ => true,
+    }
+}
+
+const CHECK_RECORD_NODES: usize = 4096;
+
 /// The instances' arguments name no type parameter. One that does (`Option<<T0>::Item>::unwrap` of a projection left
 /// unknown, #313) has no name the cache can write: the encoder has no code for a parameter, and panicked
 fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.args.iter().any(|&t| a.prog.has_param(t))))
+    let mut remaining = CHECK_RECORD_NODES;
+    ids.iter().all(|&i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
+        fits_check_record(&a.prog, t, &mut remaining) && !a.prog.has_param(t)
+    })))
 }
 
 /// Whether the instances ids (of a forked child's) can be sent to the parent: their type arguments have a written form
@@ -22458,7 +22484,10 @@ fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
 fn sendable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
     // (not a closure's fn-pointer instance (request_fnptr): the encoding writes it as the closure's own instance, which
     // the parent would request instead)
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| syn_sendable(&a.prog.ty_syn(t)))))
+    let mut remaining = CHECK_RECORD_NODES;
+    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
+        fits_check_record(&a.prog, t, &mut remaining) && syn_sendable(&a.prog.ty_syn(t))
+    })))
 }
 
 /// Whether this process has one thread: a fork copies only the calling thread, and a lock another thread holds (an
