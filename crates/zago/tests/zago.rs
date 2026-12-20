@@ -2857,6 +2857,45 @@ fn dependency_feature_switch_reuses_both_builds() {
 }
 
 #[test]
+fn package_switch_reuses_the_selected_workspace_and_bounds_disk_use() {
+    let p = Scratch::new("package-switch");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n[features]\na=[]\nb=[]\nc=[]\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", dep::call()); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+        ("dep/src/lib.rs", "pub fn call() -> u32 { 7 }\npub fn other() -> u32 { 8 }"),
+    ]);
+    let build = |args: &[&str]| {
+        let (ok, _, err) = zago(args, &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        err
+    };
+    for round in 0..2 {
+        for name in ["app", "dep"] {
+            let err = build(&["build", "--offline", "--time", "-p", name]);
+            if round == 1 {
+                assert!(!err.contains("fns compiled") && !err.contains("link app"), "{err}");
+            }
+        }
+    }
+    let units = target.join("zust/debug/.zago-units");
+    let count = || std::fs::read_dir(&units).unwrap().flatten().filter(|e| e.path().is_dir()).count();
+    assert_eq!(count(), 2);
+    for feature in ["a", "b", "c"] {
+        build(&["build", "--offline", "--features", feature]);
+    }
+    assert_eq!(count(), 4);
+    p.write(&[("dep/src/lib.rs", "pub fn call() -> u32 { 8 }")]);
+    build(&["build", "--offline", "-p", "dep"]);
+    build(&["build", "--offline", "-p", "app"]);
+    assert_eq!(count(), 4);
+    let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), "8");
+}
+
+#[test]
 fn dev_dependency_feature_switch_reuses_test_and_build() {
     let project = Scratch::new("dev-feature-switch");
     project.write(&[

@@ -90,37 +90,48 @@ pub fn out_dir(g: &Graph, o: &BuildOpts) -> PathBuf {
 }
 
 /// Keep the workspace stamp, objects and linked outputs together across feature
-/// switches. Include dependency features (also those enabled by dev-dependencies).
+/// switches. Include the selected crates (which affect which bodies are
+/// reachable) and dependency features, including those from dev-dependencies.
 /// The directory only selects a cache. Session still validates every input.
 pub(crate) fn workspace_dir(out: &Path, crates: &[CrateSpec]) -> PathBuf {
     let mut h = DefaultHasher::new();
-    for c in crates.iter().filter(|c| !c.features.is_empty()) {
+    for c in crates {
         c.name.hash(&mut h);
+        c.lib.hash(&mut h);
+        c.test.hash(&mut h);
         c.features.hash(&mut h);
     }
     out.join(".zago-units").join(format!("{:016x}", h.finish()))
 }
 
-/// Start a new feature combination with the last successful build's per-crate
-/// cache. These files are replaced, never modified in place. The compiler
-/// checks their keys as usual. Don't inherit the whole-workspace stamp or
-/// binaries: a new configuration must pass through the dependency checks.
-fn seed_workspace(units: &Path, crates: &[CrateSpec]) {
+/// Under the profile lock, keep the current configuration and up to three
+/// others. Only prune our own cache directories. The public binaries and
+/// build script and proc-macro outputs live outside this directory.
+fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
     if units.exists() {
         return;
     }
-    let Some(previous) = std::fs::read_dir(units.parent().unwrap()).into_iter().flatten().flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let modified = path.join("zust-ws.stamp").metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .max()
-        .map(|(_, path)| path) else { return };
-    if std::fs::create_dir(units).is_err() {
+    let Ok(entries) = std::fs::read_dir(units.parent().unwrap()) else { return };
+    let mut caches: Vec<_> = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
+    }).collect();
+    caches.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in caches.iter().skip(3) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    if seed.is_empty() || std::fs::create_dir(units).is_err() {
         return;
     }
-    for c in crates {
+    // Start with a successful build's per-crate cache. These files are replaced,
+    // never modified in place. Session checks their keys as usual. Never inherit
+    // the whole-workspace stamp or binaries.
+    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| p.join("zust-ws.stamp").is_file()) else { return };
+    for c in seed {
         let link = |ext: &str| {
             let file = format!("{}.{ext}", c.name);
             std::fs::hard_link(previous.join(&file), units.join(file))
@@ -1269,7 +1280,9 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     let mut errs = vec![];
     let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
     let mut s = Session::new(session_opts(o, &out)?);
-    let r = s.check_workspace(&crates, &workspace_dir(&out, &crates), errs);
+    let units = workspace_dir(&out, &crates);
+    prepare_workspace(&units, &[]);
+    let r = s.check_workspace(&crates, &units, errs);
     s.finish();
     r
 }
@@ -1294,9 +1307,7 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     // exit, the error's too)
     let mut s = Session::new(opts);
     let units = workspace_dir(&out, &crates);
-    if !o.no_cache {
-        seed_workspace(&units, &crates);
-    }
+    prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
     let r = s.build_workspace(&crates, &units);
     s.finish();
     r?;
