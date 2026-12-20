@@ -214,3 +214,60 @@ fn edition_dependent_programs_print_rustc_s_output_at_each_edition() {
     }
     assert!(n >= 2 && bad.is_empty(), "{n} runs\n{}", bad.join("\n"));
 }
+
+#[test]
+fn panic_hooks_observe_payloads_locations_and_thread_panics() {
+    let dir = private_dir("zust_panic_hooks");
+    let source = dir.join("main.rs");
+    let binary = dir.join("panic-hooks");
+    std::fs::write(&source, r#"
+fn main() {
+    let arg = std::env::args().nth(1).unwrap();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().is::<usize>() {
+            println!("{:?}", info.payload().downcast_ref::<usize>());
+        } else {
+            println!("hook {} {}", info.location().is_some(), info);
+        }
+    }));
+    match arg.as_str() {
+        "remove" => { let _ = std::panic::take_hook(); println!("ok"); }
+        "default" => { std::panic::set_hook(default_hook); panic!("original"); }
+        "index" => { let v: Vec<i32> = vec![]; let _ = v[0]; }
+        "payload" => std::panic::panic_any(77usize),
+        "thread" => { let child = std::thread::spawn(|| panic!("child")); println!("joined {}", child.join().is_err()); }
+        "recursive" => { std::panic::set_hook(Box::new(|_| panic!("again"))); panic!("first"); }
+        _ => panic!("message {}", arg),
+    }
+}
+"#).unwrap();
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .arg(&source).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    for (arg, code, message) in [
+        ("remove", 0, "ok"),
+        ("index", 101, "index out of bounds: the len is 0 but the index is 0"),
+        ("payload", 101, "Some(77)"),
+        ("thread", 0, "child\njoined true"),
+        ("custom", 101, "message custom"),
+    ] {
+        let run = std::process::Command::new(&binary).arg(arg).output().unwrap();
+        assert_eq!(run.status.code(), Some(code), "{arg}: {run:?}");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(out.contains(message), "{arg}: {run:?}");
+        if matches!(arg, "custom" | "thread" | "index") {
+            assert!(out.contains("hook true panicked at "), "{arg}: {run:?}");
+        }
+        assert!(run.stderr.is_empty(), "{arg}: {run:?}");
+    }
+    let run = std::process::Command::new(&binary).arg("default").output().unwrap();
+    assert_eq!(run.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("original"), "{run:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let run = std::process::Command::new(&binary).current_dir(&dir).arg("recursive").output().unwrap();
+        assert_eq!(run.status.signal(), Some(6), "{run:?}");
+    }
+}

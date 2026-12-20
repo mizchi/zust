@@ -73,3 +73,5 @@ compile-fail	dyn-compatibility/assoc_type_bounds_sized_used.rs
 compile-fail	lint/suspicious-double-ref-op.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/parens.rs
 compile-fail	errors/traits/blame-trait-error-spans-on-exprs.rs
+compile-fail	associated-types/issue-43784-associated-type.rs
+compile-fail	codemap_tests/two_files.rs

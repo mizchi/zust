@@ -186,10 +186,8 @@ pub struct FieldError {
     pub reason: String,
 }
 
-// (externally tagged, serde's default, not `#[serde(tag = "op")]`: an enum inside an internally tagged enum's variant
-// (`Tier`, the `Discount`s of `items`) does not build with zustc yet (mizchi/zust#1342))
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
     CreateOrder { customer_id: u64, items: Vec<LineItem> },
     CancelOrder { id: String, reason: String },
@@ -271,11 +269,11 @@ const ORDERS: &str = r#"[
 ]"#;
 
 const COMMANDS: &str = r#"[
-  {"create_order": {"customer_id": 1, "items": [{"sku": "CAP-03", "quantity": 3, "unitPrice": {"amountCents": 900, "currency": "JPY"},
-                                                 "discounts": [{"type": "percent", "value": 5}]}]}},
-  {"cancel_order": {"id": "o-101", "reason": "customer request"}},
-  {"restock": {"sku": "MUG-02", "quantity": 25}},
-  {"set_tier": {"customer_id": 2, "tier": "silver"}}
+  {"op": "create_order", "customer_id": 1, "items": [{"sku": "CAP-03", "quantity": 3, "unitPrice": {"amountCents": 900, "currency": "JPY"},
+                                                 "discounts": [{"type": "percent", "value": 5}]}]},
+  {"op": "cancel_order", "id": "o-101", "reason": "customer request"},
+  {"op": "restock", "sku": "MUG-02", "quantity": 25},
+  {"op": "set_tier", "customer_id": 2, "tier": "silver"}
 ]"#;
 
 const SETTINGS: &str = r#"{"featureFlags": {"newCheckout": true, "darkMode": false},

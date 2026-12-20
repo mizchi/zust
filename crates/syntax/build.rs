@@ -87,6 +87,7 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
     let mut lookup_names = Vec::new();
+    let mut buckets = Vec::new();
     for it in &items {
         let header = match it.kind {
             lexer::ItemKind::ImplMember(h) => Some(&items[h as usize]),
@@ -108,6 +109,10 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
             || name.is_some_and(|name| name.starts_with("__exr_fnptr") || name.starts_with("__exr_fnref"));
         let more_than_name = special_name || header.is_some_and(|item| {
             is_sequence_equality(item) || (is_drop(item) && prelude_impl_owner(&src, &item.idents).is_some())
+        });
+        buckets.push(match name {
+            Some(n) if !more_than_name && n != "size_hint" => prelude_names::name_bucket(n),
+            _ => 0,
         });
         let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
         let kind = match it.kind {
@@ -140,10 +145,10 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
-    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[usize] = &[\n");
+    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[(u16, u16)] = &[\n");
     for (index, item) in items.iter().enumerate() {
         if !matches!(item.kind, lexer::ItemKind::ImplHeader | lexer::ItemKind::TraitHeader) {
-            write!(out, "{index},").unwrap();
+            write!(out, "({index},{}),", buckets[index]).unwrap();
         }
     }
     out.push_str("];\n");
@@ -277,7 +282,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "EscapeDefault" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
             | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
             | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
-            | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
+            | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "PanicHookInfo" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "Scope" | "ScopedJoinHandle" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
             | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "CommandArgs" | "__ExitStatus" | "Cow" | "__CowStr" | "__CowSized"
             | "Ancestors" | "Component" | "Components" | "PrefixComponent" | "__PathIter" | "StripPrefixError"
@@ -467,8 +472,13 @@ fn append_unicode_tables(src: &mut String) {
     append_byte_table(src, "__EXR_CHAR_ALPHANUMERIC_PROPERTIES", &alphanumeric.data);
     append_byte_table(src, "__EXR_CHAR_CASE_INDEX", &case.index);
     append_byte_table(src, "__EXR_CHAR_CASE_PROPERTIES", &case.data);
-    append_byte_table(src, "__EXR_DEBUG_ESCAPE_INDEX", &debug_escape.index);
-    append_byte_table(src, "__EXR_DEBUG_ESCAPE_PROPERTIES", &debug_escape.data);
+    // Keep the escaped source of the Unicode tables out of static item summaries.
+    // Every program formatting a String can pull in the Debug implementation.
+    for (name, table) in [("index", &debug_escape.index), ("properties", &debug_escape.data)] {
+        write!(src, "fn __exr_debug_escape_{name}() -> &'static [u8] {{ ").unwrap();
+        append_byte_literal(src, table);
+        src.push_str(" }\n");
+    }
     append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
     append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
 }
@@ -570,7 +580,13 @@ fn push_varint(table: &mut Vec<u8>, mut value: u32) {
 }
 
 fn append_byte_table(src: &mut String, name: &str, table: &[u8]) {
-    write!(src, "static {name}: &[u8; {}] = b\"", table.len()).unwrap();
+    write!(src, "static {name}: &[u8; {}] = ", table.len()).unwrap();
+    append_byte_literal(src, table);
+    src.push_str(";\n");
+}
+
+fn append_byte_literal(src: &mut String, table: &[u8]) {
+    src.push_str("b\"");
     for &value in table {
         match value {
             b'"' => src.push_str("\\\""),
@@ -583,5 +599,5 @@ fn append_byte_table(src: &mut String, name: &str, table: &[u8]) {
             _ => write!(src, "\\x{value:02x}").unwrap(),
         }
     }
-    src.push_str("\";\n");
+    src.push('"');
 }

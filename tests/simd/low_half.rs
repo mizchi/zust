@@ -12,5 +12,8 @@ fn main() {
         let mut o2 = [0u8; 16];
         _mm_storeu_si128(o2.as_mut_ptr() as *mut __m128i, b);
         println!("{:?}", o2);
+        let c = _mm_loadu_si64(src.as_ptr().add(1));
+        _mm_storeu_si128(o2.as_mut_ptr() as *mut __m128i, c);
+        println!("{:?}", o2);
     }
 }

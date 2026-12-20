@@ -139,6 +139,10 @@ zustc build workspace.txt -o target
 `$CARGO_HOME/registry/src` (where `cargo fetch` puts them), turns on features as cargo does, and builds the graph as a
 zustc workspace ([docs/zago.md](docs/zago.md)).
 
+On the first build, run, check or test, zago calls Cargo on your PATH if it needs to create Cargo.lock
+or fetch missing dependencies. Use `--locked` to keep the lock unchanged, `--offline` to use only cached
+packages, or `--frozen` for both.
+
 ```bash
 zago run
 ```

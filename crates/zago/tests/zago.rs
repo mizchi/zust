@@ -621,7 +621,7 @@ fn new_dependency_the_lock_has_a_package_for() {
         "b/Cargo.toml",
         "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = \"0.2\"\n",
     )]);
-    let (ok, _, err) = zago(&["build"], &m, &t);
+    let (ok, _, err) = zago(&["build", "--locked"], &m, &t);
     assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");
     assert_eq!(read(), want);
     // (nor is a path whose manifest does not load: the locked member of its name is not taken in its place)
@@ -629,7 +629,7 @@ fn new_dependency_the_lock_has_a_package_for() {
         "b/Cargo.toml",
         "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\nc = { path = \"../nope\" }\n",
     )]);
-    let (ok, _, err) = zago(&["build"], &m, &t);
+    let (ok, _, err) = zago(&["build", "--locked"], &m, &t);
     assert!(!ok && err.contains("Cargo.lock does not resolve `c` for `b v0.1.0`"), "{err}");
     assert_eq!(read(), want);
 }
@@ -722,6 +722,63 @@ fn build_scripts_match_cargo() {
     std::fs::write(sc.0.join("gen/build.rs"), "fn main() {\n    eprintln!(\"gen says no\");\n    std::process::exit(3);\n}\n").unwrap();
     let (ok, _, err) = zago(&["build"], &m, &t);
     assert!(!ok && err.contains("failed to run the build script of `gen v1.0.0`") && err.contains("gen says no"), "{err}");
+}
+
+#[test]
+fn macros_in_dependency_modules_use_the_defining_crates_features() {
+    let sc = Scratch::new("macro-features");
+    sc.write(&[
+        ("Cargo.toml", r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[features]
+default = ["tracing"]
+tracing = []
+[dependencies]
+client = { path = "client" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{} {}", cfg!(feature = "tracing"), client::enabled()); }"#),
+        ("client/Cargo.toml", "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ntracing = []\n"),
+        ("client/src/lib.rs", r#"
+macro_rules! debug {
+    ($($arg:tt)+) => { #[cfg(feature = "tracing")] { absent_crate::debug!($($arg)+); } };
+}
+macro_rules! cfg_proto { ($($item:item)*) => { $($item)* }; }
+cfg_proto! { mod proto; }
+pub fn enabled() -> bool { proto::enabled() }
+"#),
+        ("client/src/proto.rs", r#"pub fn enabled() -> bool { debug!("off"); cfg!(feature = "tracing") }"#),
+    ]);
+    let (ok, out, err) = zago(&["run", "--offline"], &sc.0.join("Cargo.toml"), &sc.0.join("target"));
+    assert!(ok, "{err}");
+    assert_eq!(out, "true false\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn build_script_plain_and_dynamic_libraries_reach_the_linker() {
+    let sc = Scratch::new("native-dynamic");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"),
+        ("src/main.rs", "unsafe extern \"C\" { fn app_value() -> i32; }\nfn main() { println!(\"{}\", unsafe { app_value() }); }\n"),
+        ("value.c", "int app_value(void) { return 42; }\n"),
+        ("build.rs", r#"
+fn main() {
+    let dir = std::env::var("OUT_DIR").unwrap();
+    assert!(std::process::Command::new("cc").args(["-shared", "-fPIC", "value.c", "-o"])
+        .arg(format!("{dir}/libapp_value.so")).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={dir}");
+    println!("cargo:rustc-link-lib=app_value");
+    println!("cargo:rustc-link-lib=dylib=m");
+}
+"#),
+    ]);
+    let (ok, out, err) = zago(&["run", "--offline", "--build-script-compiler", "rustc"], &sc.0.join("Cargo.toml"), &sc.0.join("target"));
+    assert!(ok && !err.contains("not applied"), "{err}");
+    assert_eq!(out, "42\n");
 }
 
 #[test]
@@ -3219,8 +3276,8 @@ fn errors() {
         ),
     ]);
     let m = d.join("p/Cargo.toml");
-    // (no Cargo.lock: zago has no resolver yet)
-    let (ok, _, err) = zago(&["build"], &m, &d.join("t"));
+    // A locked build must never create a lockfile.
+    let (ok, _, err) = zago(&["build", "--locked"], &m, &d.join("t"));
     assert!(!ok && err.contains("cargo generate-lockfile"), "{err}");
     let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &m, &d.join("t"));
     assert!(ok, "{err}");
@@ -4084,4 +4141,111 @@ fn main() {
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
     assert_eq!(actual, "Ok([\"x\", \"y\"])\nErr(\"broken\")\nOk([\"r1\", \"r2\"])\n");
+}
+
+#[test]
+fn first_build_prepares_a_missing_or_stale_lock_offline() {
+    let project = Scratch::new("first-build");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='first'\nversion='0.1.0'\nedition='2021'\n"),
+        ("src/main.rs", "fn main() { println!(\"first\"); }"),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let lock = project.0.join("Cargo.lock");
+    let target = project.0.join("out");
+    for flag in ["--locked", "--frozen"] {
+        let (ok, _, err) = zago(&["build", flag], &manifest, &target);
+        assert!(!ok && !lock.exists() && err.contains("no Cargo.lock"), "{err}");
+    }
+    let (ok, out, err) = zago(&["run", "--offline"], &manifest, &target);
+    assert!(ok && err.contains("Running `cargo generate-lockfile`") && lock.exists(), "{err}");
+    assert_eq!(out, "first\n");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='first'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={path='local'}\n"),
+        ("local/Cargo.toml", "[package]\nname='local'\nversion='0.1.0'\n"),
+        ("local/src/lib.rs", "pub fn value() -> u32 { 42 }"),
+        ("src/main.rs", "fn main() { println!(\"{}\", local::value()); }"),
+    ]);
+    let (ok, out, err) = zago(&["run", "--offline"], &manifest, &target);
+    assert!(ok && err.contains("Running `cargo fetch`"), "{err}");
+    assert_eq!(out, "42\n");
+    let (ok, _, err) = zago(&["build", "--frozen"], &manifest, &target);
+    assert!(ok && !err.contains("Running `cargo"), "{err}");
+}
+
+#[test]
+fn doc_tests_match_cargo() {
+    let project = Scratch::new("doc-tests");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n"),
+        ("src/lib.rs", r##"//! ```
+//! assert_eq!(sample::answer(),42);
+//! ```
+/// ```rust
+/// # let x = 42;
+/// assert_eq!(x, sample::answer());
+/// ```
+/// ```ignore
+/// invalid();
+/// ```
+/// ```no_run
+/// panic!("never");
+/// ```
+/// ```should_panic
+/// panic!("ok");
+/// ```
+/// ```compile_fail
+/// let x: i32 = "a";
+/// ```
+/// ```edition2021
+/// fn main() { assert!(true); }
+/// ```
+pub fn answer() -> i32 { 42 }
+#[cfg(any())]
+/// ```
+/// panic!("cfg");
+/// ```
+pub fn hidden() {}
+#[doc = "```\nassert!(true);\n```"]
+pub fn bar() {}
+#[doc = include_str!("../README.md")]
+pub fn imported() {}
+/// ```test_harness
+/// #[test] fn passes(){assert!(true);}
+/// ```
+pub fn harness(){}
+/// ```
+/// assert_eq!(sample::answer(), 44);
+/// ```
+pub fn wrong() {}
+/// ```
+/// let n = "4".parse::<i32>()?;
+/// assert_eq!(n, 4);
+/// # Ok::<(), std::num::ParseIntError>(())
+/// ```
+pub fn fallible() {}
+"##),
+        ("README.md", "Example\n\n```\nassert!(true);\n```\n"),
+    ]);
+    let run = |tool: &str, args: &[&str]| {
+        let output = Command::new(tool).args(["test", "--offline"]).args(args).current_dir(&project.0).output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(matches!(output.status.code(), Some(0 | 101)), "{out}\n{err}");
+        (output.status.code(), cargo_outcomes(&out))
+    };
+    let expected = run("cargo", &["--doc"]);
+    assert_eq!(expected.0, Some(101));
+    assert_eq!(expected.1.len(), 12);
+    assert_eq!(run(ZAGO, &["--doc"]), expected);
+    assert_eq!(run(ZAGO, &[]), expected);
+    let exact = ["--doc", "--", "src/lib.rs - answer (line 4)", "--exact"];
+    let one = run(ZAGO, &exact);
+    assert_eq!(one.1.len(), 1);
+    assert_eq!(one.0, Some(0));
+    assert_eq!(one.1.get(exact[2]), expected.1.get(exact[2]));
+    assert_eq!(run(ZAGO, &["--doc", "--", "--skip", "wrong"]).0, Some(0));
+    assert_eq!(run(ZAGO, &["--lib"]).0, Some(0));
+    project.write(&[("Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n[lib]\ndoctest=false\n")]);
+    assert_eq!(run(ZAGO, &[]).0, Some(0));
 }

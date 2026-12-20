@@ -1285,6 +1285,17 @@ impl Cx<'_> {
                 _ => lowered,
             };
             let (left_ty, right_ty) = (operand_ty(left, lt), operand_ty(right, rt));
+            // A written PartialEq::ne overrides the default negation of eq.
+            if op == "!=" && let Some(methods) = self.prog.fns_named("ne") {
+                let candidates: Vec<_> = methods.iter().copied().filter(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).rsplit("::").next() == Some("PartialEq"))
+                        && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                }).collect();
+                if !candidates.is_empty() && let Some(v) = self.trait_bin(&candidates, l, left_ty, r, right_ty, SP)? {
+                    return Ok(v);
+                }
+            }
             if (left_ty != lt || right_ty != rt) && left_ty != right_ty
                 && let Some(equal) = self.trait_eq(l, left_ty, r, right_ty, SP)?
             {
