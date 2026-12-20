@@ -809,6 +809,55 @@ fn const_byte_storage(prog: &Program, ty: Ty, depth: u32) -> bool {
     }
 }
 
+/// The integer a constant's transmute of another constant gives: tracing-core's `const OFF_USIZE: usize =
+/// unsafe { core::mem::transmute(LevelFilter::OFF) };`, which a static's initializer reads. None when the
+/// initializer is no such transmute
+#[cold]
+pub fn const_transmute_int(prog: &Program, mut e: &Expr, ty: Ty, depth: u32) -> Option<R<i128>> {
+    use crate::parse::GArg;
+
+    if !ty.is_int() {
+        return None;
+    }
+    loop {
+        match e {
+            Expr::Paren(inner) => e = inner,
+            Expr::Block(None, _, b) if let [crate::parse::Stmt::Expr(inner, false)] = b.stmts.as_slice() => e = inner,
+            _ => break,
+        }
+    }
+    let (callee, source) = transmute_input(prog, e)?;
+    let Expr::Path(qualifier, path) = strip_parens(source) else { return None };
+    let (id, _) = const_path(prog, qualifier.as_deref(), path)?;
+    let source_def = &prog.consts[id as usize];
+    let source_ty = source_def.ty;
+    match callee.args.as_slice() {
+        [] => {}
+        [GArg::Ty(from), GArg::Ty(to)] if written_type(prog, from) == Some(source_ty) && written_type(prog, to) == Some(ty) => {}
+        _ => return None,
+    }
+    if source_def.stat.is_some() {
+        return None;
+    }
+    let (source_size, _) = prog.known_size_align(source_ty, 0)?;
+    let (target_size, _) = prog.known_size_align(ty, 0)?;
+    if source_size != target_size {
+        return Some(Err("cannot transmute between types of different sizes (E0512)".into()));
+    }
+    let value = match eval_at(prog, source, source_ty, depth + 1) {
+        Ok(value) => value,
+        Err(e) => return Some(Err(e)),
+    };
+    if !value.relocs.is_empty() {
+        return Some(Err("unable to turn pointer into integer (E0080)".into()));
+    }
+    let bytes = value.bytes.get(..target_size as usize).filter(|bytes| bytes.len() <= 16)?;
+    let fill = if ty.signed() && bytes.last().is_some_and(|byte| byte & 0x80 != 0) { 0xff } else { 0 };
+    let mut word = [fill; 16];
+    word[..bytes.len()].copy_from_slice(bytes);
+    Some(Ok(i128::from_le_bytes(word)))
+}
+
 #[cold]
 fn const_transmute_storage(prog: &Program, mut e: &Expr, target: Ty, depth: u32) -> Option<R<DataVal>> {
     loop {
@@ -1326,6 +1375,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 if sd.nullable_fn_pointer {
                     if discr == 0 {
                         put_int(value, off, prog.size_align(Ty::Usize).0, 0);
+                    }
+                } else if let Some((at, scalar, none)) = sd.option_niche() {
+                    // (Some is its payload alone)
+                    if discr == 0 {
+                        put_int(value, off + at, scalar.bits() / 8, none as i128);
                     }
                 } else {
                     put_int(value, off, sd.tag.bits() / 8, discr as i128);
