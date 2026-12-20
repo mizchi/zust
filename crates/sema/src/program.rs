@@ -27925,6 +27925,8 @@ impl Program {
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),
                 ("Ref", "clone") if !self.index.contains_key("Ref::clone") => Some("__exr_ref_clone"),
                 ("Ref", "map_split") if !self.index.contains_key("Ref::map_split") => Some("__exr_ref_map_split"),
+                ("Ref", "filter_map") if !self.index.contains_key("Ref::filter_map") => Some("__exr_ref_filter_map"),
+                ("RefMut", "filter_map") if !self.index.contains_key("RefMut::filter_map") => Some("__exr_refmut_filter_map"),
                 ("RefMut", "map_split") if !self.index.contains_key("RefMut::map_split") => Some("__exr_refmut_map_split"),
                 ("Vec", "from_raw_parts") if !self.index.contains_key("Vec::from_raw_parts") => Some("__exr_vec_from_raw_parts"),
                 ("String", "from_utf8_unchecked") if !self.index.contains_key("String::from_utf8_unchecked") => Some("__exr_string_from_utf8_unchecked"),

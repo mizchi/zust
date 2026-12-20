@@ -1,0 +1,6 @@
+Some(1) true Some(Order(8))
+Some("a") None
+5 [1, 2]
+5
+Some(2) true [Some(6), None]
+u32 str

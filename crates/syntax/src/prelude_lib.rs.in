@@ -19392,6 +19392,13 @@ impl<T: Default> Default for RefCell<T> {
     }
 }
 
+// (`VecDeque::new().into()` as a `RefCell<VecDeque<_>>` field (dioxus-core's scheduler): std's `From<T>`)
+impl<T> From<T> for RefCell<T> {
+    fn from(t: T) -> RefCell<T> {
+        RefCell::new(t)
+    }
+}
+
 pub struct BorrowError {
     _p: (),
 }
@@ -19560,6 +19567,32 @@ pub fn __exr_refmut_map<T, U, F: FnOnce(&mut T) -> &mut U>(orig: RefMut<T>, f: F
     RefMut { __v: v, __b: b }
 }
 
+// `Ref::filter_map(r, |v| v.get(0))` / `RefMut::filter_map(..)`: the new guard, or the old one back where the
+// closure gives None
+pub fn __exr_ref_filter_map<T, U, F: FnOnce(&T) -> Option<&U>>(orig: Ref<T>, f: F) -> Result<Ref<U>, Ref<T>> {
+    match f(unsafe { &*orig.__v }) {
+        Some(u) => {
+            let v = u as *const U;
+            let b = orig.__b;
+            __core_forget(orig);
+            Ok(Ref { __v: v, __b: b })
+        }
+        None => Err(orig),
+    }
+}
+
+pub fn __exr_refmut_filter_map<T, U, F: FnOnce(&mut T) -> Option<&mut U>>(orig: RefMut<T>, f: F) -> Result<RefMut<U>, RefMut<T>> {
+    match f(unsafe { &mut *orig.__v }) {
+        Some(u) => {
+            let v = u as *mut U;
+            let b = orig.__b;
+            __core_forget(orig);
+            Ok(RefMut { __v: v, __b: b })
+        }
+        None => Err(orig),
+    }
+}
+
 // `Ref::map_split(r, |v| v.split_at(1))` / `RefMut::map_split(..)`: two guards of the old one's borrow, each counted
 pub fn __exr_ref_map_split<T, U, V, F: FnOnce(&T) -> (&U, &V)>(orig: Ref<T>, f: F) -> (Ref<U>, Ref<V>) {
     let (a, b) = f(unsafe { &*orig.__v });
@@ -19637,6 +19670,12 @@ impl<T> Debug for RefCell<T> {
 #[repr(transparent)]
 pub struct Cell<T: ?Sized> {
     val: T,
+}
+
+impl<T> From<T> for Cell<T> {
+    fn from(t: T) -> Cell<T> {
+        Cell::new(t)
+    }
 }
 
 // `std::ptr::eq(a, b)`: whether they are one address (raw pointers, or references coerced to them)
@@ -24083,6 +24122,26 @@ impl<T> BTreeSet<T> {
     }
     pub fn contains(&self, x: &T) -> bool {
         self.bs_find(x).1
+    }
+    // (the element equal to a value it borrows as, `effects.get(&order)` with `Effect: Borrow<ScopeOrder>` (dioxus-core),
+    // as BTreeMap's `get`)
+    pub fn get<Q: ?Sized + Ord>(&self, x: &Q) -> Option<&T> where T: Borrow<Q> {
+        let mut lo = 0;
+        let mut hi = self.v.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let stored: &T = unsafe { &*self.v.ptr.add(mid) };
+            let borrowed: &Q = Borrow::borrow(stored);
+            let c = __exr_cmp::<&Q>(&borrowed, &x);
+            if c == 0 {
+                return Some(stored);
+            } else if c < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
     }
     pub fn remove(&mut self, x: &T) -> bool {
         let (i, found) = self.bs_find(x);

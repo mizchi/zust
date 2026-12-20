@@ -3794,6 +3794,20 @@ impl Cx<'_> {
                 return self.expr(e, expected).map(Some);
             }
         }
+        // `type_name_of_val(&v)`: the name of v's type, as `type_name::<T>()` gives it (the argument is evaluated)
+        if name == "type_name_of_val" && cargs.len() == 1 && p.segs[n - 1].args.is_empty() && (n == 1 || p.segs[n - 2].name == "any") && !self.prog.index.contains_key("type_name_of_val") {
+            let (v, t) = self.expr(&cargs[0], None)?;
+            if v.is_none() {
+                return Ok(Some((None, Ty::Never)));
+            }
+            let inner = match t {
+                Ty::Ref(_, i) => *i,
+                t => t,
+            };
+            let tn = self.prog.tn(inner);
+            let e = self.keep_expr(Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default()));
+            return self.expr(e, expected).map(Some);
+        }
         // `Box::into_raw(b)` / `Box::from_raw(p)`: the same pointer as a raw pointer / as the Box (the Box is not dropped)
         if matches!(name.as_str(), "into_raw" | "from_raw") && n >= 2 && p.segs[n - 2].name == "Box" && cargs.len() == 1 && !self.prog.struct_index.contains_key("Box") {
             // (`Box::from_raw` is unsafe: it takes ownership of any pointer; into_raw is safe)

@@ -3629,6 +3629,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             ("Ref::clone", "__exr_ref_clone"),
             ("Ref::map_split", "__exr_ref_map_split"),
             ("RefMut::map_split", "__exr_refmut_map_split"),
+            ("Ref::filter_map", "__exr_ref_filter_map"),
+            ("RefMut::filter_map", "__exr_refmut_filter_map"),
         ] {
             if sc.has(path) {
                 need.extend([f, "__core_forget", "forget"]);
