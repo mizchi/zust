@@ -53,8 +53,24 @@ const fn country_nested(code: &str) -> ArrayStr<2> {
         None => { let len = { let _unused: () = panic!("invalid country code"); 0 }; ArrayStr { len, bytes: [0; 2] } }
     }
 }
+// (and one within a `let`'s initializer, which may run whether the binding is read or not: still only in its arm)
+const fn country_within(code: &str) -> ArrayStr<2> {
+    match ArrayStr::new(code) {
+        Some(country) => country,
+        None => { let _unused: [(); 1] = [panic!("invalid country code")]; ArrayStr { len: 0, bytes: [0; 2] } }
+    }
+}
+enum Kind { Good, Bad }
+const fn pick(kind: Kind) -> &'static u8 {
+    match kind {
+        Kind::Good => &7,
+        Kind::Bad => { let _unused: [(); 1] = [panic!("boom")]; &8 }
+    }
+}
 static CHECKED: ArrayStr<2> = country_checked("CI");
 static NESTED: ArrayStr<2> = country_nested("GH");
+static WITHIN: ArrayStr<2> = country_within("CI");
+static PICKED: &u8 = pick(Kind::Good);
 static A: Option<ArrayStr<8>> = ArrayStr::new("UTC");
 static TOO_BIG: Option<ArrayStr<2>> = ArrayStr::new("UTC");
 const MAX: usize = 30;
@@ -74,5 +90,5 @@ fn main() {
         println!("{} {} {} {}", n, l.country.as_str(), l.latitude, l.longitude);
     }
     println!("{:?} {:?}", A, TOO_BIG);
-    println!("{} {} {}", FROM_CALL.as_str(), CHECKED.as_str(), NESTED.as_str());
+    println!("{} {} {} {} {}", FROM_CALL.as_str(), CHECKED.as_str(), NESTED.as_str(), WITHIN.as_str(), PICKED);
 }

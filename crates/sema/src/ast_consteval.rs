@@ -2799,13 +2799,14 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
                 let mut x = subst(prog, init, &env)?;
                 // (a panic subst keeps runs here, though the binding is not used (`let _unused: () = panic!("boom")`):
                 // the statements are that panic, which fails where they run, not in an arm a match does not pick)
-                if prog.const_macro_failure(strip_parens(&x), 0).is_some() {
+                if kept_const_failure(prog, strip_parens(&x)) {
                     return Ok(strip_parens(&x).clone());
                 }
                 // (one within it (`let _unused: [(); 1] = [panic!("boom")]`) may run whether the binding is read or
-                // not: unsupported, as it was before subst kept panics)
+                // not: unsupported, as it was before subst kept panics. Where they run: a mark that evaluates to no
+                // value, so that an arm a match does not pick is still a constant)
                 if nested_const_panic(prog, &x, 0) {
-                    return Err("unsupported panic in a local of a constant".into());
+                    return crate::parse::parse_expr(&format!("{UNSUPPORTED_LOCAL_MACRO}!()"));
                 }
                 if PROMOTING_REFERENCE.get() {
                     if let Some(annotation) = annotation {
@@ -2911,10 +2912,19 @@ pub(crate) fn const_destructured_array(prog: &Program, expr: &Expr, depth: u32) 
 fn nested_const_panic(prog: &Program, e: &Expr, depth: u32) -> bool {
     let mut found = false;
     crate::ast_closure::each_child_pub(e, &mut |child| {
-        found = found || depth > 64 || prog.const_macro_failure(strip_parens(child), 0).is_some()
-            || nested_const_panic(prog, child, depth + 1);
+        found = found || depth > 64 || kept_const_failure(prog, strip_parens(child)) || nested_const_panic(prog, child, depth + 1);
     });
     found
+}
+
+/// The mark inline_const_stmts leaves for a local whose initializer has a panic within it: no constant evaluator knows
+/// the macro, so it fails as unsupported where it is evaluated, and only there
+const UNSUPPORTED_LOCAL_MACRO: &str = "__zust_unsupported_const_local";
+
+/// A failure subst keeps for where it is evaluated: a panic, or the mark of a local with one within it
+fn kept_const_failure(prog: &Program, e: &Expr) -> bool {
+    prog.const_macro_failure(e, 0).is_some()
+        || matches!(e, Expr::Macro(path, ..) if !path.global && matches!(path.segs.as_slice(), [seg] if seg.name == UNSUPPORTED_LOCAL_MACRO))
 }
 
 fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
@@ -2929,7 +2939,7 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         Expr::Macro(path, ..) if path.literal_macro_name().is_some() => e.clone(),
         // (a panic of an arm, `None => panic!("invalid country code")` of jiff's `country`: kept, an error only
         // where it is the one evaluated)
-        Expr::Macro(..) if prog.const_macro_failure(e, 0).is_some() => e.clone(),
+        Expr::Macro(..) if kept_const_failure(prog, e) => e.clone(),
         Expr::Paren(x) => Expr::Paren(r(x)?),
         Expr::Ref(false, x) => Expr::Ref(false, r(x)?),
         Expr::Unary(op, x, sp) => Expr::Unary(op.clone(), r(x)?, *sp),
