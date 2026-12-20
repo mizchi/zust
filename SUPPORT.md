@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-20, 1025c1f<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-20, ec4f03e<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -28,7 +28,7 @@ same run.
 |---|---:|---:|---|
 | numbers, arithmetic, overflow checks | <!-- ui:numbers-arithmetic -->100.0% (29 / 29) | <!-- cf:numbers-arithmetic -->100.0% (3 / 3) | |
 | `for` / `while` / `loop`, labels | <!-- ui:for-loop-while,loops,label -->96.7% (58 / 60) | <!-- cf:for-loop-while,loops,label -->100.0% (44 / 44) | |
-| enums, `#[repr(u8)]`, auto-sized tags | <!-- ui:enum,enum-discriminant -->88.1% (37 / 42) | <!-- cf:enum,enum-discriminant -->90.9% (30 / 33) | niche layouts: `Option<&T>` and nested `Option`s take a tag of their own ([issue-32498](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-32498.rs), [enum-layout-optimization](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/enum-layout-optimization.rs)) |
+| enums, `#[repr(u8)]`, auto-sized tags | <!-- ui:enum,enum-discriminant -->90.5% (38 / 42) | <!-- cf:enum,enum-discriminant -->90.9% (30 / 33) | niche layouts: `Option<&T>` and nested `Option`s take a tag of their own ([issue-32498](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-32498.rs), [enum-layout-optimization](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/structs-enums/enum-layout-optimization.rs)) |
 | `cfg` | <!-- ui:cfg -->94.1% (16 / 17) | <!-- cf:cfg -->78.6% (11 / 14) | |
 | bindings, patterns, slice patterns, or-patterns (also with guards) | <!-- ui:binding,pattern,or-patterns -->96.2% (178 / 185) | <!-- cf:binding,pattern,or-patterns -->91.4% (181 / 198) | |
 | `match` | <!-- ui:match -->95.1% (39 / 41) | <!-- cf:match -->93.3% (42 / 45) | |
@@ -40,7 +40,7 @@ same run.
 | closures (capture, `Fn` traits, `move`; with no captures also as fn pointers) | <!-- ui:closures,unboxed-closures,functions-closures -->93.2% (179 / 192) | <!-- cf:closures,unboxed-closures,functions-closures -->91.4% (128 / 140) | moving a captured value out of a closure; a closure's return type that only its uses tell |
 | derives: `Debug`, `Clone`, `Copy`, `PartialEq`/`Eq`, `PartialOrd`/`Ord`, `Hash`, `Default` | <!-- ui:derives,deriving -->97.7% (43 / 44) | <!-- cf:derives,deriving -->88.9% (40 / 45) | |
 | associated types | <!-- ui:associated-types -->98.6% (141 / 143) | <!-- cf:associated-types -->93.9% (107 / 114) | |
-| generics | <!-- ui:generics -->95.2% (40 / 42) | <!-- cf:generics -->94.4% (51 / 54) | a type parameter known only from the expected type is not inferred. An integer literal for `T: Foo` takes the one integer type that implements Foo |
+| generics | <!-- ui:generics -->97.6% (41 / 42) | <!-- cf:generics -->94.4% (51 / 54) | a type parameter known only from the expected type is not inferred. An integer literal for `T: Foo` takes the one integer type that implements Foo |
 | consts | <!-- ui:consts -->93.0% (254 / 273) | <!-- cf:consts -->77.6% (190 / 245) | heap values, generic `const fn`; a const of a generic impl (`const C: Option<T> = None`) takes its type at each use |
 | drop | <!-- ui:drop -->84.1% (58 / 69) | <!-- cf:drop -->76.9% (10 / 13) | drops during unwinding ([drop-trait-enum](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/drop/drop-trait-enum.rs)); a `Vec` drops its elements last to first; a plain block that is another block's tail drops its tail's temporaries at its own end (before edition 2024) |
 | traits | <!-- ui:traits -->97.1% (234 / 241) | <!-- cf:traits -->90.0% (215 / 239) | a type argument taken from the one impl a `dyn` coercion selects ([infer-struct-with-trait-object](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/infer-struct-with-trait-object.rs)); overlap with std's own impls is not checked ([issue #2](https://github.com/mizchi/zust/issues/2)) |
@@ -50,7 +50,7 @@ same run.
 | generic associated types | <!-- ui:generic-associated-types -->100.0% (45 / 45) | <!-- cf:generic-associated-types -->93.4% (57 / 61) | |
 | casts | <!-- ui:cast -->96.6% (28 / 29) | <!-- cf:cast -->91.7% (44 / 48) | `as _` / `as *const _` take the source or expected type; a pointer of unknown kind is E0641 |
 | `impl Trait` | <!-- ui:impl-trait -->96.6% (114 / 118) | <!-- cf:impl-trait -->98.2% (160 / 163) | type alias `impl Trait` (TAIT). Return position works, also nested (`-> Option<impl Debug>`), in trait methods and generic fns (typed per instance) |
-| layout | <!-- ui:packed,layout -->87.1% (27 / 31) | <!-- cf:packed,layout -->85.0% (17 / 20) | no niche optimization (see enums) |
+| layout | <!-- ui:packed,layout -->90.3% (28 / 31) | <!-- cf:packed,layout -->85.0% (17 / 20) | no niche optimization (see enums) |
 
 Also supported, with no directory of their own: type aliases and paths (`impl foo::Point`) as impl self types,
 discriminants from constants and earlier variants, where clauses on concrete types; GAT bindings, `dyn for<'a> Fn`,
@@ -287,10 +287,10 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 8 | [generic-in-path.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/generic-in-path.rs), [manually-drop-dangling-ref.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/manually-drop-dangling-ref.rs), [slice-pattern-refutable.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/slice-pattern-refutable.rs) |
 | fail, wrong line | mismatched types: expected `…`, found `…` | 2 | [usefulness/slice-pattern-const-2.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/slice-pattern-const-2.rs), [usefulness/slice-pattern-const.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/slice-pattern-const.rs) |
 | fail, wrong line | unsupported type | 2 | [usefulness/issue-119493-type-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/issue-119493-type-error-ice.rs), [usefulness/issue-119778-type-error-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/usefulness/issue-119778-type-error-ice.rs) |
-| run | mismatched types: expected `…`, found `…` | 2 | [issue-22546.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/issue-22546.rs), [move-ref-patterns/move-ref-patterns-dynamic-semantics.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/move-ref-patterns/move-ref-patterns-dynamic-semantics.rs) |
 | check | cannot find value `…` (unsupported path) | 1 | [issue-88074-pat-range-type-inference.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/issue-88074-pat-range-type-inference.rs) |
 | check | mismatched types: expected `…`, found `…` | 1 | [slice-array-infer.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/slice-array-infer.rs) |
-| | 5 other reasons | 5 | |
+| fail, wrong line | expected `…` (found `…`) | 1 | [patkind-litrange-no-expr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/pattern/patkind-litrange-no-expr.rs) |
+| | 6 other reasons | 6 | |
 
 </details>
 
@@ -717,29 +717,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>enum-discriminant</code>: 5 failing (pass tests 9 / 13 · compile-fail 8 / 9)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| check | cannot evaluate `…` in a constant | 1 | [size-of-discriminant-no-cycle.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/size-of-discriminant-no-cycle.rs) |
-| fail | accepted: no error reported | 1 | [arbitrary_enum_discriminant-no-repr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/arbitrary_enum_discriminant-no-repr.rs) |
-| run | cannot transmute between types of different sizes, or dependently-sized types (E0512): `…` (N bits) to `…` (N bits) | 1 | [niche-prefer-zero.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/niche-prefer-zero.rs) |
-| run | mismatched types: expected `…`, found `…` | 1 | [issue-70509-partial_eq.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/issue-70509-partial_eq.rs) |
-| run | not a literal | 1 | [issue-50689.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/issue-50689.rs) |
-
-</details>
-
-<details><summary><code>generics</code>: 5 failing (pass tests 40 / 42 · compile-fail 51 / 54)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 2 | [issue-79605.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-79605.rs), [issue-98432.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-98432.rs) |
-| fail, wrong line | unsupported impl self type | 1 | [generic-struct-self-unconstrained-inference-vars-69306.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/generic-struct-self-unconstrained-inference-vars-69306.rs) |
-| run | cannot find type `…` | 1 | [mid-path-type-params.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/mid-path-type-params.rs) |
-| run | run: panicked: assertion `…` failed | 1 | [issue-32498.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-32498.rs) |
-
-</details>
-
 <details><summary><code>let-else</code>: 5 failing (pass tests 12 / 14 · compile-fail 20 / 23)</summary>
 
 | kind | reason | tests | examples |
@@ -835,6 +812,17 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
+<details><summary><code>enum-discriminant</code>: 4 failing (pass tests 10 / 13 · compile-fail 8 / 9)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| check | cannot evaluate `…` in a constant | 1 | [size-of-discriminant-no-cycle.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/size-of-discriminant-no-cycle.rs) |
+| fail | accepted: no error reported | 1 | [arbitrary_enum_discriminant-no-repr.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/arbitrary_enum_discriminant-no-repr.rs) |
+| run | mismatched types: expected `…`, found `…` | 1 | [issue-70509-partial_eq.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/issue-70509-partial_eq.rs) |
+| run | not a literal | 1 | [issue-50689.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/enum-discriminant/issue-50689.rs) |
+
+</details>
+
 <details><summary><code>fn</code>: 4 failing (pass tests 10 / 11 · compile-fail 27 / 30)</summary>
 
 | kind | reason | tests | examples |
@@ -851,6 +839,16 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 2 | [issue-74684-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generic-associated-types/issue-74684-1.rs), [issue-88360.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generic-associated-types/issue-88360.rs) |
 | fail, wrong line | cannot find value `…` | 1 | [issue-68656-unsized-values.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generic-associated-types/issue-68656-unsized-values.rs) |
 | fail, wrong line | not all trait items implemented, missing: `…` in `…` (E0046) | 1 | [unknown-lifetime-ice-119827.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generic-associated-types/unknown-lifetime-ice-119827.rs) |
+
+</details>
+
+<details><summary><code>generics</code>: 4 failing (pass tests 41 / 42 · compile-fail 51 / 54)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| fail | accepted: no error reported | 2 | [issue-79605.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-79605.rs), [issue-98432.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/issue-98432.rs) |
+| fail, wrong line | unsupported impl self type | 1 | [generic-struct-self-unconstrained-inference-vars-69306.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/generic-struct-self-unconstrained-inference-vars-69306.rs) |
+| run | cannot find type `…` | 1 | [mid-path-type-params.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/generics/mid-path-type-params.rs) |
 
 </details>
 

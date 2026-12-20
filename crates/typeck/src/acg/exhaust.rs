@@ -425,14 +425,15 @@ impl Cx<'_> {
             return Err(Unknown);
         }
         *remaining -= 1;
-        let bits = |ty: Ty| {
+        let bits_at = |ty: Ty, offset: usize| {
             let size = self.prog.size_align(ty).0 as usize;
-            let raw = bytes.get(..size).filter(|raw| raw.len() <= 16).ok_or(Unknown)?;
+            let raw = bytes.get(offset..offset + size).filter(|raw| raw.len() <= 16).ok_or(Unknown)?;
             let fill = if ty.signed() && raw.last().is_some_and(|byte| byte & 128 != 0) { 255 } else { 0 };
             let mut word = [fill; 16];
             word[..size].copy_from_slice(raw);
             Ok(u128::from_le_bytes(word))
         };
+        let bits = |ty: Ty| bits_at(ty, 0);
         if let Some(domain) = int_domain(ty) {
             return Ok(integer_point(domain.encode(bits(ty)?)));
         }
@@ -458,7 +459,13 @@ impl Cx<'_> {
                     _ if !sd.is_enum => (0, &sd.fields),
                     [variant] => (0, &variant.fields),
                     variants => {
-                        let discr = if sd.nullable_fn_pointer { (bits(Ty::Usize)? != 0) as i64 } else { bits(sd.tag)? as i64 };
+                        let discr = if sd.nullable_fn_pointer {
+                            (bits(Ty::Usize)? != 0) as i64
+                        } else if let Some((offset, scalar, none)) = sd.option_niche() {
+                            (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
+                        } else {
+                            bits(sd.tag)? as i64
+                        };
                         let (index, variant) = variants.iter().enumerate().find(|(_, v)| v.discr == discr).ok_or(Unknown)?;
                         (index, &variant.fields)
                     }

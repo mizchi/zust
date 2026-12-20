@@ -397,10 +397,54 @@ fn may_use_char_set(src: &str, method: &str) -> bool {
 /// (`xs.contains(&3)` / `v.iter().find(&x)` of a slice or an iterator, which `find` and `contains` share with `str`)
 fn may_use_char_set_by(src: &str, method: &str, by_ref: bool) -> bool {
     let (mut char_names, mut own_consts) = (None, None);
+    let place = pattern_place(method);
     crate::lexer::match_indices_mm(src, method).any(|(i, name)| {
         (i == 0 || !matches!(src.as_bytes()[i - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-            && char_set_call(src, &src[i + name.len()..], by_ref, &mut char_names, &mut own_consts)
+            && char_set_call_at(src, &src[i + name.len()..], by_ref, place, &mut char_names, &mut own_consts)
     })
+}
+
+/// Where a str method's pattern is among its arguments: whether it is the second (`s.splitn(2, [':', ' '])`), and
+/// whether more follow it (`s.replace([':', ' '], "_")`: not `cell.replace(v)`, `Option::replace`'s)
+fn pattern_place(method: &str) -> (bool, bool) {
+    (matches!(method, "splitn" | "rsplitn"), matches!(method, "replace" | "replacen"))
+}
+
+/// A call's arguments past its first one (`2, [':', ' '])` → ` [':', ' '])`): None where the call ends first; past
+/// the first one's nested brackets and its string and char literals (`splitn(f(1, 2), ..)`, `splitn(",".len(), ..)`)
+fn past_first_arg(args: &str) -> Option<&str> {
+    let b = args.as_bytes();
+    let (mut depth, mut q) = (0usize, 0);
+    while q < b.len() {
+        match b[q] {
+            b'"' => {
+                q += 1;
+                while q < b.len() && b[q] != b'"' {
+                    q += if b[q] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // (a char literal, `','` / `'\''`, to its closing quote, past the escaped char; a lifetime's `'` has no
+            // closing quote after its char)
+            b'\'' if b.get(q + 1) == Some(&b'\\') => {
+                q += 3;
+                while q < b.len() && b[q] != b'\'' {
+                    q += 1;
+                }
+            }
+            b'\'' if b.get(q + 2) == Some(&b'\'') => q += 2,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => return Some(&args[q + 1..]),
+            _ => {}
+        }
+        q += 1;
+    }
+    None
 }
 
 /// The names the source declares `name: ty` (`stop: char`), ty a word
@@ -426,11 +470,29 @@ fn names_declared_as<'a>(src: &'a str, ty: &str) -> Vec<&'a str> {
 /// char_names / own_consts: the source's `name: char` (with whether it is only ever a `char`, once asked) and
 /// `const Name: Type` (made the first time an argument needs them)
 fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mut Option<Vec<(&'a str, Option<bool>)>>, own_consts: &mut Option<Vec<(&'a str, &'a str)>>) -> bool {
+    char_set_call_at(src, after, by_ref, (false, false), char_names, own_consts)
+}
+
+/// As char_set_call, of the pattern at the place pattern_place gives (splitn's second argument)
+fn char_set_call_at<'a>(src: &'a str, after: &'a str, by_ref: bool, (second, more): (bool, bool), char_names: &mut Option<Vec<(&'a str, Option<bool>)>>, own_consts: &mut Option<Vec<(&'a str, &'a str)>>) -> bool {
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let after = after.trim_start();
     let Some(arg) = after.strip_prefix('(').map(str::trim_start) else {
         return after.starts_with("::") || after.starts_with("/*") || after.starts_with("//");
     };
+    let arg = if second {
+        match past_first_arg(arg) {
+            Some(rest) => rest.trim_start(),
+            None => return false,
+        }
+    } else {
+        arg
+    };
+    if more && past_first_arg(arg).is_none() {
+        return false;
+    }
+    // (an argument ends at the call's `)` or, the pattern of a method with more, at a `,`: `s.replace(x, "y")`)
+    let ends = |rest: &str| rest.trim_start().starts_with([')', ',']);
     if arg.starts_with('|') {
         return false;
     }
@@ -438,7 +500,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
     let sliced = |rest: &str| {
         let rest = rest.trim_start();
         let n = rest.bytes().take_while(|&c| is_ident(c)).count();
-        n > 0 && rest[n..].trim_start().strip_prefix("[..]").is_some_and(|r| r.trim_start().starts_with(')'))
+        n > 0 && rest[n..].trim_start().strip_prefix("[..]").is_some_and(ends)
     };
     if !by_ref && (arg.strip_prefix('&').is_some_and(|rest| !rest.trim_start().starts_with('[') && !sliced(rest)) || arg.starts_with(|c: char| c.is_ascii_digit())) {
         return false;
@@ -453,7 +515,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
     if !by_ref && ident_len > 0 && let Some(rest) = arg[ident_len..].trim_start().strip_prefix("::").map(str::trim_start) {
         let member_len = rest.bytes().take_while(|&c| is_ident(c)).count();
         let (owner, member) = (&arg[..ident_len], &rest[..member_len]);
-        if member_len > 0 && rest[member_len..].trim_start().starts_with(')') {
+        if member_len > 0 && ends(&rest[member_len..]) {
             let consts = own_consts.get_or_insert_with(|| {
                 crate::lexer::match_indices_mm(src, "const")
                     .filter(|&(j, _)| j == 0 || !is_ident(src.as_bytes()[j - 1]))
@@ -471,7 +533,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
             }
         }
     }
-    if !by_ref && ident_len > 0 && arg[ident_len..].trim_start().starts_with(')') {
+    if !by_ref && ident_len > 0 && ends(&arg[ident_len..]) {
         let ident = &arg[..ident_len];
         // (declared a `char` and never with another type: the other declarations are looked for only then, once a name)
         let names = char_names.get_or_insert_with(|| names_declared_as(src, "char").into_iter().map(|n| (n, None)).collect());
@@ -494,8 +556,7 @@ fn char_set_call<'a>(src: &'a str, after: &'a str, by_ref: bool, char_names: &mu
         let mut end = 1;
         while let Some(&byte) = arg.as_bytes().get(end) {
             if byte == quote {
-                let after = arg[end + 1..].trim_start();
-                return !after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')');
+                return !ends(&arg[end + 1..]);
             }
             end += if byte == b'\\' { 2 } else { 1 };
         }
@@ -553,6 +614,31 @@ fn escaped_pattern_literals_skip_character_collection_helpers() {
     let selected = select(collection, &items);
     assert!(selected.contains("fn __exr_str_starts_with_chars"));
     assert!(selected.contains("fn __exr_str_ends_with_chars"));
+}
+
+/// The char set helpers of the methods whose pattern is their second argument, or has more after it: for a set only
+/// (`s.splitn(2, [':', ' '])`, `s.replace(['\n', '\r'], " ")`), not for a char or a str, nor a Cell's `replace(v)`
+#[cfg(test)]
+#[test]
+fn char_set_patterns_among_more_arguments() {
+    let helpers = ["splitn_chars", "rsplitn_chars", "replace_chars", "replacen_chars", "split_once_chars", "rsplit_once_chars", "rsplit_chars", "split_terminator_chars"];
+    let sets = r#"fn f(s: &str) { s.splitn(2, [':', ' ']); s.rsplitn(2, &[','][..]); s.replace(['\n', '\r'], " "); s.replacen(&['a'], "", 1);
+        s.split_once(['>', ',']); s.rsplit_once([':']); s.rsplit([':', ' ']); s.split_terminator([';']); }"#;
+    let selected = select(sets, &crate::lexer::split(sets).unwrap());
+    for helper in helpers {
+        assert!(selected.contains(&format!("fn __exr_str_{helper}")), "{helper}");
+    }
+    let others = r#"fn f(s: &str, c: &std::cell::Cell<u8>, v: u8) { s.splitn(2, ':'); s.rsplitn(g(1, [2]), "ab"); s.replace(':', "_");
+        s.replacen("a", "b", 1); c.replace(v); s.split_once(','); s.rsplit_once("::"); s.rsplit('/'); s.split_terminator('\n'); }"#;
+    let selected = select(others, &crate::lexer::split(others).unwrap());
+    for helper in helpers {
+        assert!(!selected.contains(&format!("fn __exr_str_{helper}")), "{helper}");
+    }
+    assert!(past_first_arg(r#"2, [':', ' '])"#) == Some(r#" [':', ' '])"#));
+    assert!(past_first_arg(r#"f(1, 2), x)"#) == Some(" x)"));
+    assert!(past_first_arg(r#"",".len(), x)"#) == Some(" x)"));
+    assert!(past_first_arg(r#"'\'', x)"#) == Some(" x)"));
+    assert!(past_first_arg("v)").is_none());
 }
 
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
@@ -4055,6 +4141,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("trim_matches", "__exr_str_trim_matches_chars"),
         ("strip_prefix", "__exr_str_strip_prefix_chars"),
         ("strip_suffix", "__exr_str_strip_suffix_chars"),
+        ("rsplit", "__exr_str_rsplit_chars"),
+        ("splitn", "__exr_str_splitn_chars"),
+        ("rsplitn", "__exr_str_rsplitn_chars"),
+        ("split_terminator", "__exr_str_split_terminator_chars"),
+        ("split_once", "__exr_str_split_once_chars"),
+        ("rsplit_once", "__exr_str_rsplit_once_chars"),
+        ("replace", "__exr_str_replace_chars"),
+        ("replacen", "__exr_str_replacen_chars"),
     ] {
         // (and the deprecated alias, which lowers to the method's helper: `trim_left_matches(['x', 'y'])`)
         let alias = match method {
@@ -4072,7 +4166,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let (src, (mut char_names, mut own_consts)) = (sc.src, (None, None));
                 sc.any_text_match(method, |at| {
                     (at == 0 || !matches!(src.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-                        && char_set_call(src, &src[at + method.len()..], by_ref, &mut char_names, &mut own_consts)
+                        && char_set_call_at(src, &src[at + method.len()..], by_ref, pattern_place(method), &mut char_names, &mut own_consts)
                 })
             } else {
                 sc.any_pre(helper, &[method], &|src| may_use_char_set_by(src, method, by_ref))
@@ -4080,6 +4174,18 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert(helper);
                 if matches!(method, "strip_prefix" | "strip_suffix") {
                     need.insert("__SplitCharsPattern");
+                } else if matches!(method, "rsplit" | "splitn" | "rsplitn" | "split_terminator") {
+                    // (an iterator over split_chars's pieces: from the back, at most n of them, or with no empty last one)
+                    need.extend(["__SplitCharsPattern", "__exr_str_split_chars", "SplitChars", "CharIndices", "Iterator", "next", "DoubleEndedIterator", "next_back"]);
+                } else if let Some(by_fn) = match method {
+                    "split_once" => Some("__exr_str_split_once_fn"),
+                    "rsplit_once" => Some("__exr_str_rsplit_once_fn"),
+                    "replace" => Some("__exr_str_replace_fn"),
+                    "replacen" => Some("__exr_str_replacen_fn"),
+                    _ => None,
+                } {
+                    // (a closure helper's, of the set's chars)
+                    need.extend(["__SplitCharsPattern", by_fn, "__exr_str_find_fn", "__exr_str_rfind_fn"]);
                 } else if method != "starts_with" && method != "ends_with" {
                     need.extend(["__SplitCharsPattern", "__exr_str_find_fn", "__exr_str_rfind_fn", "__exr_no_char", "__exr_char_set", "Vec", "push"]);
                 }
@@ -4206,7 +4312,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         .copied()
         .collect();
     // (`s.splitn(2, |c| ..)`: the closure form only with a closure or a fn written in a splitn's arguments)
-    let found: Vec<&'static str> = if found.contains(&"__exr_str_splitn_fn")
+    // (and so `s.rsplitn(2, |c| ..)`, whose calls the `splitn(` looked for are too)
+    let found: Vec<&'static str> = if (found.contains(&"__exr_str_splitn_fn") || found.contains(&"__exr_str_rsplitn_fn"))
         && !sc.any_pre("splitn_fn", &["splitn("], &|s| {
             s.match_indices("splitn(").any(|(i, _)| {
                 let rest = &s[i + 7..];
@@ -4263,7 +4370,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 arg.contains('|') || arg.contains("char::") || arg.contains("::is_") || pat.starts_with(|c: char| c.is_alphabetic() || c == '_')
             })
         }) {
-        found.into_iter().filter(|f| *f != "__exr_str_splitn_fn").collect()
+        found.into_iter().filter(|f| !matches!(*f, "__exr_str_splitn_fn" | "__exr_str_rsplitn_fn")).collect()
     } else {
         found
     };
@@ -4317,6 +4424,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("rsplit_once") {
         need.extend(["__exr_str_rsplit_once_fn", "__exr_str_rfind_fn"]);
+    }
+    // `s.rsplitn(2, ':')` (at most n of rsplit's pieces)
+    if need.contains("rsplitn") {
+        need.extend(["__exr_str_rsplitn", "__RSplitNStr", "__exr_str_rsplit", "RSplitStr", "Iterator", "next"]);
     }
     if str_matches {
         need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);

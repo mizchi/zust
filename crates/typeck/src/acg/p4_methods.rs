@@ -1224,8 +1224,9 @@ impl Cx<'_> {
                 // (if the pattern is a closure, `__exr_str_<m>_fn`)
                 let fname = format!("{m}_fn");
                 let chars_name = format!("{m}_chars");
-                // (splitn's pattern is its second argument)
-                let fn_pat = self.fn_pattern(mc_args.get((m == "splitn") as usize));
+                // (splitn's and rsplitn's pattern is their second argument)
+                let pat_at = matches!(m, "splitn" | "rsplitn") as usize;
+                let fn_pat = self.fn_pattern(mc_args.get(pat_at));
                 let mut empty_pattern_types = None;
                 if !fn_pat && (m == "split" || matches!(m, "strip_prefix" | "strip_suffix")
                     && self.prog.index.contains_key(&format!("__exr_str_{chars_name}")))
@@ -1256,7 +1257,7 @@ impl Cx<'_> {
                     && self.prog.index.contains_key(&format!("__exr_str_{fname}"))
                 {
                     fname.as_str()
-                } else if self.chars_pattern(mc_name, mc_args.first()) {
+                } else if self.chars_pattern(mc_name, mc_args.get(pat_at)) {
                     chars_name.as_str()
                 } else if m == "split_terminator"
                     && mc_args.first().and_then(|a| self.peek(a)).is_some_and(|t| t != Ty::Char)
