@@ -406,6 +406,55 @@ fn main() { println!("{:?}", worker::results()); }
     assert_eq!(actual, "(31, 32)\n");
 }
 
+/// tungstenite's util: an impl of a trait for `Result` under the name a `use` gives it (`use std::result::Result as
+/// StdResult;`), whose method a library's generic fn calls (`buf.read_from(&mut self.stream).no_block()`), is reached
+/// by the method's name when another crate instantiates the fn, as one written for `Result<T, E>` is
+#[test]
+fn blanket_impl_for_an_imported_std_type_name_reaches_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "imported_std_type_impl",
+        &[
+            ("ws.txt", "lib nonblock nonblock.rs edition=2021\nbin app app.rs nonblock edition=2021\n"),
+            ("nonblock.rs", r#"
+mod util {
+    use std::{io::{Error as IoError, ErrorKind as IoErrorKind}, result::Result as StdResult};
+    pub trait NonBlockingError: Sized { fn into_non_blocking(self) -> Option<Self>; }
+    impl NonBlockingError for IoError {
+        fn into_non_blocking(self) -> Option<Self> { match self.kind() { IoErrorKind::WouldBlock => None, _ => Some(self) } }
+    }
+    pub trait NonBlockingResult { type Result; fn no_block(self) -> Self::Result; }
+    impl<T, E> NonBlockingResult for StdResult<T, E> where E: NonBlockingError {
+        type Result = StdResult<Option<T>, E>;
+        fn no_block(self) -> Self::Result {
+            match self { Ok(x) => Ok(Some(x)), Err(e) => match e.into_non_blocking() { Some(e) => Err(e), None => Ok(None) } }
+        }
+    }
+}
+pub mod machine {
+    use std::io::Read;
+    use crate::util::NonBlockingResult;
+    pub struct Machine<Stream> { pub stream: Stream }
+    impl<Stream: Read> Machine<Stream> {
+        pub fn round(mut self) -> std::io::Result<Option<usize>> {
+            let mut buf = [0u8; 8];
+            let read = self.stream.read(&mut buf).no_block()?;
+            Ok(read)
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let machine = nonblock::machine::Machine { stream: std::io::Cursor::new(vec![1u8, 2, 3]) };
+    println!("{:?}", machine.round().unwrap());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Some(3)\n");
+}
+
 #[test]
 fn same_named_reference_traits_resolve_in_library_scope() {
     let (actual, expected) = zustc_and_rustc(
