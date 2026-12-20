@@ -3847,11 +3847,23 @@ impl Cx<'_> {
                     }
                 }
             }
-            let arg = self.peek(&cargs[0]).or(match expected { Some(Ty::Box(i)) => Some(*i), _ => None });
+            // (the Box the path names, `Box::<str>::from(s)`, over what is expected of it: an overloaded `S::from(..)`
+            // whose parameter was guessed before the argument's type was known (jiff-core, #2137))
+            let target = named.filter(|t| !self.prog.has_param(*t) && !has_hole(self.prog, *t)).or(expected);
+            let arg = self.peek(&cargs[0]).or(match target { Some(Ty::Box(i)) => Some(*i), _ => None });
             // (`Box::from(b)` of a Box of that type: `From<T> for T`, the Box itself)
-            if let (Some(a @ Ty::Box(_)), Some(e)) = (arg, expected) {
+            if let (Some(a @ Ty::Box(_)), Some(e)) = (arg, target) {
                 if a == e {
-                    return self.expr(&cargs[0], expected).map(Some);
+                    return self.expr(&cargs[0], target).map(Some);
+                }
+            }
+            // (`Box::<String>::from(s)` of a String: std's `From<T> for Box<T>`, `Box::new(s)`)
+            if let (Some(a @ Ty::Struct(_)), Some(Ty::Box(&t))) = (arg, named) {
+                if a == t {
+                    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+                    let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone(), seg("new")], pos: p.pos };
+                    let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, bn)), cargs.to_vec()));
+                    return self.expr(ne, target).map(Some);
                 }
             }
             // (not when the program has its own `impl From<S> for Box<T>` (S a struct or a Box): that impl is the conversion)
@@ -3859,15 +3871,15 @@ impl Cx<'_> {
             // (`Box::from(s)` of a `&str` into a `Box<str>`: a copy, `s.to_string().into_boxed_str()`; of a String, its
             //  bytes, `s.into_boxed_str()` (#315))
             let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
-            let to_str = matches!(expected, Some(Ty::Box(Ty::Str)));
-            if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || expected.is_none())) || (string_arg && to_str)) {
+            let to_str = matches!(target, Some(Ty::Box(Ty::Str)));
+            if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || target.is_none())) || (string_arg && to_str)) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let owned = if string_arg { cargs[0].clone() } else { Expr::MethodCall(Box::new(cargs[0].clone()), "to_string".into(), vec![], vec![], sp) };
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(owned), "into_boxed_str".into(), vec![], vec![], sp));
                 return self.expr(ne, expected).map(Some);
             }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
-            let to_slice = matches!(expected, Some(Ty::Box(Ty::Slice(_))));
+            let to_slice = matches!(target, Some(Ty::Box(Ty::Slice(_))));
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let v = Expr::MethodCall(Box::new(cargs[0].clone()), "to_vec".into(), vec![], vec![], sp);

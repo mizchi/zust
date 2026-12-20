@@ -6700,6 +6700,13 @@ impl Inf<'_> {
                         }
                         return self.with(Shape::Bx(arg));
                     }
+                    // (`Box::<str>::from(s)`, `<Box<String>>::from(s)`: a Box of the written type, whatever std's From impl
+                    // it is (of a `&str` or a String for a `Box<str>`, of a T for a `Box<T>`), so an overload that takes
+                    // it is picked by it (jiff-core's `SmallStr::from(Box::<str>::from(s))`, #2137))
+                    "from" if !self.prog.struct_index.contains_key("Box") && let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() => {
+                        let written = self.ty_var(t);
+                        return self.with(Shape::Bx(written));
+                    }
                     operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
                         let pointee = self.var();
                         let boxed = self.with(Shape::Bx(pointee));
@@ -6711,6 +6718,22 @@ impl Inf<'_> {
                     _ => {}
                 }
             }
+        }
+        // (and qualified, `<Box<str> as From<&str>>::from(s)`)
+        if let Expr::Path(Some(q), p) = f
+            && avs.len() == 1
+            && !self.prog.struct_index.contains_key("Box")
+            && !self.prog.user_traits.contains("From")
+            && let PTy::Path(None, qp) = &**q
+            && let [.., owner] = qp.segs.as_slice()
+            && owner.name == "Box"
+            && let [GArg::Ty(t)] = owner.args.as_slice()
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && crate::program::std_convert_prefix(prefix)
+            && tr.name == "From" && m.name == "from" && m.args.is_empty()
+        {
+            let written = self.ty_var(t);
+            return self.with(Shape::Bx(written));
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics, false)) {
             self.pre_pv = pre;
