@@ -396,6 +396,68 @@ impl Cx<'_> {
         })
     }
 
+    /// A BTreeMap's or a BTreeSet's `range::<Q, R>` (its instance's type arguments args) whose range R is surely no
+    /// `RangeBounds<Q>`: a std range (`a..b`, `a..`, .., or a pair of Bounds) whose ends are neither Q nor `&Q`. Q is
+    /// the key's own type where nothing else decides it (rustc's message names the key: `RangeFrom<&str>:
+    /// RangeBounds<u8>`). Only of a key that borrows as itself alone (a number, a bool, a char or a tuple), where Q
+    /// can be nothing else. None for any other
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unmet_range_borrow(&self, sig: &FnSig, args: &[Ty]) -> Option<String> {
+        let Some(Ty::Struct(sid)) = sig.self_ty else { return None };
+        let base = self.prog.base_of(sid);
+        let key = match self.prog.structs[base as usize].name.as_str() {
+            "BTreeMap" => "K",
+            "BTreeSet" => "T",
+            _ => return None,
+        };
+        let std = |b: u32| self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+        if !std(base) {
+            return None;
+        }
+        let at = |g: &str| sig.generics.iter().position(|(n, _)| n == g).and_then(|i| args.get(i).copied());
+        let (k, q, r) = (at(key)?, at("Q")?, at("R")?);
+        if [k, q, r].iter().any(|&t| self.prog.has_param(t) || self.prog.holds_placeholder(t, 0)) {
+            return None;
+        }
+        let only_itself = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char)
+            || matches!(t, Ty::Struct(s) if self.prog.is_tuple(self.prog.base_of(s)));
+        if k != q || !only_itself(k) {
+            return None;
+        }
+        // (the type of the range's ends: a std range's argument, or that of a pair of Bounds)
+        let Ty::Struct(rs) = r else { return None };
+        let rb = self.prog.base_of(rs);
+        let rname = self.prog.structs[rb as usize].name.as_str();
+        let ends = if std(rb) && matches!(rname, "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive") {
+            *self.prog.structs[rs as usize].args.first()?
+        } else if self.prog.is_tuple(rb) && let [Ty::Struct(a), Ty::Struct(b)] = self.prog.structs[rs as usize].args[..]
+            && self.prog.structs[self.prog.base_of(a) as usize].name == "Bound" && std(self.prog.base_of(a)) && a == b
+        {
+            *self.prog.structs[a as usize].args.first()?
+        } else {
+            return None;
+        };
+        // (ends that differ from Q in their integers alone, a literal the inference left at i32, are left to the
+        // inference's gap: no error of zustc's own)
+        fn ints_apart(p: &crate::program::Program, a: Ty, b: Ty, depth: u32) -> bool {
+            a == b || depth < 8 && match (a, b) {
+                _ if a.is_int() && b.is_int() => true,
+                (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && ints_apart(p, *x, *y, depth + 1),
+                (Ty::Struct(x), Ty::Struct(y)) => p.base_of(x) == p.base_of(y)
+                    && p.structs[x as usize].args.len() == p.structs[y as usize].args.len()
+                    && p.structs[x as usize].args.iter().zip(&p.structs[y as usize].args).all(|(&x, &y)| ints_apart(p, x, y, depth + 1)),
+                _ => false,
+            }
+        }
+        if ints_apart(self.prog, ends, q, 0) || matches!(ends, Ty::Ref(_, i) if ints_apart(self.prog, *i, q, 0)) {
+            return None;
+        }
+        let range = crate::traits::display_ty(self.prog, r);
+        let std_range = !self.prog.is_tuple(rb);
+        Some(format!("the trait bound `{}{range}: RangeBounds<{}>` is not satisfied (E0277)", if std_range { "std::ops::" } else { "" }, crate::traits::display_ty(self.prog, k)))
+    }
+
     /// A map's key type t surely lacks std's trait tr (Eq, Hash or Ord) whatever the instance is: a float; a type of the
     /// program's, which `implements` judges by its impls and derives; a type parameter's placeholder whose bounds give
     /// none (placeholder_lacks) in an instance whose environment is its bounds alone (env_rigid); a reference, Box,
@@ -1421,6 +1483,30 @@ impl Cx<'_> {
                 rt = pr;
             }
         }
+        // (two sequences whose elements no impl compares, `v == w` of a `Vec<i32>` and a `Vec<&str>` or a VecDeque and a
+        // Vec: std's impls ask `T: PartialEq<U>` of the elements, E0277 at the comparison. Of primitives and `&str`, two
+        // different ones never compare)
+        if matches!(op, "==" | "!=") && lt != rt && self.user_code {
+            let element = |this: &Self, t: Ty| -> Option<Ty> {
+                let t = if let Ty::Ref(_, i) = t { *i } else { t };
+                match t {
+                    Ty::Array(e, _) | Ty::Slice(e) => Some(*e),
+                    Ty::Struct(sid) => {
+                        let base = this.prog.base_of(sid);
+                        let std_seq = this.prog.struct_item.get(base as usize).is_some_and(|&item| item >= this.prog.prelude_from)
+                            && matches!(this.prog.structs[base as usize].name.as_str(), "Vec" | "VecDeque");
+                        std_seq.then(|| this.prog.structs[sid as usize].args.first().copied()).flatten()
+                    }
+                    _ => None,
+                }
+            };
+            let primitive = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Ref(false, Ty::Str));
+            if let (Some(x), Some(y)) = (element(self, lt), element(self, rt))
+                && x != y && primitive(x) && primitive(y)
+            {
+                return Err(self.at(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(x), self.prog.tn(y))));
+            }
+        }
         // Mixed-type `==` / `!=`: calls eq of a PartialEq impl for the right type (`impl PartialEq<[T; N]> for Vec<T>`)
         if matches!(op, "==" | "!=") && lt != rt {
             if let Some(e) = self.trait_eq(l, lt, r, rt, SP)? {
@@ -1687,6 +1773,13 @@ impl Cx<'_> {
                     let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sig.params.first(), sig.params.get(1)) else {
                         continue;
                     };
+                    // (a reference side of the impl's as written, shared or mut: `v == s` of an `s: &mut [u8]` is
+                    // std's `impl PartialEq<&mut [U]> for Vec<T>`'s, or its `[U]` one through the reference, not the
+                    // `&[U]` one, whose `eq` takes a `&&[U]`)
+                    let mutability_differs = |p: Ty, x: Ty| matches!((p, x), (Ty::Ref(pm, _), Ty::Ref(xm, _)) if pm != xm);
+                    if mutability_differs(*ps, xl) || mutability_differs(*pr, xr) {
+                        continue;
+                    }
                     let mut sol = vec![None; sig.generics.len()];
                     if !(self.prog.match_ty(*ps, xl, &mut sol) && self.prog.match_ty(*pr, xr, &mut sol)) {
                         continue;
@@ -1807,8 +1900,12 @@ impl Cx<'_> {
         };
         // A constructor can already have a different type argument from the left operand.
         // Keep that type when a heterogeneous comparison impl accepts both operands.
-        if let rhs @ (Expr::Call(..) | Expr::MethodCall(..)) = strip_paren(rhs)
-            && let Some(&rt) = self.lets.get(&(rhs as *const Expr as usize))
+        // (`v == vec!["a"]` of a `v: Vec<String>`: the macro's own `Vec<&str>`, by `impl PartialEq<Vec<U>> for Vec<T>`)
+        let vec_macro = |e: &Expr| matches!(e, Expr::Macro(p, ..) if p.segs.len() == 1 && p.segs[0].name == "vec");
+        if let rhs @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..)) = strip_paren(rhs)
+            && (!matches!(rhs, Expr::Macro(..)) || vec_macro(rhs))
+            // (a macro's copy of the operand, `assert!(v == vec!["a"])`: its type by the copy's text)
+            && let Some(rt) = self.lets.get(&(rhs as *const Expr as usize)).copied().or_else(|| vec_macro(rhs).then(|| self.peek(rhs)).flatten())
             && rt != lt0
             && cands.iter().any(|&id| {
                 let sig = &self.prog.sigs[id as usize];

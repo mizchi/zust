@@ -49,10 +49,16 @@ impl Cx<'_> {
             return Ok(None);
         };
         let Ty::Struct(sid) = rt else { return Ok(None) };
-        let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
+        // (the prelude's collections only: a program's own `LinkedList` or `HashMap` keeps its extend, by ordinary
+        // dispatch, whatever its argument)
+        let base = self.prog.base_of(sid) as usize;
+        if !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from) {
+            return Ok(None);
+        }
+        let bname = self.prog.structs[base].name.clone();
         let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
         // (other collections and String: make the argument an iterator, then go to the prelude's extend)
-        let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque")
+        let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque" | "LinkedList")
             && self.prog.method(sid, "extend").is_some();
         if !accepts_refs && !other {
             return Ok(None);
@@ -80,7 +86,7 @@ impl Cx<'_> {
             // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
             // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
             Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(path_expr("__exr_arr")), "into_iter", vec![])),
-            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque") => {
+            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList") => {
                 Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
             }
             Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),

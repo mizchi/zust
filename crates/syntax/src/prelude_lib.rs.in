@@ -1925,6 +1925,46 @@ impl<T, U, const N: usize> PartialEq<[U; N]> for [T; N] {
         __exr_seq_eq(self, other)
     }
 }
+// (std's `impl PartialEq<Vec<U>> for VecDeque<T>`, and those of `&[U]`, `&mut [U]`, `[U; N]` and `&[U; N]`: the
+// ring's elements in order against the other's)
+fn __exr_dq_seq_eq<T, U>(a: &VecDeque<T>, b: &[U]) -> bool {
+    if a.len != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len {
+        if unsafe { !(*a.dq_at(i) == b[i]) } {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+impl<T, U> PartialEq<Vec<U>> for VecDeque<T> {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        __exr_dq_seq_eq(self, other.as_slice())
+    }
+}
+impl<T, U> PartialEq<&[U]> for VecDeque<T> {
+    fn eq(&self, other: &&[U]) -> bool {
+        __exr_dq_seq_eq(self, *other)
+    }
+}
+impl<T, U> PartialEq<&mut [U]> for VecDeque<T> {
+    fn eq(&self, other: &&mut [U]) -> bool {
+        __exr_dq_seq_eq(self, &**other)
+    }
+}
+impl<T, U, const N: usize> PartialEq<[U; N]> for VecDeque<T> {
+    fn eq(&self, other: &[U; N]) -> bool {
+        __exr_dq_seq_eq(self, other)
+    }
+}
+impl<T, U, const N: usize> PartialEq<&[U; N]> for VecDeque<T> {
+    fn eq(&self, other: &&[U; N]) -> bool {
+        __exr_dq_seq_eq(self, *other)
+    }
+}
 
 impl<T: PartialEq> Vec<T> {
     pub fn dedup(&mut self) {
@@ -10386,6 +10426,61 @@ impl __CowStr {
     }
 }
 
+// (std's `impl Add<&str> for Cow<str>` and `Add<Cow<str>>`, and their AddAssign: the text appended, Owned; the right
+// side itself where the left is empty, and the left where the right is)
+fn __cow_str_text(c: &__CowStr) -> &str {
+    match c {
+        __CowStr::Borrowed(s) => *s,
+        __CowStr::Owned(v) => v.as_str(),
+    }
+}
+impl Add<&str> for __CowStr {
+    type Output = __CowStr;
+    fn add(self, rhs: &str) -> __CowStr {
+        if __cow_str_text(&self).len() == 0 {
+            return __CowStr::Borrowed(rhs);
+        }
+        if rhs.len() == 0 {
+            return self;
+        }
+        let mut s = self.into_owned();
+        s.push_str(rhs);
+        __CowStr::Owned(s)
+    }
+}
+impl Add<__CowStr> for __CowStr {
+    type Output = __CowStr;
+    fn add(self, rhs: __CowStr) -> __CowStr {
+        if __cow_str_text(&self).len() == 0 {
+            return rhs;
+        }
+        if __cow_str_text(&rhs).len() == 0 {
+            return self;
+        }
+        let mut s = self.into_owned();
+        s.push_str(__cow_str_text(&rhs));
+        __CowStr::Owned(s)
+    }
+}
+impl AddAssign<&str> for __CowStr {
+    fn add_assign(&mut self, rhs: &str) {
+        if __cow_str_text(self).len() == 0 {
+            *self = __CowStr::Borrowed(rhs);
+        } else if rhs.len() != 0 {
+            self.to_mut().push_str(rhs);
+        }
+    }
+}
+impl AddAssign<__CowStr> for __CowStr {
+    fn add_assign(&mut self, rhs: __CowStr) {
+        if __cow_str_text(self).len() == 0 {
+            *self = rhs;
+        } else if __cow_str_text(&rhs).len() != 0 {
+            self.to_mut().push_str(__cow_str_text(&rhs));
+        }
+    }
+}
+
 // --- std::net: IP addresses and socket addresses (values only: no sockets). Displayed and parsed as std's are
 // (IPv6 in RFC 5952's form: the longest run of 2 or more zero groups as `::`, lowercase hex) ---
 
@@ -15351,6 +15446,17 @@ impl<T> From<Vec<T>> for Rc<[T]> {
     }
 }
 
+// (std's `impl From<[T; N]> for Rc<[T]>`, and Arc's: the array's elements moved into the allocation)
+impl<T, const N: usize> From<[T; N]> for Rc<[T]> {
+    fn from(a: [T; N]) -> Rc<[T]> {
+        let mut v: Vec<T> = Vec::with_capacity(N);
+        for x in a {
+            v.push(x);
+        }
+        Rc { p: __rc_vec(v) }
+    }
+}
+
 impl From<&str> for Arc<str> {
     fn from(s: &str) -> Arc<str> {
         Arc { p: __rc_str(s) }
@@ -15371,6 +15477,16 @@ impl<T: Clone> From<&[T]> for Arc<[T]> {
 
 impl<T> From<Vec<T>> for Arc<[T]> {
     fn from(v: Vec<T>) -> Arc<[T]> {
+        Arc { p: __rc_vec(v) }
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Arc<[T]> {
+    fn from(a: [T; N]) -> Arc<[T]> {
+        let mut v: Vec<T> = Vec::with_capacity(N);
+        for x in a {
+            v.push(x);
+        }
         Arc { p: __rc_vec(v) }
     }
 }
@@ -22759,6 +22875,22 @@ impl<T, S> HashSet<T, S> {
         }
         r.into_iter()
     }
+    pub fn symmetric_difference<'a>(&'a self, o: &'a HashSet<T, S>) -> IntoIter<&'a T> {
+        let mut r = Vec::new();
+        let mut a = self.m.keys();
+        while let Some(x) = a.next() {
+            if !o.m.contains_key(x) {
+                r.push(x);
+            }
+        }
+        let mut b = o.m.keys();
+        while let Some(x) = b.next() {
+            if !self.m.contains_key(x) {
+                r.push(x);
+            }
+        }
+        r.into_iter()
+    }
     pub fn is_subset(&self, o: &HashSet<T, S>) -> bool {
         let mut a = self.m.keys();
         while let Some(x) = a.next() {
@@ -22788,6 +22920,41 @@ impl<T> Iterator for SetIntoIter<T> {
 impl<T: PartialEq, S> HashSet<T, S> {
     pub fn eq(&self, other: &HashSet<T, S>) -> bool {
         self.m.eq(&other.m)
+    }
+}
+
+// (std's `&a & &b`, `&a | &b`, `&a - &b` and `&a ^ &b` of two sets: a new set of clones of the elements that
+// intersection, union, difference and symmetric_difference give)
+fn __exr_hset_of<T: Clone, S>(it: IntoIter<&T>) -> HashSet<T, S> {
+    let mut it = it;
+    let mut s: HashSet<T, S> = HashSet::with_hasher(__exr_default::<S>());
+    while let Some(x) = it.next() {
+        s.insert(x.clone());
+    }
+    s
+}
+impl<T: Clone, S> BitAnd<&HashSet<T, S>> for &HashSet<T, S> {
+    type Output = HashSet<T, S>;
+    fn bitand(self, o: &HashSet<T, S>) -> HashSet<T, S> {
+        __exr_hset_of(self.intersection(o))
+    }
+}
+impl<T: Clone, S> BitOr<&HashSet<T, S>> for &HashSet<T, S> {
+    type Output = HashSet<T, S>;
+    fn bitor(self, o: &HashSet<T, S>) -> HashSet<T, S> {
+        __exr_hset_of(self.union(o))
+    }
+}
+impl<T: Clone, S> Sub<&HashSet<T, S>> for &HashSet<T, S> {
+    type Output = HashSet<T, S>;
+    fn sub(self, o: &HashSet<T, S>) -> HashSet<T, S> {
+        __exr_hset_of(self.difference(o))
+    }
+}
+impl<T: Clone, S> BitXor<&HashSet<T, S>> for &HashSet<T, S> {
+    type Output = HashSet<T, S>;
+    fn bitxor(self, o: &HashSet<T, S>) -> HashSet<T, S> {
+        __exr_hset_of(self.symmetric_difference(o))
     }
 }
 
@@ -22950,8 +23117,12 @@ impl<K, V> BTreeMap<K, V> {
         let end = <R as RangeBounds<Q>>::end_bound(&range);
         match (start, end) {
             (Bound::Excluded(start), Bound::Excluded(end)) => {
-                if __exr_cmp::<&Q>(&start, &end) >= 0 {
-                    panic!("range start and end are equal and excluded or start is greater than end");
+                let c = __exr_cmp::<&Q>(&start, &end);
+                if c == 0 {
+                    panic!("range start and end are equal and excluded in BTreeMap");
+                }
+                if c > 0 {
+                    panic!("range start is greater than range end in BTreeMap");
                 }
             }
             (Bound::Included(start) | Bound::Excluded(start), Bound::Included(end) | Bound::Excluded(end)) => {
@@ -23585,6 +23756,40 @@ pub struct BTreeSet<T> {
     v: Vec<T>,
 }
 
+// (and `&a & &b`, `|`, `-` and `^` of two BTreeSets, as a HashSet's)
+fn __exr_bset_of<T: Clone>(it: IntoIter<&T>) -> BTreeSet<T> {
+    let mut it = it;
+    let mut v = Vec::new();
+    while let Some(x) = it.next() {
+        v.push(x.clone());
+    }
+    BTreeSet { v }
+}
+impl<T: Clone> BitAnd<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+    fn bitand(self, o: &BTreeSet<T>) -> BTreeSet<T> {
+        __exr_bset_of(self.intersection(o))
+    }
+}
+impl<T: Clone> BitOr<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+    fn bitor(self, o: &BTreeSet<T>) -> BTreeSet<T> {
+        __exr_bset_of(self.union(o))
+    }
+}
+impl<T: Clone> Sub<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+    fn sub(self, o: &BTreeSet<T>) -> BTreeSet<T> {
+        __exr_bset_of(self.difference(o))
+    }
+}
+impl<T: Clone> BitXor<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+    fn bitxor(self, o: &BTreeSet<T>) -> BTreeSet<T> {
+        __exr_bset_of(self.symmetric_difference(o))
+    }
+}
+
 impl<T> BTreeSet<T> {
     pub fn new() -> BTreeSet<T> {
         BTreeSet { v: Vec::new() }
@@ -23729,6 +23934,51 @@ impl<T> BTreeSet<T> {
     pub fn is_superset(&self, other: &BTreeSet<T>) -> bool {
         other.is_subset(self)
     }
+    // (union, intersection, difference and symmetric_difference: the two sorted vectors merged, in order, the
+    // elements of one side, of both or of the other kept as each asks)
+    fn __set_merge<'a>(&'a self, other: &'a BTreeSet<T>, ours: bool, both: bool, theirs: bool) -> IntoIter<&'a T> {
+        let mut r: Vec<&'a T> = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < self.v.len || j < other.v.len {
+            let c = if i == self.v.len {
+                1
+            } else if j == other.v.len {
+                -1
+            } else {
+                __exr_cmp::<T>(unsafe { &*self.v.ptr.add(i) }, unsafe { &*other.v.ptr.add(j) })
+            };
+            if c == 0 {
+                if both {
+                    r.push(unsafe { &*self.v.ptr.add(i) });
+                }
+                i += 1;
+                j += 1;
+            } else if c < 0 {
+                if ours {
+                    r.push(unsafe { &*self.v.ptr.add(i) });
+                }
+                i += 1;
+            } else {
+                if theirs {
+                    r.push(unsafe { &*other.v.ptr.add(j) });
+                }
+                j += 1;
+            }
+        }
+        r.into_iter()
+    }
+    pub fn union<'a>(&'a self, other: &'a BTreeSet<T>) -> IntoIter<&'a T> {
+        self.__set_merge(other, true, true, true)
+    }
+    pub fn intersection<'a>(&'a self, other: &'a BTreeSet<T>) -> IntoIter<&'a T> {
+        self.__set_merge(other, false, true, false)
+    }
+    pub fn difference<'a>(&'a self, other: &'a BTreeSet<T>) -> IntoIter<&'a T> {
+        self.__set_merge(other, true, false, false)
+    }
+    pub fn symmetric_difference<'a>(&'a self, other: &'a BTreeSet<T>) -> IntoIter<&'a T> {
+        self.__set_merge(other, true, false, true)
+    }
     pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool {
         let (mut i, mut j) = (0, 0);
         while i < self.v.len && j < other.v.len {
@@ -23759,6 +24009,70 @@ impl<T> BTreeSet<T> {
     pub fn split_off(&mut self, x: &T) -> BTreeSet<T> {
         let (i, _) = self.bs_find(x);
         BTreeSet { v: self.v.split_off(i) }
+    }
+    fn __bs_find_borrowed<Q: ?Sized + Ord>(&self, key: &Q) -> (usize, bool) where T: Borrow<Q> {
+        let mut lo = 0;
+        let mut hi = self.v.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let stored: &T = unsafe { &*self.v.ptr.add(mid) };
+            let borrowed: &Q = Borrow::borrow(stored);
+            let c = __exr_cmp::<&Q>(&borrowed, &key);
+            if c == 0 {
+                return (mid, true);
+            } else if c < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, false)
+    }
+    // (the elements within the range, in order, as std's: a slice of the sorted elements)
+    pub fn range<Q: ?Sized + Ord, R: RangeBounds<Q>>(&self, range: R) -> __SetHeapIter<'_, T, false> where T: Borrow<Q> {
+        // (an empty set's range is empty, its bounds not checked: std's, whose tree has no root to search, as the map's)
+        if self.v.len == 0 {
+            let part: &[T] = &[];
+            return __SetHeapIter { inner: part.iter(), borrow: PhantomData };
+        }
+        let start = <R as RangeBounds<Q>>::start_bound(&range);
+        let end = <R as RangeBounds<Q>>::end_bound(&range);
+        match (start, end) {
+            (Bound::Excluded(start), Bound::Excluded(end)) => {
+                let c = __exr_cmp::<&Q>(&start, &end);
+                if c == 0 {
+                    panic!("range start and end are equal and excluded in BTreeSet");
+                }
+                if c > 0 {
+                    panic!("range start is greater than range end in BTreeSet");
+                }
+            }
+            (Bound::Included(start) | Bound::Excluded(start), Bound::Included(end) | Bound::Excluded(end)) => {
+                if __exr_cmp::<&Q>(&start, &end) > 0 {
+                    panic!("range start is greater than range end in BTreeSet");
+                }
+            }
+            _ => {}
+        }
+        let len = self.v.len;
+        let lo = match start {
+            Bound::Included(key) => self.__bs_find_borrowed(key).0,
+            Bound::Excluded(key) => {
+                let (index, found) = self.__bs_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Unbounded => 0,
+        };
+        let hi = match end {
+            Bound::Included(key) => {
+                let (index, found) = self.__bs_find_borrowed(key);
+                index + (found as usize)
+            }
+            Bound::Excluded(key) => self.__bs_find_borrowed(key).0,
+            Bound::Unbounded => len,
+        };
+        let part: &[T] = if lo < hi { unsafe { core::slice::from_raw_parts(self.v.ptr.add(lo), hi - lo) } } else { &[] };
+        __SetHeapIter { inner: part.iter(), borrow: PhantomData }
     }
 }
 
@@ -24114,6 +24428,80 @@ impl<T> VecDeque<T> {
             i += 1;
         }
     }
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
+        let n = self.len;
+        let mut i = 0;
+        while i < n {
+            let mut x = self.pop_front().unwrap();
+            if f(&mut x) {
+                self.push_back(x);
+            } else {
+                drop(x);
+            }
+            i += 1;
+        }
+    }
+    // (the first n elements moved to the back, and the last n to the front, one at a time)
+    pub fn rotate_left(&mut self, n: usize) {
+        if n > self.len {
+            panic!("assertion failed: n <= self.len()");
+        }
+        let mut i = 0;
+        while i < n {
+            let x = self.pop_front().unwrap();
+            self.push_back(x);
+            i += 1;
+        }
+    }
+    pub fn rotate_right(&mut self, n: usize) {
+        if n > self.len {
+            panic!("assertion failed: n <= self.len()");
+        }
+        let mut i = 0;
+        while i < n {
+            let x = self.pop_back().unwrap();
+            self.push_front(x);
+            i += 1;
+        }
+    }
+    pub fn split_off(&mut self, at: usize) -> VecDeque<T> {
+        if at > self.len {
+            panic!("`at` out of bounds");
+        }
+        let mut o = VecDeque::new();
+        while self.len > at {
+            o.push_front(self.pop_back().unwrap());
+        }
+        o
+    }
+    // (the element at i, with the last element, or the first, moved into its place)
+    pub fn swap_remove_back(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
+            return None;
+        }
+        let last = self.len - 1;
+        if i != last {
+            self.swap(i, last);
+        }
+        self.pop_back()
+    }
+    pub fn swap_remove_front(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
+            return None;
+        }
+        if i != 0 {
+            self.swap(i, 0);
+        }
+        self.pop_front()
+    }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, mut f: F) {
+        if n < self.len {
+            self.truncate(n);
+        }
+        while self.len < n {
+            self.push_back(f());
+        }
+    }
 }
 
 // (a clone of its own buffer, each element cloned: a copy of the fields would share the buffer, and both would free it)
@@ -24126,6 +24514,14 @@ impl<T: Clone> VecDeque<T> {
             i += 1;
         }
         d
+    }
+    pub fn resize(&mut self, n: usize, v: T) {
+        if n < self.len {
+            self.truncate(n);
+        }
+        while self.len < n {
+            self.push_back(v.clone());
+        }
     }
 }
 
@@ -24368,6 +24764,27 @@ impl<T> LinkedList<T> {
         while let Some(x) = other.d.pop_front() {
             self.d.push_back(x);
         }
+    }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) {
+        self.d.extend(it)
+    }
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.d.front_mut()
+    }
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.d.back_mut()
+    }
+    pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+        if at > self.d.len() {
+            panic!("Cannot split off at a nonexistent index");
+        }
+        LinkedList { d: self.d.split_off(at) }
+    }
+}
+
+impl<T: PartialEq> LinkedList<T> {
+    pub fn contains(&self, x: &T) -> bool {
+        self.d.contains(x)
     }
 }
 

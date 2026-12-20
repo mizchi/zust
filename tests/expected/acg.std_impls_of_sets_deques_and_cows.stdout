@@ -1,0 +1,13 @@
+true true true true false
+true false
+true
+["y"] ["w", "x", "y", "z"] ["x", "z"] ["w", "x", "z"]
+["w", "x", "z"]
+{"a", "b", "c"} {"b"} 2
+["a"] ["b", "c"] ["a", "b", "c"] ["b"] {"a"}
+hello, bob hello tail true
+ok true abcd
+6 [4, 5] ["a", "b"] 2
+5 [104, 101, 108, 108, 111] "n=4\nn=5\n"
+[3, 4] ab [1, 2, 9] 6
+Some(6) None Ok(6) true

@@ -11569,6 +11569,13 @@ impl Cx<'_> {
         if self.user_code && matches!(sig.self_ty, Some(Ty::Struct(_))) && let Some(e) = self.unmet_key_bound(id, &sig, &args) {
             return err(span, e);
         }
+        // (a BTreeMap's or a BTreeSet's `range` of a range of another type than the key borrows as: E0277, `R:
+        // RangeBounds<K>` as rustc's inference takes Q from the key)
+        if self.user_code && self.prog.names[id as usize].rsplit(':').next() == Some("range") && let Some(e) = self.unmet_range_borrow(&sig, &args) {
+            // (at the range, as rustc's)
+            let at = expressions.and_then(|(es, skip, _)| 1usize.checked_sub(skip).and_then(|i| es.get(i)).map(|&e| expr_start(e)));
+            return Err(self.at(at.unwrap_or(SP), e));
+        }
         // (std's Iterator::max / min / cmp of an item, and its collect into a set, a map or a heap of a key, that surely
         // lacks Ord / Eq / Hash: unmet_item_bound)
         if self.user_code && sig.trait_of.as_deref() == Some("Iterator")
@@ -12534,7 +12541,11 @@ impl Cx<'_> {
         let tp0 = std::mem::replace(&mut self.trait_pick, tp);
         // (a method call nothing expects a type of, of a generic callee: the type inference's, Cx::method_peek_hint)
         let hinted = self.peek_m != 0 && expected.is_none() && self.peek_ret.is_none() && self.prog.sigs[id as usize].is_generic() && self.method_peek_hint(id, recv.map(|r| r.1), args.first().copied());
+        let tl0 = self.temp_lets.len();
         let r = self.call_fn_inner(id, recv, args, turbofish, expected, span, once, moved_field, inferred, alias_owner);
+        for key in self.temp_lets.split_off(tl0) {
+            self.lets.remove(&key);
+        }
         if hinted {
             self.peek_ret = None;
         }
@@ -13299,7 +13310,17 @@ impl Cx<'_> {
                 Some(match (t, strip_paren(a)) {
                     (Ty::Ref(..), Expr::Ref(_, inner)) => mcall(paren((**inner).clone()), it, vec![]),
                     (Ty::Ref(..), _) => mcall(paren((*a).clone()), it, vec![]),
-                    _ => mcall(paren((*a).clone()), "into_iter", vec![]),
+                    _ => {
+                        // (the copy given the argument's own type, which a literal in it takes: `it.chain(Some(4))` of
+                        // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>)
+                        let receiver = paren((*a).clone());
+                        if is_opt && !self.prog.has_param(t) && let Expr::Paren(copy) = &receiver {
+                            let key = &**copy as *const Expr as usize;
+                            self.lets.insert(key, t);
+                            self.temp_lets.push(key);
+                        }
+                        mcall(receiver, "into_iter", vec![])
+                    }
                 })
             })
             .collect();
