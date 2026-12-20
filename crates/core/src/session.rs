@@ -1221,6 +1221,7 @@ impl Options {
             builtin_reexports: Vec::new(),
             macro_reexports: Vec::new(),
             source_lines: Vec::new(),
+            cap_lints: false,
         }
     }
 }
@@ -11810,11 +11811,11 @@ fn attr_denies(src: &str) -> bool {
 
 /// A crate whose lints are capped (CrateSpec::cap_lints, rustc's `--cap-lints allow`): its source with each lint
 /// attribute's `deny` and `forbid` written as `warn`, a level zustc reports nothing at, so that no check of a lint the
-/// crate denies fails it. Also one in a `cfg_attr`, and one a macro's body writes. `forbid` becomes `warn  `: the text
-/// keeps its length, and every place its line and column. None when it has none
+/// crate denies fails it. Only a lint attribute's (`#[deny(..)]`, also among a `cfg_attr`'s attributes and in a
+/// macro's body), not another attribute's input (`#[policy(deny(rule))]`). `forbid` becomes `warn  `: the text keeps
+/// its length, and every place its line and column. None when it has none
 pub(crate) fn cap_lint_levels(src: &str) -> Option<String> {
     let b = src.as_bytes();
-    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < b.len() {
@@ -11832,34 +11833,63 @@ pub(crate) fn cap_lint_levels(src: &str) -> Option<String> {
             continue;
         };
         let Some(close) = attr_close(b, open) else { break };
-        let mut j = open + 1;
-        while j < close {
-            if let Some(e) = literal_end(b, j) {
-                j = e.max(j + 1);
-                continue;
-            }
-            if !id(b[j]) || id(b[j - 1]) {
-                j += 1;
-                continue;
-            }
-            let mut e = j;
-            while e < close && id(b[e]) {
-                e += 1;
-            }
-            let level: Option<&[u8]> = match &b[j..e] {
-                b"deny" => Some(b"warn"),
-                b"forbid" => Some(b"warn  "),
-                _ => None,
-            };
-            if let Some(level) = level.filter(|_| b.get(skip_space(b, e)) == Some(&b'(')) {
-                out.get_or_insert_with(|| b.to_vec())[j..e].copy_from_slice(level);
-            }
-            j = e;
-        }
+        cap_attr_levels(b, open + 1, close, &mut out);
         i = close + 1;
     }
     // (ASCII put in place of ASCII)
     out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
+}
+
+/// cap_lint_levels of one attribute, b[from..to] (inside its `[..]`, or one of a `cfg_attr`'s attributes): its path's
+/// `deny` / `forbid`, or those of the attributes a `cfg_attr` lists past its predicate
+fn cap_attr_levels(b: &[u8], from: usize, to: usize, out: &mut Option<Vec<u8>>) {
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let start = skip_space(b, from);
+    let mut end = start;
+    while end < to && id(b[end]) {
+        end += 1;
+    }
+    let open = skip_space(b, end);
+    if open >= to || b[open] != b'(' {
+        return;
+    }
+    let level: &[u8] = match &b[start..end] {
+        b"deny" => b"warn",
+        b"forbid" => b"warn  ",
+        b"cfg_attr" => {
+            // (its entries at its own depth: the predicate, then the attributes)
+            let (mut depth, mut entry, mut j) = (0usize, open + 1, open + 1);
+            let mut first = true;
+            while j < to {
+                if let Some(e) = literal_or_comment_end(b, j) {
+                    j = e.max(j + 1);
+                    continue;
+                }
+                match b[j] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' if depth == 0 => {
+                        if !first {
+                            cap_attr_levels(b, entry, j, out);
+                        }
+                        return;
+                    }
+                    b')' | b']' | b'}' => depth -= 1,
+                    b',' if depth == 0 => {
+                        if !first {
+                            cap_attr_levels(b, entry, j, out);
+                        }
+                        first = false;
+                        entry = j + 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            return;
+        }
+        _ => return,
+    };
+    out.get_or_insert_with(|| b.to_vec())[start..end].copy_from_slice(level);
 }
 
 fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
@@ -14044,7 +14074,8 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
             // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
             // rename is followed, `cal(..)` read as `cc(..)`)
             let orig = alias.map(|_| path.rsplit("::").next().unwrap_or(path));
-            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) && !written_used().contains(name) && !orig.is_some_and(|o| written_used().contains(o)) {
+            // (as written, by the name it brings in: an alias's original name written is another path's, `dep::Level(0)`)
+            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) && !written_used().contains(name) {
                 let shown = if list.len() == 1 && prefix.is_empty() { (*entry).to_string() } else { (*entry).to_string() };
                 return Some((line, 1, format!("unused import: `{shown}`")));
             }

@@ -2087,8 +2087,9 @@ pub struct CrateSpec {
     /// projects (Options::store) and come from it
     pub shared: bool,
     /// `cap-lints=allow`: as rustc's `--cap-lints allow`, which cargo passes for a dependency that is not a path one
-    /// (a registry or git package): no lint fails the crate. Its lint attributes' `deny` and `forbid` read as `warn`
-    /// (cap_lint_levels), a level that reports nothing
+    /// (a registry or git package): no lint fails the crate. In its own text as its analysis reads it (expanded), its
+    /// lint attributes' `deny` and `forbid` read as `warn` (cap_lint_levels), a level that reports nothing, and its
+    /// expansion checks no lint (CfgSet::cap_lints)
     pub cap_lints: bool,
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
     /// (crate::test_harness). The crate's cfgs then include `test`
@@ -3490,6 +3491,10 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
         // Macro expansion can remove a generated #[test] function without changing the input text.
         h.add("test harness");
     }
+    if c.cap_lints {
+        // (the lints its expansion checks fail nothing: CfgSet::cap_lints)
+        h.add("cap lints");
+    }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
     // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
@@ -3732,6 +3737,7 @@ fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
     crate::cfg::CfgSet {
         edition: c.edition.unwrap_or(opts.edition),
         test_harness: c.test || opts.test,
+        cap_lints: c.cap_lints,
         crate_name: Some(c.env.iter().find(|(key, _)| key == "CARGO_CRATE_NAME")
             .map_or_else(|| c.name.clone(), |(_, value)| value.clone())),
         ..opts.cfg_of(&c.features, &c.cfgs, &c.env)
@@ -4624,8 +4630,6 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
-            // (a crate whose lints are capped: its levels capped in its text, which is kept so)
-            let text = if c.cap_lints { super::cap_lint_levels(&text).unwrap_or(text) } else { text };
             // (the facts of the text as it is loaded, kept with it: not a test's, which gets a harness)
             let wrapped = (c.lib && !c.test).then(|| format!("pub mod {} {{ {text}\n}}\n", c.name));
             kept_facts[i] = (!c.test).then(|| TextFacts::of(wrapped.as_deref().unwrap_or(&text)));
@@ -5413,13 +5417,20 @@ impl Session {
                 }
                 self.ws_expanded[i] = true;
             }
-            // (the own texts as written of the crates compiled or checked here that an expansion changed, where a lint is
-            // denied (CrateCtx::written): not a capped crate's, whose levels deny none)
-            for (i, written) in self.ws_written.iter_mut().enumerate() {
-                if let (true, false, Some((own, _)), Some((text, _))) = (compiled[i], crates[i].cap_lints, &own_v[i], &loaded[i])
-                    && own != text && text.contains('#') && super::attr_denies(text)
+            // (of the crates compiled or checked here: a capped crate's own text with its lint levels capped, as its
+            // analysis reads it, those its dependencies' macros wrote in it too; not the text its exported macros came
+            // from, which its dependents expand as written. Another's own text as written, where an expansion changed
+            // it and it denies a lint (CrateCtx::written))
+            for i in (0..crates.len()).filter(|&i| compiled[i]) {
+                let Some((own, _)) = own_v[i].as_mut() else { continue };
+                if crates[i].cap_lints {
+                    if let Some(capped) = super::cap_lint_levels(own) {
+                        *own = capped;
+                    }
+                } else if let Some((text, _)) = &loaded[i]
+                    && *own != *text && text.contains('#') && super::attr_denies(text)
                 {
-                    *written = Some(std::sync::Arc::from(text.as_str()));
+                    self.ws_written[i] = Some(std::sync::Arc::from(text.as_str()));
                 }
             }
             if self.opts.time {

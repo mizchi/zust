@@ -85,7 +85,9 @@ pub fn print() {
 }
 
 /// `cap-lints=allow` (zago: a registry or git dependency, as cargo's `--cap-lints allow`): the lints the crate denies or
-/// forbids fail nothing, in a cfg_attr too; the same crate without it fails on them
+/// forbids fail nothing, in a cfg_attr too, and a level a dependency's macro writes in it (`#[$level(..)]`); the same
+/// crate without it fails on them. Only lint attributes are capped: another attribute's input a macro matches
+/// (`#[policy(deny(rule))]`) is kept, as are comments and strings
 #[test]
 fn capped_crate_lints_fail_no_build() {
     use zustc::session::{Options, Session, read_workspace};
@@ -94,32 +96,47 @@ fn capped_crate_lints_fail_no_build() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let workspace = dir.join("workspace.txt");
-    std::fs::write(dir.join("dep.rs"), r##"#![deny(unused)]
-#![cfg_attr(all(), forbid(unused_parens))]
+    std::fs::write(dir.join("lv.rs"), r#"
+#[macro_export]
+macro_rules! make {
+    ($level:ident) => {
+        #[$level(unused_parens)]
+        pub fn both(x: bool) -> bool { if (x) { true } else { false } }
+    };
+}
+"#).unwrap();
+    std::fs::write(dir.join("dep.rs"), r##"#![/* " */ deny(unused)]
+#![cfg_attr(all(), /* " */ forbid(unused_parens))]
 //! #![deny(missing_docs)] in a comment, and in a string below, stay as written
 pub fn pick(x: u32) -> u32 {
     if (x > 1) { x } else { 0 }
 }
 pub const TEXT: &str = "#[deny(unused)]";
+lv::make!(deny);
+macro_rules! policy {
+    (#[policy(deny(rule))] $name:ident) => { pub const $name: &str = "deny"; };
+    (#[policy($other:ident(rule))] $name:ident) => { pub const $name: &str = "other"; };
+}
+policy!(#[policy(deny(rule))] POLICY);
 "##).unwrap();
-    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{} {}\", dep::pick(3), dep::TEXT); }\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{} {} {} {}\", dep::pick(3), dep::TEXT, dep::both(true), dep::POLICY); }\n").unwrap();
     let target = dir.join("target");
 
-    std::fs::write(&workspace, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    std::fs::write(&workspace, "lib lv lv.rs\nlib dep dep.rs lv\nbin app app.rs dep\n").unwrap();
     let crates = read_workspace(&workspace).unwrap();
-    assert!(!crates[0].cap_lints);
+    assert!(!crates[1].cap_lints);
     let mut session = Session::new(Options { no_cache: true, ..Options::default() });
     let error = session.build_workspace(&crates, &target).unwrap_err();
-    assert!(error.contains("dep.rs:5:8: unnecessary parentheses around `if` condition"), "{error}");
+    assert!(error.contains("dep.rs:11:5: rule #2 of macro `policy` is never used"), "{error}");
 
-    std::fs::write(&workspace, "lib dep dep.rs cap-lints=allow\nbin app app.rs dep\n").unwrap();
+    std::fs::write(&workspace, "lib lv lv.rs\nlib dep dep.rs lv cap-lints=allow\nbin app app.rs dep\n").unwrap();
     let crates = read_workspace(&workspace).unwrap();
-    assert!(crates[0].cap_lints && !crates[1].cap_lints);
+    assert!(crates[1].cap_lints && !crates[0].cap_lints && !crates[2].cap_lints);
     let mut session = Session::new(Options { no_cache: true, ..Options::default() });
     let check = session.check_workspace(&crates, &target, vec![]).unwrap();
     assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
     session.build_workspace(&crates, &target).unwrap();
-    assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)]\n");
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)] true deny\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -197,6 +214,10 @@ fn main() {
     std::fs::write(&app, body.replace("use mac::{ready, Level};", "use mac::{ready, Level};\nuse std::cmp::Ordering;")).unwrap();
     let check = session.check_workspace(&crates, &target, vec![]).unwrap();
     assert!(check[2].errors.iter().any(|error| error.contains("app.rs:3:1: unused import: `std::cmp::Ordering`")), "{check:?}");
+    // (an alias is used by its own name: its original name written in another path is not a use of it)
+    std::fs::write(&app, body.replace("use mac::{ready, Level};", "use mac::{ready, Level};\nuse mac::Level as NeverUsed;")).unwrap();
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check[2].errors.iter().any(|error| error.contains("app.rs:3:1: unused import: `mac::Level as NeverUsed`")), "{check:?}");
     std::fs::write(&app, body.replace("Some(v * 2)", "Some((v * 2))")).unwrap();
     let check = session.check_workspace(&crates, &target, vec![]).unwrap();
     assert!(check[2].errors.iter().any(|error| error.contains("app.rs:6:10: unnecessary parentheses around function argument")), "{check:?}");
