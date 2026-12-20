@@ -277,6 +277,7 @@ struct Suite<'a> {
     package: &'a Path,
     template: CrateSpec,
     deps: &'a [CrateSpec],
+    profile: &'a Path,
     out: &'a Path,
     build: &'a BuildOpts,
     opts: &'a RunOpts,
@@ -310,7 +311,7 @@ impl Suite<'_> {
         }
         let mut crates = self.deps.to_vec();
         crates.push(spec);
-        let mut opts = compile::session_opts(self.build)?;
+        let mut opts = compile::session_opts(self.build, self.profile)?;
         opts.exits_after = false;
         let wasm = opts.module_writer.is_some();
         let mut session = Session::new(opts);
@@ -372,6 +373,7 @@ impl Suite<'_> {
 
 pub fn run_docs(g: &Graph, o: &BuildOpts, built: &Built, opts: &RunOpts) -> Result<Summary, String> {
     let (_, target, selected, resolved) = compile::active_packages(g, o)?;
+    let units = compile::workspace_dir(&built.out_dir, &built.crates);
     let deps: Vec<_> = built.crates.iter().filter(|c| c.lib).cloned().collect();
     let names: BTreeMap<_, _> = g
         .pkgs
@@ -430,7 +432,8 @@ pub fn run_docs(g: &Graph, o: &BuildOpts, built: &Built, opts: &RunOpts) -> Resu
             package: &pkg.dir,
             template: spec,
             deps: &deps,
-            out: &built.out_dir,
+            profile: &built.out_dir,
+            out: &units,
             build: o,
             opts,
         };

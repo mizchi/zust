@@ -89,6 +89,75 @@ pub fn out_dir(g: &Graph, o: &BuildOpts) -> PathBuf {
     d.join(if o.release { "release" } else { "debug" })
 }
 
+/// Keep the workspace stamp, objects and linked outputs together across feature
+/// switches. Include dependency features (also those enabled by dev-dependencies).
+/// The directory only selects a cache. Session still validates every input.
+pub(crate) fn workspace_dir(out: &Path, crates: &[CrateSpec]) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    for c in crates.iter().filter(|c| !c.features.is_empty()) {
+        c.name.hash(&mut h);
+        c.features.hash(&mut h);
+    }
+    out.join(".zago-units").join(format!("{:016x}", h.finish()))
+}
+
+/// Start a new feature combination with the last successful build's per-crate
+/// cache. These files are replaced, never modified in place. The compiler
+/// checks their keys as usual. Don't inherit the whole-workspace stamp or
+/// binaries: a new configuration must pass through the dependency checks.
+fn seed_workspace(units: &Path, crates: &[CrateSpec]) {
+    if units.exists() {
+        return;
+    }
+    let Some(previous) = std::fs::read_dir(units.parent().unwrap()).into_iter().flatten().flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let modified = path.join("zust-ws.stamp").metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .max()
+        .map(|(_, path)| path) else { return };
+    if std::fs::create_dir(units).is_err() {
+        return;
+    }
+    for c in crates {
+        let link = |ext: &str| {
+            let file = format!("{}.{ext}", c.name);
+            std::fs::hard_link(previous.join(&file), units.join(file))
+        };
+        for ext in ["cache", "prep", "load"] {
+            let _ = link(ext);
+        }
+        if link("o").is_ok() && link("fp").is_ok() {
+            let _ = link("fp2");
+        }
+    }
+}
+
+/// Publish the selected binary at its usual path, including on a cache hit.
+/// The profile lock covers the temporary name and replacement. Never copy
+/// over the previous binary in place: it may still belong to another build.
+fn publish_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::metadata(src)?;
+        if let Ok(b) = std::fs::symlink_metadata(dst) && (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return Ok(());
+        }
+    }
+    let tmp = dst.parent().unwrap().join(".zago-units/publish.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::hard_link(src, &tmp).is_err() {
+        std::fs::copy(src, &tmp)?;
+    }
+    let result = std::fs::rename(&tmp, dst);
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 /// The workspace for zustc (also written by `-v`, in the format of `zustc build`)
 pub fn plan(g: &Graph, o: &BuildOpts) -> R<Vec<CrateSpec>> {
     plan_labeled(g, o).map(|p| p.0)
@@ -1166,9 +1235,10 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 }
 
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
-pub(crate) fn session_opts(o: &BuildOpts) -> R<Options> {
+pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
     // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
     let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), exits_after: o.exits_after, ..Options::default() };
+    opts.workspace_output_root = Some(out.to_owned());
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }
@@ -1198,8 +1268,8 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
     let mut errs = vec![];
     let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
-    let mut s = Session::new(session_opts(o)?);
-    let r = s.check_workspace(&crates, &out, errs);
+    let mut s = Session::new(session_opts(o, &out)?);
+    let r = s.check_workspace(&crates, &workspace_dir(&out, &crates), errs);
     s.finish();
     r
 }
@@ -1218,14 +1288,23 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
         eprint!("{}", ws_text_in(&crates, true));
         eprintln!("(written to {}, with the environment's values)", p.display());
     }
-    let opts = session_opts(o)?;
+    let opts = session_opts(o, &out)?;
     let wasm = opts.module_writer.is_some();
     // (its writes finished, and, for a process that exits after it (BuildOpts::exits_after), what it holds left to the
     // exit, the error's too)
     let mut s = Session::new(opts);
-    let r = s.build_workspace(&crates, &out);
+    let units = workspace_dir(&out, &crates);
+    if !o.no_cache {
+        seed_workspace(&units, &crates);
+    }
+    let r = s.build_workspace(&crates, &units);
     s.finish();
     r?;
+    for exe in crates.iter().filter_map(|c| c.exe.as_ref()) {
+        let file = if wasm { format!("{exe}.wasm") } else { exe.clone() };
+        let dst = out.join(&file);
+        publish_binary(&units.join(&file), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
     // (wasm32: a bin is the module `<name>.wasm`)
     let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
     let bins = crates

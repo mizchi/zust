@@ -4,6 +4,11 @@ A Cargo-compatible build driver for zustc (#28). It reads Cargo.toml and Cargo.l
 members, path dependencies, the crates.io packages that `cargo fetch` unpacked), activates features as cargo does,
 and builds the graph with zustc's workspace build, in process.
 
+Each profile keeps workspace caches in `.zago-units/` by resolved feature set. Switching back to a previous set
+can reuse its objects and linked binaries after the normal input checks. A new set starts with hard links to
+reusable crate files from the last successful build on filesystems that support them. The executable is still
+published at `target/zust/<profile>/<name>`. Extra configurations take disk space until `zago clean`.
+
 | module | what |
 |---|---|
 | `toml`, `json` | a TOML parser and a JSON reader (no crates.io dependency) |

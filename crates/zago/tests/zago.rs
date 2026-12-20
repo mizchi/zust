@@ -1123,7 +1123,9 @@ pub fn describe(input: TokenStream) -> TokenStream {
     assert!(err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
     assert_eq!(err.matches("started proc-macro worker").count(), 1, "{err}");
     let exp = |target: &Path| {
-        let prep = std::fs::read_to_string(target.join("zust/debug/app.prep")).unwrap();
+        let files = files_with(&target.join("zust/debug/.zago-units"), "/app.prep");
+        assert_eq!(files.len(), 1);
+        let prep = std::fs::read_to_string(&files[0]).unwrap();
         let mut parts = prep.splitn(4, '\n');
         let own_len: usize = parts.nth(1).unwrap().parse().unwrap();
         let own = &parts.nth(1).unwrap()[..own_len];
@@ -2811,6 +2813,70 @@ fn files_with(d: &Path, ext: &str) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The features change on the dependency alone. Returning to either configuration must
+/// publish its binary without compiling or linking, and still notice a subsequent edit.
+#[test]
+fn dependency_feature_switch_reuses_both_builds() {
+    let project = Scratch::new("feature-switch");
+    let target = project.0.join("target");
+    let manifest = project.0.join("Cargo.toml");
+    let bin = target.join("zust/debug/switch");
+    project.write(&[
+        ("src/main.rs", "fn main() { println!(\"{}\", fixed::id(dep::value())); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n"),
+        ("dep/src/lib.rs", "pub fn value() -> u32 { if cfg!(feature=\"extra\") { 42 } else { 7 } }"),
+        ("fixed/Cargo.toml", "[package]\nname='fixed'\nversion='0.1.0'\nedition='2021'\n"),
+        ("fixed/src/lib.rs", "pub fn id(n: u32) -> u32 { n }"),
+    ]);
+    let build = |extra: bool, want: &str, fresh: bool| {
+        let features = if extra { "'extra'" } else { "" };
+        let toml = format!("[workspace]\n[package]\nname='switch'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={{ path='dep', features=[{features}] }}\nfixed={{path='fixed'}}\n");
+        project.write(&[("Cargo.toml", &toml)]);
+        let (ok, _, err) = zago(&["build", "--offline", "--time"], &manifest, &target);
+        assert!(ok, "{err}");
+        if extra && want == "42" {
+            assert!(err.lines().any(|l| l.split_whitespace().eq(["fixed", "fresh"])), "{err}");
+        }
+        if fresh {
+            assert!(!err.contains("fns compiled") && !err.contains("link switch"), "{err}");
+        }
+        let (ok, out, err) = run(&mut Command::new(&bin));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    };
+    build(false, "7", false);
+    build(true, "42", false);
+    build(false, "7", true);
+    std::fs::remove_file(&bin).unwrap();
+    build(true, "42", true);
+    project.write(&[("dep/src/lib.rs", "pub fn value() -> u32 { 99 }")]);
+    build(false, "99", false);
+    build(true, "99", false);
+}
+
+#[test]
+fn dev_dependency_feature_switch_reuses_test_and_build() {
+    let project = Scratch::new("dev-feature-switch");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n[dev-dependencies]\ndep={path='dep',features=['extra']}\n"),
+        ("src/main.rs", "fn main() { assert!(!dep::extra()); }\n#[test]\nfn dev() { assert!(dep::extra()); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n"),
+        ("dep/src/lib.rs", "pub fn extra() -> bool { cfg!(feature=\"extra\") }"),
+    ]);
+    for round in 0..2 {
+        for sub in ["run", "test"] {
+            let (ok, out, err) = zago(&[sub, "--offline", "--time"], &project.0.join("Cargo.toml"), &project.0.join("target"));
+            assert!(ok, "{out}\n{err}");
+            if sub == "test" {
+                assert!(err.contains("1 passed"), "{err}");
+            }
+            if round == 1 {
+                assert!(!err.contains("fns compiled") && !err.contains("link app"), "{err}");
+            }
+        }
+    }
 }
 
 /// Shapes of serde_core's that the check of a library crate (whose items its crate's name prefixes, `serde_shapes__`)

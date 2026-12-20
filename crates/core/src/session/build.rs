@@ -4740,7 +4740,8 @@ impl Session {
                 paths[i] = std::iter::once(i).chain(all_deps(i)).any(|j| *names_paths[j].get_or_insert_with(|| loaded[j].as_ref().is_some_and(|l| names_path_env(&l.0))));
             }
         }
-        let out_s = out_dir.to_str().unwrap_or("");
+        let output_root = self.opts.workspace_output_root.clone();
+        let out_s = output_root.as_deref().unwrap_or(out_dir).to_str().unwrap_or("");
         // (each crate's features, cfgs and environment: add_crate_cfg)
         let cfg_keys: Vec<Key> = crates
             .iter()
