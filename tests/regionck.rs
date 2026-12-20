@@ -24907,7 +24907,7 @@ fn part239_std_impls_of_deques_sets_cows_and_writers() {
         ("use std::collections::HashSet;\nfn f(a: &HashSet<u8>, b: &HashSet<u8>) -> usize { (a & b).len() + (a | b).len() + (a - b).len() + (a ^ b).len() }\n", None, None),
         ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> { (&(a & b) | &(a ^ b)).into_iter().collect() }\n", None, None),
         ("use std::collections::BTreeSet;\nfn f(a: &BTreeSet<u8>, b: &BTreeSet<u8>) -> Vec<u8> { a.union(b).chain(a.intersection(b)).chain(a.difference(b)).chain(a.symmetric_difference(b)).copied().collect() }\n", None, None),
-        ("use std::collections::HashSet;\n#[derive(PartialEq, Eq, Hash)]\nstruct N(u8);\nfn f(a: HashSet<N>, b: HashSet<N>) -> usize {\n    (&a & &b).len()\n}\n", Some((5, "the trait bound `N: Clone` is not satisfied")), Some((5, "the trait bound `N: Clone` is not satisfied"))),
+        ("use std::collections::HashSet;\n#[derive(PartialEq, Eq, Hash)]\nstruct N(u8);\nfn f(a: HashSet<N>, b: HashSet<N>) -> usize {\n    (&a & &b).len()\n}\n", Some((5, "no implementation for `&HashSet<N> & &HashSet<N>`")), Some((5, "no implementation for `&HashSet<N> & &HashSet<N>`"))),
         ("use std::collections::BTreeSet;\nfn f(a: BTreeSet<u8>, b: BTreeSet<u8>) -> BTreeSet<u8> {\n    a & b\n}\n", Some((3, "unsupported operator for `BTreeSet<u8>`")), Some((3, "unsupported operator for `BTreeSet<u8>`"))),
         // (w1, w2: `+` and `+=` of a Cow<str> with a `&str` or another Cow, and a number, no impl)
         ("use std::borrow::Cow;\nfn f<'a>(c: Cow<'a, str>, d: Cow<'a, str>) -> Cow<'a, str> { let mut e = c + \"x\"; e += \"y\"; e += d; e }\n", None, None),
@@ -24953,5 +24953,42 @@ fn part240_std_extends_ranges_deques_and_try_from() {
         ("use std::borrow::Cow;\nfn f(a: Cow<str>, b: Cow<str>, s: &str) -> String { let mut c = a + s; c += b; c = c+\"!\"; c += Cow::Borrowed(s); c.into_owned() }\n", None, None),
         // (t1: an integer's try_into into a type with its own TryFrom, the error a hole: the impl's)
         ("use std::convert::TryFrom;\nstruct Even(u32);\nimpl TryFrom<u32> for Even {\n    type Error = String;\n    fn try_from(v: u32) -> Result<Self, String> { Ok(Even(v)) }\n}\nfn f() -> String { let e: Result<Even, _> = 8u32.try_into(); match e { Ok(_) => String::new(), Err(s) => s } }\n", None, None),
+    ]);
+}
+
+#[test]
+fn part241_std_flatten_of_refs_option_loops_and_int_methods() {
+    // (std's impls and methods that everyday code calls: flatten over references to std's collections other than a
+    // Vec, a slice or an array, a loop over a borrowed Option or Result, a HashSet's subset relations, the integers'
+    // logarithms and roundings, `x.into()` of a generic fn's `T: Into<f64>`, and the set operators unspaced and with
+    // keys short of std's bounds, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (f1–f4: flatten and flat_map over references to Options, Results, deques and a map's `&mut Vec`s, and of a
+        // grid's `iter_mut`)
+        ("fn f(v: &[Option<u8>]) -> u32 { v.iter().flatten().map(|&x| x as u32).sum() }\n", None, None),
+        ("use std::collections::VecDeque;\nfn f(v: &[VecDeque<u8>], r: &[Result<u8, ()>]) -> usize { v.iter().flatten().count() + r.iter().flat_map(|x| x).count() }\n", None, None),
+        ("use std::collections::HashMap;\nfn f(m: &mut HashMap<u8, Vec<u8>>, g: &mut Vec<Vec<u8>>) { for v in m.values_mut().flatten() { *v += 1; } for x in g.iter_mut().flatten() { *x += 1; } }\n", None, None),
+        // (f5: a loop over a flatten of literals, their type the loop body's)
+        ("fn f() -> u16 { let v = vec![Some(2), None]; let mut t: u16 = 0; for x in v.iter().flatten() { t += x; } for (i, x) in v.iter().flatten().enumerate() { t += x + i as u16; } t }\n", None, None),
+        // (o1, o2: `for x in &mut opt` and `for x in &opt`, also of an `&Option` held in a name; o3: an assignment in the loop, E0506)
+        ("fn f(mut o: Option<u8>, mut r: Result<u8, ()>) -> (Option<u8>, Result<u8, ()>) { for x in &mut o { *x += 1; } for x in &mut r { *x += 1; } (o, r) }\n", None, None),
+        ("fn f(o: &Option<u8>, r: &mut Result<u8, ()>) -> u8 { let mut s = 0; for x in o { s += x; } for x in r { *x += 1; s += *x; } for x in &Some(1) { s += x; } s }\n", None, None),
+        ("fn f() {\n    let mut o = Some(3u8);\n    for x in &o {\n        o = None;\n        println!(\"{x}\");\n    }\n}\n", Some((4, "cannot assign to `o` because it is borrowed")), Some((4, "cannot assign to `o` because it is borrowed"))),
+        // (s1: a HashSet's is_superset and is_disjoint; i1, i2: the integers' methods; c1: `T: Into<f64>` with T = f32)
+        ("use std::collections::HashSet;\nfn f(a: &HashSet<u8>, b: &HashSet<u8>) -> bool { a.is_superset(b) && !a.is_disjoint(b) }\n", None, None),
+        ("fn f(x: u32, y: i64) -> (u32, Option<u32>, Option<u32>, u32) { (x.ilog(3), y.checked_ilog(2), x.checked_ilog2(), y.ilog10()) }\n", None, None),
+        ("fn f(a: u8, b: i32, c: u32) -> (u8, i32, Option<u32>, Option<i32>) { (a.midpoint(3), b.saturating_div(-1), c.checked_next_multiple_of(8), b.checked_isqrt()) }\n", None, None),
+        ("fn f<T: Into<f64> + Copy>(xs: &[T]) -> f64 { xs.iter().map(|&x| x.into()).sum() }\nfn g() -> f64 { f(&[1.5f32]) }\n", None, None),
+        // (e1: flatten's `&u8`s collected into a `Vec<u8>`, E0277; e2: a write through a map's `&Vec`s, E0594; e3, e4: an argument of
+        // another integer type, E0308)
+        ("fn f(v: &[Option<u8>]) -> Vec<u8> {\n    v.iter().flatten().collect()\n}\n", Some((2, "a value of type `Vec<u8>` cannot be built from an iterator over elements of type `&u8`")), Some((2, "a value of type `Vec<u8>` cannot be built from an iterator over elements of type `&u8`"))),
+        ("fn f(m: &std::collections::HashMap<u8, Vec<u8>>) {\n    for v in m.values().flatten() {\n        *v += 1;\n    }\n}\n", Some((3, "cannot assign to `*v`, which is behind a `&` reference")), Some((3, "cannot assign to `*v`, which is behind a `&` reference"))),
+        ("fn f(a: u8, b: u16) -> u8 {\n    a.midpoint(b)\n}\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        ("fn f(x: u32) -> u32 {\n    x.ilog(2u8)\n}\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (s2: the set operators unspaced, `a|b` of references; s3, s4: keys without std's bound (`T: Ord` / `T: Eq + Hash`),
+        // E0369 at the operator)
+        ("use std::collections::{BTreeSet, HashSet};\nfn f(a: &HashSet<u8>, b: &HashSet<u8>, c: &BTreeSet<String>, d: &BTreeSet<String>) -> usize { (a|b).len() + (a&b).len() + (a-b).len() + (a^b).len() + (c|d).len() + (c-d).len() }\n", None, None),
+        ("use std::collections::BTreeSet;\nfn f(a: BTreeSet<f64>, b: BTreeSet<f64>) -> usize {\n    (&a | &b).len()\n}\n", Some((3, "no implementation for `&BTreeSet<f64> | &BTreeSet<f64>`")), Some((3, "no implementation for `&BTreeSet<f64> | &BTreeSet<f64>`"))),
+        ("use std::collections::HashSet;\nfn f(a: &HashSet<f32>, b: &HashSet<f32>) -> usize {\n    (a - b).len()\n}\n", Some((3, "cannot subtract `&HashSet<f32>` from `&HashSet<f32>`")), Some((3, "cannot subtract `&HashSet<f32>` from `&HashSet<f32>`"))),
     ]);
 }

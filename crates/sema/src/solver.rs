@@ -1368,6 +1368,40 @@ impl<'p> Solver<'p> {
         self.assoc_var_at(v, name, 0)
     }
 
+    /// `<&C as __Flat>::__FlatItem` of a reference to one of std's collections, an Option or a Result whose element is
+    /// not known in full yet (`vec![Some(1), None]`'s `iter().flatten()`): the item of std's `IntoIterator for &C` /
+    /// `&mut C`, over the element's variable, before a later use (`.sum::<i32>()`) takes the item for the element
+    fn flat_ref_item(&mut self, mutable: bool, inner: u32, name: &str) -> Option<u32> {
+        let (member, tr) = crate::ast_types::split_trait_assoc(name);
+        if member != "__FlatItem" || tr.is_some_and(|tr| tr != "__Flat") {
+            return None;
+        }
+        let r = self.find(inner);
+        let Some(Shape::Adt(base, start, count)) = self.shape[r as usize] else { return None };
+        let prog = self.prog;
+        if prog.struct_item.get(base as usize).is_none_or(|&item| item < prog.std_items_from) {
+            return None;
+        }
+        let vars = self.adt_vars_of(start, count);
+        match prog.structs[base as usize].name.as_str() {
+            "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" => {
+                let &element = vars.first()?;
+                Some(self.with(Shape::Ref(mutable, element)))
+            }
+            "HashSet" | "BTreeSet" | "BinaryHeap" if !mutable => {
+                let &element = vars.first()?;
+                Some(self.with(Shape::Ref(false, element)))
+            }
+            "HashMap" | "BTreeMap" => {
+                let (&key, &value) = (vars.first()?, vars.get(1)?);
+                let key = self.with(Shape::Ref(false, key));
+                let value = self.with(Shape::Ref(mutable, value));
+                Some(self.adt(prog.tuple_base(2), vec![key, value]))
+            }
+            _ => None,
+        }
+    }
+
     fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
         if depth >= 16 {
             return None;
@@ -1549,6 +1583,11 @@ impl<'p> Solver<'p> {
                     let t = self.resolve(v)?;
                     let a = self.prog.assoc_of(t, name)?;
                     return Some(self.known(a));
+                }
+                if let Shape::Ref(mutable, inner) = sh
+                    && let Some(item) = self.flat_ref_item(mutable, inner, name)
+                {
+                    return Some(item);
                 }
                 // (an array whose element is not known yet, `[1, 2, 3]` or `SmallVec::<[_; 8]>::new()`: the one impl
                 // for arrays of that length over any element, `impl<T, const N: usize> Array for [T; N]` or

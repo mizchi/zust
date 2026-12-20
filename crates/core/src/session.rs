@@ -1221,6 +1221,7 @@ impl Options {
             builtin_reexports: Vec::new(),
             macro_reexports: Vec::new(),
             source_lines: Vec::new(),
+            cap_lints: false,
         }
     }
 }
@@ -1258,6 +1259,12 @@ pub struct CrateCtx {
     pub env: Vec<(String, String)>,
     /// Whether this workspace crate is built as a test harness.
     pub test_harness: bool,
+    /// The crate's own text as written (as loaded: its `cfg`s evaluated, a library's in its `pub mod name { .. }`),
+    /// where the expansion of its dependencies' macros, done before its analysis, changed it: the text checks of the
+    /// lints rustc runs on the code as written (unused_parens, unused_imports) read it, not what an expansion made,
+    /// where it denies a lint itself (asked there: a crate that denies none pays nothing). Its lines are those of the
+    /// own text
+    pub written: Option<std::sync::Arc<str>>,
     /// 依存するクレートのテキストの範囲 (結合したソースの行 [開始, 終わり)) と、そこから見えるクレート (この表の番号。自分も)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
@@ -1441,6 +1448,10 @@ pub struct Session {
     /// and its dependencies all such, its source is not expanded again (PrepMemo::expanded)
     #[cfg(feature = "build")]
     ws_expanded: Vec<bool>,
+    /// The own texts of the workspace's crates as written, where the expansion of their dependencies' macros changed
+    /// them and they deny a lint (CrateCtx::written)
+    #[cfg(feature = "build")]
+    ws_written: Vec<Option<std::sync::Arc<str>>>,
     /// The caches (`<crate>.cache`, `<crate>.check-cache`) of the one crate a zago check checks, read on threads of
     /// their own while it is prepared: check_one takes them (open_cache)
     #[cfg(feature = "build")]
@@ -1517,7 +1528,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_written: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -3677,7 +3688,19 @@ impl Session {
             scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
                 && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
                 && attr_denies_matching(own0, |a| a.contains("dead_code"));
-            let offset = src0.len() - own_src0.len();
+            // (a workspace crate's text as written, where its dependencies' macros were expanded in its source before:
+            // the parentheses rustc looks at are the written ones, not an expansion's (`ready!(x)` as futures-core's
+            // `match (x) { .. }`). On the same lines)
+            let written = self.ctx.written.clone().filter(|w| attr_denies(w));
+            let (src0, own0, offset) = match written.as_deref() {
+                Some(w) => {
+                    let own_w = lib_wrap.as_deref().and_then(|p| w.strip_prefix(p)).unwrap_or(w);
+                    let own = if ol == 0 { own_w } else { own_w.match_indices('\n').nth(ol - 1).map_or(own_w, |(k, _)| &own_w[..k]) };
+                    let own = if lib_wrap.is_some() { own.trim_end().strip_suffix('}').unwrap_or(own) } else { own };
+                    (w, own, w.len() - own_w.len())
+                }
+                None => (src0, own0, src0.len() - own_src0.len()),
+            };
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around) {
                     return Err(e);
@@ -3700,7 +3723,11 @@ impl Session {
         }
         // (unused_imports: a top-level `use` whose name nothing else mentions)
         if deny_unused_imports && self.ctx.lib.is_none() {
-            if let Some((line, col, msg)) = first_unused_import(&src, &items[..user_src], own_lines, imports_denied, warn_denied) {
+            // (the own text as written: a workspace crate's before its dependencies' macros were expanded in it)
+            let written = self.ctx.written.clone().filter(|w| attr_denies(w));
+            let own_written = written.as_deref().unwrap_or(own_src0);
+            let own_written = if own_lines == 0 { own_written } else { own_written.match_indices('\n').nth(own_lines - 1).map_or(own_written, |(k, _)| &own_written[..k]) };
+            if let Some((line, col, msg)) = first_unused_import(&src, own_written, &items[..user_src], own_lines, imports_denied, warn_denied) {
                 return Err(format!("{line}:{col}: {msg}"));
             }
         }
@@ -11783,6 +11810,89 @@ fn attr_denies(src: &str) -> bool {
     attr_denies_matching(src, |_| true)
 }
 
+/// A crate whose lints are capped (CrateSpec::cap_lints, rustc's `--cap-lints allow`): its source with each lint
+/// attribute's `deny` and `forbid` written as `warn`, a level zustc reports nothing at, so that no check of a lint the
+/// crate denies fails it. Only a lint attribute's (`#[deny(..)]`, also among a `cfg_attr`'s attributes and in a
+/// macro's body), not another attribute's input (`#[policy(deny(rule))]`). `forbid` becomes `warn  `: the text keeps
+/// its length, and every place its line and column. None when it has none
+pub(crate) fn cap_lint_levels(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < b.len() {
+        // (only a literal's or a comment's start, or an attribute's `#`, acts)
+        if !matches!(b[i], b'r' | b'"' | b'\'' | b'/' | b'#') {
+            i += 1;
+            continue;
+        }
+        if let Some(e) = literal_or_comment_end(b, i) {
+            i = e.max(i + 1);
+            continue;
+        }
+        let Some((open, _)) = attribute_open(b, i) else {
+            i += 1;
+            continue;
+        };
+        let Some(close) = attr_close(b, open) else { break };
+        cap_attr_levels(b, open + 1, close, &mut out);
+        i = close + 1;
+    }
+    // (ASCII put in place of ASCII)
+    out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
+}
+
+/// cap_lint_levels of one attribute, b[from..to] (inside its `[..]`, or one of a `cfg_attr`'s attributes): its path's
+/// `deny` / `forbid`, or those of the attributes a `cfg_attr` lists past its predicate
+fn cap_attr_levels(b: &[u8], from: usize, to: usize, out: &mut Option<Vec<u8>>) {
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let start = skip_space(b, from);
+    let mut end = start;
+    while end < to && id(b[end]) {
+        end += 1;
+    }
+    let open = skip_space(b, end);
+    if open >= to || b[open] != b'(' {
+        return;
+    }
+    let level: &[u8] = match &b[start..end] {
+        b"deny" => b"warn",
+        b"forbid" => b"warn  ",
+        b"cfg_attr" => {
+            // (its entries at its own depth: the predicate, then the attributes)
+            let (mut depth, mut entry, mut j) = (0usize, open + 1, open + 1);
+            let mut first = true;
+            while j < to {
+                if let Some(e) = literal_or_comment_end(b, j) {
+                    j = e.max(j + 1);
+                    continue;
+                }
+                match b[j] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' if depth == 0 => {
+                        if !first {
+                            cap_attr_levels(b, entry, j, out);
+                        }
+                        return;
+                    }
+                    b')' | b']' | b'}' => depth -= 1,
+                    b',' if depth == 0 => {
+                        if !first {
+                            cap_attr_levels(b, entry, j, out);
+                        }
+                        first = false;
+                        entry = j + 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            return;
+        }
+        _ => return,
+    };
+    out.get_or_insert_with(|| b.to_vec())[start..end].copy_from_slice(level);
+}
+
 fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
     let mut from = 0;
     while let Some(k) = src[from..].find('#') {
@@ -13815,7 +13925,10 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
 /// `#![deny(unused_imports)]`: the first name a top-level `use` brings in that no other item mentions. Traits
 /// (std's usual ones and the program's) are left alone: their methods use them without naming them. `lint_denied`:
 /// the crate denies the lint (or its group) itself; `warn_denied`: it denies `warnings`, which turns a warn into an error
-fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_denied: bool, warn_denied: bool) -> Option<(usize, usize, String)> {
+/// `written`: the crate's own text as written, where its imports' names are mentioned as they are written: a macro's call
+/// (`bail!(..)`) is not expanded there, nor a dependency's name written as its flattened one (`log::Level` as
+/// `log__Level`)
+fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: usize, lint_denied: bool, warn_denied: bool) -> Option<(usize, usize, String)> {
     const TRAITS: &[&str] = &[
         "Read", "Write", "BufRead", "Seek", "Hash", "Hasher", "BuildHasher", "FromStr", "Display", "Debug", "Iterator", "IntoIterator",
         "DoubleEndedIterator", "ExactSizeIterator", "FromIterator", "Extend", "Deref", "DerefMut", "Borrow", "BorrowMut", "AsRef", "AsMut",
@@ -13838,36 +13951,46 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
         }
         &owned
     };
-    let b = region.as_bytes();
-    let toks = crate::lexer::tokenize(b);
-    let word = |k: usize| -> &str { if toks[k].0 == 0 { &region[toks[k].1..toks[k].2] } else { "" } };
     // (names mentioned outside `use` items, and the program's own traits)
-    let mut used: crate::fxhash::FxSet<&str> = Default::default();
-    let mut traits: crate::fxhash::FxSet<&str> = Default::default();
-    let mut in_use = false;
-    for k in 0..toks.len() {
-        let w = word(k);
-        if w == "use" {
-            in_use = true;
-        }
-        if in_use {
-            if toks[k].0 == 1 && b[toks[k].1] == b';' {
-                in_use = false;
+    fn mentions<'a>(region: &'a str, used: &mut crate::fxhash::FxSet<&'a str>, traits: &mut crate::fxhash::FxSet<&'a str>) {
+        let b = region.as_bytes();
+        let toks = crate::lexer::tokenize(b);
+        let word = |k: usize| -> &str { if toks[k].0 == 0 { &region[toks[k].1..toks[k].2] } else { "" } };
+        let mut in_use = false;
+        for k in 0..toks.len() {
+            let w = word(k);
+            if w == "use" {
+                in_use = true;
             }
-            // (a path's first segment in a `use`: after `use`, `{` or `,`, and followed by `::`)
-            let sym = |q: usize, c: u8| q < toks.len() && toks[q].0 == 1 && b[toks[q].1] == c;
-            if toks[k].0 == 0 && w != "use" && k > 0 && (word(k - 1) == "use" || sym(k - 1, b'{') || sym(k - 1, b',')) && sym(k + 1, b':') && sym(k + 2, b':') {
+            if in_use {
+                if toks[k].0 == 1 && b[toks[k].1] == b';' {
+                    in_use = false;
+                }
+                // (a path's first segment in a `use`: after `use`, `{` or `,`, and followed by `::`)
+                let sym = |q: usize, c: u8| q < toks.len() && toks[q].0 == 1 && b[toks[q].1] == c;
+                if toks[k].0 == 0 && w != "use" && k > 0 && (word(k - 1) == "use" || sym(k - 1, b'{') || sym(k - 1, b',')) && sym(k + 1, b':') && sym(k + 2, b':') {
+                    used.insert(w);
+                }
+                continue;
+            }
+            if k > 0 && word(k - 1) == "trait" {
+                traits.insert(w);
+            }
+            if toks[k].0 == 0 {
                 used.insert(w);
             }
-            continue;
-        }
-        if k > 0 && word(k - 1) == "trait" {
-            traits.insert(w);
-        }
-        if toks[k].0 == 0 {
-            used.insert(w);
         }
     }
+    let mut used: crate::fxhash::FxSet<&str> = Default::default();
+    let mut traits: crate::fxhash::FxSet<&str> = Default::default();
+    mentions(region, &mut used, &mut traits);
+    // (and those of the text as written, read once an import looks unused)
+    let written_used = std::cell::OnceCell::new();
+    let written_used = || written_used.get_or_init(|| {
+        let mut used = crate::fxhash::FxSet::default();
+        mentions(written, &mut used, &mut Default::default());
+        used
+    });
     for it in items.iter().filter(|it| is_own(it)) {
         if !matches!(it.kind, crate::lexer::ItemKind::Normal) {
             continue;
@@ -13952,7 +14075,8 @@ fn first_unused_import(src: &str, items: &[SrcItem], own_lines: usize, lint_deni
             // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
             // rename is followed, `cal(..)` read as `cc(..)`)
             let orig = alias.map(|_| path.rsplit("::").next().unwrap_or(path));
-            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) {
+            // (as written, by the name it brings in: an alias's original name written is another path's, `dep::Level(0)`)
+            if !used.contains(name) && !orig.is_some_and(|o| used.contains(o)) && !written_used().contains(name) {
                 let shown = if list.len() == 1 && prefix.is_empty() { (*entry).to_string() } else { (*entry).to_string() };
                 return Some((line, 1, format!("unused import: `{shown}`")));
             }

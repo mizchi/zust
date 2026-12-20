@@ -191,6 +191,13 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "next_power_of_two"
             | "checked_next_power_of_two"
             | "isqrt"
+            | "checked_isqrt"
+            | "ilog"
+            | "checked_ilog"
+            | "checked_ilog2"
+            | "midpoint"
+            | "saturating_div"
+            | "checked_next_multiple_of"
             | "try_into"
             | "checked_abs"
             | "checked_neg"
@@ -5726,6 +5733,35 @@ impl Inf<'_> {
         true
     }
 
+    /// The target of the `Into<X>` bound of the one type parameter of the generic fn's whose instance type the
+    /// receiver's is, other than that type (found from the bindings the body writes with the parameter, gen_vars)
+    fn param_into_target(&mut self, receiver: u32) -> Option<Ty> {
+        let root = self.gen_root?;
+        let generics = &self.prog.sigs.get(root as usize)?.generics;
+        if self.gen_vars.is_empty() || !generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains("Into"))) {
+            return None;
+        }
+        let t = self.resolve(receiver).filter(|&t| !self.prog.has_param(t))?;
+        let mut instance: Vec<Option<Ty>> = vec![None; generics.len()];
+        for i in 0..self.gen_vars.len() {
+            let (variable, written) = self.gen_vars[i];
+            if let Some(actual) = self.resolve(variable).filter(|&a| !self.prog.has_param(a)) {
+                let mut sol = vec![None; generics.len()];
+                if self.prog.match_ty(written, actual, &mut sol) {
+                    for (slot, found) in instance.iter_mut().zip(sol) {
+                        if slot.is_none() {
+                            *slot = found;
+                        }
+                    }
+                }
+            }
+        }
+        let mut targets = generics.iter().zip(&instance).filter(|&(_, it)| *it == Some(t))
+            .filter_map(|((_, bounds), _)| into_bound_target(self.prog, bounds, self.env, self.edition));
+        let target = targets.next()?;
+        (targets.next().is_none() && target != t).then_some(target)
+    }
+
     fn into_target_for(&mut self, variable: u32, iterator_item: bool) -> Option<Ty> {
         let root = self.find(variable);
         let constraints = std::mem::take(&mut self.into_of);
@@ -5739,6 +5775,33 @@ impl Inf<'_> {
         let result = targets.next().filter(|target| targets.all(|other| other == *target));
         self.into_of = constraints;
         result
+    }
+
+    /// The type argument T of the prelude's Option or Result that v is (`by_ref`: borrowed by the loop, `&opt`) or that
+    /// v references, with the borrow's mutability
+    fn borrowed_option_arg(&mut self, v: u32, by_ref: Option<bool>) -> Option<(bool, u32)> {
+        let (m, inner) = match by_ref {
+            Some(m) => (m, v),
+            None => {
+                let r = self.find(v);
+                let Some(Shape::Ref(m, inner)) = self.shape[r as usize] else { return None };
+                (m, inner)
+            }
+        };
+        let prelude = |cx: &Self, base: u32| {
+            ["Option", "Result"].iter().any(|n| cx.prog.struct_index.get(*n) == Some(&base))
+                && cx.prog.struct_item.get(base as usize).is_none_or(|&i| i >= cx.prog.prelude_from)
+        };
+        let r = self.find(inner);
+        let arg = match self.shape[r as usize] {
+            Some(Shape::Adt(base, start, len)) if len >= 1 && prelude(self, base) => self.adt_args[start as usize],
+            Some(Shape::Known(Ty::Struct(sid))) if prelude(self, self.prog.base_of(sid)) => {
+                let a = *self.prog.structs[sid as usize].args.first()?;
+                self.known(a)
+            }
+            _ => return None,
+        };
+        Some((m, arg))
     }
 
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
@@ -5808,7 +5871,10 @@ impl Inf<'_> {
             } else {
                 None
             };
-            match self.elem_of(bv) {
+            // (the base's element only through adapters that keep it, `v.iter().rev()`: not through `v.iter().flatten()`,
+            // whose Item is the elements' own, `&u8` of a `Vec<Option<u8>>`, nor `keys`, `values` or `chars`)
+            let keeps = adapters.iter().all(|a| matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "rev" | "enumerate"));
+            match self.elem_of(bv).filter(|_| keeps) {
                 _ if own_item.is_some() => {
                     iter_item = own_item;
                     self.var()
@@ -5817,6 +5883,12 @@ impl Inf<'_> {
                     Some(m) => self.with(Shape::Ref(m, el)),
                     None => el,
                 },
+                // (`for x in &opt` / `for x in &mut opt`, or of an `o: &Option<T>`: `&T` / `&mut T` of its argument, std's
+                // `IntoIterator for &Option<T>` and `&Result<T, E>`, also while T is an untyped literal's, `&Some(1)`)
+                None if adapters.is_empty() && let Some((m, a)) = self.borrowed_option_arg(bv, by_ref) => {
+                    iter_item = Some(self.with(Shape::Ref(m, a)));
+                    self.var()
+                }
                 None => {
                     let mut fv = if adapters.is_empty() { bv } else { self.expr(it) };
                     // (`iter` / `iter_mut` take the collection itself as their receiver, not the reference to it)
@@ -7609,6 +7681,13 @@ impl Inf<'_> {
         {
             let receiver = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            // (in a generic fn's instance, a receiver of the type its one parameter with an `Into<X>` bound is: X, as
+            // rustc's body takes the bound before std's `impl<T> Into<T> for T`, `xs.iter().map(|&x| x.into())
+            // .sum::<f64>()` of `T: Into<f64>` with T = f32)
+            if let Some(target) = self.param_into_target(receiver) {
+                let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+                return self.known(target);
+            }
             let root = self.find(receiver);
             if self.shape[root as usize].is_none() && self.int_lit[root as usize] && self.prog.impl_targs.contains_key("From") {
                 let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
@@ -10218,10 +10297,31 @@ impl Inf<'_> {
             }
             "leading_ones" | "trailing_ones" => self.known(Ty::U32),
             "checked_abs" | "checked_neg" | "checked_next_power_of_two" => self.option_of(rv),
-            "checked_ilog10" => {
+            "checked_ilog10" | "checked_ilog2" => {
                 let digits = self.known(Ty::U32);
                 self.option_of(digits)
             }
+            // (the base is the receiver's type)
+            "ilog" | "checked_ilog" => {
+                for a in avs {
+                    self.unify(a, rv);
+                }
+                let log = self.known(Ty::U32);
+                if name == "ilog" { log } else { self.option_of(log) }
+            }
+            "midpoint" | "saturating_div" => {
+                for a in avs {
+                    self.unify(a, rv);
+                }
+                rv
+            }
+            "checked_next_multiple_of" => {
+                for a in avs {
+                    self.unify(a, rv);
+                }
+                self.option_of(rv)
+            }
+            "checked_isqrt" => self.option_of(rv),
             "wrapping_abs" | "saturating_abs" | "saturating_neg" => rv,
             "overflowing_neg" | "overflowing_abs" => {
                 let b = self.known(Ty::Bool);

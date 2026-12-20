@@ -36,6 +36,9 @@ pub struct CfgSet {
     /// Combined source line ranges and their original starting lines: what `line!()` gives, for a re-exported
     /// `line!` and, where the code `include!` put in moved the lines after it, for every `line!` (SrcMap::source_lines)
     pub source_lines: Vec<(u32, u32)>,
+    /// rustc's `--cap-lints allow` (CrateSpec::cap_lints): the lints checked while expanding (macros::unused) fail
+    /// nothing
+    pub cap_lints: bool,
 }
 
 impl CfgSet {

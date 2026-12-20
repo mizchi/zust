@@ -2086,6 +2086,11 @@ pub struct CrateSpec {
     /// the crate's sources do not change (a registry package): its outputs may go to the store of outputs shared by
     /// projects (Options::store) and come from it
     pub shared: bool,
+    /// `cap-lints=allow`: as rustc's `--cap-lints allow`, which cargo passes for a dependency that is not a path one
+    /// (a registry or git package): no lint fails the crate. In its own text as its analysis reads it (expanded), its
+    /// lint attributes' `deny` and `forbid` read as `warn` (cap_lint_levels), a level that reports nothing, and its
+    /// expansion checks no lint (CfgSet::cap_lints)
+    pub cap_lints: bool,
     /// `test=true`: a test crate (`zustc --test`): its `#[test]` functions with a harness for `main`
     /// (crate::test_harness). The crate's cfgs then include `test`
     pub test: bool,
@@ -2137,7 +2142,8 @@ fn ws_unescape(s: &str) -> String {
 /// a bin's `exe=NAME` is the name of the executable; `cfg=name` / `cfg=name=value`
 /// is a cfg, `env=KEY=VALUE` is a value for `env!`: `%`, `#` and whitespace in the value are `%XX` (ws_escape); `pm=PATH` is a proc-macro crate's dylib;
 /// `extern=ALIAS=NAME` is the dependency NAME under the name ALIAS, a renamed dependency (CrateSpec::aliases);
-/// `native-archive=PATH` adds a native archive to downstream executables)
+/// `native-archive=PATH` adds a native archive to downstream executables; `cap-lints=allow` caps its lints
+/// (CrateSpec::cap_lints))
 /// (everything from `#` on is a comment; paths are relative to the description file's directory)
 pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2213,6 +2219,7 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
             proc_macro,
             proc_macro_key: None,
             shared: false,
+            cap_lints: w[3..].contains(&"cap-lints=allow"),
             test: w[3..].contains(&"test=true"),
         });
     }
@@ -3484,6 +3491,10 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
         // Macro expansion can remove a generated #[test] function without changing the input text.
         h.add("test harness");
     }
+    if c.cap_lints {
+        // (the lints its expansion checks fail nothing: CfgSet::cap_lints)
+        h.add("cap lints");
+    }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
     // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
@@ -3726,6 +3737,7 @@ fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
     crate::cfg::CfgSet {
         edition: c.edition.unwrap_or(opts.edition),
         test_harness: c.test || opts.test,
+        cap_lints: c.cap_lints,
         crate_name: Some(c.env.iter().find(|(key, _)| key == "CARGO_CRATE_NAME")
             .map_or_else(|| c.name.clone(), |(_, value)| value.clone())),
         ..opts.cfg_of(&c.features, &c.cfgs, &c.env)
@@ -4002,6 +4014,8 @@ impl Session {
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
             test_harness: c.test,
+            // (only on the lines of the expanded text: an expansion keeps a call's lines)
+            written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
             dep_ranges: ranges,
             dep_editions,
             standalone_path: false,
@@ -4835,6 +4849,7 @@ impl Session {
         let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         self.ws_expanded = vec![false; crates.len()];
+        self.ws_written = vec![None; crates.len()];
         if prepare {
             let t2 = now_ns();
             // (the kept interfaces' spans decoded on threads (LateSpans): set in dep_v below, before the fingerprints)
@@ -5401,6 +5416,25 @@ impl Session {
                     own_texts.keys[i] = Some(pkey.clone());
                 }
                 self.ws_expanded[i] = true;
+            }
+            // (of the crates compiled or checked here: a capped crate's own text with its lint levels capped, as its
+            // analysis reads it, those its dependencies' macros wrote in it too; not the text its exported macros came
+            // from, which its dependents expand as written. Another's own text as written, where an expansion changed
+            // it (CrateCtx::written: whether it denies a lint is asked where one is checked; a text that names neither
+            // level denies none, and is neither compared nor copied))
+            for i in (0..crates.len()).filter(|&i| compiled[i]) {
+                let Some((own, _)) = own_v[i].as_mut() else { continue };
+                if crates[i].cap_lints {
+                    if let Some(capped) = super::cap_lint_levels(own) {
+                        *own = capped;
+                    }
+                } else if let Some((text, _)) = &loaded[i]
+                    && text.contains('#')
+                    && (memchr::memmem::find(text.as_bytes(), b"deny").is_some() || memchr::memmem::find(text.as_bytes(), b"forbid").is_some())
+                    && *own != *text
+                {
+                    self.ws_written[i] = Some(std::sync::Arc::from(text.as_str()));
+                }
             }
             if self.opts.time {
                 eprintln!("  {:<12} {:>8.2} ms", "(prepare)", (now_ns() - t2) as f64 / 1e6);

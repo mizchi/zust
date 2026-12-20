@@ -986,10 +986,15 @@ impl Cx<'_> {
         // `for p in opt.iter() { .. }` (Option, with no iterator in the prelude): a loop of at most one turn,
         // `for _ in 0..1 { if let Some(__x) = &opt { let p = __x; .. } }` (`into_iter`: the Option itself)
         // (`for x in Some(1)` / `for x in ok_value`: the Option / Result itself, as `into_iter`)
+        let opt_res = |cx: &Self, sid: u32| matches!(cx.prog.structs[cx.prog.base_of(sid) as usize].name.as_str(), "Option" | "Result");
         let direct: Option<(&Expr, &str)> = match self.peek(fexpr) {
-            Some(Ty::Struct(sid)) if matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Option" | "Result") => {
-                Some((&**fexpr, "into_iter"))
-            }
+            Some(Ty::Struct(sid)) if opt_res(self, sid) => Some((&**fexpr, "into_iter")),
+            // (`for x in &opt` / `for x in &mut opt`, and `for x in o` of an `o: &Option<T>`: as its iter / iter_mut,
+            // std's `IntoIterator for &Option<T>` and `&mut Option<T>`)
+            Some(Ty::Ref(m, Ty::Struct(sid))) if opt_res(self, *sid) => match strip_paren(fexpr) {
+                Expr::Ref(_, inner) => Some((&**inner, if m { "iter_mut" } else { "iter" })),
+                _ => Some((&**fexpr, "__exr_by_ref")),
+            },
             _ => None,
         };
         let call: Option<(&Expr, &str)> = match strip_paren(fexpr) {
@@ -1014,6 +1019,9 @@ impl Cx<'_> {
             {
                 let peeked = match self.peek(recv) {
                     Some(Ty::Struct(sid)) => Some((self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), self.prog.self_method(sid, m).is_none())),
+                    Some(Ty::Ref(mt, Ty::Struct(sid))) if m == "__exr_by_ref" => {
+                        Some((self.prog.structs[self.prog.base_of(*sid) as usize].name.as_str(), self.prog.self_method(*sid, if mt { "iter_mut" } else { "iter" }).is_none()))
+                    }
                     _ => ctor_of(self, recv).filter(|_| m == "into_iter").map(|n| (n, true)),
                 };
                 if let Some((tyname, true)) = peeked {

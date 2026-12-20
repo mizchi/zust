@@ -1862,7 +1862,7 @@ impl Cx<'_> {
         // method, checked before the receiver is lowered, so the lookup that follows sees it unlowered)
         // (and `div_ceil` / `wrapping_add_signed` of a signed type (the one unstable in std, the other unsigned-only), of
         // a char or bool; `div_ceil` of a 128-bit one, which Cranelift cannot divide)
-        let unsigned_only = matches!(name, "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two");
+        let unsigned_only = matches!(name, "is_multiple_of" | "div_ceil" | "wrapping_add_signed" | "checked_add_signed" | "saturating_add_signed" | "checked_next_power_of_two" | "checked_next_multiple_of");
         // (the checked / wrapping / overflowing Euclidean division of a 128-bit one likewise: its arms below take
         // narrower types only)
         let euclid_128 = t.is_int()
@@ -1874,7 +1874,7 @@ impl Cx<'_> {
         // (and the signed ones' `abs` / `signum` / `is_positive` .. of an unsigned type, an unsigned one's
         // `is_power_of_two` / `next_power_of_two` of a signed type: `5u8.abs()` is rustc's E0599)
         let signed_only = matches!(name, "saturating_abs" | "saturating_neg" | "wrapping_add_unsigned" | "wrapping_sub_unsigned" | "checked_add_unsigned" | "checked_sub_unsigned"
-            | "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "overflowing_abs" | "unsigned_abs");
+            | "abs" | "signum" | "is_positive" | "is_negative" | "checked_abs" | "wrapping_abs" | "overflowing_abs" | "unsigned_abs" | "checked_isqrt");
         if (signed_only && t.is_int() && !t.signed())
             || (matches!(name, "next_multiple_of" | "is_power_of_two" | "next_power_of_two") && t.signed())
             || (unsigned_only && (t.signed() || !t.is_int() || (name == "div_ceil" && t.bits() == 128)))
@@ -2490,33 +2490,146 @@ impl Cx<'_> {
                 let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, top);
                 self.option_if(v, t, bad)?
             }
-            // (0 and negative numbers panic: a negative signed value is treated as 0 and left to ilog's panic)
-            "ilog2" => {
-                let lz = self.b.ins().clz(a);
-                let lz = self.convert(lz, t, Ty::U32);
-                let bits = self.b.ins().iconst(types::I32, t.bits() as i64 - 1);
-                (Some(self.b.ins().isub(bits, lz)), Ty::U32)
-            }
-            "ilog10" => {
-                let w = if t.bits() == 128 { a } else { self.convert(a, t, if t.signed() { Ty::I128 } else { Ty::U128 }) };
-                let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(w, Ty::U128)], SP)?;
-                (v, Ty::U32)
-            }
-            "checked_ilog10" => {
-                if !args.is_empty() {
-                    return err(SP, "`checked_ilog10` takes no arguments");
+            // (`n.ilog2()` / `n.ilog10()` / `n.ilog(b)`: a base below 2 panics, then a value of 0 or below, as std's, at
+            // the method's name (#[track_caller]); the checked ones are None for either. The logarithm is taken of 1 (and
+            // in base 2) in their place, so it cannot loop or panic)
+            "ilog2" | "ilog10" | "ilog" | "checked_ilog2" | "checked_ilog10" | "checked_ilog" => {
+                let checked = name.starts_with("checked_");
+                let log = name.trim_start_matches("checked_");
+                let wanted = usize::from(log == "ilog");
+                if args.len() != wanted {
+                    return err(SP, format!("`{name}` takes {wanted} argument{}", if wanted == 1 { "" } else { "s" }));
                 }
-                let invalid = if s {
+                let at = match mc {
+                    Expr::MethodCall(_, _, _, _, sp) if sp.at.line != 0 => sp.at,
+                    _ => expr_start(mc),
+                };
+                let base = if log == "ilog" { Some(arg(self, 0, t)?) } else { None };
+                let bad_base = base.map(|b| if s {
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThan, b, 2)
+                } else {
+                    self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, b, 2)
+                });
+                let bad = if s {
                     self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0)
                 } else {
                     self.b.ins().icmp_imm_u(IntCC::Equal, a, 0)
                 };
-                // Only the Option tag is used for an invalid input. Pass 1 to the logarithm so it cannot panic.
+                if !checked {
+                    if let Some(bad_base) = bad_base {
+                        self.msg_panic(bad_base, "base of integer logarithm must be at least 2", at);
+                    }
+                    self.msg_panic(bad, "argument of integer logarithm must be positive", at);
+                }
                 let one = self.int_const(t, 1);
-                let safe = self.b.ins().select(invalid, one, a);
-                let wide = self.convert(safe, t, Ty::U128);
-                let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(wide, Ty::U128)], SP)?;
-                self.option_if(v.unwrap(), Ty::U32, invalid)?
+                let safe = self.b.ins().select(bad, one, a);
+                let v = match log {
+                    "ilog2" => {
+                        let lz = self.b.ins().clz(safe);
+                        let lz = self.convert(lz, t, Ty::U32);
+                        let bits = self.b.ins().iconst(types::I32, t.bits() as i64 - 1);
+                        self.b.ins().isub(bits, lz)
+                    }
+                    "ilog10" => {
+                        let wide = if t.bits() == 128 { safe } else { self.convert(safe, t, Ty::U128) };
+                        let (v, _) = self.call_named("__exr_ilog10", vec![Ty::Unit], &[(wide, Ty::U128)], SP)?;
+                        v.unwrap()
+                    }
+                    _ => {
+                        let (b, bad_base) = (base.unwrap(), bad_base.unwrap());
+                        let two = self.int_const(t, 2);
+                        let b = self.b.ins().select(bad_base, two, b);
+                        let wide = if t.bits() == 128 { safe } else { self.convert(safe, t, Ty::U128) };
+                        let wide_base = if t.bits() == 128 { b } else { self.convert(b, t, Ty::U128) };
+                        let (v, _) = self.call_named("__exr_ilog", vec![Ty::Unit], &[(wide, Ty::U128), (wide_base, Ty::U128)], SP)?;
+                        v.unwrap()
+                    }
+                };
+                if checked {
+                    let invalid = match bad_base {
+                        Some(bad_base) => self.b.ins().bor(bad, bad_base),
+                        None => bad,
+                    };
+                    self.option_if(v, Ty::U32, invalid)?
+                } else {
+                    (Some(v), Ty::U32)
+                }
+            }
+            // (`a.midpoint(b)`: `(a + b) / 2` as if in a wider type, rounded down for an unsigned type and towards zero
+            // for a signed one, as std's: the floor `(a & b) + ((a ^ b) >> 1)`, one up when it is negative and the sum
+            // odd)
+            "midpoint" => {
+                let b = arg(self, 0, t)?;
+                let both = self.b.ins().band(a, b);
+                let differ = self.b.ins().bxor(a, b);
+                let half = if s { self.b.ins().sshr_imm_s(differ, 1) } else { self.b.ins().ushr_imm_u(differ, 1) };
+                let floor = self.b.ins().iadd(both, half);
+                let v = if s {
+                    let odd = self.b.ins().band_imm_u(differ, 1);
+                    let odd = self.b.ins().icmp_imm_u(IntCC::NotEqual, odd, 0);
+                    let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, floor, 0);
+                    let up = self.b.ins().band(odd, negative);
+                    let next = self.b.ins().iadd_imm_s(floor, 1);
+                    self.b.ins().select(up, next, floor)
+                } else {
+                    floor
+                };
+                (Some(v), t)
+            }
+            // (`a.saturating_div(b)`: a signed MIN / -1 is MAX, the only quotient that overflows; a b of 0 panics as `a /
+            // b` does)
+            "saturating_div" => {
+                let b = arg(self, 0, t)?;
+                if self.user_code && self.iconst_of(b).is_none_or(|c| c == 0) {
+                    let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                    self.ovf_panic(zero, 3, expr_start(mc));
+                }
+                let one = self.iconst_t(ct, 1);
+                let overflow = if s {
+                    let min = self.int_const(t, self.prog.prim_assoc_const(t, "MIN").unwrap());
+                    let am = self.b.ins().icmp(IntCC::Equal, a, min);
+                    let bm = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+                    Some(self.b.ins().band(am, bm))
+                } else {
+                    None
+                };
+                let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                let unsafe_divisor = match overflow {
+                    Some(overflow) => self.b.ins().bor(zero, overflow),
+                    None => zero,
+                };
+                let safe = self.b.ins().select(unsafe_divisor, one, b);
+                let q = if t.bits() == 128 {
+                    self.div128(a, safe, t, false, SP)?
+                } else if s {
+                    self.b.ins().sdiv(a, safe)
+                } else {
+                    self.b.ins().udiv(a, safe)
+                };
+                let v = match overflow {
+                    Some(overflow) => {
+                        let max = self.int_const(t, self.prog.prim_assoc_const(t, "MAX").unwrap());
+                        self.b.ins().select(overflow, max, q)
+                    }
+                    None => q,
+                };
+                (Some(v), t)
+            }
+            // (unsigned: None for a b of 0 or past MAX, else next_multiple_of's)
+            "checked_next_multiple_of" => {
+                let b = arg(self, 0, t)?;
+                let zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                let one = self.iconst_t(ct, 1);
+                let safe = self.b.ins().select(zero, one, b);
+                let r = if t.bits() == 128 { self.div128(a, safe, t, true, SP)? } else { self.b.ins().urem(a, safe) };
+                let d = self.b.ins().isub(safe, r);
+                let (up, of) = self.integer_method_overflow(0, false, a, d, t);
+                let exact = self.b.ins().icmp_imm_u(IntCC::Equal, r, 0);
+                let v = self.b.ins().select(exact, a, up);
+                let inexact = self.b.ins().icmp_imm_u(IntCC::NotEqual, r, 0);
+                let past = self.b.ins().band(inexact, of);
+                let none = self.b.ins().bor(zero, past);
+                self.option_if(v, t, none)?
             }
             // (a negative value panics, as std's does; 128 bits go through the prelude's u128 version)
             "isqrt" => {
@@ -2540,6 +2653,22 @@ impl Cx<'_> {
                     if ct == types::I64 { v } else { self.b.ins().ireduce(ct, v) }
                 };
                 (Some(v), t)
+            }
+            // (signed: None below 0, else isqrt's, of 0 in its place)
+            "checked_isqrt" => {
+                let z = self.int_const(t, 0);
+                let negative = self.b.ins().icmp(IntCC::SignedLessThan, a, z);
+                let safe = self.b.ins().select(negative, z, a);
+                let v = if t.bits() == 128 {
+                    let (v, _) = self.call_named("__exr_isqrt128", vec![Ty::Unit], &[(safe, Ty::U128)], SP)?;
+                    v.unwrap()
+                } else {
+                    let w = if ct == types::I64 { safe } else { self.b.ins().uextend(types::I64, safe) };
+                    let (v, _) = self.call_named("__exr_isqrt", vec![Ty::Unit], &[(w, Ty::U64)], SP)?;
+                    let v = v.unwrap();
+                    if ct == types::I64 { v } else { self.b.ins().ireduce(ct, v) }
+                };
+                self.option_if(v, t, negative)?
             }
             "try_into" => {
                 // the type comes from type inference's record (Result<T, TryFromIntError>)
@@ -2743,7 +2872,8 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "overflowing_add", "overflowing_sub", "overflowing_mul", "overflowing_div", "overflowing_rem", "wrapping_div",
     "wrapping_rem", "rem_euclid", "div_euclid", "next_multiple_of", "is_multiple_of", "div_ceil", "wrapping_add_signed", "checked_add_signed", "saturating_add_signed",
     "wrapping_add_unsigned", "wrapping_sub_unsigned", "checked_add_unsigned", "checked_sub_unsigned",
-    "next_power_of_two", "checked_next_power_of_two", "isqrt", "ilog2", "ilog10", "checked_ilog10", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
+    "next_power_of_two", "checked_next_power_of_two", "isqrt", "checked_isqrt", "ilog", "ilog2", "ilog10", "checked_ilog", "checked_ilog2", "checked_ilog10",
+    "midpoint", "saturating_div", "checked_next_multiple_of", "unsigned_abs", "try_into", "checked_abs", "checked_neg",
     "wrapping_abs", "saturating_abs", "saturating_neg", "overflowing_neg", "overflowing_abs", "leading_ones",
     "trailing_ones", "saturating_add", "saturating_sub", "min", "max", "abs", "pow", "count_ones", "count_zeros",
     "leading_zeros", "trailing_zeros", "is_power_of_two", "rotate_left", "rotate_right", "swap_bytes", "to_be",

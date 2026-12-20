@@ -380,8 +380,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
         // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
         ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),
-        // (std's `&a & &b`, `|`, `-` and `^` of two HashSets or BTreeSets: only for a program that writes one)
-        ["impl", "T", "Clone", ..]
+        // (std's `&a & &b`, `|`, `-` and `^` of two HashSets or BTreeSets: only for a program that writes one. With
+        // std's bounds on the keys, `T: Eq + Hash + Clone` / `T: Ord + Clone`)
+        ["impl", "T", "Eq", "Hash", "Clone", ..] | ["impl", "T", "Ord", "Clone", ..]
             if words.iter().any(|w| matches!(*w, "BitAnd" | "BitOr" | "Sub" | "BitXor"))
                 && matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"HashSet" | &"BTreeSet")) => Some("__set_ops"),
         ["impl", "__BoxPath"]
