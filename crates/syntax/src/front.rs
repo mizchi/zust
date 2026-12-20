@@ -458,18 +458,19 @@ fn decimal_edit(old: &str, new: &str) -> Option<usize> {
     Some(start)
 }
 
-fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<Prepared> {
+fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     use crate::key::text_key;
     let (sum, bytes) = bytes.split_at_checked(16)?;
     if sum != text_key(bytes).to_le_bytes() {
         return None;
     }
-    let (hdr, bytes) = bytes.split_at_checked(32)?;
+    let (hdr, bytes) = bytes.split_at_checked(33)?;
     if hdr[..16] != key.to_le_bytes() {
         return None;
     }
     let word = |i| u32::from_le_bytes(hdr[i..i + 4].try_into().unwrap()) as usize;
     let (len, full, user, lines) = (word(16), word(20), word(24), word(28));
+    let associated_trait = hdr[32] != 0;
     let (text, encoded) = bytes.split_at_checked(full)?;
     let (old, extra) = text.split_at_checked(len)?;
     let same = old == src.as_bytes();
@@ -514,10 +515,10 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<Prepared> {
     let mut text = String::with_capacity(src.len() + extra.len());
     text.push_str(src);
     text.push_str(std::str::from_utf8(extra).ok()?);
-    Some((text, items, user, lines))
+    Some(((text, items, user, lines), associated_trait))
 }
 
-fn write_flat(key: u128, src: &str, result: &Prepared) -> Option<Vec<u8>> {
+fn write_flat(key: u128, src: &str, result: &Prepared, associated_trait: bool) -> Option<Vec<u8>> {
     let (text, items, user, lines) = result;
     if !text.starts_with(src)
         || (*lines == 0 && text.len() != src.len())
@@ -526,12 +527,15 @@ fn write_flat(key: u128, src: &str, result: &Prepared) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut bytes = Vec::with_capacity(48 + text.len());
+    let mut bytes = Vec::with_capacity(49 + text.len());
     bytes.extend_from_slice(&[0; 16]);
     bytes.extend_from_slice(&key.to_le_bytes());
     for n in [src.len(), text.len(), *user, *lines] {
         put_u32(&mut bytes, u32::try_from(n).ok()?);
     }
+    // The session consults this selection result before checking bindings
+    // such as Iterator<Item = T>. The item list alone does not preserve it.
+    bytes.push(associated_trait as u8);
     bytes.extend_from_slice(text.as_bytes());
     bytes.extend_from_slice(&put_items(items)?);
     let sum = crate::key::text_key(&bytes[16..]);
@@ -560,24 +564,27 @@ pub fn with_prelude_with_spans(
         return prepare(src, crates, fix, cfg, cache, spans);
     };
     let mut h = crate::key::KeyHasher::new();
-    h.add("flat-1");
+    h.add("flat-2");
     h.add(&compiler);
     h.add(&crate::prep_spec::key(crates, cfg, false, false, false));
     let key = h.finish();
     if let Ok(bytes) = std::fs::read(&path)
-        && let Some(result) = read_flat(&bytes, key, src)
+        && let Some((result, associated_trait)) = read_flat(&bytes, key, src)
     {
         if std::env::var_os("ZUSTC_SPLIT_VERIFY").is_some() {
             let full = prepare(src, crates, fix, cfg, cache, spans)?;
+            assert_eq!(associated_trait, cache.sel.associated_trait);
             assert!(full.0 == result.0 && same_items(&full.1, &result.1) && full.2 == result.2 && full.3 == result.3);
         }
+        cache.sel.associated_trait = associated_trait;
+        cache.sel.user_items = result.2;
         return Ok(result);
     }
     let result = prepare(src, crates, fix, cfg, cache, spans)?;
     if fix.is_empty()
         && cache.prep.module_scope_source.is_none()
         && cache.prep.expanded_lint_source.is_none()
-        && let Some(bytes) = write_flat(key, src, &result)
+        && let Some(bytes) = write_flat(key, src, &result, cache.sel.associated_trait)
     {
         let _ = crate::fsw::write(&path, &bytes);
     }

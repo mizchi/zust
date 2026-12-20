@@ -85,6 +85,29 @@ fn large_file_decimal_edits_match_full_preparation() {
 }
 
 #[test]
+fn prepared_file_keeps_associated_type_diagnostics() {
+    let dir = scratch("assoc-binding");
+    let src = format!(
+        "fn bad<I: Iterator<NoSuch = u8>>() {{}}\nfn main() {{ let n = 1; }}\n{}",
+        "\n".repeat(132_000)
+    );
+    // Run without split verification. It would repopulate the selection state.
+    for value in ["1", "1", "22"] {
+        fs::write(dir.join("a.rs"), src.replace("= 1;", &format!("= {value};"))).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["a.rs", "-o", "a"])
+            .current_dir(&dir)
+            .env_remove("ZUSTC_SPLIT_VERIFY")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("E0220"));
+        assert!(dir.join("a.front").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     let dir = scratch("message-edit");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
