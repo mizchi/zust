@@ -1,0 +1,6 @@
+44 88 255 65535 1
+[Err("cannot parse char from empty string"), Ok('a'), Err("too many characters in string"), Ok('é'), Err("too many characters in string"), Ok('🦀')] ParseCharError { kind: TooManyChars }
+text "/a/b" "os"
+[1, 2] [1, 2] 4
+[0, 2, 4, 6] [10, 20, 30] 6000000000 [3000000000, 1]
+[7, 8, 9] Some(5) [3, 5]

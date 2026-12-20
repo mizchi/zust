@@ -1141,7 +1141,7 @@ const SHADOWABLE: &[&str] = &[
     "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
-    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError",
+    "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
     "Wake",
     // (constants: a program's `const UNIX_EPOCH` / `static OS` beside the prelude's)
     "UNIX_EPOCH", "ATOMIC_USIZE_INIT", "MAIN_SEPARATOR", "MAIN_SEPARATOR_STR", "ARCH", "OS", "FAMILY", "DLL_PREFIX", "DLL_SUFFIX",
@@ -3362,6 +3362,18 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             {
                 names.push(BOOL_PARSE);
             }
+            // (and so for char: `parse::<char>()` / `char::from_str(..)` / ParseCharError / `let c: char = s.parse()?`,
+            // CHAR_PARSE; and for String (an OsString is one here), STRING_PARSE. The program's other uses of them,
+            // `Vec<char>` in a lexer, a String field, do not bring them)
+            let parsed = |parse_text: &mut Option<bool>| (a >= 3 && &bytes[a as usize - 3..a as usize] == b"::<")
+                || bytes[b as usize..].starts_with(b"::from_str")
+                || *parse_text.get_or_insert_with(|| user_src.get(it.start..it.end).is_some_and(|t| t.contains(".parse()") || t.contains("from_str(")));
+            if (*n == "char" && parsed(&mut parse_text) || *n == "ParseCharError") && !names.contains(&CHAR_PARSE) {
+                names.push(CHAR_PARSE);
+            }
+            if matches!(*n, "String" | "OsString") && !names.contains(&STRING_PARSE) && parsed(&mut parse_text) {
+                names.push(STRING_PARSE);
+            }
             if *n == "bool" {
                 continue;
             }
@@ -3478,6 +3490,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         })
     {
         need.insert(BOOL_PARSE);
+    }
+    // (char's FromStr, CHAR_PARSE, by an item's own text above; and for the program's own generic parse,
+    // `fn read<T: FromStr>(s: &str) -> T { s.parse().unwrap() }` called for a `char` in another item: where the
+    // program's own text names FromStr, it parses, and its text has the word `char` (not anyhow's `write_char`))
+    // (and so for String, STRING_PARSE, which every such program names)
+    if !(need.contains(&CHAR_PARSE) && need.contains(&STRING_PARSE))
+        && (need.contains("parse") || need.contains("from_str"))
+        && sc.has_own("FromStr")
+    {
+        need.insert(STRING_PARSE);
+        if sc.any_at_by_part("the word char", "char", &|t, at| {
+            let b = t.as_bytes();
+            let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+            !(at > 0 && word(&b[at - 1])) && !b.get(at + 4).is_some_and(word)
+        }) {
+            need.insert(CHAR_PARSE);
+        }
     }
     // (names the program itself writes, asked of the members whose names other prelude items share (the rules on
     // IoError's and Formatter's members below): the names so far are the program's alone)
@@ -4784,6 +4813,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("sum") || need.contains("product")) && (sc.has_text(".sum") || sc.has_text(".product")) {
         if need.contains("Duration") && need.contains("sum") {
             need.extend(["__exr_sum_duration", "__exr_sum_duration_ref"]);
+        }
+        // (into a Wrapping or a Saturating, std's Sum and Product impls of them)
+        for (w, sum, product) in [
+            ("Wrapping", ["__exr_sum_wrapping", "__exr_sum_wrapping_ref"], ["__exr_product_wrapping", "__exr_product_wrapping_ref"]),
+            ("Saturating", ["__exr_sum_saturating", "__exr_sum_saturating_ref"], ["__exr_product_saturating", "__exr_product_saturating_ref"]),
+        ] {
+            if need.contains(w) {
+                if need.contains("sum") {
+                    need.extend(sum);
+                }
+                if need.contains("product") {
+                    need.extend(product);
+                }
+            }
         }
         // (into an Option or a Result: by the call's turbofish, statement or block, see sum_into_option_at)
         let src = sc.src;

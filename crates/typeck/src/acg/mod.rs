@@ -1311,7 +1311,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
         add_inferred_closure_params(&mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
     }
-    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)));
+    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)), f.sig.ret.as_ref());
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
     // finds before the call comes first, `W(3)` of a `struct W<A: Tr>` that no impl of Tr for an integer meets (E0277))
     let ambiguous = ambiguous.map(|(pos, message)| {

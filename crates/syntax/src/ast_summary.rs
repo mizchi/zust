@@ -4026,7 +4026,7 @@ fn elided_target_anonymous(sig: &PSig) -> bool {
 }
 
 /// Whether a type holds an `impl Trait` (an argument's: a type parameter of its own)
-fn has_impl(t: &PTy, depth: u32) -> bool {
+pub fn has_impl(t: &PTy, depth: u32) -> bool {
     use crate::parse::GArg;
     if depth > 16 {
         return false;

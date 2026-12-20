@@ -259,6 +259,55 @@ impl Cx<'_> {
         (!fs.is_empty()).then_some((kt, fs))
     }
 
+    /// `[..].m(..)` of a constant array and a std slice method of `&self` whose result borrows the slice: the call
+    /// with the receiver's shared borrow written out, `(&[..]).m(..)`, which is promoted to static data as rustc's
+    /// autoref is. Not where the program has a method of the name (whose impl for the array may take it by value),
+    /// nor a trait's method named by a path
+    #[cold]
+    #[inline(never)]
+    fn promoted_array_receiver(&mut self, e: &Expr) -> Option<&'static Expr> {
+        let Expr::MethodCall(recv, name, targs, args, sp) = e else { return None };
+        if !matches!(strip_paren(recv), Expr::Array(_) | Expr::Repeat(..))
+            || !matches!(name.as_str(), "iter" | "windows" | "chunks" | "chunks_exact" | "rchunks" | "rchunks_exact" | "first" | "last" | "get" | "split_first" | "split_last" | "split_at" | "split" | "splitn" | "rsplit" | "rsplitn" | "split_inclusive" | "as_slice" | "first_chunk" | "last_chunk")
+            || self.explicit_traits.contains_key(&(e as *const Expr as usize))
+            || !is_promotable(self, recv)
+        {
+            return None;
+        }
+        let prog = self.prog;
+        let own = prog.fns_named(name).is_some_and(|fs| fs.iter().any(|&f| {
+            prog.sigs[f as usize].has_self && prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
+        }));
+        if own {
+            return None;
+        }
+        let array = self.peek(recv)?;
+        if !matches!(array, Ty::Array(..)) {
+            return None;
+        }
+        let borrowed = Expr::Paren(Box::new(Expr::Ref(false, recv.clone())));
+        let ne: &'static Expr = self.keep_expr(Expr::MethodCall(Box::new(borrowed), name.clone(), targs.clone(), args.clone(), *sp));
+        let Expr::MethodCall(new_recv, _, _, new_args, _) = ne else { return None };
+        // (the inference's types of the receiver's and the arguments' parts, which their copies' addresses key now)
+        let (mut original, mut copied) = (vec![], vec![]);
+        crate::acg::p3_ops::expr_type_keys(recv, &mut original);
+        let Expr::Paren(reference) = &**new_recv else { return None };
+        let Expr::Ref(_, inner) = &**reference else { return None };
+        crate::acg::p3_ops::expr_type_keys(inner, &mut copied);
+        for (a, b) in args.iter().zip(new_args) {
+            crate::acg::p3_ops::expr_type_keys(a, &mut original);
+            crate::acg::p3_ops::expr_type_keys(b, &mut copied);
+        }
+        crate::acg::p3_ops::copy_types(&mut self.lets, original, copied);
+        let borrow = Ty::Ref(false, intern(array));
+        self.lets.insert(&**new_recv as *const Expr as usize, borrow);
+        self.lets.insert(&**reference as *const Expr as usize, borrow);
+        if let Some(t) = self.peek(e) {
+            self.lets.insert(ne as *const Expr as usize, t);
+        }
+        Some(ne)
+    }
+
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if crate::acg::infer_fallback()
             && let Expr::MethodCall(r, ..) = e
@@ -288,6 +337,15 @@ impl Cx<'_> {
             && let Some(m) = self.unwrap_bound(recv, name, args.len())
         {
             return Err(self.at(sp.at, m));
+        }
+        // (`[1, 2, 3].iter()` of a constant array: rustc promotes the autoref'd array to a static, as `(&[1, 2,
+        // 3]).iter()`, so the borrow the call returns outlives the fn, `-> impl Iterator<Item = &'static i32> { [1, 2,
+        // 3].iter() }` and `-> impl Iterator<Item = i64> { [1, 2].iter().map(|&x| x * 2) }`; not a temporary of its frame)
+        if let Expr::MethodCall(recv, ..) = e
+            && matches!(strip_paren(recv), Expr::Array(_) | Expr::Repeat(..))
+            && let Some(ne) = self.promoted_array_receiver(e)
+        {
+            return self.method_call(ne, expected);
         }
         let return_frame = if self.bk.in_ret != 0 {
             self.bk.frames.last().map(|frame| (self.bk.frames.len(), frame.len()))
@@ -3024,8 +3082,9 @@ impl Cx<'_> {
                     }
                 }
             }
-            // (nor `into`, which takes the box: `From<T> for T` and std's other impls for it)
-            if !owns_box_method(boxed) && !matches!(method.as_str(), "clone" | "into_vec" | "into_iter" | "into") {
+            // (nor `into`, which takes the box: `From<T> for T` and std's other impls for it; nor `to_owned`, the
+            // ToOwned of a `Box<[T]>`, a clone of the box, not the slice's to_vec)
+            if !owns_box_method(boxed) && !matches!(method.as_str(), "clone" | "to_owned" | "into_vec" | "into_iter" | "into") {
                 let mutating = borrows_slice_mutably(el);
                 let r = Expr::Ref(mutating, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default())));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(r)), method.to_string(), gargs.clone(), margs.clone(), msp));
@@ -7663,6 +7722,23 @@ impl Cx<'_> {
             };
             return prog.index.contains_key(helper).then_some(helper);
         }
+        // (into a Wrapping or a Saturating of an iterator of them, by value or by reference)
+        for (w, helpers) in [
+            ("Wrapping", [["__exr_sum_wrapping", "__exr_sum_wrapping_ref"], ["__exr_product_wrapping", "__exr_product_wrapping_ref"]]),
+            ("Saturating", [["__exr_sum_saturating", "__exr_sum_saturating_ref"], ["__exr_product_saturating", "__exr_product_saturating_ref"]]),
+        ] {
+            // (std's impls for Saturating are of the unsigned integers only)
+            if !std_named(sid, w) || w == "Saturating" && !prog.structs[sid as usize].args.first().is_some_and(|t| t.is_int() && !t.signed()) {
+                continue;
+            }
+            let [by_value, by_ref] = if m == "sum" { helpers[0] } else { helpers[1] };
+            let helper = match item {
+                Ty::Ref(_, inner) if *inner == written => by_ref,
+                _ if item == written => by_value,
+                _ => return None,
+            };
+            return prog.index.contains_key(helper).then_some(helper);
+        }
         let (Ty::Struct(is), [value, ..]) = (item, prog.structs[sid as usize].args.as_slice()) else { return None };
         if !(value.is_int() || value.is_float()) || prog.structs[is as usize].args.first() != Some(value) {
             return None;
@@ -9334,6 +9410,23 @@ impl Cx<'_> {
             self.bk_call_temps_end(t0);
         }
         r
+    }
+
+    /// A sum or product into std's Wrapping or Saturating of items that are neither it nor references to it,
+    /// `&Wrapping<u16>`s summed into a `Wrapping<u8>`: std has no Sum or Product impl for them (E0277)
+    fn wrapper_sum_of_other(&self, s: Ty, item: Ty) -> bool {
+        let prog = self.prog;
+        let Ty::Struct(sid) = s else { return false };
+        let base = prog.base_of(sid);
+        if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from)
+            || !matches!(prog.structs[base as usize].name.as_str(), "Wrapping" | "Saturating")
+            || prog.has_param(s) || has_hole(prog, s) || prog.has_param(item) || has_hole(prog, item)
+        {
+            return false;
+        }
+        // (std's impls for Saturating are of the unsigned integers only: none for a `Saturating<i8>`)
+        let signed = prog.structs[base as usize].name == "Saturating" && prog.structs[sid as usize].args.first().is_some_and(|t| t.signed());
+        signed || item != s && !matches!(item, Ty::Ref(false, i) if *i == s)
     }
 
     /// The prelude's `sum` / `product` (name) of numbers or references to them (item) into a type that is no number
@@ -14914,6 +15007,7 @@ impl Cx<'_> {
             } else if ((sig.ret.is_int() || sig.ret.is_float()) && scalar_iterator_item(item)
                 && item != sig.ret && !matches!(item, Ty::Ref(false, ty) if *ty == sig.ret))
                 || self.sum_of_numbers_into_other(name, sig.ret, item)
+                || self.wrapper_sum_of_other(sig.ret, item)
             {
                 // (rustc's words for Sum and Product)
                 let (s, it) = (self.prog.tn(sig.ret), self.prog.tn(item));

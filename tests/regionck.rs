@@ -24992,3 +24992,35 @@ fn part241_std_flatten_of_refs_option_loops_and_int_methods() {
         ("use std::collections::HashSet;\nfn f(a: &HashSet<f32>, b: &HashSet<f32>) -> usize {\n    (a - b).len()\n}\n", Some((3, "cannot subtract `&HashSet<f32>` from `&HashSet<f32>`")), Some((3, "cannot subtract `&HashSet<f32>` from `&HashSet<f32>`"))),
     ]);
 }
+
+#[test]
+fn part242_std_sums_of_wrappers_parses_boxed_slices_and_impl_iterator_items() {
+    // (std's impls that everyday code uses: Sum and Product into a Wrapping or a Saturating, FromStr of char, String,
+    // PathBuf and OsString, a `Box<[T]>`'s clone and to_owned, the Item an `-> impl Iterator<Item = u32>` binds as the
+    // type of the body's literals (also inside an Option), and a constant array's autoref'd borrow returned from a
+    // fn (promoted to a static), each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (w1: sums and products of Wrapping and Saturating; p1: parses into char, String, PathBuf and OsString)
+        ("use std::num::{Saturating, Wrapping};\nfn f(v: &[Wrapping<u8>], s: Vec<Saturating<u8>>) -> (Wrapping<u8>, Wrapping<u8>, Saturating<u8>) { (v.iter().sum(), v.iter().copied().product(), s.into_iter().sum()) }\n", None, None),
+        ("fn f(s: &str) -> (bool, String, std::path::PathBuf, std::ffi::OsString) { (s.parse::<char>().is_ok(), s.parse().unwrap(), s.parse().unwrap(), s.parse().unwrap()) }\n", None, None),
+        // (p2: a char by an inferred parse in its item; p3: by the program's own generic parse, in another item)
+        ("fn f(s: &str) -> char { let c: char = s.parse().unwrap(); c }\n", None, None),
+        ("fn read<T: std::str::FromStr>(s: &str) -> Option<T> { s.trim().parse().ok() }\nfn f() -> Option<char> { read(\" z \") }\n", None, None),
+        // (b1: a boxed slice's clone into a Vec, its to_owned a Box, and its clone's into_vec)
+        ("fn f(b: &Box<[u8]>) -> (Vec<u8>, Box<[u8]>, usize) { (b.clone().into(), b.to_owned(), b.clone().into_vec().len()) }\n", None, None),
+        // (r1–r3: the literals of an `impl Iterator<Item = ..>` result's body take the Item, also in an Option and
+        // through a closure's pattern; a1: a constant array's `iter()` / `first()` returned)
+        ("fn evens() -> impl Iterator<Item = u32> { (0..).step_by(2) }\nfn f() -> Vec<u32> { evens().take(3).collect() }\n", None, None),
+        ("fn g() -> Option<impl Iterator<Item = u64>> { Some((1..4).map(|x| x * 10)) }\nfn f() -> Vec<u64> { g().unwrap().collect() }\n", None, None),
+        ("fn g() -> impl Iterator<Item = i64> { [1, 2, 3].iter().map(|&x| x * 1_000_000_000) }\nfn f() -> i64 { g().sum() }\n", None, None),
+        ("fn g() -> impl Iterator<Item = &'static i32> { [1, 2, 3].iter() }\nfn h() -> Option<&'static u8> { [1u8, 2].first() }\n", None, None),
+        // (e1: `&Wrapping<u16>`s summed into a `Wrapping<u8>`, E0277; e2: a boxed slice's to_owned is no Vec, E0308; e3: an
+        // Item the Option's hidden iterator does not yield, E0271; e4: a char's parse error is no ParseIntError, E0308)
+        ("use std::num::Wrapping;\nfn f(v: &[Wrapping<u16>]) -> Wrapping<u8> {\n    v.iter().sum()\n}\n", Some((3, "a value of type `Wrapping<u8>` cannot be made by summing an iterator over elements of type `&Wrapping<u16>`")), Some((3, "a value of type `Wrapping<u8>` cannot be made by summing an iterator over elements of type `&Wrapping<u16>`"))),
+        ("fn f(b: &Box<[u8]>) -> Vec<u8> {\n    let x = b.to_owned();\n    x\n}\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+        ("fn f() -> Option<impl Iterator<Item = u32>> {\n    Some(vec![1i64].into_iter())\n}\n", Some((1, "expected `IntoIter<i64>` to be an iterator that yields `u32`, but it yields `i64`")), Some((1, "expected `IntoIter<i64>` to be an iterator that yields `u32`, but it yields `i64`"))),
+        ("fn f(s: &str) -> Result<char, std::num::ParseIntError> {\n    s.parse::<char>()\n}\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+        // (e5: std's Sum for Saturating is of the unsigned integers only, E0277)
+        ("use std::num::Saturating;\nfn f(v: &[Saturating<i8>]) -> Saturating<i8> {\n    v.iter().sum()\n}\n", Some((3, "a value of type `Saturating<i8>` cannot be made by summing an iterator over elements of type `&Saturating<i8>`")), Some((3, "a value of type `Saturating<i8>` cannot be made by summing an iterator over elements of type `&Saturating<i8>`"))),
+    ]);
+}
