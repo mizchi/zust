@@ -1,0 +1,9 @@
+threads 10
+held true
+max 6 true
+shared 7 7
+rwlock 7 true true
+written 17
+slices [7, 2, 3] [4, 15]
+guards ["a", "b"] Some(2)
+write ["a", "b", "c"]

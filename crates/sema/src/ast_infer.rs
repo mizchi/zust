@@ -3322,6 +3322,26 @@ impl Inf<'_> {
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
+            // (a receiver with an unsized tail, `RefCell<dyn Obs>` of `c.borrow_mut()`: the unification takes it as a
+            // coercion's target, T left open (any type implementing Obs), but a receiver is not coerced: T is dyn Obs)
+            let mut t = self.resolve(recv);
+            while let Some(Ty::Ref(_, i) | Ty::Box(i)) = t {
+                t = Some(*i);
+            }
+            if let Some(t) = t.filter(|t| t.is_dst_struct()) {
+                let mut sol = vec![None; vars.len()];
+                if self.prog.match_ty(st, t, &mut sol) {
+                    for (p, s) in sol.into_iter().enumerate() {
+                        if let Some(s) = s {
+                            let k = self.known(s);
+                            match vars[p] {
+                                Some(v) => self.unify(v, k),
+                                None => vars[p] = Some(k),
+                            }
+                        }
+                    }
+                }
+            }
         } else if self.prog.names[id as usize] == "__exr_array_map" {
             // (the free helper an array's `map` calls: its array parameter is the receiver, `[T; N]`)
             let p0 = sig.params[0];
@@ -3819,7 +3839,9 @@ impl Inf<'_> {
                     if let Some(old) = vars[i] { self.unify(old, v); } else { vars[i] = Some(v); }
                 }
             }
-            if let Some(t) = expected {
+            // (not an expected type the result may be coerced to: `let r: Rc<W<dyn Tr>> = Rc::new(W { .. })`, whose
+            // argument gives the T)
+            if let Some(t) = expected.filter(|&t| !self.expects_unsized_struct_pointer(t)) {
                 let ret = self.known_g(sig.ret, &mut vars);
                 self.unify(ret, t);
             }
@@ -3832,6 +3854,16 @@ impl Inf<'_> {
             let param = params.get(i).copied();
             self.expr_for_param(a, param)
         }).collect()
+    }
+
+    /// t is a pointer that may hold an unsized value (`Rc<T: ?Sized>`), to a struct with an unsized tail
+    /// (`Rc<W<dyn Tr>>`): a value of it is often a pointer to the sized struct (`Rc<W<A>>`), coerced (CoerceUnsized)
+    fn expects_unsized_struct_pointer(&mut self, t: u32) -> bool {
+        let Some(Ty::Struct(i)) = self.resolve(t) else { return false };
+        let prog = self.prog;
+        let Some(may) = prog.unsized_params.get(&prog.base_of(i)) else { return false };
+        !Ty::Struct(i).is_dst_struct()
+            && prog.structs[i as usize].args.iter().enumerate().any(|(j, a)| a.is_dst_struct() && may.contains(&j))
     }
 
     /// Constructor fields share the same generic variables. A field can fix a type
