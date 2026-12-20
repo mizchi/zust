@@ -2826,6 +2826,21 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// What std's Rc or Arc (the prelude's), through references, points to: `t[i]` / `t[a..]` of one indexes that, as
+    /// neither has an Index of its own (`tokens[i..]` of a `&mut Arc<Vec<T>>`)
+    pub fn rc_pointee(&mut self, v: u32) -> Option<u32> {
+        let v = self.deref_expr(v);
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            Some(Shape::Known(t @ Ty::Struct(_))) => {
+                let (_, inner) = self.prog.rc_receiver(t)?;
+                Some(self.known(inner))
+            }
+            Some(Shape::Adt(b, st, 1)) if self.prog.is_prelude_rc(b) => Some(self.adt_args[st as usize]),
+            _ => None,
+        }
+    }
+
     /// RefCell's Ref / RefMut, or MutexGuard: a guard that derefs to its one type argument
     pub fn is_guard(&self, base: u32) -> bool {
         matches!(self.prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "PeekMut")
